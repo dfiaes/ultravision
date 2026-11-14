@@ -1,0 +1,26 @@
+# Fase 5 — UX e produto
+
+| ID | Tarefa | M | Estado | Commit | Verificação | Observações |
+|---|---|---|---|---|---|---|
+| F5.1 | Módulo `theme`: tokens de cor, escala de espaçamento, fonte embutida, ícones vetoriais | S | pendente | — | — | — |
+| F5.2 | Grade: recorte “cover” na grade quadrada, cantos recortados, hover com ações, card inteiro clicável | S | pendente | — | — | — |
+| F5.3 | Teclado: setas, Shift/Ctrl, Enter/Espaço, F, 0–5, Ctrl+A, Home/End; ligar `navigate_grid` e `type_ahead_jump` | S | pendente | — | — | — |
+| F5.4 | Menu de contexto e barra de ações em lote | S | pendente | — | — | — |
+| F5.5 | Notificações com severidade, histórico e “Desfazer” para nota, favorito, tags e fusão | S | pendente | — | — | — |
+| F5.6 | Chips de evidência no card e salto ao momento do vídeo | H | pendente | — | — | — |
+| F5.7 | Facetas (tags com contagem, pessoas, anos) e autocomplete de `tag:`/`pessoa:` | S | pendente | — | — | — |
+| F5.8 | Edição de tags de IA (remover, corrigir, promover a manual) e exportação XMP | S | pendente | — | — | — |
+| F5.9 | “Buscar similares” a partir de uma mídia | H | pendente | — | — | — |
+| F5.10 | Visualizador: pan por arrasto, zoom no cursor, fullscreen nativo, pré-carga dos vizinhos | S | pendente | — | — | — |
+| F5.11 | Player: saída de áudio, apresentação por PTS, volume, transcrição sincronizada | S | pendente | — | — | — |
+| F5.12 | Pessoas: nomear inline; duplicatas: comparar, manter melhor, ignorar grupo; pastas inteligentes: editar e remover | S | pendente | — | — | — |
+| F5.13 | Cabeçalho responsivo com menu de overflow; agrupamento por data com cabeçalho fixo | S | pendente | — | — | — |
+| F5.14 | Onboarding e modo degradado: primeira execução, escolha de biblioteca, provisionamento de modelos, aviso claro quando IA está indisponível e o que fazer | S | pendente | — | — | — |
+
+## Aceite
+
+- [ ] Nenhuma ação destrutiva sem confirmação ou desfazer.
+- [ ] Navegação completa por teclado.
+- [ ] Fluxos de pessoas, duplicatas e pastas inteligentes concluíveis sem trocar de tela.
+- [ ] Onboarding explica o estado dos modelos e não promete IA que não está instalada.
+- [ ] Fullscreen nativo, áudio real e transcrição sincronizada funcionando.

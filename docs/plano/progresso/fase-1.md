@@ -1,0 +1,32 @@
+# Fase 1 — Responsividade sobre JSON
+
+**Objetivo:** UI fluida e busca correta ainda sobre JSON, preparando a fronteira para a Fase 2.
+
+| ID | Tarefa | M | Estado | Commit | Verificação | Observações |
+|---|---|---|---|---|---|---|
+| F1.1 | Modularizar `service.rs` e `ui.rs` sem mudar comportamento | S | pendente | — | — | Dois commits: service, depois UI |
+| F1.2 | Separar `AssetSummary` de detalhes pesados | S | pendente | — | — | UI nunca recebe vetores |
+| F1.3 | Snapshot como `Arc`, 10–20 Hz | S | pendente | — | — | — |
+| F1.4 | Cache de IDs filtrados/ordenados | S | pendente | — | — | Invalidar em metadados |
+| F1.5 | Busca em thread própria, debounce e cancelamento | S | pendente | — | — | — |
+| F1.6 | Relevância padrão com consulta ativa | H | pendente | — | — | — |
+| F1.7 | Unificar filtros num só predicado | S | pendente | — | — | — |
+| F1.8 | Corrigir parser de filtros | S | pendente | — | — | — |
+| F1.9 | Pool de miniaturas por bytes/LRU/workers | S | pendente | — | — | — |
+| F1.10 | Visualizador com thumb_1024 e decode em worker | S | pendente | — | — | — |
+| F1.11 | Player reutiliza textura; aviso sem FFmpeg | H | pendente | — | — | — |
+| F1.12 | JSON compacto, 30 s e fim do scan | H | pendente | — | — | — |
+| F1.13 | Scan por HashMap e mtime/tamanho antes de hash | S | pendente | — | — | — |
+| F1.14 | Remover filename/path do blob semântico | H | pendente | — | — | — |
+| F1.15 | Benchmark de regressão | S | pendente | — | — | — |
+
+## Aceite
+
+- [ ] Busca não trava; primeiro resultado p95 ≤ 150 ms.
+- [ ] Zero clone de vetor no render.
+- [ ] Quadro p95 ≤ 33 ms, p99 ≤ 50 ms, pior ≤ 100 ms.
+- [ ] RAM 10k ≤ 500 MB.
+- [ ] Data, proporção, cor, pessoa, lugar e volume filtram.
+- [ ] Relevância padrão com consulta; restaura ordenação ao limpar.
+- [ ] Nome de arquivo não é evidência semântica.
+- [ ] Benchmark em `metricas.md`.

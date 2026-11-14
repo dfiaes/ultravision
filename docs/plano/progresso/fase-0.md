@@ -1,0 +1,41 @@
+# Fase 0 — Integridade de dados e gate confiável
+
+**Objetivo:** parar perda/corrupção de dados, parar de gravar dados falsos, deixar o gate verde e medir o estado real.
+
+| ID | Tarefa | M | Estado | Commit | Verificação | Observações |
+|---|---|---|---|---|---|---|
+| F0.1 | Instância única no `main`; segunda instância foca ou encerra | H | pendente | — | — | — |
+| F0.2 | Troca de biblioteca cancela scan, gera nova geração e limpa UI | S | pendente | — | — | — |
+| F0.3 | `remove_root` honra `remove_assets`; ejeção checa exit code | S | pendente | — | — | — |
+| F0.4 | Cortar legenda por caractere, não byte | H | pendente | — | — | — |
+| F0.5 | Status por etapa; `is_asset_fully_indexed` verifica artefato | S | pendente | — | — | — |
+| F0.6 | Produção usa `StrictManifest`; proibido sintético | S | pendente | — | — | — |
+| F0.7 | Persistência atômica, fsync, backup e erro visível | S | pendente | — | — | — |
+| F0.8 | Log rotativo, panic hook e “Abrir logs” | S | pendente | — | — | — |
+| F0.9 | HEIC/HEIF/AVIF via FFmpeg ou AVIF; sem preview se falhar | S | pendente | — | — | — |
+| F0.10 | Confirmação com escopo em ações destrutivas | H | pendente | — | — | — |
+| F0.11 | `cargo fmt` no workspace | H | pendente | — | — | — |
+| F0.12 | Corrigir 12 erros de clippy; investigar ocr/vad | S | pendente | — | — | — |
+| F0.13 | Corrigir 8 violações de `cfg` + ADR do ORT | S | pendente | — | — | — |
+| F0.14 | Fixar toolchain | H | pendente | — | — | — |
+| F0.15 | README e gate-m0 refletem o estado real | H | pendente | — | — | — |
+| F0.16 | Proveniência e quarentena do legado | S | pendente | — | — | — |
+| F0.17 | CI remoto mínimo ou `ci-local` + hook | H | pendente | — | — | — |
+| F0.18 | Linha de base reproduzível | S | pendente | — | — | — |
+| F0.19 | Testes de falha de persistência | S | pendente | — | — | — |
+
+## Aceite
+
+- [ ] `cargo xtask ci` verde.
+- [ ] `cargo fmt --check` limpo.
+- [ ] `cargo clippy -D warnings` limpo.
+- [ ] Duas instâncias não abrem a mesma biblioteca.
+- [ ] Troca de biblioteca durante scan não mistura catálogos.
+- [ ] `remove_root` apaga/desanexa conforme opção; ejeção com falha não desanexa.
+- [ ] Nenhuma etapa falha fica `Done`.
+- [ ] Nenhum artefato sintético é gravado em produção.
+- [ ] Falha de persistência aparece e backup restaura.
+- [ ] Todo artefato de IA tem proveniência; legado marcado.
+- [ ] CI remoto verde ou `ci-local` + hook.
+- [ ] Linha de base registrada em `metricas.md`.
+- [ ] Testes para F0.2, F0.3, F0.4, F0.5, F0.6, F0.16 e F0.19.

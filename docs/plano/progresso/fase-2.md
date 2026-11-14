@@ -1,0 +1,28 @@
+# Fase 2 — SQLite como armazenamento único
+
+**Objetivo:** o app passa a usar `uv-db`/`uv-index`/`uv-search`; `library.json` vira exportação/backup.
+
+| ID | Tarefa | M | Estado | Commit | Verificação | Observações |
+|---|---|---|---|---|---|---|
+| F2.1 | Migração `0002`: proveniência/status por etapa, `asset_tags` com `source`/`confidence`/`model_id`, embeddings de rosto, legenda/tags no `asset_fts` | S | pendente | — | — | — |
+| F2.2 | Repositórios e testes para os campos novos; migração idempotente e reversível | S | pendente | — | — | — |
+| F2.3 | Importador `library.json` → `library.db`: dry-run, idempotente, preserva notas/favoritos/tags manuais/pessoas/rostos fixados; IA legada entra como `legacy_unverified`, fora do FTS e do ranking; JSON mantido como backup; relatório de contagens | S | pendente | — | — | Depende de D2 |
+| F2.4 | Serviço grava pelo `DbWriterActor`; `LibraryCatalog` em memória deixa de ser fonte de verdade; transações e `busy_timeout` | S | pendente | — | — | — |
+| F2.5 | Grade paginada por consulta leve (keyset, não `OFFSET`); detalhes sob demanda no inspetor | S | pendente | — | — | — |
+| F2.6 | Busca do app passa pelo `SearchOrchestrator`; remover a busca BM25/vetorial duplicada; avaliar o caminho do app, não só o CLI | S | pendente | — | — | — |
+| F2.7 | Vetores em matriz contígua f16 por espaço, carregada sob demanda; interface pronta para ANN; orçamento de memória documentado | S | pendente | — | — | — |
+| F2.8 | Unificar ingestão no `IngestOrchestrator` com fila `jobs`, leases e retomada | S | pendente | — | — | — |
+| F2.9 | Exportar/importar biblioteca e backup do banco; verificação de integridade | H | pendente | — | — | — |
+| F2.10 | Testes de concorrência/corrupção: WAL, dois leitores + escritor, `busy_timeout`, fila com backpressure, crash no meio da escrita, `integrity_check` e restauração | S | pendente | — | — | — |
+| F2.11 | Modo sombra: gravar no DB e comparar contagens/consultas com o JSON; cortar o JSON só após N execuções com divergência zero | S | pendente | — | — | — |
+
+## Aceite (50k sintéticos, hardware D9)
+
+- [ ] Abrir em ≤ 2 s.
+- [ ] RAM ≤ 800 MB.
+- [ ] Gravar uma mídia em ≤ 5 ms.
+- [ ] Busca p95 ≤ 150 ms.
+- [ ] Migração sem perda; contagem de notas/favoritos/tags/pessoas/rostos fixados idêntica.
+- [ ] Artefatos `legacy_unverified` não aparecem no FTS/ranking.
+- [ ] `PRAGMA integrity_check` ok após crash simulado.
+- [ ] Divergência zero no modo sombra antes do corte.
