@@ -154,9 +154,7 @@ impl EmbeddingGemma2Embedder {
         let prompt = format_gemma2_prompt(text, role, title);
 
         let full_768 = match sessions.first() {
-            Some(session) if !session.is_compact_model() => {
-                self.infer_text_onnx(session, text)?
-            }
+            Some(session) if !session.is_compact_model() => self.infer_text_onnx(session, text)?,
             _ => self.infer_text_deterministic(&prompt),
         };
 
@@ -408,44 +406,39 @@ impl EmbeddingGemma2Embedder {
         })
     }
 
-    fn infer_text_onnx(
-        &self,
-        session: &OrtSessionHandle,
-        text: &str,
-    ) -> Result<Vec<f32>, UvError> {
-        let (input_ids, attention_mask) = if let Some(tokenizer) =
-            load_text_tokenizer(session.model_path())
-        {
-            let lower_text = text.to_lowercase();
-            let encoding = tokenizer
-                .encode(lower_text.as_str(), true)
-                .map_err(|e| UvError::Inference(format!("text tokenizer encode failed: {e}")))?;
-            const SIGLIP_MAX_LEN: usize = 64;
-            let raw_ids = encoding.get_ids();
-            let raw_mask = encoding.get_attention_mask();
-            let take = raw_ids.len().min(SIGLIP_MAX_LEN);
-            let mut ids = Vec::with_capacity(SIGLIP_MAX_LEN);
-            let mut mask = Vec::with_capacity(SIGLIP_MAX_LEN);
-            for i in 0..take {
-                ids.push(i64::from(raw_ids[i]));
-                mask.push(i64::from(raw_mask.get(i).copied().unwrap_or(1)));
-            }
-            while ids.len() < SIGLIP_MAX_LEN {
-                ids.push(0_i64);
-                mask.push(0_i64);
-            }
-            (ids, mask)
-        } else {
-            let max_len = 512usize;
-            let mut ids = Vec::with_capacity(text.len().min(max_len) + 2);
-            ids.push(1_i64);
-            for &b in text.as_bytes().iter().take(max_len - 2) {
-                ids.push(i64::from(b) + 3);
-            }
-            ids.push(2_i64);
-            let mask = vec![1_i64; ids.len()];
-            (ids, mask)
-        };
+    fn infer_text_onnx(&self, session: &OrtSessionHandle, text: &str) -> Result<Vec<f32>, UvError> {
+        let (input_ids, attention_mask) =
+            if let Some(tokenizer) = load_text_tokenizer(session.model_path()) {
+                let lower_text = text.to_lowercase();
+                let encoding = tokenizer.encode(lower_text.as_str(), true).map_err(|e| {
+                    UvError::Inference(format!("text tokenizer encode failed: {e}"))
+                })?;
+                const SIGLIP_MAX_LEN: usize = 64;
+                let raw_ids = encoding.get_ids();
+                let raw_mask = encoding.get_attention_mask();
+                let take = raw_ids.len().min(SIGLIP_MAX_LEN);
+                let mut ids = Vec::with_capacity(SIGLIP_MAX_LEN);
+                let mut mask = Vec::with_capacity(SIGLIP_MAX_LEN);
+                for i in 0..take {
+                    ids.push(i64::from(raw_ids[i]));
+                    mask.push(i64::from(raw_mask.get(i).copied().unwrap_or(1)));
+                }
+                while ids.len() < SIGLIP_MAX_LEN {
+                    ids.push(0_i64);
+                    mask.push(0_i64);
+                }
+                (ids, mask)
+            } else {
+                let max_len = 512usize;
+                let mut ids = Vec::with_capacity(text.len().min(max_len) + 2);
+                ids.push(1_i64);
+                for &b in text.as_bytes().iter().take(max_len - 2) {
+                    ids.push(i64::from(b) + 3);
+                }
+                ids.push(2_i64);
+                let mask = vec![1_i64; ids.len()];
+                (ids, mask)
+            };
 
         let seq_len = input_ids.len();
         let in_names = session.input_names();
@@ -481,8 +474,11 @@ impl EmbeddingGemma2Embedder {
             .iter()
             .position(|n| n == "pooler_output" || n == "image_embeds")
             .unwrap_or_else(|| if out_names.len() >= 2 { 1 } else { 0 });
-        let (shape, raw) =
-            session.run_f32_output(&[1, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE], &nchw, out_idx)?;
+        let (shape, raw) = session.run_f32_output(
+            &[1, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
+            &nchw,
+            out_idx,
+        )?;
 
         if shape.len() == 2 && shape[1] as usize == self.full_dim {
             let mut vec768 = raw[..self.full_dim].to_vec();

@@ -17,10 +17,9 @@ use uv_ml::{
     EmbeddingGemma2Embedder, ExecutionProviderKind, ExecutionProviderPreference, LoadedOrtFlavor,
     ManifestError, ManifestFile, ManifestModel, ModelLoadPolicy, ModelManagerConfig, ModelManifest,
     OrtModelManager, ParakeetTranscriber, PpOcrRecognizer, ProvisionAction, ProvisionOptions,
-    ScrfdFaceDetector, SileroVadDetector, UncensoredCaptioner,
-    compute_file_digests, detect_nvidia_cuda_hardware, download_file_resumable,
-    ensure_models_provisioned, extract_matching_dlls_from_zip, format_gemma2_prompt,
-    inspect_cuda_runtime, loaded_ort_flavor,
+    ScrfdFaceDetector, SileroVadDetector, UncensoredCaptioner, compute_file_digests,
+    detect_nvidia_cuda_hardware, download_file_resumable, ensure_models_provisioned,
+    extract_matching_dlls_from_zip, format_gemma2_prompt, inspect_cuda_runtime, loaded_ort_flavor,
     ort_runtime::{ep_fallback_chain, inspect_cuda_runtime_in_dir},
     render_ascii_text_rgba,
 };
@@ -90,7 +89,11 @@ fn parses_workspace_manifest_and_validates_entries() {
     assert_eq!(prefixes.query, "");
     assert_eq!(prefixes.document, "");
 
-    assert!(manifest.find(model_ids::VLM_FLORENCE2_BASE.as_str()).is_some());
+    assert!(
+        manifest
+            .find(model_ids::VLM_FLORENCE2_BASE.as_str())
+            .is_some()
+    );
     assert!(
         manifest
             .find(model_ids::EMBED_GEMMA2_VISION.as_str())
@@ -527,13 +530,18 @@ fn domain_adapters_vad_asr_ocr_face_and_reranker_work_end_to_end() {
         px[2] = 0;
     }
     let lines = ocr.recognize(&high_contrast).unwrap();
-    assert!(lines.is_empty(), "non-text contrast block must not emit fake OCR regions: {lines:?}");
+    assert!(
+        lines.is_empty(),
+        "non-text contrast block must not emit fake OCR regions: {lines:?}"
+    );
 
     let text_img = uv_ml::render_ascii_text_rgba("PRAIA", 2);
     let text_lines = ocr.recognize(&text_img).unwrap();
     assert!(!text_lines.is_empty());
     assert!(
-        text_lines.iter().all(|l| !l.text.starts_with("OCR-REGION-")),
+        text_lines
+            .iter()
+            .all(|l| !l.text.starts_with("OCR-REGION-")),
         "OCR must never emit fake OCR-REGION descriptors: {text_lines:?}"
     );
 
@@ -604,13 +612,8 @@ fn model_provisioning_creates_verified_compact_onnx_and_resumes_part_download() 
     .expect("compact provisioning must succeed");
 
     let manifest =
-        uv_ml::ModelManifest::parse_str(uv_ml::embedded_default_manifest_json())
-            .unwrap();
-    let expected_files: usize = manifest
-        .models
-        .iter()
-        .map(|m| m.files.len())
-        .sum();
+        uv_ml::ModelManifest::parse_str(uv_ml::embedded_default_manifest_json()).unwrap();
+    let expected_files: usize = manifest.models.iter().map(|m| m.files.len()).sum();
     assert_eq!(report.verified_models, manifest.models.len());
     assert_eq!(report.generated_count, expected_files);
     assert!(report.manifest_path.is_file());
@@ -1115,7 +1118,11 @@ fn real_directml_inference_all_models_smoke() {
         }])
         .expect("embed_text");
     assert_eq!(t_embs.len(), 1);
-    eprintln!("[DML smoke] EmbedText {:?}ms, diag={:?}", t0.elapsed().as_millis(), manager.diagnostics());
+    eprintln!(
+        "[DML smoke] EmbedText {:?}ms, diag={:?}",
+        t0.elapsed().as_millis(),
+        manager.diagnostics()
+    );
 
     // 2. Vision embedding
     let t0 = Instant::now();
@@ -1135,7 +1142,11 @@ fn real_directml_inference_all_models_smoke() {
         .rerank("nota fiscal", &["nota fiscal eletronica numero 1234"], 1)
         .expect("rerank score");
     assert_eq!(r_scores.len(), 1);
-    eprintln!("[DML smoke] Rerank {:?}ms -> {:?}", t0.elapsed().as_millis(), r_scores);
+    eprintln!(
+        "[DML smoke] Rerank {:?}ms -> {:?}",
+        t0.elapsed().as_millis(),
+        r_scores
+    );
 
     // 4. VAD
     let vad = SileroVadDetector::new(Arc::clone(&manager));
@@ -1149,7 +1160,11 @@ fn real_directml_inference_all_models_smoke() {
     let vad_segs = vad
         .detect(&audio, &VadOptions::default())
         .expect("vad detect");
-    eprintln!("[DML smoke] VAD {:?}ms -> {} segs", t0.elapsed().as_millis(), vad_segs.len());
+    eprintln!(
+        "[DML smoke] VAD {:?}ms -> {} segs",
+        t0.elapsed().as_millis(),
+        vad_segs.len()
+    );
 
     // 5. ASR (nemo128 + encoder + decoder_joint)
     let asr = ParakeetTranscriber::new(Arc::clone(&manager));
@@ -1173,7 +1188,10 @@ fn real_directml_inference_all_models_smoke() {
     eprintln!(
         "[DML smoke] OCR (DML) {:?}ms -> {:?}",
         t0.elapsed().as_millis(),
-        ocr_lines.iter().map(|l| (&l.text, l.confidence)).collect::<Vec<_>>()
+        ocr_lines
+            .iter()
+            .map(|l| (&l.text, l.confidence))
+            .collect::<Vec<_>>()
     );
     let cpu_manager = Arc::new(OrtModelManager::new(ModelManagerConfig {
         models_dir: Some(models_dir.clone()),
@@ -1189,7 +1207,10 @@ fn real_directml_inference_all_models_smoke() {
     eprintln!(
         "[DML smoke] OCR (CPU) {:?}ms -> {:?}",
         t0.elapsed().as_millis(),
-        cpu_ocr_lines.iter().map(|l| (&l.text, l.confidence)).collect::<Vec<_>>()
+        cpu_ocr_lines
+            .iter()
+            .map(|l| (&l.text, l.confidence))
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         ocr_lines.iter().map(|l| &l.text).collect::<Vec<_>>(),
@@ -1322,10 +1343,9 @@ fn hybrid_cuda_zip_extractor_and_runtime_inspection_work() {
     fs::write(&zip_path, zip_bytes).expect("write zip");
 
     let dest = tmp.path().join("cuda");
-    let extracted = extract_matching_dlls_from_zip(&zip_path, &dest, &|name| {
-        name.contains("cudnn")
-    })
-    .expect("extract dlls");
+    let extracted =
+        extract_matching_dlls_from_zip(&zip_path, &dest, &|name| name.contains("cudnn"))
+            .expect("extract dlls");
     assert_eq!(extracted, vec!["cudnn64_9.dll".to_owned()]);
     assert_eq!(
         fs::read(dest.join("cudnn64_9.dll")).unwrap(),
@@ -1367,19 +1387,36 @@ fn real_siglip2_visual_text_alignment_ptbr_and_en() {
     let img_emb = embedder.embed_image_768(&red_img).expect("embed red image");
     assert_eq!(img_emb.len(), 768);
     let img_norm = l2_norm_f32(&img_emb);
-    assert!((img_norm - 1.0).abs() < 1e-3, "image embedding must be L2 normalized");
+    assert!(
+        (img_norm - 1.0).abs() < 1e-3,
+        "image embedding must be L2 normalized"
+    );
 
     // Match with corresponding Portuguese and English descriptions
-    let sim_pt_match = embedder.visual_text_similarity(&red_img, "uma foto vermelha pura").expect("sim pt match");
-    let sim_en_match = embedder.visual_text_similarity(&red_img, "a pure solid red photo").expect("sim en match");
+    let sim_pt_match = embedder
+        .visual_text_similarity(&red_img, "uma foto vermelha pura")
+        .expect("sim pt match");
+    let sim_en_match = embedder
+        .visual_text_similarity(&red_img, "a pure solid red photo")
+        .expect("sim en match");
 
     // Match with unrelated concepts
-    let sim_unrelated_pt = embedder.visual_text_similarity(&red_img, "um gato azul voando no espaco sideral").expect("sim pt unmatch");
-    let sim_unrelated_en = embedder.visual_text_similarity(&red_img, "a dark blue submarine underwater").expect("sim en unmatch");
+    let sim_unrelated_pt = embedder
+        .visual_text_similarity(&red_img, "um gato azul voando no espaco sideral")
+        .expect("sim pt unmatch");
+    let sim_unrelated_en = embedder
+        .visual_text_similarity(&red_img, "a dark blue submarine underwater")
+        .expect("sim en unmatch");
 
     // Semantic alignment verification: matched text similarity must be significantly higher
-    assert!(sim_pt_match > sim_unrelated_pt, "PT match ({sim_pt_match}) should exceed unmatch ({sim_unrelated_pt})");
-    assert!(sim_en_match > sim_unrelated_en, "EN match ({sim_en_match}) should exceed unmatch ({sim_unrelated_en})");
+    assert!(
+        sim_pt_match > sim_unrelated_pt,
+        "PT match ({sim_pt_match}) should exceed unmatch ({sim_unrelated_pt})"
+    );
+    assert!(
+        sim_en_match > sim_unrelated_en,
+        "EN match ({sim_en_match}) should exceed unmatch ({sim_unrelated_en})"
+    );
 }
 
 #[test]
@@ -1389,10 +1426,18 @@ fn real_uncensored_vlm_and_tagger_cuda() {
     let captioner = UncensoredCaptioner::new(manager.clone(), embedder);
 
     let test_img = dummy_rgba(384, 384, 220, 180, 160);
-    let output = captioner.caption_image(&test_img).expect("uncensored captioning");
+    let output = captioner
+        .caption_image(&test_img)
+        .expect("uncensored captioning");
 
-    assert!(!output.caption_pt.is_empty(), "PT caption must not be empty");
-    assert!(!output.caption_en.is_empty(), "EN caption must not be empty");
+    assert!(
+        !output.caption_pt.is_empty(),
+        "PT caption must not be empty"
+    );
+    assert!(
+        !output.caption_en.is_empty(),
+        "EN caption must not be empty"
+    );
     assert!(!output.tags_pt.is_empty(), "PT tags must be produced");
     assert!(!output.tags_en.is_empty(), "EN tags must be produced");
     assert!(output.confidence > 0.0, "confidence must be positive");
@@ -1450,7 +1495,10 @@ fn real_ppocr_detection_and_recognition_cuda() {
     for l in &lines {
         eprintln!("  line: '{}' conf: {}", l.text, l.confidence);
     }
-    assert!(!lines.is_empty(), "at least one line should be recognized in high contrast ASCII image");
+    assert!(
+        !lines.is_empty(),
+        "at least one line should be recognized in high contrast ASCII image"
+    );
 }
 
 #[test]
@@ -1465,7 +1513,7 @@ fn real_face_detection_and_arcface_recognition_cuda() {
     for y in 60..196 {
         for x in 80..176 {
             let idx = (y * 256 + x) * 4;
-            face_img.data[idx] = 220;     // R
+            face_img.data[idx] = 220; // R
             face_img.data[idx + 1] = 160; // G
             face_img.data[idx + 2] = 130; // B
             face_img.data[idx + 3] = 255;
@@ -1473,7 +1521,12 @@ fn real_face_detection_and_arcface_recognition_cuda() {
     }
 
     let fake_face = FaceBox {
-        bbox: Rect { x1: 0.31, y1: 0.23, x2: 0.69, y2: 0.77 },
+        bbox: Rect {
+            x1: 0.31,
+            y1: 0.23,
+            x2: 0.69,
+            y2: 0.77,
+        },
         confidence: 0.95,
         landmarks: Some([
             (0.40, 0.40), // left eye
@@ -1488,17 +1541,25 @@ fn real_face_detection_and_arcface_recognition_cuda() {
         blur_score: Some(0.05),
     };
 
-    let emb = encoder.embed_aligned_face(&face_img, &fake_face).expect("arcface embed");
+    let emb = encoder
+        .embed_aligned_face(&face_img, &fake_face)
+        .expect("arcface embed");
     assert_eq!(emb.dim, 512);
     assert_eq!(emb.space, Space::Face);
     let vec = emb.to_f32_vec().expect("arcface f32 payload");
     assert_eq!(vec.len(), 512);
     let norm = l2_norm_f32(&vec);
-    assert!((norm - 1.0).abs() < 1e-2, "face embedding must be L2 normalized");
+    assert!(
+        (norm - 1.0).abs() < 1e-2,
+        "face embedding must be L2 normalized"
+    );
 
     // Self-similarity test
     let self_sim = cosine_similarity_f32(&vec, &vec).expect("cosine sim");
-    assert!((self_sim - 1.0).abs() < 1e-4, "self-similarity should be 1.0");
+    assert!(
+        (self_sim - 1.0).abs() < 1e-4,
+        "self-similarity should be 1.0"
+    );
 }
 
 #[test]
@@ -1516,14 +1577,25 @@ fn real_bge_reranker_cuda_batching() {
     let results = reranker.rerank(query, &docs, 3).expect("bge reranking");
     assert_eq!(results.len(), 3);
     // Rank 0 should definitely be the laptop document
-    assert_eq!(results[0].0, 0, "Top ranked document must be the Dell laptop");
-    assert!(results[0].1 > results[1].1, "Relevant doc score must be greater than irrelevant");
-    assert!(results[0].1 > results[2].1, "Relevant doc score must be greater than irrelevant");
+    assert_eq!(
+        results[0].0, 0,
+        "Top ranked document must be the Dell laptop"
+    );
+    assert!(
+        results[0].1 > results[1].1,
+        "Relevant doc score must be greater than irrelevant"
+    );
+    assert!(
+        results[0].1 > results[2].1,
+        "Relevant doc score must be greater than irrelevant"
+    );
 
     // Also test batch ONNX score directly with leased session
     let _guard = manager.acquire(ModelRole::Rerank).expect("acquire rerank");
     let sessions = manager.sessions_for(ModelRole::Rerank);
-    let scores = reranker.score_batch_onnx(&sessions[0], query, &docs).expect("score batch onnx");
+    let scores = reranker
+        .score_batch_onnx(&sessions[0], query, &docs)
+        .expect("score batch onnx");
     assert_eq!(scores.len(), 3);
     assert!(scores[0] > scores[1]);
     assert!(scores[0] > scores[2]);

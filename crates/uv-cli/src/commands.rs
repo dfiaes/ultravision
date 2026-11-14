@@ -477,11 +477,9 @@ pub fn run_setup(args: &SetupArgs) -> Result<SetupOut, UvError> {
     let report = ensure_models_provisioned(args.models_dir.as_deref(), None, &prov_opts)?;
 
     if !args.offline {
-        let _ = ensure_directml_runtime_provisioned(
-            Some(&report.models_dir),
-            true,
-            &|msg| eprintln!("[uv-cli setup] {msg}"),
-        );
+        let _ = ensure_directml_runtime_provisioned(Some(&report.models_dir), true, &|msg| {
+            eprintln!("[uv-cli setup] {msg}")
+        });
     }
 
     let hw = detect_nvidia_cuda_hardware();
@@ -496,7 +494,9 @@ pub fn run_setup(args: &SetupArgs) -> Result<SetupOut, UvError> {
             if args.cuda || args.bundle_cuda {
                 return Err(err);
             }
-            eprintln!("[uv-cli setup] aviso: falha ao baixar runtime CUDA ({err}); DirectML/CPU ativo como fallback.");
+            eprintln!(
+                "[uv-cli setup] aviso: falha ao baixar runtime CUDA ({err}); DirectML/CPU ativo como fallback."
+            );
         }
     }
     let cuda_status = inspect_cuda_runtime(Some(&report.models_dir));
@@ -634,7 +634,9 @@ pub fn run_search(args: &SearchArgs) -> Result<SearchOut, UvError> {
     ));
     let embedder = Arc::new(EmbeddingGemma2Embedder::new(Arc::clone(&manager)));
     let reranker = match args.mode {
-        CliSearchMode::Deep => Some(Arc::new(BgeReranker::new(manager)) as Arc<dyn uv_core::Reranker>),
+        CliSearchMode::Deep => {
+            Some(Arc::new(BgeReranker::new(manager)) as Arc<dyn uv_core::Reranker>)
+        }
         CliSearchMode::Fast => None,
     };
     let orchestrator = SearchOrchestrator::new(Arc::clone(&index), embedder, reranker);
@@ -808,7 +810,9 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     ));
     let embedder = Arc::new(EmbeddingGemma2Embedder::new(Arc::clone(&manager)));
     let reranker = match args.mode {
-        CliSearchMode::Deep => Some(Arc::new(BgeReranker::new(manager)) as Arc<dyn uv_core::Reranker>),
+        CliSearchMode::Deep => {
+            Some(Arc::new(BgeReranker::new(manager)) as Arc<dyn uv_core::Reranker>)
+        }
         CliSearchMode::Fast => None,
     };
     let orchestrator = SearchOrchestrator::new(Arc::clone(&index), embedder, reranker);

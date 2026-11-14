@@ -963,7 +963,10 @@ fn cuda_dependency_status_and_settings_update_work() {
     assert!(!snap2.dependencies.active_ort_backend.is_empty());
     if !snap2.dependencies.nvidia_gpu_ok {
         let notice = snap2.dependencies.cuda_notice.as_deref().unwrap_or("");
-        assert!(notice.contains("DirectML"), "expected DirectML fallback notice, got: {notice}");
+        assert!(
+            notice.contains("DirectML"),
+            "expected DirectML fallback notice, got: {notice}"
+        );
     } else if snap2.dependencies.cuda_runtime_ok {
         assert!(snap2.dependencies.cuda_notice.is_some());
         assert!(!snap2.dependencies.cuda_provisioning);

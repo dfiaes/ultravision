@@ -19,9 +19,8 @@ use uv_core::{
 use uv_ml::ExecutionProviderPreference;
 
 use crate::grid::{
-    CommandPalette, SortBy, SortOrder, ViewMode, ZoomScale,
-    MIN_ZOOM_PX, MAX_ZOOM_PX, clamp_zoom_px, should_use_high_res_thumb,
-    clamp_photo_zoom, calculate_photo_display_size,
+    CommandPalette, MAX_ZOOM_PX, MIN_ZOOM_PX, SortBy, SortOrder, ViewMode, ZoomScale,
+    calculate_photo_display_size, clamp_photo_zoom, clamp_zoom_px, should_use_high_res_thumb,
 };
 use crate::player::{MomentMarker, VideoPlayerController};
 use crate::service::{
@@ -302,7 +301,8 @@ fn crop_face_color_image(rgba: &image::RgbaImage, bbox: [f32; 4]) -> ColorImage 
     let cw = (side.round() as u32).clamp(1, rgba.width().saturating_sub(x0).max(1));
     let ch = (side.round() as u32).clamp(1, rgba.height().saturating_sub(y0).max(1));
     let cropped = image::imageops::crop_imm(rgba, x0, y0, cw, ch).to_image();
-    let resized = image::imageops::resize(&cropped, 192, 192, image::imageops::FilterType::Triangle);
+    let resized =
+        image::imageops::resize(&cropped, 192, 192, image::imageops::FilterType::Triangle);
     let size = [resized.width() as usize, resized.height() as usize];
     ColorImage::from_rgba_unmultiplied(size, resized.as_raw())
 }
@@ -742,7 +742,8 @@ impl UltraVisionGui {
             self.snapshot.assets.iter().collect()
         };
 
-        let mut filtered: Vec<&CatalogAsset> = base.into_iter()
+        let mut filtered: Vec<&CatalogAsset> = base
+            .into_iter()
             .filter(|a| match self.section {
                 SidebarSection::Photos => a.kind == AssetKind::Photo,
                 SidebarSection::Videos => a.kind == AssetKind::Video,
@@ -760,7 +761,8 @@ impl UltraVisionGui {
             })
             .filter(|a| color_matches_filter(a.dominant_color.as_deref(), self.color_filter))
             .collect();
-        if active_search && self.search_state.in_flight && self.search_state.ordered_ids.is_empty() {
+        if active_search && self.search_state.in_flight && self.search_state.ordered_ids.is_empty()
+        {
             // While first search is running, don't flash unrelated assets if user expects filtered view
             let _ = &mut filtered;
         }
@@ -779,7 +781,9 @@ impl UltraVisionGui {
                         .hits_by_asset
                         .get(&b.id)
                         .map_or(0.0, |m| m.score);
-                    score_a.partial_cmp(&score_b).unwrap_or(std::cmp::Ordering::Equal)
+                    score_a
+                        .partial_cmp(&score_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 }
                 SortBy::CaptureDate => {
                     let date_a = a.captured_at_ms.unwrap_or(a.modified_at_ms);
@@ -958,7 +962,11 @@ impl UltraVisionGui {
         }
     }
 
-    fn resolve_asset_thumb(&mut self, asset: &CatalogAsset, size_px: f32) -> Option<egui::TextureId> {
+    fn resolve_asset_thumb(
+        &mut self,
+        asset: &CatalogAsset,
+        size_px: f32,
+    ) -> Option<egui::TextureId> {
         let cache_dir = self.snapshot.cache_dir.as_ref()?;
         let use_high_res = should_use_high_res_thumb(size_px);
 
@@ -2131,7 +2139,9 @@ impl UltraVisionGui {
 
     fn render_central(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            if self.sidebar_collapsed || (self.inspector_collapsed && self.primary_selected.is_some()) {
+            if self.sidebar_collapsed
+                || (self.inspector_collapsed && self.primary_selected.is_some())
+            {
                 ui.horizontal(|ui| {
                     if self.sidebar_collapsed
                         && ui
@@ -2263,20 +2273,28 @@ impl UltraVisionGui {
                                     ui.horizontal(|ui| {
                                         // Small 42x42 thumbnail
                                         let thumb_size = Vec2::new(42.0, 42.0);
-                                        let (thumb_rect, _) = ui.allocate_exact_size(thumb_size, egui::Sense::hover());
+                                        let (thumb_rect, _) = ui
+                                            .allocate_exact_size(thumb_size, egui::Sense::hover());
                                         let tex_id = self.resolve_asset_thumb(asset, 42.0);
                                         if let Some(tid) = tex_id {
                                             ui.painter().image(
                                                 tid,
                                                 thumb_rect,
-                                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
                                                 Color32::WHITE,
                                             );
                                         } else {
-                                            let bg = asset.dominant_color.as_deref().and_then(parse_hex_rgb).map_or(
-                                                Color32::from_rgb(34, 42, 58),
-                                                |(r, g, b)| Color32::from_rgb(r, g, b),
-                                            );
+                                            let bg = asset
+                                                .dominant_color
+                                                .as_deref()
+                                                .and_then(parse_hex_rgb)
+                                                .map_or(
+                                                    Color32::from_rgb(34, 42, 58),
+                                                    |(r, g, b)| Color32::from_rgb(r, g, b),
+                                                );
                                             ui.painter().rect_filled(thumb_rect, 4.0, bg);
                                             let icon = match asset.kind {
                                                 AssetKind::Photo => "📷",
@@ -2297,53 +2315,120 @@ impl UltraVisionGui {
                                         // File name and resolution/duration
                                         ui.vertical(|ui| {
                                             ui.horizontal(|ui| {
-                                                ui.label(RichText::new(&asset.file_name).strong().size(13.0));
+                                                ui.label(
+                                                    RichText::new(&asset.file_name)
+                                                        .strong()
+                                                        .size(13.0),
+                                                );
                                                 if asset.favorite {
-                                                    ui.label(RichText::new("⭐").color(Color32::GOLD));
+                                                    ui.label(
+                                                        RichText::new("⭐").color(Color32::GOLD),
+                                                    );
                                                 }
                                                 if asset.is_best_shot {
-                                                    ui.label(RichText::new("✨ Melhor").small().color(Color32::from_rgb(134, 239, 172)));
+                                                    ui.label(
+                                                        RichText::new("✨ Melhor").small().color(
+                                                            Color32::from_rgb(134, 239, 172),
+                                                        ),
+                                                    );
                                                 }
                                             });
 
                                             ui.horizontal(|ui| {
-                                                if let (Some(w), Some(h)) = (asset.width, asset.height) {
-                                                    ui.label(RichText::new(format!("{w}×{h}")).small().color(Color32::GRAY));
+                                                if let (Some(w), Some(h)) =
+                                                    (asset.width, asset.height)
+                                                {
+                                                    ui.label(
+                                                        RichText::new(format!("{w}×{h}"))
+                                                            .small()
+                                                            .color(Color32::GRAY),
+                                                    );
                                                 }
                                                 if let Some(dur) = asset.duration_ms {
-                                                    ui.label(RichText::new(format!("• {}", format_ts_ms(dur))).small().color(Color32::GRAY));
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "• {}",
+                                                            format_ts_ms(dur)
+                                                        ))
+                                                        .small()
+                                                        .color(Color32::GRAY),
+                                                    );
                                                 }
-                                                ui.label(RichText::new(format!("• {}", format_file_size(asset.file_size_bytes))).small().color(Color32::GRAY));
-                                                let date_ts = asset.captured_at_ms.unwrap_or(asset.modified_at_ms);
-                                                ui.label(RichText::new(format!("• {}", format_unix_timestamp_ms(date_ts))).small().color(Color32::GRAY));
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "• {}",
+                                                        format_file_size(asset.file_size_bytes)
+                                                    ))
+                                                    .small()
+                                                    .color(Color32::GRAY),
+                                                );
+                                                let date_ts = asset
+                                                    .captured_at_ms
+                                                    .unwrap_or(asset.modified_at_ms);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "• {}",
+                                                        format_unix_timestamp_ms(date_ts)
+                                                    ))
+                                                    .small()
+                                                    .color(Color32::GRAY),
+                                                );
                                             });
                                         });
 
                                         // Rating stars and caption preview
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if asset.rating > 0 {
-                                                ui.label(RichText::new(format!("{}★", asset.rating)).color(Color32::from_rgb(250, 204, 21)));
-                                            }
-                                            if let Some(caption) = &asset.ai_caption {
-                                                let preview = if caption.len() > 40 {
-                                                    format!("\"{}…\"", &caption[..38])
-                                                } else {
-                                                    format!("\"{caption}\"")
-                                                };
-                                                ui.label(RichText::new(preview).italics().small().color(Color32::from_rgb(147, 197, 253)));
-                                            } else if !asset.ai_tags.is_empty() {
-                                                let tag_str = asset.ai_tags.iter().take(3).map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
-                                                ui.label(RichText::new(tag_str).small().color(Color32::from_rgb(147, 197, 253)));
-                                            }
-                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if asset.rating > 0 {
+                                                    ui.label(
+                                                        RichText::new(format!("{}★", asset.rating))
+                                                            .color(Color32::from_rgb(250, 204, 21)),
+                                                    );
+                                                }
+                                                if let Some(caption) = &asset.ai_caption {
+                                                    let preview = if caption.len() > 40 {
+                                                        format!("\"{}…\"", &caption[..38])
+                                                    } else {
+                                                        format!("\"{caption}\"")
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(preview)
+                                                            .italics()
+                                                            .small()
+                                                            .color(Color32::from_rgb(
+                                                                147, 197, 253,
+                                                            )),
+                                                    );
+                                                } else if !asset.ai_tags.is_empty() {
+                                                    let tag_str = asset
+                                                        .ai_tags
+                                                        .iter()
+                                                        .take(3)
+                                                        .map(|t| format!("#{t}"))
+                                                        .collect::<Vec<_>>()
+                                                        .join(" ");
+                                                    ui.label(
+                                                        RichText::new(tag_str).small().color(
+                                                            Color32::from_rgb(147, 197, 253),
+                                                        ),
+                                                    );
+                                                }
+                                            },
+                                        );
                                     });
                                 });
 
                             let row_resp = frame_resp.response.interact(egui::Sense::click());
                             if row_resp.clicked() {
-                                let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                let (ctrl, shift) =
+                                    ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
                                 if shift && let Some(anchor) = self.selection_anchor {
-                                    let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+                                    let (lo, hi) = if anchor <= idx {
+                                        (anchor, idx)
+                                    } else {
+                                        (idx, anchor)
+                                    };
                                     self.selected_assets.clear();
                                     for item in &items[lo..=hi] {
                                         self.selected_assets.insert(item.id);
@@ -2361,7 +2446,11 @@ impl UltraVisionGui {
                                 self.primary_selected = Some(asset.id);
                             }
                             if row_resp.double_clicked() {
-                                let jump = self.search_state.hits_by_asset.get(&asset.id).and_then(|m| m.start_ms);
+                                let jump = self
+                                    .search_state
+                                    .hits_by_asset
+                                    .get(&asset.id)
+                                    .and_then(|m| m.start_ms);
                                 open_modal_for = Some((asset.clone(), jump));
                             }
                         }
@@ -2409,7 +2498,9 @@ impl UltraVisionGui {
 
                                             // Calculate proportional image size without awkward cropping
                                             let ar = asset.aspect_ratio.unwrap_or_else(|| {
-                                                if let (Some(w), Some(h)) = (asset.width, asset.height) {
+                                                if let (Some(w), Some(h)) =
+                                                    (asset.width, asset.height)
+                                                {
                                                     (w as f32 / (h.max(1) as f32)).clamp(0.4, 2.5)
                                                 } else {
                                                     1.33
@@ -2428,21 +2519,32 @@ impl UltraVisionGui {
                                                 egui::Sense::click(),
                                             );
                                             let img_center = box_rect.center();
-                                            let img_rect = egui::Rect::from_center_size(img_center, Vec2::new(img_w, img_h));
+                                            let img_rect = egui::Rect::from_center_size(
+                                                img_center,
+                                                Vec2::new(img_w, img_h),
+                                            );
 
-                                            let tex_id = self.resolve_asset_thumb(asset, self.thumb_size_px);
+                                            let tex_id =
+                                                self.resolve_asset_thumb(asset, self.thumb_size_px);
                                             if let Some(tid) = tex_id {
                                                 ui.painter().image(
                                                     tid,
                                                     img_rect,
-                                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                    egui::Rect::from_min_max(
+                                                        egui::pos2(0.0, 0.0),
+                                                        egui::pos2(1.0, 1.0),
+                                                    ),
                                                     Color32::WHITE,
                                                 );
                                             } else {
-                                                let bg = asset.dominant_color.as_deref().and_then(parse_hex_rgb).map_or(
-                                                    Color32::from_rgb(34, 42, 58),
-                                                    |(r, g, b)| Color32::from_rgb(r, g, b),
-                                                );
+                                                let bg = asset
+                                                    .dominant_color
+                                                    .as_deref()
+                                                    .and_then(parse_hex_rgb)
+                                                    .map_or(
+                                                        Color32::from_rgb(34, 42, 58),
+                                                        |(r, g, b)| Color32::from_rgb(r, g, b),
+                                                    );
                                                 ui.painter().rect_filled(img_rect, 6.0, bg);
                                                 let icon = match asset.kind {
                                                     AssetKind::Photo => "📷",
@@ -2471,7 +2573,8 @@ impl UltraVisionGui {
                                             }
                                             if let Some(dur) = asset.duration_ms {
                                                 ui.painter().text(
-                                                    img_rect.right_bottom() + egui::vec2(-6.0, -4.0),
+                                                    img_rect.right_bottom()
+                                                        + egui::vec2(-6.0, -4.0),
                                                     egui::Align2::RIGHT_BOTTOM,
                                                     format_ts_ms(dur),
                                                     egui::FontId::proportional(11.0),
@@ -2489,15 +2592,23 @@ impl UltraVisionGui {
                                             }
 
                                             ui.add_space(2.0);
-                                            ui.add(egui::Label::new(RichText::new(&asset.file_name).small()).truncate());
-                                            if let Some(moment) = self.search_state.hits_by_asset.get(&asset.id)
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&asset.file_name).small(),
+                                                )
+                                                .truncate(),
+                                            );
+                                            if let Some(moment) =
+                                                self.search_state.hits_by_asset.get(&asset.id)
                                                 && let Some(first_ev) = moment.evidence.first()
                                             {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(format_evidence_chip(first_ev))
-                                                            .small()
-                                                            .color(Color32::from_rgb(147, 197, 253)),
+                                                        RichText::new(format_evidence_chip(
+                                                            first_ev,
+                                                        ))
+                                                        .small()
+                                                        .color(Color32::from_rgb(147, 197, 253)),
                                                     )
                                                     .truncate(),
                                                 );
@@ -2507,9 +2618,14 @@ impl UltraVisionGui {
 
                                     let click_resp = frame_resp.inner;
                                     if click_resp.clicked() {
-                                        let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                        let (ctrl, shift) =
+                                            ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
                                         if shift && let Some(anchor) = self.selection_anchor {
-                                            let (lo, hi) = if anchor <= flat_idx { (anchor, flat_idx) } else { (flat_idx, anchor) };
+                                            let (lo, hi) = if anchor <= flat_idx {
+                                                (anchor, flat_idx)
+                                            } else {
+                                                (flat_idx, anchor)
+                                            };
                                             self.selected_assets.clear();
                                             for item in &items[lo..=hi] {
                                                 self.selected_assets.insert(item.id);
@@ -2527,7 +2643,11 @@ impl UltraVisionGui {
                                         self.primary_selected = Some(asset.id);
                                     }
                                     if click_resp.double_clicked() {
-                                        let jump = self.search_state.hits_by_asset.get(&asset.id).and_then(|m| m.start_ms);
+                                        let jump = self
+                                            .search_state
+                                            .hits_by_asset
+                                            .get(&asset.id)
+                                            .and_then(|m| m.start_ms);
                                         open_modal_for = Some((asset.clone(), jump));
                                     }
                                 }
@@ -2576,7 +2696,8 @@ impl UltraVisionGui {
                                             ui.set_height(row_height - 16.0);
 
                                             let thumb_box_h = cell_w - 22.0;
-                                            let tex_id = self.resolve_asset_thumb(asset, self.thumb_size_px);
+                                            let tex_id =
+                                                self.resolve_asset_thumb(asset, self.thumb_size_px);
 
                                             let (img_rect, img_resp) = ui.allocate_exact_size(
                                                 Vec2::new(cell_w - 18.0, thumb_box_h),
@@ -2597,9 +2718,10 @@ impl UltraVisionGui {
                                                     .dominant_color
                                                     .as_deref()
                                                     .and_then(parse_hex_rgb)
-                                                    .map_or(Color32::from_rgb(34, 42, 58), |(r, g, b)| {
-                                                        Color32::from_rgb(r, g, b)
-                                                    });
+                                                    .map_or(
+                                                        Color32::from_rgb(34, 42, 58),
+                                                        |(r, g, b)| Color32::from_rgb(r, g, b),
+                                                    );
                                                 ui.painter().rect_filled(img_rect, 6.0, bg);
                                                 let icon = match asset.kind {
                                                     AssetKind::Photo => "📷",
@@ -2628,7 +2750,8 @@ impl UltraVisionGui {
                                             }
                                             if let Some(dur) = asset.duration_ms {
                                                 ui.painter().text(
-                                                    img_rect.right_bottom() + egui::vec2(-6.0, -4.0),
+                                                    img_rect.right_bottom()
+                                                        + egui::vec2(-6.0, -4.0),
                                                     egui::Align2::RIGHT_BOTTOM,
                                                     format_ts_ms(dur),
                                                     egui::FontId::proportional(11.0),
@@ -2647,8 +2770,10 @@ impl UltraVisionGui {
 
                                             ui.add_space(2.0);
                                             ui.add(
-                                                egui::Label::new(RichText::new(&asset.file_name).small())
-                                                    .truncate(),
+                                                egui::Label::new(
+                                                    RichText::new(&asset.file_name).small(),
+                                                )
+                                                .truncate(),
                                             );
                                             if let Some(moment) =
                                                 self.search_state.hits_by_asset.get(&asset.id)
@@ -2656,9 +2781,11 @@ impl UltraVisionGui {
                                             {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(format_evidence_chip(first_ev))
-                                                            .small()
-                                                            .color(Color32::from_rgb(147, 197, 253)),
+                                                        RichText::new(format_evidence_chip(
+                                                            first_ev,
+                                                        ))
+                                                        .small()
+                                                        .color(Color32::from_rgb(147, 197, 253)),
                                                     )
                                                     .truncate(),
                                                 );
@@ -2757,10 +2884,11 @@ impl UltraVisionGui {
                             .iter()
                             .copied()
                             .find(|pid| {
-                                self.snapshot
-                                    .people
-                                    .iter()
-                                    .any(|p| p.person_id == *pid && !p.name.starts_with("Pessoa #") && !p.name.is_empty())
+                                self.snapshot.people.iter().any(|p| {
+                                    p.person_id == *pid
+                                        && !p.name.starts_with("Pessoa #")
+                                        && !p.name.is_empty()
+                                })
                             })
                             .unwrap_or_else(|| *self.selected_people.iter().next().unwrap());
                         let target_pid = self.people_merge_target.unwrap_or(default_target);
@@ -2782,10 +2910,7 @@ impl UltraVisionGui {
                                         .get(&pid)
                                         .cloned()
                                         .unwrap_or_else(|| format!("Pessoa {pid}"));
-                                    if ui
-                                        .selectable_label(target_pid == pid, &name)
-                                        .clicked()
-                                    {
+                                    if ui.selectable_label(target_pid == pid, &name).clicked() {
                                         self.people_merge_target = Some(pid);
                                     }
                                 }
@@ -2801,9 +2926,10 @@ impl UltraVisionGui {
                                 .copied()
                                 .filter(|&p| p != target_pid)
                                 .collect();
-                            let _ = self
-                                .service
-                                .send(AppCommand::MergePeople { target: target_pid, sources });
+                            let _ = self.service.send(AppCommand::MergePeople {
+                                target: target_pid,
+                                sources,
+                            });
                             self.set_toast(format!("Mesclando {n} pessoas em '{target_name}'."));
                             self.selected_people.clear();
                             self.people_merge_target = None;
@@ -2836,9 +2962,7 @@ impl UltraVisionGui {
         let card_h = 340.0_f32;
         let spacing = 12.0_f32;
         let avail_w = ui.available_width().max(card_w + 16.0);
-        let cols = ((avail_w + spacing) / (card_w + spacing))
-            .floor()
-            .max(1.0) as usize;
+        let cols = ((avail_w + spacing) / (card_w + spacing)).floor().max(1.0) as usize;
         let total_rows = filtered.len().div_ceil(cols);
         let row_h = card_h + spacing;
 
@@ -3220,7 +3344,10 @@ impl UltraVisionGui {
                             remove_assets: self.remove_root_delete_assets,
                         });
                         let msg = if self.remove_root_delete_assets {
-                            format!("Pasta removida da biblioteca: {}", display_clean_path(&root))
+                            format!(
+                                "Pasta removida da biblioteca: {}",
+                                display_clean_path(&root)
+                            )
                         } else {
                             format!(
                                 "Pasta ejetada da biblioteca (cache mantido): {}",
@@ -3706,14 +3833,26 @@ impl UltraVisionGui {
         if left_pressed && has_prev {
             if let Some(idx) = current_idx {
                 let prev_id = filtered_ids[idx - 1];
-                if let Some(target) = self.snapshot.assets.iter().find(|a| a.id == prev_id).cloned() {
+                if let Some(target) = self
+                    .snapshot
+                    .assets
+                    .iter()
+                    .find(|a| a.id == prev_id)
+                    .cloned()
+                {
                     self.switch_modal_asset(&mut modal, &target);
                 }
             }
         } else if right_pressed && has_next {
             if let Some(idx) = current_idx {
                 let next_id = filtered_ids[idx + 1];
-                if let Some(target) = self.snapshot.assets.iter().find(|a| a.id == next_id).cloned() {
+                if let Some(target) = self
+                    .snapshot
+                    .assets
+                    .iter()
+                    .find(|a| a.id == next_id)
+                    .cloned()
+                {
                     self.switch_modal_asset(&mut modal, &target);
                 }
             }
@@ -3756,7 +3895,8 @@ impl UltraVisionGui {
 
         window.show(ctx, |ui| {
             ui.horizontal(|ui| {
-                let prev_btn = ui.add_enabled(has_prev, egui::Button::new("◀ Anterior (←)"))
+                let prev_btn = ui
+                    .add_enabled(has_prev, egui::Button::new("◀ Anterior (←)"))
                     .on_hover_text("Arquivo anterior na lista filtrada (atalho: Seta Esquerda)");
                 if prev_btn.clicked() && has_prev {
                     if let Some(idx) = current_idx {
@@ -3764,7 +3904,8 @@ impl UltraVisionGui {
                     }
                 }
 
-                let next_btn = ui.add_enabled(has_next, egui::Button::new("Próximo (→) ▶"))
+                let next_btn = ui
+                    .add_enabled(has_next, egui::Button::new("Próximo (→) ▶"))
                     .on_hover_text("Próximo arquivo na lista filtrada (atalho: Seta Direita)");
                 if next_btn.clicked() && has_next {
                     if let Some(idx) = current_idx {
@@ -3773,13 +3914,25 @@ impl UltraVisionGui {
                 }
 
                 if let Some(idx) = current_idx {
-                    ui.label(RichText::new(format!("{}/{}", idx + 1, total_count)).small().color(Color32::GRAY));
+                    ui.label(
+                        RichText::new(format!("{}/{}", idx + 1, total_count))
+                            .small()
+                            .color(Color32::GRAY),
+                    );
                 }
 
                 ui.separator();
 
-                let max_label = if modal.is_maximized { "🗗 Restaurar (F)" } else { "⛶ Tela Cheia (F)" };
-                if ui.button(max_label).on_hover_text("Alternar modo tela cheia / maximizado (atalho: F)").clicked() {
+                let max_label = if modal.is_maximized {
+                    "🗗 Restaurar (F)"
+                } else {
+                    "⛶ Tela Cheia (F)"
+                };
+                if ui
+                    .button(max_label)
+                    .on_hover_text("Alternar modo tela cheia / maximizado (atalho: F)")
+                    .clicked()
+                {
                     modal.is_maximized = !modal.is_maximized;
                 }
 
@@ -3848,13 +4001,13 @@ impl UltraVisionGui {
                         let dur = ctrl.duration_ms.max(1);
                         let mut pos_f = ctrl.position_ms as f64;
                         if ui
-                            .add(egui::Slider::new(&mut pos_f, 0.0..=(dur as f64)).text(
-                                format!(
+                            .add(
+                                egui::Slider::new(&mut pos_f, 0.0..=(dur as f64)).text(format!(
                                     "{} / {}",
                                     format_ts_ms(ctrl.position_ms),
                                     format_ts_ms(dur)
-                                ),
-                            ))
+                                )),
+                            )
                             .changed()
                         {
                             let _ = ctrl.seek(pos_f.round() as i64);
@@ -3862,15 +4015,10 @@ impl UltraVisionGui {
 
                         // Interactive marker timeline strip
                         let strip_w = ui.available_width().max(240.0);
-                        let (strip_rect, strip_resp) = ui.allocate_exact_size(
-                            Vec2::new(strip_w, 22.0),
-                            egui::Sense::click(),
-                        );
-                        ui.painter().rect_filled(
-                            strip_rect,
-                            4.0,
-                            Color32::from_rgb(20, 25, 34),
-                        );
+                        let (strip_rect, strip_resp) =
+                            ui.allocate_exact_size(Vec2::new(strip_w, 22.0), egui::Sense::click());
+                        ui.painter()
+                            .rect_filled(strip_rect, 4.0, Color32::from_rgb(20, 25, 34));
                         for mk in &ctrl.markers {
                             let x0 = strip_rect.left()
                                 + ((mk.start_ms as f32 / dur as f32).clamp(0.0, 1.0))
@@ -3966,11 +4114,7 @@ impl UltraVisionGui {
                                     if ui
                                         .selectable_label(
                                             false,
-                                            format!(
-                                                "[{}] {}",
-                                                format_ts_ms(mk.start_ms),
-                                                mk.label
-                                            ),
+                                            format!("[{}] {}", format_ts_ms(mk.start_ms), mk.label),
                                         )
                                         .clicked()
                                     {
@@ -3990,7 +4134,9 @@ impl UltraVisionGui {
                         }
                     }
                     if opened_img.is_none() {
-                        if let Some(p1024) = self.resolve_thumb_path(asset.thumb_1024_path.as_deref()) {
+                        if let Some(p1024) =
+                            self.resolve_thumb_path(asset.thumb_1024_path.as_deref())
+                        {
                             if p1024.is_file() {
                                 if let Ok(img) = image::open(&p1024) {
                                     opened_img = Some(img);
@@ -3999,7 +4145,8 @@ impl UltraVisionGui {
                         }
                     }
                     if opened_img.is_none() {
-                        if let Some(p256) = self.resolve_thumb_path(asset.thumb_256_path.as_deref()) {
+                        if let Some(p256) = self.resolve_thumb_path(asset.thumb_256_path.as_deref())
+                        {
                             if p256.is_file() {
                                 if let Ok(img) = image::open(&p256) {
                                     opened_img = Some(img);
@@ -4024,22 +4171,45 @@ impl UltraVisionGui {
                 // Photo Zoom controls: Ajustar, 1:1, continuous 50%..400% slider
                 ui.horizontal(|ui| {
                     let is_fit = modal.zoom_factor <= 0.0;
-                    if ui.selectable_label(is_fit, "↔ Ajustar").on_hover_text("Ajustar imagem proporcionalmente ao viewport").clicked() {
+                    if ui
+                        .selectable_label(is_fit, "↔ Ajustar")
+                        .on_hover_text("Ajustar imagem proporcionalmente ao viewport")
+                        .clicked()
+                    {
                         modal.zoom_factor = 0.0;
                     }
                     let is_1to1 = (modal.zoom_factor - 1.0).abs() < 0.01;
-                    if ui.selectable_label(is_1to1, "🔍 1:1").on_hover_text("Escala real 100% de pixels").clicked() {
+                    if ui
+                        .selectable_label(is_1to1, "🔍 1:1")
+                        .on_hover_text("Escala real 100% de pixels")
+                        .clicked()
+                    {
                         modal.zoom_factor = 1.0;
                     }
 
                     ui.label("Zoom:");
-                    let mut current_pct = if modal.zoom_factor <= 0.0 { 100.0 } else { modal.zoom_factor * 100.0 };
-                    if ui.add(egui::Slider::new(&mut current_pct, 50.0..=400.0).suffix("%").show_value(true)).changed() {
+                    let mut current_pct = if modal.zoom_factor <= 0.0 {
+                        100.0
+                    } else {
+                        modal.zoom_factor * 100.0
+                    };
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut current_pct, 50.0..=400.0)
+                                .suffix("%")
+                                .show_value(true),
+                        )
+                        .changed()
+                    {
                         modal.zoom_factor = clamp_photo_zoom(current_pct / 100.0);
                     }
 
                     if let (Some(w), Some(h)) = (asset.width, asset.height) {
-                        ui.label(RichText::new(format!("{w} × {h} px")).small().color(Color32::GRAY));
+                        ui.label(
+                            RichText::new(format!("{w} × {h} px"))
+                                .small()
+                                .color(Color32::GRAY),
+                        );
                     }
                 });
                 ui.separator();
@@ -4061,18 +4231,21 @@ impl UltraVisionGui {
                     egui::ScrollArea::both()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            let img_widget = egui::Image::new(tex).fit_to_exact_size(Vec2::new(disp_w, disp_h));
+                            let img_widget =
+                                egui::Image::new(tex).fit_to_exact_size(Vec2::new(disp_w, disp_h));
                             let resp = ui.add(img_widget);
 
                             // Ctrl+Scroll / Mouse wheel zoom over photo area
-                            let (scroll_y, ctrl_down) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl));
+                            let (scroll_y, ctrl_down) =
+                                ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl));
                             if (ctrl_down || resp.hovered()) && scroll_y.abs() > 0.1 && ctrl_down {
                                 let old_factor = if modal.zoom_factor <= 0.0 {
                                     (disp_w / (orig_w as f32).max(1.0)).clamp(0.5, 4.0)
                                 } else {
                                     modal.zoom_factor
                                 };
-                                modal.zoom_factor = clamp_photo_zoom(old_factor * (1.0 + scroll_y * 0.003));
+                                modal.zoom_factor =
+                                    clamp_photo_zoom(old_factor * (1.0 + scroll_y * 0.003));
                                 ctx.request_repaint();
                             }
                         });
@@ -4083,7 +4256,13 @@ impl UltraVisionGui {
         });
 
         if let Some(target_id) = switch_to_id {
-            if let Some(target) = self.snapshot.assets.iter().find(|a| a.id == target_id).cloned() {
+            if let Some(target) = self
+                .snapshot
+                .assets
+                .iter()
+                .find(|a| a.id == target_id)
+                .cloned()
+            {
                 self.switch_modal_asset(&mut modal, &target);
                 ctx.request_repaint();
             }
@@ -4219,7 +4398,13 @@ mod tests {
 
     #[test]
     fn test_sort_filtered_assets() {
-        let make_asset = |id: i64, name: &str, size: u64, mod_ms: i64, cap_ms: Option<i64>, dur_ms: Option<i64>, rating: i32| CatalogAsset {
+        let make_asset = |id: i64,
+                          name: &str,
+                          size: u64,
+                          mod_ms: i64,
+                          cap_ms: Option<i64>,
+                          dur_ms: Option<i64>,
+                          rating: i32| CatalogAsset {
             id,
             path: PathBuf::from(name),
             rel_path: name.to_string(),

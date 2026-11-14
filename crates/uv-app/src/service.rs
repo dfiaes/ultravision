@@ -15,8 +15,8 @@ use flume::{Receiver, RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
 use uv_core::{
     AppCommand, AppEvent, AssetId, AssetKind, CancelToken, ChannelStats, Evidence, FaceDetector,
-    FileWatcher, LibraryCounts, LibraryId, MediaProbe, ModelState, Moment, Ocr, PersonId, QueryPlanner,
-    Reranker, SceneDetector, SceneOptions, SearchMode, SearchRequest, SearchToken,
+    FileWatcher, LibraryCounts, LibraryId, MediaProbe, ModelState, Moment, Ocr, PersonId,
+    QueryPlanner, Reranker, SceneDetector, SceneOptions, SearchMode, SearchRequest, SearchToken,
     ShellIntegration, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions,
     Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider,
     VolumeState, WatchEventKind, WatchSession, cosine_similarity_f32, model_ids,
@@ -28,12 +28,11 @@ use uv_media::{
     content_hash, hamming_distance_i64, phash_file,
 };
 use uv_ml::{
-    ArcFaceEncoder, BgeReranker, EmbeddingGemma2Embedder,
-    LoadedOrtFlavor, ModelManagerConfig, ModelManifest, NvidiaHardwareProbe, OrtModelManager,
-    ParakeetTranscriber, PpOcrRecognizer, ScrfdFaceDetector, SileroVadDetector,
-    UncensoredCaptioner,
-    detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned, inspect_cuda_runtime,
-    is_ort_env_initialized, loaded_ort_flavor,
+    ArcFaceEncoder, BgeReranker, EmbeddingGemma2Embedder, LoadedOrtFlavor, ModelManagerConfig,
+    ModelManifest, NvidiaHardwareProbe, OrtModelManager, ParakeetTranscriber, PpOcrRecognizer,
+    ScrfdFaceDetector, SileroVadDetector, UncensoredCaptioner, detect_nvidia_cuda_hardware,
+    ensure_cuda_runtime_provisioned, inspect_cuda_runtime, is_ort_env_initialized,
+    loaded_ort_flavor,
 };
 use uv_platform::{NotifyFileWatcher, WindowsShellIntegration, WindowsVolumeProvider};
 use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, tokenize_ptbr};
@@ -647,8 +646,8 @@ fn apply_cuda_policy_to_deps(deps: &mut DependencyStatus, pref: ExecutionProvide
                     deps.nvidia_gpu_detail
                 ));
             } else if deps.cuda_runtime_ok {
-                let restart = is_ort_env_initialized()
-                    && loaded_ort_flavor() != Some(LoadedOrtFlavor::Cuda);
+                let restart =
+                    is_ort_env_initialized() && loaded_ort_flavor() != Some(LoadedOrtFlavor::Cuda);
                 deps.cuda_restart_required = restart;
                 deps.cuda_notice = Some(if restart {
                     "Runtime CUDA 13 pronto em disco! Clique em 'Reiniciar agora em CUDA' para trocar a DLL em memória.".to_owned()
@@ -665,11 +664,14 @@ fn apply_cuda_policy_to_deps(deps: &mut DependencyStatus, pref: ExecutionProvide
         }
         ExecutionProviderPreference::Auto => {
             if deps.nvidia_gpu_ok && deps.cuda_runtime_ok {
-                let restart = is_ort_env_initialized()
-                    && loaded_ort_flavor() != Some(LoadedOrtFlavor::Cuda);
+                let restart =
+                    is_ort_env_initialized() && loaded_ort_flavor() != Some(LoadedOrtFlavor::Cuda);
                 deps.cuda_restart_required = restart;
                 deps.cuda_notice = if restart {
-                    Some("CUDA 13 disponível! Reinicie para priorizar CUDA na próxima sessão.".to_owned())
+                    Some(
+                        "CUDA 13 disponível! Reinicie para priorizar CUDA na próxima sessão."
+                            .to_owned(),
+                    )
                 } else {
                     Some("✅ Modo Auto priorizando CUDA (fallback: DirectML → CPU).".to_owned())
                 };
@@ -813,7 +815,10 @@ enum ServiceExtraCmd {
     RefreshEnvironment,
     ProvisionDependencies,
     CudaProvisionProgress(String),
-    CudaProvisionFinished { ok: bool, message: String },
+    CudaProvisionFinished {
+        ok: bool,
+        message: String,
+    },
     AddSmartFolder(SmartFolder),
     RemoveSmartFolder(String),
     UpdateSettings(RuntimeSettings),
@@ -935,7 +940,9 @@ impl AppService {
 
     /// Updates and persists runtime hardware/pipeline settings.
     pub fn update_settings(&self, settings: RuntimeSettings) {
-        let _ = self.extra_tx.send(ServiceExtraCmd::UpdateSettings(settings));
+        let _ = self
+            .extra_tx
+            .send(ServiceExtraCmd::UpdateSettings(settings));
     }
 
     /// Clears generated thumbnail cache files for the active library.
@@ -954,12 +961,20 @@ impl AppService {
     }
 
     /// Triggers incremental indexing of new or modified media in the active library.
-    pub fn update_library_index(&self, library: LibraryId, root: Option<PathBuf>) -> Result<(), UvError> {
+    pub fn update_library_index(
+        &self,
+        library: LibraryId,
+        root: Option<PathBuf>,
+    ) -> Result<(), UvError> {
         self.send(AppCommand::UpdateLibraryIndex { library, root })
     }
 
     /// Triggers complete re-indexing of all media in the active library or scoped root.
-    pub fn reindex_library(&self, library: LibraryId, root: Option<PathBuf>) -> Result<(), UvError> {
+    pub fn reindex_library(
+        &self,
+        library: LibraryId,
+        root: Option<PathBuf>,
+    ) -> Result<(), UvError> {
         self.send(AppCommand::ReindexLibrary { library, root })
     }
 
@@ -1044,9 +1059,7 @@ impl IngestToolbox {
         let manifest = fs::read_to_string(&manifest_path)
             .ok()
             .and_then(|raw| ModelManifest::parse_str(&raw).ok())
-            .or_else(|| {
-                ModelManifest::parse_str(uv_ml::embedded_default_manifest_json()).ok()
-            });
+            .or_else(|| ModelManifest::parse_str(uv_ml::embedded_default_manifest_json()).ok());
         let mm_cfg = ModelManagerConfig {
             ep_preference: settings.execution_provider,
             intra_threads: settings.intra_threads.max(1),
@@ -1189,21 +1202,17 @@ impl ServiceActor {
         }
         self.last_dependencies.cuda_provisioning = true;
         self.last_dependencies.cuda_restart_required = false;
-        self.last_dependencies.cuda_notice =
-            Some("Detectada GPU NVIDIA! Iniciando download exclusivo CUDA 13 + cuDNN 9...".to_owned());
+        self.last_dependencies.cuda_notice = Some(
+            "Detectada GPU NVIDIA! Iniciando download exclusivo CUDA 13 + cuDNN 9...".to_owned(),
+        );
         let extra_tx = self.extra_tx.clone();
         let models_dir = uv_ml::default_models_dir();
         let _ = thread::Builder::new()
             .name("uv-cuda-provision".to_owned())
             .spawn(move || {
-                match ensure_cuda_runtime_provisioned(
-                    Some(&models_dir),
-                    false,
-                    true,
-                    &|msg| {
-                        let _ = extra_tx.send(ServiceExtraCmd::CudaProvisionProgress(msg.to_owned()));
-                    },
-                ) {
+                match ensure_cuda_runtime_provisioned(Some(&models_dir), false, true, &|msg| {
+                    let _ = extra_tx.send(ServiceExtraCmd::CudaProvisionProgress(msg.to_owned()));
+                }) {
                     Ok(report) => {
                         let _ = extra_tx.send(ServiceExtraCmd::CudaProvisionFinished {
                             ok: report.ready,
@@ -1346,8 +1355,8 @@ impl ServiceActor {
                 }
             }
             ServiceExtraCmd::UpdateSettings(settings) => {
-                let watcher_changed = settings.watch_directories_auto
-                    != self.runtime_settings.watch_directories_auto;
+                let watcher_changed =
+                    settings.watch_directories_auto != self.runtime_settings.watch_directories_auto;
                 self.runtime_settings = settings.clone();
                 if !self.config.headless {
                     save_runtime_settings(&settings);
@@ -1445,7 +1454,8 @@ impl ServiceActor {
                         .then(|| {
                             cat_mut.assets.iter_mut().find(|a| {
                                 a.path == asset.path
-                                    || (!a.content_hash.is_empty() && a.content_hash == asset.content_hash)
+                                    || (!a.content_hash.is_empty()
+                                        && a.content_hash == asset.content_hash)
                             })
                         })
                         .flatten()
@@ -1467,7 +1477,8 @@ impl ServiceActor {
                         existing.ai_tags = std::mem::take(&mut asset.ai_tags);
                         existing.phash = asset.phash;
                         existing.visual_vec_f32 = asset.visual_vec_f32.take();
-                        existing.transcript_segments = std::mem::take(&mut asset.transcript_segments);
+                        existing.transcript_segments =
+                            std::mem::take(&mut asset.transcript_segments);
                         existing.ocr_blocks = std::mem::take(&mut asset.ocr_blocks);
                         existing.scenes = std::mem::take(&mut asset.scenes);
                         existing.vlm_done = asset.vlm_done;
@@ -1502,7 +1513,10 @@ impl ServiceActor {
                             existing.faces.push(f.face_id);
                         }
                         for lf in locked_faces {
-                            if !new_faces.iter().any(|f| f.person_id == lf.person_id && f.locked_person) {
+                            if !new_faces
+                                .iter()
+                                .any(|f| f.person_id == lf.person_id && f.locked_person)
+                            {
                                 let mut f = lf;
                                 f.face_id = cat_mut.next_face_id;
                                 cat_mut.next_face_id += 1;
@@ -1659,9 +1673,7 @@ impl ServiceActor {
             AppCommand::ReindexLibrary { library, root } => {
                 self.scan_now_with_mode(library, root, true)
             }
-            AppCommand::PurgeUnusedIndexCache { library } => {
-                self.purge_unused_index_cache(library)
-            }
+            AppCommand::PurgeUnusedIndexCache { library } => self.purge_unused_index_cache(library),
             AppCommand::PauseIndexing { library, paused } => self.pause_indexing(library, paused),
             AppCommand::Search { request, token } => self.search(request, token),
             AppCommand::CancelSearch { token } => self.cancel_search(token),
@@ -1673,9 +1685,10 @@ impl ServiceActor {
             AppCommand::RenamePerson { person, name } => self.rename_person(person, &name),
             AppCommand::RejectFace { face, person } => self.reject_face(face, person),
             AppCommand::MergePeople { target, sources } => self.merge_people(target, sources),
-            AppCommand::AssignFaceToPerson { face, target_person } => {
-                self.assign_face_to_person(face, target_person)
-            }
+            AppCommand::AssignFaceToPerson {
+                face,
+                target_person,
+            } => self.assign_face_to_person(face, target_person),
             AppCommand::ExportXmp { assets } => self.export_xmp(&assets),
             AppCommand::Shutdown => {
                 if let Some(tok) = self.active_scan_cancel.take() {
@@ -1982,10 +1995,7 @@ impl ServiceActor {
 
     fn eject_volume(&mut self, mount_path: &Path) -> Result<(), UvError> {
         let mount_str = mount_path.to_string_lossy().replace('\'', "''");
-        let drive_letter = mount_str
-            .trim()
-            .trim_end_matches(['\\', '/'])
-            .to_owned();
+        let drive_letter = mount_str.trim().trim_end_matches(['\\', '/']).to_owned();
         if drive_letter.len() == 2 && drive_letter.ends_with(':') {
             #[cfg(target_os = "windows")]
             {
@@ -2004,9 +2014,12 @@ impl ServiceActor {
                 }
             }
         }
-        let mount_canon = mount_path.canonicalize().unwrap_or_else(|_| mount_path.to_path_buf());
+        let mount_canon = mount_path
+            .canonicalize()
+            .unwrap_or_else(|_| mount_path.to_path_buf());
         if let Some(cat) = self.catalog.as_mut() {
-            cat.roots.retain(|r| !r.starts_with(mount_path) && !r.starts_with(&mount_canon));
+            cat.roots
+                .retain(|r| !r.starts_with(mount_path) && !r.starts_with(&mount_canon));
             move_assets_to_detached(&mut cat.assets, &mut cat.detached_assets, |a| {
                 a.path.starts_with(mount_path) || a.path.starts_with(&mount_canon)
             });
@@ -2060,8 +2073,14 @@ impl ServiceActor {
         let (scan_roots, did_restore, known_active, known_detached) = {
             let cat = self.catalog.as_mut().unwrap();
             let scan_roots: Vec<PathBuf> = if let Some(target_root) = root {
-                let target_canon = target_root.canonicalize().unwrap_or_else(|_| target_root.clone());
-                if !cat.roots.iter().any(|r| r == &target_root || r == &target_canon) {
+                let target_canon = target_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| target_root.clone());
+                if !cat
+                    .roots
+                    .iter()
+                    .any(|r| r == &target_root || r == &target_canon)
+                {
                     return Err(UvError::InvalidInput(format!(
                         "root '{}' is not registered in this library",
                         target_root.display()
@@ -2089,7 +2108,12 @@ impl ServiceActor {
                 }
             }
 
-            (scan_roots, did_restore, cat.assets.clone(), cat.detached_assets.clone())
+            (
+                scan_roots,
+                did_restore,
+                cat.assets.clone(),
+                cat.detached_assets.clone(),
+            )
         };
 
         if did_restore {
@@ -2163,12 +2187,14 @@ impl ServiceActor {
                         .unwrap_or_else(|_| file.abs_path.clone());
                     let active_match = known_active.iter().find(|a| {
                         a.path == file.abs_path
-                            || a.path.canonicalize().unwrap_or_else(|_| a.path.clone()) == file_canon
+                            || a.path.canonicalize().unwrap_or_else(|_| a.path.clone())
+                                == file_canon
                     });
                     let detached_match = if active_match.is_none() {
                         known_detached.iter().find(|d| {
                             d.path == file.abs_path
-                                || d.path.canonicalize().unwrap_or_else(|_| d.path.clone()) == file_canon
+                                || d.path.canonicalize().unwrap_or_else(|_| d.path.clone())
+                                    == file_canon
                         })
                     } else {
                         None
@@ -2205,13 +2231,19 @@ impl ServiceActor {
 
                     if !force_reprocess {
                         if let Some(existing) = matched_asset {
-                            let is_from_detached = known_detached.iter().any(|d| d.id == existing.id)
-                                || existing.path != file.abs_path;
+                            let is_from_detached =
+                                known_detached.iter().any(|d| d.id == existing.id)
+                                    || existing.path != file.abs_path;
 
                             let mut check_asset = existing.clone();
                             check_asset.path = file.abs_path.clone();
 
-                            if is_asset_fully_indexed(&check_asset, &settings, compute_embeddings, &cache_dir) {
+                            if is_asset_fully_indexed(
+                                &check_asset,
+                                &settings,
+                                compute_embeddings,
+                                &cache_dir,
+                            ) {
                                 if is_from_detached {
                                     check_asset.rel_path = file.rel_path.clone();
                                     check_asset.file_name = file.file_name.clone();
@@ -2256,11 +2288,13 @@ impl ServiceActor {
                                     .iter()
                                     .filter(|f| f.locked_person && f.person_id.is_some())
                                 {
-                                    if let Some(matched_face) = asset.face_entries.iter_mut().find(|f| {
-                                        let dx = (f.bbox[0] - locked.bbox[0]).abs();
-                                        let dy = (f.bbox[1] - locked.bbox[1]).abs();
-                                        dx < 0.15 && dy < 0.15
-                                    }) {
+                                    if let Some(matched_face) =
+                                        asset.face_entries.iter_mut().find(|f| {
+                                            let dx = (f.bbox[0] - locked.bbox[0]).abs();
+                                            let dy = (f.bbox[1] - locked.bbox[1]).abs();
+                                            dx < 0.15 && dy < 0.15
+                                        })
+                                    {
                                         matched_face.locked_person = true;
                                         matched_face.person_id = locked.person_id;
                                     } else {
@@ -2400,11 +2434,12 @@ impl ServiceActor {
                         };
 
                         if settings.enable_visual_embeddings
-                            && let Ok(mats) = toolbox.embedder.embed_images_matryoshka(&[
-                                uv_core::ImageInput {
-                                    pixels: rgba_input.clone(),
-                                },
-                            ])
+                            && let Ok(mats) =
+                                toolbox
+                                    .embedder
+                                    .embed_images_matryoshka(&[uv_core::ImageInput {
+                                        pixels: rgba_input.clone(),
+                                    }])
                             && let Some(first) = mats.first()
                             && let Ok(vec_f32) = first.full_f32.to_f32_vec()
                         {
@@ -2572,11 +2607,12 @@ impl ServiceActor {
                             data: rgba.into_raw(),
                         };
                         if settings.enable_visual_embeddings
-                            && let Ok(mats) = toolbox.embedder.embed_images_matryoshka(&[
-                                uv_core::ImageInput {
-                                    pixels: rgba_input.clone(),
-                                },
-                            ])
+                            && let Ok(mats) =
+                                toolbox
+                                    .embedder
+                                    .embed_images_matryoshka(&[uv_core::ImageInput {
+                                        pixels: rgba_input.clone(),
+                                    }])
                             && let Some(first) = mats.first()
                             && let Ok(vec_f32) = first.full_f32.to_f32_vec()
                         {
@@ -2828,10 +2864,7 @@ impl ServiceActor {
             self.persist_catalog()?;
             self.sync_snapshot();
             self.refresh_active_watcher();
-            let has_roots = self
-                .catalog
-                .as_ref()
-                .is_some_and(|c| !c.roots.is_empty());
+            let has_roots = self.catalog.as_ref().is_some_and(|c| !c.roots.is_empty());
             if has_roots {
                 let _ = self.scan_now(library);
             }
@@ -2839,52 +2872,55 @@ impl ServiceActor {
         Ok(())
     }
 
-fn tokenize_search_words(input: &str) -> Vec<String> {
-    normalize_ptbr(input)
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
+    fn tokenize_search_words(input: &str) -> Vec<String> {
+        normalize_ptbr(input)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
 
-fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, String>) -> String {
-    let mut doc = String::with_capacity(512);
-    doc.push_str("Arquivo: ");
-    doc.push_str(&asset.file_name);
-    if let Some(cap) = &asset.ai_caption {
-        doc.push_str(". Legenda: ");
-        doc.push_str(cap);
-    }
-    if !asset.ai_tags.is_empty() {
-        doc.push_str(". Tags: ");
-        doc.push_str(&asset.ai_tags.join(", "));
-    }
-    for pid in &asset.people {
-        if let Some(pname) = people_map.get(pid) {
-            doc.push_str(". Pessoa: ");
-            doc.push_str(pname);
+    fn build_rich_search_doc(
+        asset: &CatalogAsset,
+        people_map: &HashMap<PersonId, String>,
+    ) -> String {
+        let mut doc = String::with_capacity(512);
+        doc.push_str("Arquivo: ");
+        doc.push_str(&asset.file_name);
+        if let Some(cap) = &asset.ai_caption {
+            doc.push_str(". Legenda: ");
+            doc.push_str(cap);
         }
-    }
-    for scene in &asset.scenes {
-        if let Some(scap) = &scene.caption {
-            doc.push_str(". Cena: ");
-            doc.push_str(scap);
+        if !asset.ai_tags.is_empty() {
+            doc.push_str(". Tags: ");
+            doc.push_str(&asset.ai_tags.join(", "));
         }
+        for pid in &asset.people {
+            if let Some(pname) = people_map.get(pid) {
+                doc.push_str(". Pessoa: ");
+                doc.push_str(pname);
+            }
+        }
+        for scene in &asset.scenes {
+            if let Some(scap) = &scene.caption {
+                doc.push_str(". Cena: ");
+                doc.push_str(scap);
+            }
+        }
+        for ocr in &asset.ocr_blocks {
+            doc.push_str(". Texto: ");
+            doc.push_str(&ocr.text);
+        }
+        for seg in &asset.transcript_segments {
+            doc.push_str(". Fala: ");
+            doc.push_str(&seg.text);
+        }
+        if doc.len() < 20 && !asset.text_blob.is_empty() {
+            doc.push_str(". ");
+            doc.push_str(&asset.text_blob);
+        }
+        doc
     }
-    for ocr in &asset.ocr_blocks {
-        doc.push_str(". Texto: ");
-        doc.push_str(&ocr.text);
-    }
-    for seg in &asset.transcript_segments {
-        doc.push_str(". Fala: ");
-        doc.push_str(&seg.text);
-    }
-    if doc.len() < 20 && !asset.text_blob.is_empty() {
-        doc.push_str(". ");
-        doc.push_str(&asset.text_blob);
-    }
-    doc
-}
 
     fn search(&mut self, request: SearchRequest, token: SearchToken) -> Result<(), UvError> {
         let started = Instant::now();
@@ -2988,8 +3024,7 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
                     .iter()
                     .filter(|tokens| tokens.iter().any(|t| t == qt))
                     .count();
-                let idf = (((total_assets as f32 - df as f32 + 0.5) / (df as f32 + 0.5))
-                    .ln()
+                let idf = (((total_assets as f32 - df as f32 + 0.5) / (df as f32 + 0.5)).ln()
                     + 1.0)
                     .max(0.1);
                 idf_map.insert(qt.as_str(), idf);
@@ -3015,7 +3050,9 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
                 for seg in &asset.transcript_segments {
                     let seg_tokens = tokenize_ptbr(&seg.text);
                     let norm_seg = normalize_ptbr(&seg.text);
-                    let token_hit = query_tokens.iter().any(|t| seg_tokens.iter().any(|st| st == t));
+                    let token_hit = query_tokens
+                        .iter()
+                        .any(|t| seg_tokens.iter().any(|st| st == t));
                     let phrase_hit = query_tokens.len() >= 2 && norm_seg.contains(&norm_query);
                     if token_hit || phrase_hit {
                         speech_hits += 1;
@@ -3034,7 +3071,9 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
                 for blk in &asset.ocr_blocks {
                     let blk_tokens = tokenize_ptbr(&blk.text);
                     let norm_blk = normalize_ptbr(&blk.text);
-                    let token_hit = query_tokens.iter().any(|t| blk_tokens.iter().any(|bt| bt == t));
+                    let token_hit = query_tokens
+                        .iter()
+                        .any(|t| blk_tokens.iter().any(|bt| bt == t));
                     let phrase_hit = query_tokens.len() >= 2 && norm_blk.contains(&norm_query);
                     if token_hit || phrase_hit {
                         ocr_hits += 1;
@@ -3051,7 +3090,9 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
                 if let Some(cap) = &asset.ai_caption {
                     let cap_tokens = tokenize_ptbr(cap);
                     let norm_cap = normalize_ptbr(cap);
-                    let token_hit = query_tokens.iter().any(|t| cap_tokens.iter().any(|ct| ct == t));
+                    let token_hit = query_tokens
+                        .iter()
+                        .any(|t| cap_tokens.iter().any(|ct| ct == t));
                     let phrase_hit = query_tokens.len() >= 2 && norm_cap.contains(&norm_query);
                     if token_hit || phrase_hit {
                         evidence.push(Evidence::Meta {
@@ -3062,7 +3103,10 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
                 }
                 for tag in &asset.ai_tags {
                     let tag_tokens = tokenize_ptbr(tag);
-                    if query_tokens.iter().any(|t| tag_tokens.iter().any(|tt| tt == t)) {
+                    if query_tokens
+                        .iter()
+                        .any(|t| tag_tokens.iter().any(|tt| tt == t))
+                    {
                         evidence.push(Evidence::Meta {
                             label: "tag_ia".to_owned(),
                             value: tag.clone(),
@@ -3073,7 +3117,9 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
                     if let Some(scap) = &s.caption {
                         let scap_tokens = tokenize_ptbr(scap);
                         let norm_scap = normalize_ptbr(scap);
-                        let token_hit = query_tokens.iter().any(|t| scap_tokens.iter().any(|st| st == t));
+                        let token_hit = query_tokens
+                            .iter()
+                            .any(|t| scap_tokens.iter().any(|st| st == t));
                         let phrase_hit = query_tokens.len() >= 2 && norm_scap.contains(&norm_query);
                         if token_hit || phrase_hit {
                             if matched_start_ms.is_none() {
@@ -3092,7 +3138,9 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
             for pid in &asset.people {
                 if let Some(pname) = cat.people.get(pid) {
                     let p_tokens = tokenize_ptbr(pname);
-                    let token_hit = query_tokens.iter().any(|t| p_tokens.iter().any(|pt| pt == t));
+                    let token_hit = query_tokens
+                        .iter()
+                        .any(|t| p_tokens.iter().any(|pt| pt == t));
                     if token_hit
                         || plan.filters.people.contains(pid)
                         || request.filters.people.contains(pid)
@@ -3133,7 +3181,8 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
 
             // Exact filename match bonus
             let norm_fn = normalize_ptbr(&asset.file_name);
-            let fn_matched = !norm_query.is_empty() && (norm_fn == norm_query || norm_fn.contains(&norm_query));
+            let fn_matched =
+                !norm_query.is_empty() && (norm_fn == norm_query || norm_fn.contains(&norm_query));
             if fn_matched {
                 bm25_score += 1.5;
                 if evidence.is_empty() {
@@ -3144,7 +3193,12 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
                 }
             }
 
-            if query_tokens.is_empty() || word_matches > 0 || phrase_matched || fn_matched || !evidence.is_empty() {
+            if query_tokens.is_empty()
+                || word_matches > 0
+                || phrase_matched
+                || fn_matched
+                || !evidence.is_empty()
+            {
                 let score = if query_tokens.is_empty() {
                     1.0
                 } else {
@@ -3208,7 +3262,8 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
             && let Ok(q_full) = q_mat.full_f32.to_f32_vec()
         {
             let q_search = q_mat.search_i8.to_f32_vec().ok();
-            let mut visual_candidates: Vec<(&CatalogAsset, f32, Option<&SceneSnippet>)> = Vec::new();
+            let mut visual_candidates: Vec<(&CatalogAsset, f32, Option<&SceneSnippet>)> =
+                Vec::new();
             let mut sum_sim = 0.0_f64;
             let mut sum_sq_sim = 0.0_f64;
 
@@ -3286,7 +3341,9 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
                 if sim >= threshold {
                     channels.visual_hits += 1;
                     let scene_id = None;
-                    let scene_ts = scene_opt.and_then(|s| s.rep_ts_ms).or_else(|| scene_opt.map(|s| s.start_ms));
+                    let scene_ts = scene_opt
+                        .and_then(|s| s.rep_ts_ms)
+                        .or_else(|| scene_opt.map(|s| s.start_ms));
 
                     if let Some(existing) = final_items.iter_mut().find(|m| m.asset == asset.id) {
                         existing.score += sim * 2.0;
@@ -3518,7 +3575,9 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
             return Err(UvError::InvalidInput("no library open".to_owned()));
         };
         if !cat.people.contains_key(&target) {
-            return Err(UvError::InvalidInput(format!("target person {target} does not exist")));
+            return Err(UvError::InvalidInput(format!(
+                "target person {target} does not exist"
+            )));
         }
         let source_set: HashSet<PersonId> = sources.into_iter().filter(|&s| s != target).collect();
         if source_set.is_empty() {
@@ -3704,12 +3763,8 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
             return;
         }
 
-        let existing_roots: Vec<PathBuf> = cat
-            .roots
-            .iter()
-            .filter(|r| r.is_dir())
-            .cloned()
-            .collect();
+        let existing_roots: Vec<PathBuf> =
+            cat.roots.iter().filter(|r| r.is_dir()).cloned().collect();
 
         if existing_roots.is_empty() {
             return;
@@ -3749,9 +3804,7 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
 
         for ev in events {
             match ev.kind {
-                WatchEventKind::Created
-                | WatchEventKind::Modified
-                | WatchEventKind::Renamed => {
+                WatchEventKind::Created | WatchEventKind::Modified | WatchEventKind::Renamed => {
                     let is_media = uv_ingest::is_supported_media_path(&ev.path).is_some()
                         || ev
                             .old_path
@@ -3773,7 +3826,8 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
                             let detached = cat.assets.remove(pos);
                             if let Some(dpos) = cat.detached_assets.iter().position(|d| {
                                 d.path == detached.path
-                                    || (!d.content_hash.is_empty() && d.content_hash == detached.content_hash)
+                                    || (!d.content_hash.is_empty()
+                                        && d.content_hash == detached.content_hash)
                             }) {
                                 cat.detached_assets[dpos] = detached;
                             } else {
@@ -3808,13 +3862,19 @@ fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, St
 
     fn purge_unused_index_cache(&mut self, library: LibraryId) -> Result<(), UvError> {
         let Some(lib_dir) = self.active_library_dir.clone() else {
-            return Err(UvError::InvalidInput("no library is currently open".to_owned()));
+            return Err(UvError::InvalidInput(
+                "no library is currently open".to_owned(),
+            ));
         };
         let Some(cat) = self.catalog.as_mut() else {
-            return Err(UvError::InvalidInput("no library catalog loaded".to_owned()));
+            return Err(UvError::InvalidInput(
+                "no library catalog loaded".to_owned(),
+            ));
         };
         if cat.library_id != library {
-            return Err(UvError::InvalidInput(format!("unknown library id {library}")));
+            return Err(UvError::InvalidInput(format!(
+                "unknown library id {library}"
+            )));
         }
 
         cat.detached_assets.clear();
@@ -3955,7 +4015,8 @@ fn extract_speech_snippets(
 
     for (chunk_start_ms, chunk_end_ms) in chunks {
         let s_idx = ((chunk_start_ms * sr) / 1_000).clamp(0, total_samples as i64) as usize;
-        let e_idx = ((chunk_end_ms * sr) / 1_000).clamp(s_idx as i64, total_samples as i64) as usize;
+        let e_idx =
+            ((chunk_end_ms * sr) / 1_000).clamp(s_idx as i64, total_samples as i64) as usize;
         if e_idx <= s_idx + (audio.sample_rate_hz as usize / 10) {
             continue;
         }
@@ -4103,7 +4164,12 @@ fn calculate_unused_cache_bytes(lib_dir: &Path, active_assets: &[CatalogAsset]) 
         }
     }
 
-    walk_cache_size(&cache_dir, &cache_dir, &used_cache_rel_paths, &mut unused_bytes);
+    walk_cache_size(
+        &cache_dir,
+        &cache_dir,
+        &used_cache_rel_paths,
+        &mut unused_bytes,
+    );
     unused_bytes
 }
 
@@ -4151,8 +4217,7 @@ fn restore_detached_assets_under_roots(
 
         if is_under_root && d.path.is_file() {
             if let Some(pos) = assets.iter().position(|a| {
-                a.path == d.path
-                    || (!a.content_hash.is_empty() && a.content_hash == d.content_hash)
+                a.path == d.path || (!a.content_hash.is_empty() && a.content_hash == d.content_hash)
             }) {
                 assets[pos] = d;
             } else {
@@ -4231,7 +4296,9 @@ fn cluster_faces_in_catalog(cat: &mut LibraryCatalog) {
     for asset in &mut cat.assets {
         let mut person_set: Vec<PersonId> = Vec::new();
         for f in &mut asset.face_entries {
-            if f.locked_person && let Some(pid) = f.person_id {
+            if f.locked_person
+                && let Some(pid) = f.person_id
+            {
                 if !person_set.contains(&pid) {
                     person_set.push(pid);
                 }

@@ -474,16 +474,11 @@ fn write_atomic(dest_path: &Path, data: &[u8]) -> Result<(), UvError> {
 
 pub const ORT_DIRECTML_NUGET_URL: &str =
     "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.24.4";
-pub const ORT_GPU_CUDA13_ZIP_URL: &str =
-    "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-win-x64-gpu_cuda13-1.24.4.zip";
-pub const NVIDIA_CUDNN_CU13_WHL_URL: &str =
-    "https://files.pythonhosted.org/packages/48/9c/26e6bdd31c97c389aa565b49c916be0dec17dd61dad6cd33fee286d1b946/nvidia_cudnn_cu13-9.28.1.4-py3-none-win_amd64.whl";
-pub const NVIDIA_CUDA_RUNTIME_CU13_WHL_URL: &str =
-    "https://files.pythonhosted.org/packages/35/99/e07dd9565d2e0317c1a62ff39ae9fc0542c048f74bcfc777c8be97710347/nvidia_cuda_runtime-13.5.37-py3-none-win_amd64.whl";
-pub const NVIDIA_CUBLAS_CU13_WHL_URL: &str =
-    "https://files.pythonhosted.org/packages/12/39/e1b1b4adb8b171894d9a89035df0596d448cf73dc403802d24dbe30cc0be/nvidia_cublas-13.10.0.20-py3-none-win_amd64.whl";
-pub const NVIDIA_CUFFT_CU13_WHL_URL: &str =
-    "https://files.pythonhosted.org/packages/94/79/8f2a7125f560b86571c0be3dbf10e33041187bc4a8cf66107541fe8e5cce/nvidia_cufft-12.5.0.14-py3-none-win_amd64.whl";
+pub const ORT_GPU_CUDA13_ZIP_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-win-x64-gpu_cuda13-1.24.4.zip";
+pub const NVIDIA_CUDNN_CU13_WHL_URL: &str = "https://files.pythonhosted.org/packages/48/9c/26e6bdd31c97c389aa565b49c916be0dec17dd61dad6cd33fee286d1b946/nvidia_cudnn_cu13-9.28.1.4-py3-none-win_amd64.whl";
+pub const NVIDIA_CUDA_RUNTIME_CU13_WHL_URL: &str = "https://files.pythonhosted.org/packages/35/99/e07dd9565d2e0317c1a62ff39ae9fc0542c048f74bcfc777c8be97710347/nvidia_cuda_runtime-13.5.37-py3-none-win_amd64.whl";
+pub const NVIDIA_CUBLAS_CU13_WHL_URL: &str = "https://files.pythonhosted.org/packages/12/39/e1b1b4adb8b171894d9a89035df0596d448cf73dc403802d24dbe30cc0be/nvidia_cublas-13.10.0.20-py3-none-win_amd64.whl";
+pub const NVIDIA_CUFFT_CU13_WHL_URL: &str = "https://files.pythonhosted.org/packages/94/79/8f2a7125f560b86571c0be3dbf10e33041187bc4a8cf66107541fe8e5cce/nvidia_cufft-12.5.0.14-py3-none-win_amd64.whl";
 
 /// Summary returned by [`ensure_cuda_runtime_provisioned`].
 #[derive(Clone, Debug, PartialEq, Eq)]

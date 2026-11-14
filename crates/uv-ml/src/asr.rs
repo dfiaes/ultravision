@@ -163,7 +163,8 @@ impl Transcriber for ParakeetTranscriber {
                     cancel.check()?;
                     let offset_samples = chunk_idx * CHUNK_SAMPLES;
                     let offset_ms = (offset_samples as i64 * 1000) / i64::from(ASR_SAMPLE_RATE_HZ);
-                    let chunk_dur_ms = ((chunk.len() as i64) * 1000) / i64::from(ASR_SAMPLE_RATE_HZ);
+                    let chunk_dur_ms =
+                        ((chunk.len() as i64) * 1000) / i64::from(ASR_SAMPLE_RATE_HZ);
                     let mut chunk_segs = transcribe_parakeet_tdt_onnx(
                         &sessions[0],
                         &sessions[1],
@@ -223,11 +224,7 @@ fn transcribe_parakeet_tdt_onnx(
     let (feat_shape, feats, feat_len) =
         preproc.run_f32_with_i64_len(&[1, pcm_16k.len()], pcm_16k, pcm_16k.len() as i64)?;
     let mel_bins = feat_shape.get(1).copied().unwrap_or(128).max(1) as usize;
-    let t_mel = feat_shape
-        .get(2)
-        .copied()
-        .unwrap_or(feat_len as i64)
-        .max(0) as usize;
+    let t_mel = feat_shape.get(2).copied().unwrap_or(feat_len as i64).max(0) as usize;
     if t_mel == 0 || feats.len() < mel_bins * t_mel {
         return Ok(Vec::new());
     }
@@ -281,8 +278,7 @@ fn transcribe_parakeet_tdt_onnx(
 
     for (tok, frame_idx) in emitted {
         let piece = vocab.get(tok).map(String::as_str).unwrap_or("");
-        if piece.is_empty()
-            || (piece.starts_with('<') && piece.ends_with('>') && piece != "<unk>")
+        if piece.is_empty() || (piece.starts_with('<') && piece.ends_with('>') && piece != "<unk>")
         {
             continue;
         }
@@ -325,16 +321,24 @@ fn transcribe_parakeet_tdt_onnx(
             0
         };
 
-        let ends_sentence = cur_text.ends_with('.') || cur_text.ends_with('?') || cur_text.ends_with('!');
+        let ends_sentence =
+            cur_text.ends_with('.') || cur_text.ends_with('?') || cur_text.ends_with('!');
         let too_long = w.end_ms - cur_start > 10_000;
 
         if !cur_words.is_empty() && (pause > 450 || ends_sentence || too_long) {
-            let seg_end = cur_words.last().map(|lw: &Word| lw.end_ms).unwrap_or(w.start_ms);
+            let seg_end = cur_words
+                .last()
+                .map(|lw: &Word| lw.end_ms)
+                .unwrap_or(w.start_ms);
             segments.push(Segment {
                 start_ms: cur_start,
                 end_ms: seg_end.max(cur_start + 1),
                 text: cur_text.trim().to_owned(),
-                words: if word_timestamps { cur_words } else { Vec::new() },
+                words: if word_timestamps {
+                    cur_words
+                } else {
+                    Vec::new()
+                },
             });
             cur_words = Vec::new();
             cur_start = w.start_ms;
@@ -354,7 +358,11 @@ fn transcribe_parakeet_tdt_onnx(
             start_ms: cur_start,
             end_ms: seg_end.max(cur_start + 1),
             text: cur_text.trim().to_owned(),
-            words: if word_timestamps { cur_words } else { Vec::new() },
+            words: if word_timestamps {
+                cur_words
+            } else {
+                Vec::new()
+            },
         });
     }
 

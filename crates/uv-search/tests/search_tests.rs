@@ -981,8 +981,14 @@ fn descriptive_words_preserved_without_filter_stripping_and_zero_censorship() {
     assert!(p1.plan.filters.aspect_ratio.is_none());
     assert!(p1.plan.filters.tags.is_empty());
     let sem1 = p1.plan.semantic_text.expect("semantic_text should exist");
-    assert!(sem1.contains("paisagem"), "paisagem must remain in semantic text: {sem1}");
-    assert!(sem1.contains("praia"), "praia must remain in semantic text: {sem1}");
+    assert!(
+        sem1.contains("paisagem"),
+        "paisagem must remain in semantic text: {sem1}"
+    );
+    assert!(
+        sem1.contains("praia"),
+        "praia must remain in semantic text: {sem1}"
+    );
 
     // 2. Explicit "formato:paisagem" DOES set landscape aspect ratio
     let p2 = planner.parse_detailed("fotos formato:paisagem", &ctx);
@@ -1000,13 +1006,28 @@ fn descriptive_words_preserved_without_filter_stripping_and_zero_censorship() {
     assert!(p4.plan.filters.aspect_ratio.is_none());
     assert!(p4.plan.filters.tags.is_empty());
     let sem4 = p4.plan.semantic_text.expect("semantic_text should exist");
-    assert!(sem4.contains("retrato"), "retrato must remain in query: {sem4}");
-    assert!(sem4.contains("sensual"), "sensual must remain in query: {sem4}");
-    assert!(sem4.contains("lingerie"), "lingerie must remain in query: {sem4}");
+    assert!(
+        sem4.contains("retrato"),
+        "retrato must remain in query: {sem4}"
+    );
+    assert!(
+        sem4.contains("sensual"),
+        "sensual must remain in query: {sem4}"
+    );
+    assert!(
+        sem4.contains("lingerie"),
+        "lingerie must remain in query: {sem4}"
+    );
 
     // 5. "tipo:video" or "kind:photo" sets kind filter
     let p5 = planner.parse_detailed("tipo:video cachorro correndo", &ctx);
-    assert_eq!(p5.plan.filters.kinds.as_deref(), Some([AssetKind::Video].as_slice()));
+    assert_eq!(
+        p5.plan.filters.kinds.as_deref(),
+        Some([AssetKind::Video].as_slice())
+    );
     let sem5 = p5.plan.semantic_text.expect("semantic_text should exist");
-    assert!(sem5.contains("cachorro"), "cachorro must remain in query: {sem5}");
+    assert!(
+        sem5.contains("cachorro"),
+        "cachorro must remain in query: {sem5}"
+    );
 }

@@ -203,11 +203,7 @@ struct OcrLetterbox {
     rh: f32,
 }
 
-fn extract_det_boxes(
-    prob_map: &[f32],
-    edge: usize,
-    lb: &OcrLetterbox,
-) -> Vec<(Rect, f32)> {
+fn extract_det_boxes(prob_map: &[f32], edge: usize, lb: &OcrLetterbox) -> Vec<(Rect, f32)> {
     if prob_map.len() < edge * edge {
         return Vec::new();
     }
@@ -803,10 +799,9 @@ fn probe_windows_media_ocr() -> bool {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.output()
-        .is_ok_and(|out| {
-            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("OK")
-        })
+    cmd.output().is_ok_and(|out| {
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("OK")
+    })
 }
 
 fn probe_tesseract_cli() -> bool {

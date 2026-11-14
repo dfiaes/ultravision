@@ -163,9 +163,10 @@ impl FaceEncoder for ArcFaceEncoder {
                     let flipped = flip_rgba_horizontal(crop);
                     let tensor_flip =
                         preprocess_rgb_nchw(&flipped, ARCFACE_INPUT_SIZE, 127.5, 128.0);
-                    if let Ok((_shape_f, raw_f)) = session
-                        .run_f32(&[1, 3, ARCFACE_INPUT_SIZE, ARCFACE_INPUT_SIZE], &tensor_flip)
-                        && raw_f.len() >= ARCFACE_DIM
+                    if let Ok((_shape_f, raw_f)) = session.run_f32(
+                        &[1, 3, ARCFACE_INPUT_SIZE, ARCFACE_INPUT_SIZE],
+                        &tensor_flip,
+                    ) && raw_f.len() >= ARCFACE_DIM
                     {
                         let mut flip_vec = raw_f[..ARCFACE_DIM].to_vec();
                         let _ = l2_normalize_in_place(&mut flip_vec);
@@ -457,7 +458,9 @@ fn decode_scrfd_outputs(
                 let lm_mouth = lm[3]; // left mouth corner
                 let rm_mouth = lm[4]; // right mouth corner
 
-                let eye_dist = ((re.0 - le.0).powi(2) + (re.1 - le.1).powi(2)).sqrt().max(1e-4);
+                let eye_dist = ((re.0 - le.0).powi(2) + (re.1 - le.1).powi(2))
+                    .sqrt()
+                    .max(1e-4);
                 let d_left = ((nose.0 - le.0).powi(2) + (nose.1 - le.1).powi(2)).sqrt();
                 let d_right = ((re.0 - nose.0).powi(2) + (re.1 - nose.1).powi(2)).sqrt();
                 // Yaw estimate in degrees: -90 (looking full left) to +90 (looking full right)
@@ -470,7 +473,8 @@ fn decode_scrfd_outputs(
                 let pitch = (((nose.1 - eye_mid_y) / face_h) - 0.55).clamp(-1.0, 1.0) * 90.0;
 
                 // Quality: combination of detector confidence and frontal pose penalty
-                let frontal_factor = 1.0 - ((yaw / 90.0).abs() * 0.5 + (pitch / 90.0).abs() * 0.5).min(1.0);
+                let frontal_factor =
+                    1.0 - ((yaw / 90.0).abs() * 0.5 + (pitch / 90.0).abs() * 0.5).min(1.0);
                 let q = (conf * 0.7 + frontal_factor * 0.3).clamp(0.0, 1.0);
 
                 (Some(yaw), Some(pitch), Some(q))

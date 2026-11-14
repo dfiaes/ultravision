@@ -95,9 +95,9 @@ impl BgeReranker {
 
             for &doc in chunk {
                 let (ids, mask) = if let Some(tok) = tokenizer {
-                    let enc = tok
-                        .encode((query, doc), true)
-                        .map_err(|e| UvError::Inference(format!("rerank tokenizer encode failed: {e}")))?;
+                    let enc = tok.encode((query, doc), true).map_err(|e| {
+                        UvError::Inference(format!("rerank tokenizer encode failed: {e}"))
+                    })?;
                     let raw_ids = enc.get_ids();
                     let raw_mask = enc.get_attention_mask();
                     let take = raw_ids.len().min(MAX_RERANK_LEN);
@@ -131,7 +131,11 @@ impl BgeReranker {
             let mut flat_ids = vec![0_i64; b_size * max_len];
             let mut flat_mask = vec![0_i64; b_size * max_len];
 
-            for (i, (ids, mask)) in batch_ids.into_iter().zip(batch_mask.into_iter()).enumerate() {
+            for (i, (ids, mask)) in batch_ids
+                .into_iter()
+                .zip(batch_mask.into_iter())
+                .enumerate()
+            {
                 for (j, (&id, &m)) in ids.iter().zip(mask.iter()).enumerate() {
                     flat_ids[i * max_len + j] = id;
                     flat_mask[i * max_len + j] = m;

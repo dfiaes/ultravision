@@ -139,7 +139,12 @@ fn system_cuda_search_dirs(extra_dir: Option<&Path>) -> Vec<PathBuf> {
     if let Some(d) = extra_dir {
         dirs.push(d.to_path_buf());
     }
-    for var in ["CUDA_PATH", "CUDA_PATH_V13_2", "CUDA_PATH_V13_1", "CUDA_PATH_V13_0"] {
+    for var in [
+        "CUDA_PATH",
+        "CUDA_PATH_V13_2",
+        "CUDA_PATH_V13_1",
+        "CUDA_PATH_V13_0",
+    ] {
         if let Some(root) = std::env::var_os(var) {
             let p = PathBuf::from(root);
             let x64 = p.join("bin").join("x64");
@@ -249,7 +254,8 @@ pub fn inspect_cuda_runtime(models_dir: Option<&Path>) -> CudaRuntimeStatus {
         }
     }
     for dir in &candidates {
-        if dir.join("onnxruntime.dll").is_file() || dir.join("onnxruntime_providers_cuda.dll").is_file()
+        if dir.join("onnxruntime.dll").is_file()
+            || dir.join("onnxruntime_providers_cuda.dll").is_file()
         {
             return inspect_cuda_runtime_in_dir(dir);
         }
@@ -281,10 +287,10 @@ fn preload_cuda_and_cudnn(cuda_dir: &Path) {
     set_windows_dll_directory(cuda_dir);
 
     let dirs = system_cuda_search_dirs(Some(cuda_dir));
-    let cuda_root = find_dll_in_dirs("cudart64_13.dll", &dirs)
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let cudnn_root = find_dll_in_dirs("cudnn64_9.dll", &dirs)
-        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cuda_root =
+        find_dll_in_dirs("cudart64_13.dll", &dirs).and_then(|p| p.parent().map(Path::to_path_buf));
+    let cudnn_root =
+        find_dll_in_dirs("cudnn64_9.dll", &dirs).and_then(|p| p.parent().map(Path::to_path_buf));
 
     if let Err(err) = ep::cuda::preload_dylibs(cuda_root.as_deref(), cudnn_root.as_deref()) {
         warn!(error = %err, cuda_dir = %cuda_dir.display(), "partial preload of CUDA/cuDNN dylibs");
@@ -677,7 +683,11 @@ impl OrtSessionHandle {
     }
 
     /// Runs Silero VAD v5 (`input: [1, 576]` = 64 context + 512 samples at 16 kHz, `state: [2, 1, 128]`, `sr: []`) and updates `state`.
-    pub fn run_silero_vad(&self, pcm_with_context: &[f32], state: &mut [f32]) -> Result<f32, UvError> {
+    pub fn run_silero_vad(
+        &self,
+        pcm_with_context: &[f32],
+        state: &mut [f32],
+    ) -> Result<f32, UvError> {
         let t_in = TensorRef::from_array_view(([1usize, pcm_with_context.len()], pcm_with_context))
             .map_err(|e| UvError::Inference(format!("VAD input tensor error: {e}")))?;
         let t_state = TensorRef::from_array_view(([2usize, 1usize, 128usize], &*state))

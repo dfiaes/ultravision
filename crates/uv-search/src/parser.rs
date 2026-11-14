@@ -225,8 +225,8 @@ impl DeterministicQueryPlanner {
             let prefix_person = format!("person:{p_norm}");
             let has_explicit = contains_phrase(&remaining, &prefix_pessoa)
                 || contains_phrase(&remaining, &prefix_person);
-            let has_implicit = !is_descriptive_word(&p_norm)
-                && contains_phrase(&remaining, &p_norm);
+            let has_implicit =
+                !is_descriptive_word(&p_norm) && contains_phrase(&remaining, &p_norm);
 
             if has_explicit || has_implicit {
                 matched_people_names.push(person.clone());
@@ -262,8 +262,8 @@ impl DeterministicQueryPlanner {
             let prefix_place = format!("place:{pl_norm}");
             let has_explicit = contains_phrase(&remaining, &prefix_lugar)
                 || contains_phrase(&remaining, &prefix_place);
-            let has_implicit = !is_descriptive_word(&pl_norm)
-                && contains_phrase(&remaining, &pl_norm);
+            let has_implicit =
+                !is_descriptive_word(&pl_norm) && contains_phrase(&remaining, &pl_norm);
 
             if has_explicit || has_implicit {
                 matched_place_names.push(place.clone());
@@ -301,8 +301,8 @@ impl DeterministicQueryPlanner {
             let prefix_hash = format!("#{t_norm}");
             let has_explicit = contains_phrase(&remaining, &prefix_tag)
                 || contains_phrase(&remaining, &prefix_hash);
-            let has_implicit = !is_descriptive_word(&t_norm)
-                && contains_phrase(&remaining, &t_norm);
+            let has_implicit =
+                !is_descriptive_word(&t_norm) && contains_phrase(&remaining, &t_norm);
 
             if has_explicit || has_implicit {
                 matched_tag_names.push(tag.clone());

@@ -4,12 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use uv_app::service::{
-    is_asset_fully_indexed, AppService, AppServiceConfig, CatalogAsset, FaceSnippet,
-    LibraryCatalog, RuntimeSettings, SceneSnippet,
+    AppService, AppServiceConfig, CatalogAsset, FaceSnippet, LibraryCatalog, RuntimeSettings,
+    SceneSnippet, is_asset_fully_indexed,
 };
 use uv_core::{
-    AppCommand, AppEvent, AssetFilter, AssetKind, PersonId, SearchMode,
-    SearchRequest, SearchToken,
+    AppCommand, AppEvent, AssetFilter, AssetKind, PersonId, SearchMode, SearchRequest, SearchToken,
 };
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -21,7 +20,8 @@ struct TempWorkspace {
 impl TempWorkspace {
     fn new(prefix: &str) -> Self {
         let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("uv_step2_{prefix}_{seq}_{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("uv_step2_{prefix}_{seq}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
@@ -34,7 +34,11 @@ impl Drop for TempWorkspace {
     }
 }
 
-fn collect_events_until<F>(service: &AppService, timeout: Duration, mut predicate: F) -> Vec<AppEvent>
+fn collect_events_until<F>(
+    service: &AppService,
+    timeout: Duration,
+    mut predicate: F,
+) -> Vec<AppEvent>
 where
     F: FnMut(&[AppEvent]) -> bool,
 {
@@ -85,11 +89,13 @@ fn test_people_merge_assign_split_and_rename_automerge() {
         .expect("create library");
 
     collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
     });
 
     let catalog_path = lib_dir.join("library.json");
-    let mut catalog: LibraryCatalog = serde_json::from_str(&fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    let mut catalog: LibraryCatalog =
+        serde_json::from_str(&fs::read_to_string(&catalog_path).unwrap()).unwrap();
 
     let p1: PersonId = 1;
     let p2: PersonId = 2;
@@ -160,20 +166,28 @@ fn test_people_merge_assign_split_and_rename_automerge() {
         duplicate_group: None,
         best_shot_score: 0.9,
         is_best_shot: true,
-        text_blob: "foto_amigos.jpg Carlos Carlão Mariana Amigos conversando na praia amigos praia".into(),
+        text_blob: "foto_amigos.jpg Carlos Carlão Mariana Amigos conversando na praia amigos praia"
+            .into(),
         visual_vec_f32: None,
         xmp_exported: false,
         ..Default::default()
     };
     catalog.assets.push(asset);
-    fs::write(&catalog_path, serde_json::to_string_pretty(&catalog).unwrap()).unwrap();
+    fs::write(
+        &catalog_path,
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
 
     // Reopen library to load our fixture
     service
-        .send(AppCommand::OpenLibrary { path: lib_dir.clone() })
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
         .expect("open library");
     collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
     });
 
     let snap = service.snapshot();
@@ -189,10 +203,21 @@ fn test_people_merge_assign_split_and_rename_automerge() {
 
     std::thread::sleep(Duration::from_millis(150));
     let snap_after_merge = service.snapshot();
-    assert_eq!(snap_after_merge.people.len(), 2, "After merge, should have 2 people");
-    let c1 = snap_after_merge.people.iter().find(|p| p.person_id == p1).expect("Carlos must exist");
+    assert_eq!(
+        snap_after_merge.people.len(),
+        2,
+        "After merge, should have 2 people"
+    );
+    let c1 = snap_after_merge
+        .people
+        .iter()
+        .find(|p| p.person_id == p1)
+        .expect("Carlos must exist");
     assert_eq!(c1.face_count, 2, "Carlos should now have 2 faces");
-    assert!(snap_after_merge.people.iter().all(|p| p.person_id != p2), "Carlão should be removed");
+    assert!(
+        snap_after_merge.people.iter().all(|p| p.person_id != p2),
+        "Carlão should be removed"
+    );
 
     // 2) Test AssignFaceToPerson: move face 101 to p3 ("Mariana")
     service
@@ -204,7 +229,11 @@ fn test_people_merge_assign_split_and_rename_automerge() {
 
     std::thread::sleep(Duration::from_millis(150));
     let snap_after_assign = service.snapshot();
-    let mariana = snap_after_assign.people.iter().find(|p| p.person_id == p3).expect("Mariana must exist");
+    let mariana = snap_after_assign
+        .people
+        .iter()
+        .find(|p| p.person_id == p3)
+        .expect("Mariana must exist");
     assert_eq!(mariana.face_count, 2, "Mariana should now have 2 faces");
 
     // 3) Test AssignFaceToPerson with None (split face to new person)
@@ -217,7 +246,11 @@ fn test_people_merge_assign_split_and_rename_automerge() {
 
     std::thread::sleep(Duration::from_millis(150));
     let snap_after_split = service.snapshot();
-    assert_eq!(snap_after_split.people.len(), 3, "Splitting face creates a new person cluster");
+    assert_eq!(
+        snap_after_split.people.len(),
+        3,
+        "Splitting face creates a new person cluster"
+    );
 
     // 4) Test RenamePerson auto-merge on name collision: rename p3 to "Carlos"
     service
@@ -229,7 +262,11 @@ fn test_people_merge_assign_split_and_rename_automerge() {
 
     std::thread::sleep(Duration::from_millis(150));
     let snap_after_rename = service.snapshot();
-    assert_eq!(snap_after_rename.people.len(), 2, "Renaming to existing name auto-merges clusters!");
+    assert_eq!(
+        snap_after_rename.people.len(),
+        2,
+        "Renaming to existing name auto-merges clusters!"
+    );
 
     service.shutdown().expect("clean shutdown");
 }
@@ -251,11 +288,13 @@ fn test_bm25_word_boundary_phrase_match_and_suggestions() {
         .expect("create library");
 
     collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
     });
 
     let catalog_path = lib_dir.join("library.json");
-    let mut catalog: LibraryCatalog = serde_json::from_str(&fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    let mut catalog: LibraryCatalog =
+        serde_json::from_str(&fs::read_to_string(&catalog_path).unwrap()).unwrap();
 
     // Asset 1: contains exact phrase "gato brincando" and word "gato"
     let a1 = CatalogAsset {
@@ -353,13 +392,20 @@ fn test_bm25_word_boundary_phrase_match_and_suggestions() {
 
     catalog.assets.push(a1);
     catalog.assets.push(a2);
-    fs::write(&catalog_path, serde_json::to_string_pretty(&catalog).unwrap()).unwrap();
+    fs::write(
+        &catalog_path,
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
 
     service
-        .send(AppCommand::OpenLibrary { path: lib_dir.clone() })
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
         .expect("open library");
     collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
     });
 
     // 1) Search for exact phrase "gato brincando"
@@ -378,17 +424,26 @@ fn test_bm25_word_boundary_phrase_match_and_suggestions() {
         .expect("search gato brincando");
 
     let search_evs = collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::SearchFinished { token: t, .. } if *t == token))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::SearchFinished { token: t, .. } if *t == token))
     });
 
-    let finished = search_evs.iter().find_map(|e| match e {
-        AppEvent::SearchFinished { token: t, items, .. } if *t == token => Some(items),
-        _ => None,
-    }).expect("SearchFinished must be received");
+    let finished = search_evs
+        .iter()
+        .find_map(|e| match e {
+            AppEvent::SearchFinished {
+                token: t, items, ..
+            } if *t == token => Some(items),
+            _ => None,
+        })
+        .expect("SearchFinished must be received");
 
     assert_eq!(finished.len(), 1, "Only asset 1 matches 'gato brincando'");
     assert_eq!(finished[0].asset, 1);
-    assert!(finished[0].score >= 2.0, "Score should include exact phrase match bonus (+2.0)");
+    assert!(
+        finished[0].score >= 2.0,
+        "Score should include exact phrase match bonus (+2.0)"
+    );
 
     // 2) Search for word "gato": should match asset 1, and NOT match "gatilho" (word-boundary!)
     let token2 = SearchToken(202);
@@ -406,15 +461,25 @@ fn test_bm25_word_boundary_phrase_match_and_suggestions() {
         .expect("search gato");
 
     let search_evs2 = collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::SearchFinished { token: t, .. } if *t == token2))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::SearchFinished { token: t, .. } if *t == token2))
     });
 
-    let finished2 = search_evs2.iter().find_map(|e| match e {
-        AppEvent::SearchFinished { token: t, items, .. } if *t == token2 => Some(items),
-        _ => None,
-    }).expect("SearchFinished must be received");
+    let finished2 = search_evs2
+        .iter()
+        .find_map(|e| match e {
+            AppEvent::SearchFinished {
+                token: t, items, ..
+            } if *t == token2 => Some(items),
+            _ => None,
+        })
+        .expect("SearchFinished must be received");
 
-    assert_eq!(finished2.len(), 1, "Word boundary ensures 'gato' does NOT match 'gatilho'");
+    assert_eq!(
+        finished2.len(),
+        1,
+        "Word boundary ensures 'gato' does NOT match 'gatilho'"
+    );
     assert_eq!(finished2[0].asset, 1);
 
     service.shutdown().expect("clean shutdown");
@@ -503,7 +568,8 @@ fn test_nondestructive_remove_root_and_restore() {
         })
         .expect("create");
     let open_evs = collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
     });
     let lib_id = open_evs
         .iter()
@@ -542,8 +608,14 @@ fn test_nondestructive_remove_root_and_restore() {
     let thumb256 = asset.thumb_256_path.clone().expect("thumb_256_path");
     let thumb1024 = asset.thumb_1024_path.clone().expect("thumb_1024_path");
     let cache_dir = snap.cache_dir.clone().expect("cache_dir");
-    assert!(cache_dir.join(&thumb256).exists(), "thumb 256 exists on disk");
-    assert!(cache_dir.join(&thumb1024).exists(), "thumb 1024 exists on disk");
+    assert!(
+        cache_dir.join(&thumb256).exists(),
+        "thumb 256 exists on disk"
+    );
+    assert!(
+        cache_dir.join(&thumb1024).exists(),
+        "thumb 1024 exists on disk"
+    );
 
     // Remove root non-destructively
     service
@@ -556,11 +628,27 @@ fn test_nondestructive_remove_root_and_restore() {
 
     std::thread::sleep(Duration::from_millis(200));
     let snap_after_remove = service.snapshot();
-    assert_eq!(snap_after_remove.assets.len(), 0, "Active assets must be 0 after remove_root");
-    assert_eq!(snap_after_remove.detached_asset_count, 1, "Asset must move to detached_assets");
-    assert!(cache_dir.join(&thumb256).exists(), "Thumbnails must NOT be deleted on remove_root");
-    assert!(cache_dir.join(&thumb1024).exists(), "Thumbnails must NOT be deleted on remove_root");
-    assert!(snap_after_remove.unused_cache_bytes > 0, "Unused cache bytes must be tracked");
+    assert_eq!(
+        snap_after_remove.assets.len(),
+        0,
+        "Active assets must be 0 after remove_root"
+    );
+    assert_eq!(
+        snap_after_remove.detached_asset_count, 1,
+        "Asset must move to detached_assets"
+    );
+    assert!(
+        cache_dir.join(&thumb256).exists(),
+        "Thumbnails must NOT be deleted on remove_root"
+    );
+    assert!(
+        cache_dir.join(&thumb1024).exists(),
+        "Thumbnails must NOT be deleted on remove_root"
+    );
+    assert!(
+        snap_after_remove.unused_cache_bytes > 0,
+        "Unused cache bytes must be tracked"
+    );
 
     // Add root back and update index
     service
@@ -591,9 +679,19 @@ fn test_nondestructive_remove_root_and_restore() {
 
     std::thread::sleep(Duration::from_millis(100));
     let snap_restored = service.snapshot();
-    assert_eq!(snap_restored.assets.len(), 1, "Asset restored to active assets");
-    assert_eq!(snap_restored.detached_asset_count, 0, "Detached assets restored to 0");
-    assert_eq!(snap_restored.unused_cache_bytes, 0, "Unused cache bytes returns to 0");
+    assert_eq!(
+        snap_restored.assets.len(),
+        1,
+        "Asset restored to active assets"
+    );
+    assert_eq!(
+        snap_restored.detached_asset_count, 0,
+        "Detached assets restored to 0"
+    );
+    assert_eq!(
+        snap_restored.unused_cache_bytes, 0,
+        "Unused cache bytes returns to 0"
+    );
 
     service.shutdown().expect("clean shutdown");
 }
@@ -618,7 +716,8 @@ fn test_smart_update_skips_indexed_and_reindexes_incomplete() {
         })
         .expect("create");
     let open_evs = collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
     });
     let lib_id = open_evs
         .iter()
@@ -651,7 +750,12 @@ fn test_smart_update_skips_indexed_and_reindexes_incomplete() {
     std::thread::sleep(Duration::from_millis(100));
     let snap = service.snapshot();
     assert_eq!(snap.assets.len(), 2, "Expected 2 assets");
-    let asset1_id = snap.assets.iter().find(|a| a.path.to_string_lossy().contains("pic1")).unwrap().id;
+    let asset1_id = snap
+        .assets
+        .iter()
+        .find(|a| a.path.to_string_lossy().contains("pic1"))
+        .unwrap()
+        .id;
 
     // Rate pic1 as 5 stars and toggle favorite
     service
@@ -661,14 +765,16 @@ fn test_smart_update_skips_indexed_and_reindexes_incomplete() {
         })
         .expect("set rating");
     service
-        .send(AppCommand::ToggleFavorite {
-            asset: asset1_id,
-        })
+        .send(AppCommand::ToggleFavorite { asset: asset1_id })
         .expect("toggle favorite");
 
     std::thread::sleep(Duration::from_millis(100));
     let snap_rated = service.snapshot();
-    let a1_rated = snap_rated.assets.iter().find(|a| a.id == asset1_id).unwrap();
+    let a1_rated = snap_rated
+        .assets
+        .iter()
+        .find(|a| a.id == asset1_id)
+        .unwrap();
     assert_eq!(a1_rated.rating, 5);
     assert!(a1_rated.favorite);
 
@@ -699,9 +805,16 @@ fn test_smart_update_skips_indexed_and_reindexes_incomplete() {
     std::thread::sleep(Duration::from_millis(100));
     let snap_updated = service.snapshot();
     assert_eq!(snap_updated.assets.len(), 3, "Now 3 assets");
-    let a1_updated = snap_updated.assets.iter().find(|a| a.id == asset1_id).unwrap();
+    let a1_updated = snap_updated
+        .assets
+        .iter()
+        .find(|a| a.id == asset1_id)
+        .unwrap();
     assert_eq!(a1_updated.rating, 5, "Rating preserved across smart update");
-    assert!(a1_updated.favorite, "Favorite preserved across smart update");
+    assert!(
+        a1_updated.favorite,
+        "Favorite preserved across smart update"
+    );
 
     // ReindexLibrary (force reprocess): should reprocess but preserve user rating and favorite
     service
@@ -726,10 +839,24 @@ fn test_smart_update_skips_indexed_and_reindexes_incomplete() {
 
     std::thread::sleep(Duration::from_millis(100));
     let snap_reindexed = service.snapshot();
-    assert_eq!(snap_reindexed.assets.len(), 3, "Still 3 assets after full reindex");
-    let a1_reindexed = snap_reindexed.assets.iter().find(|a| a.path.to_string_lossy().contains("pic1")).unwrap();
-    assert_eq!(a1_reindexed.rating, 5, "Rating preserved across full reindex");
-    assert!(a1_reindexed.favorite, "Favorite preserved across full reindex");
+    assert_eq!(
+        snap_reindexed.assets.len(),
+        3,
+        "Still 3 assets after full reindex"
+    );
+    let a1_reindexed = snap_reindexed
+        .assets
+        .iter()
+        .find(|a| a.path.to_string_lossy().contains("pic1"))
+        .unwrap();
+    assert_eq!(
+        a1_reindexed.rating, 5,
+        "Rating preserved across full reindex"
+    );
+    assert!(
+        a1_reindexed.favorite,
+        "Favorite preserved across full reindex"
+    );
 
     service.shutdown().expect("clean shutdown");
 }
@@ -753,7 +880,8 @@ fn test_purge_unused_index_cache_removes_detached_and_orphans() {
         })
         .expect("create");
     let open_evs = collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
     });
     let lib_id = open_evs
         .iter()
@@ -805,7 +933,10 @@ fn test_purge_unused_index_cache_removes_detached_and_orphans() {
     assert_eq!(snap_detached.assets.len(), 0);
     assert_eq!(snap_detached.detached_asset_count, 1);
     assert!(snap_detached.unused_cache_bytes > 0);
-    assert!(thumb_file.exists(), "Thumbnail file still preserved before purge");
+    assert!(
+        thumb_file.exists(),
+        "Thumbnail file still preserved before purge"
+    );
 
     // Purge unused index cache
     service
@@ -816,9 +947,18 @@ fn test_purge_unused_index_cache_removes_detached_and_orphans() {
 
     std::thread::sleep(Duration::from_millis(200));
     let snap_purged = service.snapshot();
-    assert_eq!(snap_purged.detached_asset_count, 0, "Detached assets cleared after purge");
-    assert_eq!(snap_purged.unused_cache_bytes, 0, "Unused cache bytes zeroed after purge");
-    assert!(!thumb_file.exists(), "Orphan thumbnail file deleted on disk after purge");
+    assert_eq!(
+        snap_purged.detached_asset_count, 0,
+        "Detached assets cleared after purge"
+    );
+    assert_eq!(
+        snap_purged.unused_cache_bytes, 0,
+        "Unused cache bytes zeroed after purge"
+    );
+    assert!(
+        !thumb_file.exists(),
+        "Orphan thumbnail file deleted on disk after purge"
+    );
 
     service.shutdown().expect("clean shutdown");
 }
@@ -841,7 +981,8 @@ fn test_automatic_watcher_triggers_indexing_on_new_media() {
         })
         .expect("create");
     let open_evs = collect_events_until(&service, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
     });
     let lib_id = open_evs
         .iter()
@@ -885,7 +1026,12 @@ fn test_automatic_watcher_triggers_indexing_on_new_media() {
         1,
         "File created in watched folder must be automatically indexed without manual ScanNow"
     );
-    assert!(snap.assets[0].path.to_string_lossy().contains("watched_photo"));
+    assert!(
+        snap.assets[0]
+            .path
+            .to_string_lossy()
+            .contains("watched_photo")
+    );
 
     service.shutdown().expect("clean shutdown");
 }

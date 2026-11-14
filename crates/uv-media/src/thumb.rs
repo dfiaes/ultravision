@@ -146,21 +146,19 @@ impl DefaultThumbnailer {
 
         let output = match hw_res {
             Ok(out) if out.status.success() && !out.stdout.is_empty() => out,
-            _ => {
-                Command::new(ffmpeg)
-                    .args(["-v", "error", "-ss", &format!("{ts_sec:.3}"), "-i"])
-                    .arg(path)
-                    .args([
-                        "-frames:v",
-                        "1",
-                        "-f",
-                        "image2pipe",
-                        "-vcodec",
-                        "png",
-                        "pipe:1",
-                    ])
-                    .output()?
-            }
+            _ => Command::new(ffmpeg)
+                .args(["-v", "error", "-ss", &format!("{ts_sec:.3}"), "-i"])
+                .arg(path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "pipe:1",
+                ])
+                .output()?,
         };
 
         if !output.status.success() || output.stdout.is_empty() {

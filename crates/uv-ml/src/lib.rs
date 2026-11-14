@@ -18,8 +18,8 @@ pub mod vlm;
 
 pub use asr::ParakeetTranscriber;
 pub use downloader::{
-    CudaProvisionReport, ProvisionAction, ProvisionOptions, ProvisionReport,
-    ProvisionedFileStatus, build_compact_onnx_model, default_models_dir, download_file_resumable,
+    CudaProvisionReport, ProvisionAction, ProvisionOptions, ProvisionReport, ProvisionedFileStatus,
+    build_compact_onnx_model, default_models_dir, download_file_resumable,
     embedded_default_manifest_json, ensure_cuda_runtime_provisioned,
     ensure_default_models_provisioned, ensure_directml_runtime_provisioned,
     ensure_models_provisioned, extract_matching_dlls_from_zip,

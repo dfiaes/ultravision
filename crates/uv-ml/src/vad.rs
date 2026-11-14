@@ -57,7 +57,9 @@ impl SileroVadDetector {
             input[VAD_CONTEXT_SAMPLES..VAD_CONTEXT_SAMPLES + chunk.len()].copy_from_slice(chunk);
             let prob = session.run_silero_vad(&input, &mut state)?;
             probs.push(prob);
-            context.copy_from_slice(&input[VAD_CONTEXT_SAMPLES + VAD_WINDOW_SAMPLES - VAD_CONTEXT_SAMPLES..]);
+            context.copy_from_slice(
+                &input[VAD_CONTEXT_SAMPLES + VAD_WINDOW_SAMPLES - VAD_CONTEXT_SAMPLES..],
+            );
         }
         Ok(probs)
     }
