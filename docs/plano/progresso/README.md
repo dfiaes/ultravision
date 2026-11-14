@@ -8,7 +8,7 @@
 
 | Fase | Objetivo | Estado | Tarefas | Concluídas |
 |---|---|---|---|---|
-| F0 | Integridade de dados e gate confiável | pendente | 19 | 0 |
+| F0 | Integridade de dados e gate confiável | em andamento | 19 | 1 |
 | F1 | Responsividade sobre JSON | pendente | 15 | 0 |
 | F2 | SQLite como armazenamento único | pendente | 11 | 0 |
 | F3 | Qualidade de busca, tags e conteúdo sem censura | pendente | 10 | 0 |
@@ -60,11 +60,12 @@ Atualizar a contagem sempre que uma tarefa mudar de estado. Uma fase só fecha q
 
 Próximas tarefas recomendadas, em ordem:
 
-1. `F0.11` — `cargo fmt`
-2. `F0.14` — fixar toolchain
-3. `F0.12` — clippy
-4. `F0.13` — violações de `cfg`
-5. `F0.17` — CI remoto mínimo ou `ci-local`
+1. `F0.14` — fixar toolchain
+2. `F0.12` — clippy
+3. `F0.13` — violações de `cfg`
+4. `F0.17` — CI remoto mínimo ou `ci-local`
+
+Feitas: `F0.11` (commit `d52cace`).
 
 Depois: `F0.1`, `F0.4`, `F0.10`, `F0.7`, `F0.19`, `F0.8`, `F0.9`, `F0.2`, `F0.3`, `F0.5`, `F0.6`, `F0.16`, `F0.18`.
 
