@@ -17,7 +17,7 @@
 | F0.11 | `cargo fmt` no workspace | H | feito | d52cace | `fmt --check` ok; `cargo check --workspace --all-targets` ok | 19 arquivos `.rs`; diff só de formatação |
 | F0.12 | Corrigir 12 erros de clippy; investigar ocr/vad | S | pendente | — | — | — |
 | F0.13 | Corrigir 8 violações de `cfg` + ADR do ORT | S | pendente | — | — | — |
-| F0.14 | Fixar toolchain | H | pendente | — | — | — |
+| F0.14 | Fixar toolchain | H | feito | c788fcc | `rustc 1.100.0`; override ativo; `fmt`/`check` ok | Toolchain exato instalado |
 | F0.15 | README e gate-m0 refletem o estado real | H | pendente | — | — | — |
 | F0.16 | Proveniência e quarentena do legado | S | pendente | — | — | — |
 | F0.17 | CI remoto mínimo ou `ci-local` + hook | H | pendente | — | — | — |
