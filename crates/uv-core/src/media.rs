@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// High-level media category matching the SQLite `assets.kind` constraint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AssetKind {
+    #[default]
     Photo,
     Video,
     Audio,

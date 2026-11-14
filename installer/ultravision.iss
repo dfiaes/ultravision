@@ -1,7 +1,7 @@
-; UltraVision Max Windows Installer (Inno Setup 6)
+; UltraVision Windows Installer (Inno Setup 6)
 ; Ref: docs/ultravision-m0-spec.md (Critério D8 / Tarefa S-02)
 
-#define MyAppName "UltraVision Max"
+#define MyAppName "UltraVision"
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
@@ -97,7 +97,7 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Fil
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\setup-dependencies.ps1"" -AppDir ""{app}"" -InstallMode online"; StatusMsg: "Baixando modelos de IA do Hugging Face (pode levar alguns minutos)..."; Flags: waituntilterminated
   #endif
 #endif
-Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar UltraVision Max agora"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar UltraVision agora"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\models"

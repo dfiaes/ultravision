@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Configura e verifica as dependências locais do UltraVision Max (FFmpeg, OCR Windows PT-BR, banco e modelos de IA).
+    Configura e verifica as dependências locais do UltraVision (FFmpeg, OCR Windows PT-BR, banco e modelos de IA).
 #>
 param(
     [string]$AppDir = $PSScriptRoot,

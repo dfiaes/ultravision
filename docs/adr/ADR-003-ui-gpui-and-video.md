@@ -22,6 +22,15 @@
 - **Positivas:** Decisão baseada em métricas reproduzíveis (`uv-app --spike-report` e `docs/gate-m0.md`) antes de investir em UI avançada nos marcos M1–M4.
 - **Negativas:** Exige manutenção da abstração `AppCommand`/`AppEvent` e instrumentação explícita de spikes no M0.
 
-## Nota de Evolução (2026-11-13)
+## Nota de Evolução Consolidada (2026-11-14)
 
-- Preservando integralmente a fronteira assíncrona `AppService` (`flume`), o executável desktop atual em `crates/uv-app` foi entregue com **`eframe 0.31` / `egui 0.31`** (em vez de `gpui` / Tauri), mantendo o contrato desacoplado de UI sem dependências SQL ou ORT diretas na camada visual.
+1. **Adoção de `eframe 0.31` / `egui 0.31`:** Preservando integralmente a fronteira assíncrona `AppService` (`flume`), o executável desktop em `crates/uv-app` foi entregue em `eframe`/`egui` (em vez de `gpui` ou Tauri), eliminando riscos de instabilidade do ecossistema GPUI no Windows e mantendo 100% de desacoplamento sem SQL ou ORT na camada visual.
+2. **Desktop UI & UX 2.0 Entregue:**
+   - **3 Modos de Visualização:** Grade Quadrada, Grade Proporcional e Lista Detalhada.
+   - **Zoom Contínuo:** `64..=420px` via slider e `Ctrl + Scroll`, com comutação dinâmica automática para miniaturas de alta resolução `thumb_1024_path` acima de `200px`.
+   - **Ordenação Completa:** Data de Criação/Captura, Modificação, Nome, Tamanho, Duração, Avaliação e Relevância + Ascendente/Descendente.
+   - **Painéis Retráteis:** Sidebar esquerda retrátil (pastas, volumes com Update `🔄`, Reindex `⚡`, Eject `⏏` e monitoramento automático) e Inspetor direito retrátil (exibindo `ai_caption`, `ai_tags` clicáveis, timeline de momentos/cenas e ferramentas de reatribuição/divisão/fixação facial).
+   - **Visualizador de Fotos e Player 4K:** Janela redimensionável com Fullscreen (`F`), modos `Ajustar`, `1:1`, zoom contínuo `50%..=400%`, pan com arrasto e navegação sequencial por teclas (`←`/`→`) ou botões `Anterior`/`Próximo`.
+   - **Aba de Gestão de Pessoas (`👤 Pessoas`):** Seleção múltipla para mesclagem em lote, menu `"Agrupar com..."` e cards rápidos de sugestão de fusão (`suggested_merges`).
+   - **Painel de Armazenamento e Cache:** Seção dedicada com diagnóstico do cache de indexação, contadores de itens desconectados e botão de limpeza (`PurgeUnusedIndexCache`).
+3. **Validação:** Todos os 26 testes de `uv-app` passaram com sucesso (`cargo test -p uv-app -- --test-threads=1`), cobrindo renderização, backend, busca semântica e spikes de performance.

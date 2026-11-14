@@ -848,6 +848,18 @@ impl OrtSessionHandle {
         first: &[i64],
         second: &[i64],
     ) -> Result<(Vec<i64>, Vec<f32>), UvError> {
+        self.run_i64_pair_output(shape, first, second, 0)
+    }
+
+    /// Runs a two-input `i64` model (e.g. `input_ids` + `attention_mask`) and returns the `f32`
+    /// output tensor at `output_index`.
+    pub fn run_i64_pair_output(
+        &self,
+        shape: &[usize],
+        first: &[i64],
+        second: &[i64],
+        output_index: usize,
+    ) -> Result<(Vec<i64>, Vec<f32>), UvError> {
         let t1 = TensorRef::from_array_view((shape, first))
             .map_err(|e| UvError::Inference(format!("failed to create first i64 tensor: {e}")))?;
         let t2 = TensorRef::from_array_view((shape, second))
@@ -859,11 +871,68 @@ impl OrtSessionHandle {
         let outputs = session
             .run(ort::inputs![t1, t2])
             .map_err(|e| UvError::Inference(format!("ONNX inference failed: {e}")))?;
-        let (out_shape, out_slice) = outputs[0]
+        let idx = if output_index < outputs.len() {
+            output_index
+        } else {
+            0
+        };
+        let (out_shape, out_slice) = outputs[idx]
             .try_extract_tensor::<f32>()
             .map_err(|e| UvError::Inference(format!("failed to extract f32 output tensor: {e}")))?;
         Ok((out_shape.to_vec(), out_slice.to_vec()))
     }
+}
+
+/// Pools a hidden state tensor `[batch, seq_len, dim]` using masked mean pooling,
+/// completely ignoring padding tokens where `mask == 0`.
+pub fn pool_masked_hidden_state(
+    shape: &[i64],
+    raw: &[f32],
+    dim: usize,
+    mask: Option<&[i64]>,
+) -> Result<Vec<f32>, UvError> {
+    if raw.len() < dim {
+        return Err(UvError::Inference(format!(
+            "hidden state output has {} elements, expected at least {dim}",
+            raw.len()
+        )));
+    }
+
+    if shape.len() == 2 && shape[1] as usize == dim {
+        let mut out = raw[..dim].to_vec();
+        let _ = l2_normalize_in_place(&mut out);
+        return Ok(out);
+    }
+
+    if shape.len() == 3 && shape[0] >= 1 && shape[1] > 0 && shape[2] as usize == dim {
+        let tokens = shape[1] as usize;
+        let mut pooled = vec![0.0_f64; dim];
+        let mut valid_count = 0usize;
+
+        for t in 0..tokens {
+            let is_valid = match mask {
+                Some(m) => m.get(t).copied().unwrap_or(0) != 0,
+                None => true,
+            };
+            if is_valid {
+                valid_count += 1;
+                let row = &raw[t * dim..(t + 1) * dim];
+                for (acc, &v) in pooled.iter_mut().zip(row.iter()) {
+                    *acc += v as f64;
+                }
+            }
+        }
+
+        let denom = (valid_count.max(1)) as f64;
+        let inv = 1.0 / denom;
+        let mut out: Vec<f32> = pooled.into_iter().map(|v| (v * inv) as f32).collect();
+        let _ = l2_normalize_in_place(&mut out);
+        return Ok(out);
+    }
+
+    let mut out = raw[..dim].to_vec();
+    let _ = l2_normalize_in_place(&mut out);
+    Ok(out)
 }
 
 /// Returns the ordered execution provider fallback chain for a given preference, always ending

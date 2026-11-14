@@ -146,7 +146,7 @@ impl FaceEncoder for ArcFaceEncoder {
         for crop in crops {
             let mut vec512 = match emb_session {
                 Some(session) if !session.is_compact_model() => {
-                    let tensor = preprocess_rgb_nchw(crop, ARCFACE_INPUT_SIZE, 127.5, 127.5);
+                    let tensor = preprocess_rgb_nchw(crop, ARCFACE_INPUT_SIZE, 127.5, 128.0);
                     let (_shape, raw) = session
                         .run_f32(&[1, 3, ARCFACE_INPUT_SIZE, ARCFACE_INPUT_SIZE], &tensor)?;
                     if raw.len() < ARCFACE_DIM {
@@ -156,7 +156,24 @@ impl FaceEncoder for ArcFaceEncoder {
                             raw.len()
                         )));
                     }
-                    raw[..ARCFACE_DIM].to_vec()
+                    let mut orig = raw[..ARCFACE_DIM].to_vec();
+                    let _ = l2_normalize_in_place(&mut orig);
+
+                    // Horizontal flip TTA (Test-Time Augmentation) for pose & angle stability
+                    let flipped = flip_rgba_horizontal(crop);
+                    let tensor_flip =
+                        preprocess_rgb_nchw(&flipped, ARCFACE_INPUT_SIZE, 127.5, 128.0);
+                    if let Ok((_shape_f, raw_f)) = session
+                        .run_f32(&[1, 3, ARCFACE_INPUT_SIZE, ARCFACE_INPUT_SIZE], &tensor_flip)
+                        && raw_f.len() >= ARCFACE_DIM
+                    {
+                        let mut flip_vec = raw_f[..ARCFACE_DIM].to_vec();
+                        let _ = l2_normalize_in_place(&mut flip_vec);
+                        for i in 0..ARCFACE_DIM {
+                            orig[i] += flip_vec[i];
+                        }
+                    }
+                    orig
                 }
                 _ => extract_face_identity_512(crop),
             };
@@ -169,6 +186,24 @@ impl FaceEncoder for ArcFaceEncoder {
             ));
         }
         Ok(out)
+    }
+}
+
+fn flip_rgba_horizontal(image: &RgbaImage) -> RgbaImage {
+    let w = image.width as usize;
+    let h = image.height as usize;
+    let mut data = vec![0u8; image.data.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + x) * 4;
+            let dst = (y * w + (w - 1 - x)) * 4;
+            data[dst..dst + 4].copy_from_slice(&image.data[src..src + 4]);
+        }
+    }
+    RgbaImage {
+        width: image.width,
+        height: image.height,
+        data,
     }
 }
 
@@ -415,14 +450,42 @@ fn decode_scrfd_outputs(
             });
 
             let conf = score.clamp(0.0, 1.0);
+            let (pose_yaw, pose_pitch, quality) = if let Some(lm) = landmarks {
+                let le = lm[0]; // left eye
+                let re = lm[1]; // right eye
+                let nose = lm[2]; // nose
+                let lm_mouth = lm[3]; // left mouth corner
+                let rm_mouth = lm[4]; // right mouth corner
+
+                let eye_dist = ((re.0 - le.0).powi(2) + (re.1 - le.1).powi(2)).sqrt().max(1e-4);
+                let d_left = ((nose.0 - le.0).powi(2) + (nose.1 - le.1).powi(2)).sqrt();
+                let d_right = ((re.0 - nose.0).powi(2) + (re.1 - nose.1).powi(2)).sqrt();
+                // Yaw estimate in degrees: -90 (looking full left) to +90 (looking full right)
+                let yaw = ((d_left - d_right) / eye_dist).clamp(-1.0, 1.0) * 90.0;
+
+                let eye_mid_y = (le.1 + re.1) * 0.5;
+                let mouth_mid_y = (lm_mouth.1 + rm_mouth.1) * 0.5;
+                let face_h = (mouth_mid_y - eye_mid_y).abs().max(1e-4);
+                // Pitch estimate in degrees: nose offset relative to canonical facial ratio
+                let pitch = (((nose.1 - eye_mid_y) / face_h) - 0.55).clamp(-1.0, 1.0) * 90.0;
+
+                // Quality: combination of detector confidence and frontal pose penalty
+                let frontal_factor = 1.0 - ((yaw / 90.0).abs() * 0.5 + (pitch / 90.0).abs() * 0.5).min(1.0);
+                let q = (conf * 0.7 + frontal_factor * 0.3).clamp(0.0, 1.0);
+
+                (Some(yaw), Some(pitch), Some(q))
+            } else {
+                (Some(0.0), Some(0.0), Some(conf))
+            };
+
             proposals.push(FaceBox {
                 bbox: Rect { x1, y1, x2, y2 },
                 confidence: conf,
                 landmarks,
-                quality: Some(conf),
+                quality,
                 blur_score: None,
-                pose_yaw: Some(0.0),
-                pose_pitch: Some(0.0),
+                pose_yaw,
+                pose_pitch,
             });
         }
     }

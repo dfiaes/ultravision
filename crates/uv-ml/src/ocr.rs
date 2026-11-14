@@ -113,8 +113,9 @@ impl Ocr for PpOcrRecognizer {
                     if let Some((text, rec_conf)) =
                         recognize_crop_ctc(rec_session, dict, image, bbox)
                     {
+                        debug!(text = %text, rec_conf, "recognize_crop_ctc candidate");
                         let trimmed = text.trim();
-                        if trimmed.chars().any(|c| c.is_alphanumeric()) && rec_conf >= 0.55 {
+                        if trimmed.chars().any(|c| c.is_alphanumeric()) && rec_conf >= 0.35 {
                             lines.push(OcrLine {
                                 bbox: *bbox,
                                 text: trimmed.to_owned(),
@@ -124,7 +125,9 @@ impl Ocr for PpOcrRecognizer {
                         }
                     }
                 }
-                return Ok(lines);
+                if !lines.is_empty() {
+                    return Ok(lines);
+                }
             }
 
             if image.width >= 64
@@ -272,9 +275,14 @@ fn extract_det_boxes(
     }
 
     boxes.sort_by(|a, b| {
-        a.0.y1
-            .total_cmp(&b.0.y1)
-            .then_with(|| a.0.x1.total_cmp(&b.0.x1))
+        let line_height_a = a.0.y2 - a.0.y1;
+        let line_height_b = b.0.y2 - b.0.y1;
+        let avg_h = (line_height_a + line_height_b) * 0.5;
+        if (a.0.y1 - b.0.y1).abs() < avg_h * 0.5 {
+            a.0.x1.total_cmp(&b.0.x1)
+        } else {
+            a.0.y1.total_cmp(&b.0.y1)
+        }
     });
     boxes
 }
@@ -319,7 +327,7 @@ fn recognize_crop_ctc(
         return None;
     }
 
-    let raw_w = ((REC_H * cw) / ch).clamp(16, 480);
+    let raw_w = ((REC_H * cw) / ch).clamp(16, 640);
     let rec_w = ((raw_w + 7) / 8) * 8;
     let plane = REC_H * rec_w;
     let mut nchw = vec![0.0_f32; 3 * plane];
@@ -328,10 +336,13 @@ fn recognize_crop_ctc(
         for dx in 0..raw_w {
             let fx = (x0 as f32) + ((dx as f32 + 0.5) * (cw as f32) / (raw_w as f32)) - 0.5;
             let dst = dy * rec_w + dx;
-            for c in 0..3 {
-                let px = sample_rgba_bilinear(image, fx, fy, c);
-                nchw[c * plane + dst] = ((px / 255.0) - 0.5) / 0.5;
-            }
+            // PaddleOCR rec model expects BGR channel order normalized to [-1.0, 1.0]
+            let r = sample_rgba_bilinear(image, fx, fy, 0);
+            let g = sample_rgba_bilinear(image, fx, fy, 1);
+            let b = sample_rgba_bilinear(image, fx, fy, 2);
+            nchw[0 * plane + dst] = ((b / 255.0) - 0.5) / 0.5;
+            nchw[1 * plane + dst] = ((g / 255.0) - 0.5) / 0.5;
+            nchw[2 * plane + dst] = ((r / 255.0) - 0.5) / 0.5;
         }
     }
 
@@ -361,11 +372,17 @@ fn recognize_crop_ctc(
             }
         }
         if best_idx != 0 && best_idx != prev_idx {
-            let exp_sum: f32 = row.iter().map(|&v| (v - best_val).exp()).sum();
-            let prob = if exp_sum.is_finite() && exp_sum > 0.0 {
-                (1.0 / exp_sum).clamp(0.0, 1.0)
+            // If the model output is already softmax probabilities (each value in [0, 1]),
+            // best_val is the class confidence. Otherwise, compute softmax from logits.
+            let prob = if best_val >= 0.0 && best_val <= 1.0 {
+                best_val.clamp(0.0, 1.0)
             } else {
-                0.0
+                let exp_sum: f32 = row.iter().map(|&v| (v - best_val).exp()).sum();
+                if exp_sum.is_finite() && exp_sum > 0.0 {
+                    (1.0 / exp_sum).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
             };
             if best_idx <= dict.len() {
                 text.push_str(&dict[best_idx - 1]);
@@ -778,9 +795,15 @@ fn probe_windows_media_ocr() -> bool {
         "[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null; ",
         "if ([Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() -ne $null) { 'OK' }"
     );
-    Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output()
         .is_ok_and(|out| {
             out.status.success() && String::from_utf8_lossy(&out.stdout).contains("OK")
         })
@@ -852,8 +875,15 @@ if ($items.Count -eq 0) {{ '[]' }} else {{ ConvertTo-Json -InputObject @($items)
 "#
     );
 
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
         .output()
         .map_err(|e| UvError::Inference(format!("failed to spawn Windows.Media.Ocr: {e}")))?;
 

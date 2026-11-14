@@ -99,4 +99,5 @@ pub mod model_ids {
     pub const FACE_SCRFD_2_5G: ModelId = ModelId::new("face.scrfd@1.0@fp16");
     pub const FACE_ARCFACE_R100: ModelId = ModelId::new("face.arcface-r100@1.0@fp16");
     pub const RERANK_BGE_V2_M3: ModelId = ModelId::new("rerank.bge-reranker-v2-m3@1.0@q8");
+    pub const VLM_FLORENCE2_BASE: ModelId = ModelId::new("vlm.florence2-base@1.0@int8");
 }

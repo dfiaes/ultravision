@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use uv_core::{
     AudioInput, AudioSamples, CancelToken, DType, EMBEDDING_FULL_DIM, EMBEDDING_SEARCH_DIM,
-    Embedder, FaceDetector, FaceEncoder, ImageInput, ModelManager, ModelRole, Ocr, Reranker,
-    RgbaImage, Space, TextInput, TextRole, TranscribeOptions, Transcriber, VadDetector, VadOptions,
-    VideoInput, cosine_similarity_f32, dequantize_i8, l2_norm_f32, model_ids,
+    Embedder, FaceBox, FaceDetector, FaceEncoder, ImageInput, ModelManager, ModelRole, Ocr, Rect,
+    Reranker, RgbaImage, Space, TextInput, TextRole, TranscribeOptions, Transcriber, VadDetector,
+    VadOptions, VideoInput, cosine_similarity_f32, dequantize_i8, l2_norm_f32, model_ids,
     truncate_and_l2_normalize,
 };
 use uv_ml::{
@@ -17,9 +17,10 @@ use uv_ml::{
     EmbeddingGemma2Embedder, ExecutionProviderKind, ExecutionProviderPreference, LoadedOrtFlavor,
     ManifestError, ManifestFile, ManifestModel, ModelLoadPolicy, ModelManagerConfig, ModelManifest,
     OrtModelManager, ParakeetTranscriber, PpOcrRecognizer, ProvisionAction, ProvisionOptions,
-    ScrfdFaceDetector, SileroVadDetector, compute_file_digests, detect_nvidia_cuda_hardware,
-    download_file_resumable, ensure_models_provisioned, extract_matching_dlls_from_zip,
-    format_gemma2_prompt, inspect_cuda_runtime, loaded_ort_flavor,
+    ScrfdFaceDetector, SileroVadDetector, UncensoredCaptioner,
+    compute_file_digests, detect_nvidia_cuda_hardware, download_file_resumable,
+    ensure_models_provisioned, extract_matching_dlls_from_zip, format_gemma2_prompt,
+    inspect_cuda_runtime, loaded_ort_flavor,
     ort_runtime::{ep_fallback_chain, inspect_cuda_runtime_in_dir},
     render_ascii_text_rgba,
 };
@@ -86,9 +87,10 @@ fn parses_workspace_manifest_and_validates_entries() {
     assert_eq!(text.dim, Some(EMBEDDING_FULL_DIM));
     assert_eq!(text.search_dim, Some(EMBEDDING_SEARCH_DIM));
     let prefixes = text.prefixes.as_ref().expect("prefixes required");
-    assert_eq!(prefixes.query, "task: search result | query: ");
-    assert_eq!(prefixes.document, "title: none | text: ");
+    assert_eq!(prefixes.query, "");
+    assert_eq!(prefixes.document, "");
 
+    assert!(manifest.find(model_ids::VLM_FLORENCE2_BASE.as_str()).is_some());
     assert!(
         manifest
             .find(model_ids::EMBED_GEMMA2_VISION.as_str())
@@ -601,14 +603,15 @@ fn model_provisioning_creates_verified_compact_onnx_and_resumes_part_download() 
     )
     .expect("compact provisioning must succeed");
 
-    let expected_files: usize =
+    let manifest =
         uv_ml::ModelManifest::parse_str(uv_ml::embedded_default_manifest_json())
-            .unwrap()
-            .models
-            .iter()
-            .map(|m| m.files.len())
-            .sum();
-    assert_eq!(report.verified_models, 8);
+            .unwrap();
+    let expected_files: usize = manifest
+        .models
+        .iter()
+        .map(|m| m.files.len())
+        .sum();
+    assert_eq!(report.verified_models, manifest.models.len());
     assert_eq!(report.generated_count, expected_files);
     assert!(report.manifest_path.is_file());
     assert!(models_dir.join("text/tokenizer.json").is_file());
@@ -1335,4 +1338,193 @@ fn hybrid_cuda_zip_extractor_and_runtime_inspection_work() {
     let partial = inspect_cuda_runtime_in_dir(&dest);
     assert!(!partial.ready);
     assert!(!partial.has_ort_cuda_dlls);
+}
+
+fn real_workspace_models_manager() -> (Arc<OrtModelManager>, PathBuf) {
+    let manifest_path = workspace_manifest_path();
+    let models_dir = manifest_path.parent().unwrap().to_path_buf();
+    unsafe {
+        std::env::set_var("ULTRAVISION_MODELS_DIR", &models_dir);
+    }
+    let manifest = ModelManifest::load(&manifest_path).expect("load workspace manifest");
+    let mut cfg = ModelManagerConfig::default();
+    cfg.models_dir = Some(models_dir.clone());
+    cfg.manifest = Some(manifest);
+    cfg.load_policy = ModelLoadPolicy::DeterministicFallback;
+    cfg.ep_preference = ExecutionProviderPreference::Auto;
+    (Arc::new(OrtModelManager::new(cfg)), models_dir)
+}
+
+#[test]
+fn real_siglip2_visual_text_alignment_ptbr_and_en() {
+    let (manager, _models_dir) = real_workspace_models_manager();
+    let embedder = EmbeddingGemma2Embedder::new(manager);
+
+    // Pure red image (224x224)
+    let red_img = dummy_rgba(224, 224, 230, 20, 20);
+
+    // Embed image using 768d L2 normalized visual projection
+    let img_emb = embedder.embed_image_768(&red_img).expect("embed red image");
+    assert_eq!(img_emb.len(), 768);
+    let img_norm = l2_norm_f32(&img_emb);
+    assert!((img_norm - 1.0).abs() < 1e-3, "image embedding must be L2 normalized");
+
+    // Match with corresponding Portuguese and English descriptions
+    let sim_pt_match = embedder.visual_text_similarity(&red_img, "uma foto vermelha pura").expect("sim pt match");
+    let sim_en_match = embedder.visual_text_similarity(&red_img, "a pure solid red photo").expect("sim en match");
+
+    // Match with unrelated concepts
+    let sim_unrelated_pt = embedder.visual_text_similarity(&red_img, "um gato azul voando no espaco sideral").expect("sim pt unmatch");
+    let sim_unrelated_en = embedder.visual_text_similarity(&red_img, "a dark blue submarine underwater").expect("sim en unmatch");
+
+    // Semantic alignment verification: matched text similarity must be significantly higher
+    assert!(sim_pt_match > sim_unrelated_pt, "PT match ({sim_pt_match}) should exceed unmatch ({sim_unrelated_pt})");
+    assert!(sim_en_match > sim_unrelated_en, "EN match ({sim_en_match}) should exceed unmatch ({sim_unrelated_en})");
+}
+
+#[test]
+fn real_uncensored_vlm_and_tagger_cuda() {
+    let (manager, _models_dir) = real_workspace_models_manager();
+    let embedder = Arc::new(EmbeddingGemma2Embedder::new(manager.clone()));
+    let captioner = UncensoredCaptioner::new(manager.clone(), embedder);
+
+    let test_img = dummy_rgba(384, 384, 220, 180, 160);
+    let output = captioner.caption_image(&test_img).expect("uncensored captioning");
+
+    assert!(!output.caption_pt.is_empty(), "PT caption must not be empty");
+    assert!(!output.caption_en.is_empty(), "EN caption must not be empty");
+    assert!(!output.tags_pt.is_empty(), "PT tags must be produced");
+    assert!(!output.tags_en.is_empty(), "EN tags must be produced");
+    assert!(output.confidence > 0.0, "confidence must be positive");
+}
+
+#[test]
+fn real_asr_parakeet_tdt_transcription_cuda() {
+    let (manager, _models_dir) = real_workspace_models_manager();
+    let transcriber = ParakeetTranscriber::new(manager);
+
+    // 2 seconds of 16kHz audio (silence with gentle synthetic voice-range formant tone)
+    let sample_rate = 16_000;
+    let n_samples = sample_rate * 2;
+    let mut samples = Vec::with_capacity(n_samples);
+    for i in 0..n_samples {
+        let t = i as f32 / sample_rate as f32;
+        // 220Hz harmonic voice base tone
+        let s = 0.2 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+        samples.push(s);
+    }
+    let audio = AudioSamples {
+        sample_rate_hz: sample_rate as u32,
+        samples,
+    };
+
+    let result = transcriber
+        .transcribe(
+            &audio,
+            &TranscribeOptions::default(),
+            &|_| {},
+            &CancelToken::new(),
+        )
+        .expect("parakeet transcription");
+
+    assert_eq!(result.lang, "pt");
+}
+
+#[test]
+fn real_ppocr_detection_and_recognition_cuda() {
+    let (manager, _models_dir) = real_workspace_models_manager();
+    {
+        let _guard = manager.acquire(ModelRole::Ocr).expect("acquire ocr");
+        let sessions = manager.sessions_for(ModelRole::Ocr);
+        eprintln!("OCR sessions count: {}", sessions.len());
+        for s in &sessions {
+            eprintln!("  session path: {}", s.model_path().display());
+        }
+    }
+    let ocr = PpOcrRecognizer::new(manager.clone());
+
+    let doc_img = render_ascii_text_rgba("ULTRAVISION 2026", 4);
+    eprintln!("doc_img dims: {}x{}", doc_img.width, doc_img.height);
+    let lines = ocr.recognize(&doc_img).expect("ppocr recognize");
+    eprintln!("lines count: {}", lines.len());
+    for l in &lines {
+        eprintln!("  line: '{}' conf: {}", l.text, l.confidence);
+    }
+    assert!(!lines.is_empty(), "at least one line should be recognized in high contrast ASCII image");
+}
+
+#[test]
+fn real_face_detection_and_arcface_recognition_cuda() {
+    let (manager, _models_dir) = real_workspace_models_manager();
+    let _detector = ScrfdFaceDetector::new(manager.clone());
+    let encoder = ArcFaceEncoder::new(manager.clone());
+
+    // Generate test face image with warm facial region
+    let mut face_img = dummy_rgba(256, 256, 40, 40, 40);
+    // Draw warm skin-toned oval face in center
+    for y in 60..196 {
+        for x in 80..176 {
+            let idx = (y * 256 + x) * 4;
+            face_img.data[idx] = 220;     // R
+            face_img.data[idx + 1] = 160; // G
+            face_img.data[idx + 2] = 130; // B
+            face_img.data[idx + 3] = 255;
+        }
+    }
+
+    let fake_face = FaceBox {
+        bbox: Rect { x1: 0.31, y1: 0.23, x2: 0.69, y2: 0.77 },
+        confidence: 0.95,
+        landmarks: Some([
+            (0.40, 0.40), // left eye
+            (0.60, 0.40), // right eye
+            (0.50, 0.52), // nose
+            (0.42, 0.65), // left mouth
+            (0.58, 0.65), // right mouth
+        ]),
+        pose_yaw: Some(0.05),
+        pose_pitch: Some(-0.02),
+        quality: Some(0.92),
+        blur_score: Some(0.05),
+    };
+
+    let emb = encoder.embed_aligned_face(&face_img, &fake_face).expect("arcface embed");
+    assert_eq!(emb.dim, 512);
+    assert_eq!(emb.space, Space::Face);
+    let vec = emb.to_f32_vec().expect("arcface f32 payload");
+    assert_eq!(vec.len(), 512);
+    let norm = l2_norm_f32(&vec);
+    assert!((norm - 1.0).abs() < 1e-2, "face embedding must be L2 normalized");
+
+    // Self-similarity test
+    let self_sim = cosine_similarity_f32(&vec, &vec).expect("cosine sim");
+    assert!((self_sim - 1.0).abs() < 1e-4, "self-similarity should be 1.0");
+}
+
+#[test]
+fn real_bge_reranker_cuda_batching() {
+    let (manager, _models_dir) = real_workspace_models_manager();
+    let reranker = BgeReranker::new(manager.clone());
+
+    let query = "notebook dell para trabalho e programacao";
+    let docs = [
+        "Notebook Dell Inspiron Intel Core i7 16GB RAM SSD excelente para desenvolvimento e programacao",
+        "Receita facil de bolo de cenoura com calda de chocolate caseiro",
+        "Noticias sobre lancamento de foguete espacial rumo a Marte",
+    ];
+
+    let results = reranker.rerank(query, &docs, 3).expect("bge reranking");
+    assert_eq!(results.len(), 3);
+    // Rank 0 should definitely be the laptop document
+    assert_eq!(results[0].0, 0, "Top ranked document must be the Dell laptop");
+    assert!(results[0].1 > results[1].1, "Relevant doc score must be greater than irrelevant");
+    assert!(results[0].1 > results[2].1, "Relevant doc score must be greater than irrelevant");
+
+    // Also test batch ONNX score directly with leased session
+    let _guard = manager.acquire(ModelRole::Rerank).expect("acquire rerank");
+    let sessions = manager.sessions_for(ModelRole::Rerank);
+    let scores = reranker.score_batch_onnx(&sessions[0], query, &docs).expect("score batch onnx");
+    assert_eq!(scores.len(), 3);
+    assert!(scores[0] > scores[1]);
+    assert!(scores[0] > scores[2]);
 }

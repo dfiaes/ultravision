@@ -29,6 +29,17 @@ pub enum AppCommand {
     ScanNow {
         library: LibraryId,
     },
+    UpdateLibraryIndex {
+        library: LibraryId,
+        root: Option<PathBuf>,
+    },
+    ReindexLibrary {
+        library: LibraryId,
+        root: Option<PathBuf>,
+    },
+    PurgeUnusedIndexCache {
+        library: LibraryId,
+    },
     PauseIndexing {
         library: LibraryId,
         paused: bool,
@@ -65,6 +76,14 @@ pub enum AppCommand {
     RejectFace {
         face: i64,
         person: PersonId,
+    },
+    MergePeople {
+        target: PersonId,
+        sources: Vec<PersonId>,
+    },
+    AssignFaceToPerson {
+        face: i64,
+        target_person: Option<PersonId>,
     },
     ExportXmp {
         assets: Vec<AssetId>,

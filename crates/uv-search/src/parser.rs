@@ -71,9 +71,29 @@ impl DeterministicQueryPlanner {
             remaining = remove_phrase(&remaining, "deep");
         }
 
-        // 2. Media kinds
+        // 2. Media kinds (prefixed and keywords)
         let mut kinds = Vec::new();
         for (kw, kind) in [
+            ("tipo:fotos", AssetKind::Photo),
+            ("tipo:foto", AssetKind::Photo),
+            ("tipo:imagens", AssetKind::Photo),
+            ("tipo:imagem", AssetKind::Photo),
+            ("kind:photos", AssetKind::Photo),
+            ("kind:photo", AssetKind::Photo),
+            ("kind:images", AssetKind::Photo),
+            ("kind:image", AssetKind::Photo),
+            ("tipo:videos", AssetKind::Video),
+            ("tipo:video", AssetKind::Video),
+            ("tipo:filmes", AssetKind::Video),
+            ("tipo:filme", AssetKind::Video),
+            ("kind:videos", AssetKind::Video),
+            ("kind:video", AssetKind::Video),
+            ("tipo:audios", AssetKind::Audio),
+            ("tipo:audio", AssetKind::Audio),
+            ("tipo:gravacoes", AssetKind::Audio),
+            ("tipo:gravacao", AssetKind::Audio),
+            ("kind:audios", AssetKind::Audio),
+            ("kind:audio", AssetKind::Audio),
             ("fotos", AssetKind::Photo),
             ("foto", AssetKind::Photo),
             ("imagens", AssetKind::Photo),
@@ -189,58 +209,114 @@ impl DeterministicQueryPlanner {
         }
 
         // 5. Known people (match longer names first)
-        let mut people_sorted = ctx.known_people.clone();
-        people_sorted.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        for person in people_sorted {
+        let mut all_people: Vec<String> = ctx.known_people.clone();
+        for k in self.people_ids.keys() {
+            if !all_people.iter().any(|p| normalize_ptbr(p) == *k) {
+                all_people.push(k.clone());
+            }
+        }
+        all_people.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        for person in all_people {
             let p_norm = normalize_ptbr(&person);
-            if !p_norm.is_empty() && contains_phrase(&remaining, &p_norm) {
+            if p_norm.is_empty() {
+                continue;
+            }
+            let prefix_pessoa = format!("pessoa:{p_norm}");
+            let prefix_person = format!("person:{p_norm}");
+            let has_explicit = contains_phrase(&remaining, &prefix_pessoa)
+                || contains_phrase(&remaining, &prefix_person);
+            let has_implicit = !is_descriptive_word(&p_norm)
+                && contains_phrase(&remaining, &p_norm);
+
+            if has_explicit || has_implicit {
                 matched_people_names.push(person.clone());
                 if let Some(&pid) = self.people_ids.get(&p_norm)
                     && !filters.people.contains(&pid)
                 {
                     filters.people.push(pid);
                 }
-                remaining = remove_phrase(&remaining, &format!("com {p_norm}"));
-                remaining = remove_phrase(&remaining, &p_norm);
+                if has_explicit {
+                    remaining = remove_phrase(&remaining, &prefix_pessoa);
+                    remaining = remove_phrase(&remaining, &prefix_person);
+                } else {
+                    remaining = remove_phrase(&remaining, &format!("com {p_norm}"));
+                    remaining = remove_phrase(&remaining, &p_norm);
+                }
             }
         }
 
         // 6. Known places
-        let mut places_sorted = ctx.known_places.clone();
-        places_sorted.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        for place in places_sorted {
+        let mut all_places: Vec<String> = ctx.known_places.clone();
+        for k in self.place_ids.keys() {
+            if !all_places.iter().any(|p| normalize_ptbr(p) == *k) {
+                all_places.push(k.clone());
+            }
+        }
+        all_places.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        for place in all_places {
             let pl_norm = normalize_ptbr(&place);
-            if !pl_norm.is_empty() && contains_phrase(&remaining, &pl_norm) {
+            if pl_norm.is_empty() {
+                continue;
+            }
+            let prefix_lugar = format!("lugar:{pl_norm}");
+            let prefix_place = format!("place:{pl_norm}");
+            let has_explicit = contains_phrase(&remaining, &prefix_lugar)
+                || contains_phrase(&remaining, &prefix_place);
+            let has_implicit = !is_descriptive_word(&pl_norm)
+                && contains_phrase(&remaining, &pl_norm);
+
+            if has_explicit || has_implicit {
                 matched_place_names.push(place.clone());
                 if let Some(&pl_id) = self.place_ids.get(&pl_norm)
                     && !filters.places.contains(&pl_id)
                 {
                     filters.places.push(pl_id);
                 }
-                for prep in ["em", "na", "no", "de"] {
-                    remaining = remove_phrase(&remaining, &format!("{prep} {pl_norm}"));
+                if has_explicit {
+                    remaining = remove_phrase(&remaining, &prefix_lugar);
+                    remaining = remove_phrase(&remaining, &prefix_place);
+                } else {
+                    for prep in ["em", "na", "no", "de"] {
+                        remaining = remove_phrase(&remaining, &format!("{prep} {pl_norm}"));
+                    }
+                    remaining = remove_phrase(&remaining, &pl_norm);
                 }
-                remaining = remove_phrase(&remaining, &pl_norm);
             }
         }
 
         // 7. Known tags
-        let mut tags_sorted = ctx.known_tags.clone();
-        tags_sorted.sort_by_key(|t| std::cmp::Reverse(t.len()));
-        for tag in tags_sorted {
+        let mut all_tags: Vec<String> = ctx.known_tags.clone();
+        for k in self.tag_ids.keys() {
+            if !all_tags.iter().any(|t| normalize_ptbr(t) == *k) {
+                all_tags.push(k.clone());
+            }
+        }
+        all_tags.sort_by_key(|t| std::cmp::Reverse(t.len()));
+        for tag in all_tags {
             let t_norm = normalize_ptbr(&tag);
-            if !t_norm.is_empty()
-                && (contains_phrase(&remaining, &t_norm)
-                    || contains_phrase(&remaining, &format!("#{t_norm}")))
-            {
+            if t_norm.is_empty() {
+                continue;
+            }
+            let prefix_tag = format!("tag:{t_norm}");
+            let prefix_hash = format!("#{t_norm}");
+            let has_explicit = contains_phrase(&remaining, &prefix_tag)
+                || contains_phrase(&remaining, &prefix_hash);
+            let has_implicit = !is_descriptive_word(&t_norm)
+                && contains_phrase(&remaining, &t_norm);
+
+            if has_explicit || has_implicit {
                 matched_tag_names.push(tag.clone());
                 if let Some(&tid) = self.tag_ids.get(&t_norm)
                     && !filters.tags.contains(&tid)
                 {
                     filters.tags.push(tid);
                 }
-                remaining = remove_phrase(&remaining, &format!("#{t_norm}"));
-                remaining = remove_phrase(&remaining, &t_norm);
+                if has_explicit {
+                    remaining = remove_phrase(&remaining, &prefix_tag);
+                    remaining = remove_phrase(&remaining, &prefix_hash);
+                } else {
+                    remaining = remove_phrase(&remaining, &t_norm);
+                }
             }
         }
 
@@ -393,6 +469,110 @@ fn is_known_color_word(word: &str) -> bool {
     )
 }
 
+/// Identifies descriptive photography, environmental, action, and explicit/adult terms
+/// that must remain in free-text search unless explicitly written with a `key:value` or `#` prefix.
+pub fn is_descriptive_word(word: &str) -> bool {
+    let w = word.trim();
+    if is_known_color_word(w) {
+        return true;
+    }
+    matches!(
+        w,
+        "paisagem"
+            | "paisagens"
+            | "retrato"
+            | "retratos"
+            | "landscape"
+            | "portrait"
+            | "praia"
+            | "praias"
+            | "mar"
+            | "montanha"
+            | "montanhas"
+            | "floresta"
+            | "natureza"
+            | "cidade"
+            | "urbano"
+            | "rural"
+            | "ceu"
+            | "por do sol"
+            | "nascer do sol"
+            | "noite"
+            | "dia"
+            | "festa"
+            | "aniversario"
+            | "casamento"
+            | "viagem"
+            | "bonito"
+            | "bonita"
+            | "bonitos"
+            | "bonitas"
+            | "lindo"
+            | "linda"
+            | "lindos"
+            | "lindas"
+            | "antigo"
+            | "antiga"
+            | "antigos"
+            | "antigas"
+            | "novo"
+            | "nova"
+            | "novos"
+            | "novas"
+            | "grande"
+            | "grandes"
+            | "pequeno"
+            | "pequena"
+            | "pequenos"
+            | "pequenas"
+            | "escuro"
+            | "escura"
+            | "escuros"
+            | "escuras"
+            | "claro"
+            | "clara"
+            | "claros"
+            | "claras"
+            | "correndo"
+            | "andando"
+            | "nadando"
+            | "surfando"
+            | "brincando"
+            | "sorrindo"
+            | "comendo"
+            | "dancando"
+            | "beijando"
+            | "dormindo"
+            | "cantando"
+            | "jogando"
+            | "trabalhando"
+            // Adult & explicit / NSFW terms (ZERO censorship - preserved in free text query)
+            | "sensual"
+            | "sensuais"
+            | "erotico"
+            | "erotica"
+            | "eroticos"
+            | "eroticas"
+            | "nu"
+            | "nua"
+            | "nus"
+            | "nuas"
+            | "nudez"
+            | "topless"
+            | "lingerie"
+            | "biquini"
+            | "bikini"
+            | "maio"
+            | "sunga"
+            | "intimo"
+            | "intima"
+            | "intimos"
+            | "intimas"
+            | "decote"
+            | "sexy"
+    )
+}
+
 fn extract_dominant_color(padded: &str) -> Option<(String, String)> {
     let tokens: Vec<&str> = padded.split_whitespace().collect();
     for (i, tok) in tokens.iter().enumerate() {
@@ -439,19 +619,17 @@ fn extract_aspect_ratio(padded: &str) -> Option<(AspectRatioFilter, String)> {
 
     for (kw, kind) in [
         ("formato:vertical", AspectRatioKind::Portrait),
+        ("formato:verticais", AspectRatioKind::Portrait),
         ("formato:retrato", AspectRatioKind::Portrait),
         ("formato:portrait", AspectRatioKind::Portrait),
         ("vertical", AspectRatioKind::Portrait),
         ("verticais", AspectRatioKind::Portrait),
-        ("retrato", AspectRatioKind::Portrait),
-        ("portrait", AspectRatioKind::Portrait),
         ("formato:horizontal", AspectRatioKind::Landscape),
+        ("formato:horizontais", AspectRatioKind::Landscape),
         ("formato:paisagem", AspectRatioKind::Landscape),
         ("formato:landscape", AspectRatioKind::Landscape),
         ("horizontal", AspectRatioKind::Landscape),
         ("horizontais", AspectRatioKind::Landscape),
-        ("paisagem", AspectRatioKind::Landscape),
-        ("landscape", AspectRatioKind::Landscape),
         ("widescreen", AspectRatioKind::Landscape),
         ("formato:quadrada", AspectRatioKind::Square),
         ("formato:quadrado", AspectRatioKind::Square),

@@ -88,11 +88,33 @@ fn run_ffmpeg_scene_filter(
     let clamped = threshold.clamp(0.01, 0.99);
     let filter = format!("select='gt(scene,{clamped:.3})',showinfo");
 
-    let output = Command::new(ffmpeg)
-        .args(["-hide_banner", "-v", "info", "-i"])
+    // Fast path: hardware acceleration with keyframe skip
+    let hw_res = Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-v",
+            "info",
+            "-hwaccel",
+            "auto",
+            "-skip_frame",
+            "nokey",
+            "-i",
+        ])
         .arg(path)
         .args(["-vf", &filter, "-an", "-f", "null", "-"])
-        .output()?;
+        .output();
+
+    let output = match hw_res {
+        Ok(out) if out.status.success() => out,
+        _ => {
+            // Clean CPU fallback for unusual codecs or unsupported hardware setups
+            Command::new(ffmpeg)
+                .args(["-hide_banner", "-v", "info", "-i"])
+                .arg(path)
+                .args(["-vf", &filter, "-an", "-f", "null", "-"])
+                .output()?
+        }
+    };
 
     if !output.status.success() {
         return Err(UvError::Media(format!(

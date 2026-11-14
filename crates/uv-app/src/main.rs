@@ -68,7 +68,7 @@ fn main() {
     }
 
     if let Err(err) = uv_app::ui::run_desktop_app() {
-        eprintln!("falha ao iniciar interface gráfica UltraVision Max: {err}");
+        eprintln!("falha ao iniciar interface gráfica UltraVision: {err}");
         process::exit(1);
     }
 }

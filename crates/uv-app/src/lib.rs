@@ -1,4 +1,4 @@
-//! UltraVision MAX desktop application engine (`uv-app`).
+//! UltraVision desktop application engine (`uv-app`).
 //!
 //! Strictly communicates with core crates through `AppService` (`flume` channels)
 //! without direct SQL dependencies or platform-specific conditional blocks.

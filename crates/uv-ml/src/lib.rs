@@ -14,6 +14,7 @@ pub mod ort_runtime;
 pub mod rerank;
 pub mod semantics;
 pub mod vad;
+pub mod vlm;
 
 pub use asr::ParakeetTranscriber;
 pub use downloader::{
@@ -49,3 +50,4 @@ pub use ort_runtime::{
 pub use rerank::BgeReranker;
 pub use semantics::{fold_ptbr_ascii, tokenize_normalized};
 pub use vad::SileroVadDetector;
+pub use vlm::{UncensoredCaptioner, VisualCaptionOutput};

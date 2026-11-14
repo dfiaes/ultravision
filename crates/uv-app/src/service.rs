@@ -15,11 +15,11 @@ use flume::{Receiver, RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
 use uv_core::{
     AppCommand, AppEvent, AssetId, AssetKind, CancelToken, ChannelStats, Evidence, FaceDetector,
-    LibraryCounts, LibraryId, MediaProbe, ModelState, Moment, Ocr, PersonId, QueryPlanner,
+    FileWatcher, LibraryCounts, LibraryId, MediaProbe, ModelState, Moment, Ocr, PersonId, QueryPlanner,
     Reranker, SceneDetector, SceneOptions, SearchMode, SearchRequest, SearchToken,
     ShellIntegration, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions,
     Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider,
-    VolumeState, cosine_similarity_f32, model_ids,
+    VolumeState, WatchEventKind, WatchSession, cosine_similarity_f32, model_ids,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::scan_directory;
@@ -31,10 +31,11 @@ use uv_ml::{
     ArcFaceEncoder, BgeReranker, EmbeddingGemma2Embedder,
     LoadedOrtFlavor, ModelManagerConfig, ModelManifest, NvidiaHardwareProbe, OrtModelManager,
     ParakeetTranscriber, PpOcrRecognizer, ScrfdFaceDetector, SileroVadDetector,
+    UncensoredCaptioner,
     detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned, inspect_cuda_runtime,
     is_ort_env_initialized, loaded_ort_flavor,
 };
-use uv_platform::{WindowsShellIntegration, WindowsVolumeProvider};
+use uv_platform::{NotifyFileWatcher, WindowsShellIntegration, WindowsVolumeProvider};
 use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, tokenize_ptbr};
 
 /// Configuration options for spawning [`AppService`].
@@ -73,10 +74,16 @@ pub struct OcrSnippet {
 }
 
 /// Detected video scene boundary.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SceneSnippet {
     pub start_ms: TsMs,
     pub end_ms: TsMs,
+    #[serde(default)]
+    pub rep_ts_ms: Option<TsMs>,
+    #[serde(default)]
+    pub visual_vec_f32: Vec<f32>,
+    #[serde(default)]
+    pub caption: Option<String>,
 }
 
 /// Detected face region & identity metadata on an asset.
@@ -88,6 +95,16 @@ pub struct FaceSnippet {
     pub confidence: f32,
     #[serde(default)]
     pub embedding: Vec<f32>,
+    #[serde(default)]
+    pub locked_person: bool,
+}
+
+/// Similar person suggestion for merge review in the UI.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SimilarPersonSuggestion {
+    pub person_id: PersonId,
+    pub name: String,
+    pub similarity: f32,
 }
 
 /// Aggregated person cluster summary exposed to the UI.
@@ -102,6 +119,8 @@ pub struct PersonClusterView {
     pub cover_thumb_path: Option<String>,
     #[serde(default)]
     pub cover_face_bbox: Option<[f32; 4]>,
+    #[serde(default)]
+    pub suggested_merges: Vec<SimilarPersonSuggestion>,
 }
 
 /// Exact or near-duplicate group exposed to the UI.
@@ -128,6 +147,11 @@ pub struct SmartFolder {
 pub use uv_ml::ExecutionProviderPreference;
 
 /// Runtime performance, hardware, and AI pipeline configuration exposed in Settings.
+fn default_true() -> bool {
+    true
+}
+
+/// Runtime performance, hardware, and AI pipeline configuration exposed in Settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeSettings {
     pub execution_provider: ExecutionProviderPreference,
@@ -139,6 +163,8 @@ pub struct RuntimeSettings {
     pub enable_face_detection: bool,
     pub enable_scene_detection: bool,
     pub max_audio_transcribe_secs: u64,
+    #[serde(default = "default_true")]
+    pub watch_directories_auto: bool,
 }
 
 impl Default for RuntimeSettings {
@@ -152,7 +178,8 @@ impl Default for RuntimeSettings {
             enable_asr: true,
             enable_face_detection: true,
             enable_scene_detection: true,
-            max_audio_transcribe_secs: 120,
+            max_audio_transcribe_secs: 0,
+            watch_directories_auto: true,
         }
     }
 }
@@ -202,13 +229,17 @@ pub struct DependencyStatus {
 }
 
 /// Serializable catalog entry maintained by `AppService`'s core actor (never exposed as SQL to views).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogAsset {
     pub id: AssetId,
     pub path: PathBuf,
     pub rel_path: String,
     pub file_name: String,
     pub kind: AssetKind,
+    #[serde(default)]
+    pub file_size_bytes: u64,
+    #[serde(default)]
+    pub modified_at_ms: i64,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub duration_ms: Option<TsMs>,
@@ -228,6 +259,10 @@ pub struct CatalogAsset {
     pub thumb_256_path: Option<String>,
     #[serde(default)]
     pub thumb_1024_path: Option<String>,
+    #[serde(default)]
+    pub ai_caption: Option<String>,
+    #[serde(default)]
+    pub ai_tags: Vec<String>,
     pub rating: i32,
     pub favorite: bool,
     pub tags: Vec<TagId>,
@@ -250,7 +285,20 @@ pub struct CatalogAsset {
     pub text_blob: String,
     pub visual_vec_f32: Option<Vec<f32>>,
     pub xmp_exported: bool,
+    #[serde(default)]
+    pub vlm_done: bool,
+    #[serde(default)]
+    pub ocr_done: bool,
+    #[serde(default)]
+    pub faces_done: bool,
+    #[serde(default)]
+    pub asr_done: bool,
+    #[serde(default)]
+    pub scenes_done: bool,
 }
+
+/// Alias for [`UiSnapshot`].
+pub type ServiceSnapshot = UiSnapshot;
 
 /// Non-SQL UI snapshot kept synchronized with `ServiceActor` for zero-lag rendering.
 #[derive(Clone, Debug, Default)]
@@ -263,6 +311,8 @@ pub struct UiSnapshot {
     pub paused: bool,
     pub counts: LibraryCounts,
     pub assets: Vec<CatalogAsset>,
+    pub detached_asset_count: usize,
+    pub unused_cache_bytes: u64,
     pub tags: HashMap<TagId, String>,
     pub people_names: HashMap<PersonId, String>,
     pub people: Vec<PersonClusterView>,
@@ -275,22 +325,24 @@ pub struct UiSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct LibraryCatalog {
-    library_id: LibraryId,
-    name: String,
-    roots: Vec<PathBuf>,
-    paused: bool,
-    next_asset_id: AssetId,
-    next_tag_id: TagId,
+pub struct LibraryCatalog {
+    pub library_id: LibraryId,
+    pub name: String,
+    pub roots: Vec<PathBuf>,
+    pub paused: bool,
+    pub next_asset_id: AssetId,
+    pub next_tag_id: TagId,
     #[serde(default = "default_one")]
-    next_person_id: PersonId,
+    pub next_person_id: PersonId,
     #[serde(default = "default_one")]
-    next_face_id: i64,
-    assets: Vec<CatalogAsset>,
-    tags: HashMap<TagId, String>,
-    people: HashMap<PersonId, String>,
+    pub next_face_id: i64,
+    pub assets: Vec<CatalogAsset>,
+    #[serde(default)]
+    pub detached_assets: Vec<CatalogAsset>,
+    pub tags: HashMap<TagId, String>,
+    pub people: HashMap<PersonId, String>,
     #[serde(default = "default_smart_folders")]
-    smart_folders: Vec<SmartFolder>,
+    pub smart_folders: Vec<SmartFolder>,
 }
 
 fn default_one() -> i64 {
@@ -336,6 +388,91 @@ fn default_smart_folders() -> Vec<SmartFolder> {
             has_text: None,
         },
     ]
+}
+
+/// Returns true if an asset has already been fully indexed for the given runtime settings and cache directory.
+pub fn is_asset_fully_indexed(
+    asset: &CatalogAsset,
+    settings: &RuntimeSettings,
+    compute_embeddings: bool,
+    cache_dir: &Path,
+) -> bool {
+    // 1. Verify original file exists on disk with matching size and modified time (or content hash fallback)
+    if !asset.path.is_file() {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(&asset.path) else {
+        return false;
+    };
+    let file_sz = meta.len();
+    let mod_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let file_matches = (file_sz == asset.file_size_bytes && mod_ms == asset.modified_at_ms)
+        || (!asset.content_hash.is_empty()
+            && content_hash(&asset.path)
+                .map(|h| hex_encode(&h) == asset.content_hash)
+                .unwrap_or(false));
+
+    if !file_matches {
+        return false;
+    }
+
+    // 2. Verify thumbnails exist for visual media (Photo / Video)
+    if asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video {
+        let Some(t256) = &asset.thumb_256_path else {
+            return false;
+        };
+        if t256.is_empty() || !cache_dir.join(t256).is_file() {
+            return false;
+        }
+        let Some(t1024) = &asset.thumb_1024_path else {
+            return false;
+        };
+        if t1024.is_empty() || !cache_dir.join(t1024).is_file() {
+            return false;
+        }
+    }
+
+    // 3. When compute_embeddings is true, check enabled AI pipeline outputs
+    if compute_embeddings {
+        if (asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video)
+            && settings.enable_visual_embeddings
+        {
+            if asset.visual_vec_f32.is_none() || (!asset.vlm_done && asset.ai_caption.is_none()) {
+                return false;
+            }
+        }
+        if (asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video)
+            && settings.enable_ocr
+            && !asset.ocr_done
+        {
+            return false;
+        }
+        if (asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video)
+            && settings.enable_face_detection
+            && !asset.faces_done
+        {
+            return false;
+        }
+        if asset.kind == AssetKind::Video {
+            if settings.enable_scene_detection && (!asset.scenes_done && asset.scenes.is_empty()) {
+                return false;
+            }
+            if settings.enable_asr && !asset.asr_done {
+                return false;
+            }
+        }
+        if asset.kind == AssetKind::Audio && settings.enable_asr && !asset.asr_done {
+            return false;
+        }
+    }
+
+    true
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -691,6 +828,15 @@ enum ServiceExtraCmd {
         rel_path: String,
         replace_existing: bool,
     },
+    #[allow(dead_code)]
+    ScanAssetEnriched {
+        generation: u64,
+        asset_id: AssetId,
+        ai_caption: Option<String>,
+        ai_tags: Vec<String>,
+        transcript_segments: Vec<TranscriptSnippet>,
+        scenes: Vec<SceneSnippet>,
+    },
     ScanProgressTick {
         generation: u64,
         done: u64,
@@ -807,6 +953,21 @@ impl AppService {
         let _ = self.extra_tx.send(ServiceExtraCmd::ReprocessAllAi);
     }
 
+    /// Triggers incremental indexing of new or modified media in the active library.
+    pub fn update_library_index(&self, library: LibraryId, root: Option<PathBuf>) -> Result<(), UvError> {
+        self.send(AppCommand::UpdateLibraryIndex { library, root })
+    }
+
+    /// Triggers complete re-indexing of all media in the active library or scoped root.
+    pub fn reindex_library(&self, library: LibraryId, root: Option<PathBuf>) -> Result<(), UvError> {
+        self.send(AppCommand::ReindexLibrary { library, root })
+    }
+
+    /// Purges detached index records and unreferenced thumbnail cache files.
+    pub fn purge_unused_index_cache(&self, library: LibraryId) -> Result<(), UvError> {
+        self.send(AppCommand::PurgeUnusedIndexCache { library })
+    }
+
     /// Opens the containing folder with the OS file manager selecting `path`.
     pub fn show_in_explorer(&self, path: &Path) -> Result<(), UvError> {
         self.shell.show_in_explorer(path)
@@ -873,6 +1034,7 @@ struct IngestToolbox {
     face_encoder: ArcFaceEncoder,
     vad: SileroVadDetector,
     asr: ParakeetTranscriber,
+    captioner: Arc<UncensoredCaptioner>,
 }
 
 impl IngestToolbox {
@@ -894,17 +1056,23 @@ impl IngestToolbox {
             ..ModelManagerConfig::default()
         };
         let manager = Arc::new(OrtModelManager::new(mm_cfg));
+        let embedder = Arc::new(EmbeddingGemma2Embedder::new(Arc::clone(&manager)));
+        let captioner = Arc::new(UncensoredCaptioner::new(
+            Arc::clone(&manager),
+            Arc::clone(&embedder),
+        ));
         Self {
             manager: Arc::clone(&manager),
             probe: DefaultMediaProbe::new(),
             thumb: DefaultThumbnailer::new(),
             scene_detector: FfmpegSceneDetector::default(),
-            embedder: Arc::new(EmbeddingGemma2Embedder::new(Arc::clone(&manager))),
+            embedder,
             ocr: PpOcrRecognizer::new(Arc::clone(&manager)),
             face_detector: ScrfdFaceDetector::new(Arc::clone(&manager)),
             face_encoder: ArcFaceEncoder::new(Arc::clone(&manager)),
             vad: SileroVadDetector::new(Arc::clone(&manager)),
             asr: ParakeetTranscriber::new(manager),
+            captioner,
         }
     }
 }
@@ -930,6 +1098,9 @@ struct ServiceActor {
     last_dependencies: DependencyStatus,
     runtime_settings: RuntimeSettings,
     model_inventory: Vec<ModelInventoryItem>,
+    active_watcher: Option<Box<dyn WatchSession>>,
+    pending_watch_rescan: bool,
+    cached_unused_cache_bytes: u64,
 }
 
 impl ServiceActor {
@@ -982,6 +1153,9 @@ impl ServiceActor {
             last_dependencies,
             runtime_settings,
             model_inventory,
+            active_watcher: None,
+            pending_watch_rescan: false,
+            cached_unused_cache_bytes: 0,
         }
     }
 
@@ -1047,12 +1221,17 @@ impl ServiceActor {
     }
 
     fn run(&mut self, cmd_rx: Receiver<AppCommand>, extra_rx: Receiver<ServiceExtraCmd>) {
+        let mut last_watcher_poll = Instant::now();
         loop {
             for _ in 0..32 {
                 match extra_rx.try_recv() {
                     Ok(extra) => self.handle_extra(extra),
                     Err(_) => break,
                 }
+            }
+            if last_watcher_poll.elapsed() >= Duration::from_millis(500) {
+                last_watcher_poll = Instant::now();
+                self.poll_active_watcher();
             }
             match cmd_rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(cmd) => {
@@ -1167,12 +1346,17 @@ impl ServiceActor {
                 }
             }
             ServiceExtraCmd::UpdateSettings(settings) => {
+                let watcher_changed = settings.watch_directories_auto
+                    != self.runtime_settings.watch_directories_auto;
                 self.runtime_settings = settings.clone();
                 if !self.config.headless {
                     save_runtime_settings(&settings);
                 }
                 self.toolbox = Arc::new(IngestToolbox::new(&settings));
                 self.reranker = BgeReranker::new(Arc::clone(&self.toolbox.manager));
+                if watcher_changed {
+                    self.refresh_active_watcher();
+                }
                 let was_prov = self.last_dependencies.cuda_provisioning;
                 let prev_notice = self.last_dependencies.cuda_notice.clone();
                 self.last_dependencies = probe_dependencies(self.active_library_dir.as_deref());
@@ -1236,7 +1420,7 @@ impl ServiceActor {
                     None
                 };
                 if let Some(lib_id) = lib_id {
-                    let _ = self.scan_now_with_mode(lib_id, true);
+                    let _ = self.scan_now_with_mode(lib_id, None, true);
                 }
             }
             ServiceExtraCmd::ScanAssetIngested {
@@ -1252,10 +1436,26 @@ impl ServiceActor {
                 }
                 let mut added_id = None;
                 if let Some(cat_mut) = self.catalog.as_mut() {
+                    cat_mut.detached_assets.retain(|d| {
+                        d.path != asset.path
+                            && (d.content_hash.is_empty() || d.content_hash != asset.content_hash)
+                    });
+
                     if let Some(existing) = replace_existing
-                        .then(|| cat_mut.assets.iter_mut().find(|a| a.path == asset.path))
+                        .then(|| {
+                            cat_mut.assets.iter_mut().find(|a| {
+                                a.path == asset.path
+                                    || (!a.content_hash.is_empty() && a.content_hash == asset.content_hash)
+                            })
+                        })
                         .flatten()
                     {
+                        existing.path = asset.path.clone();
+                        existing.rel_path = asset.rel_path.clone();
+                        existing.file_name = asset.file_name.clone();
+                        existing.kind = asset.kind;
+                        existing.file_size_bytes = asset.file_size_bytes;
+                        existing.modified_at_ms = asset.modified_at_ms;
                         existing.width = asset.width;
                         existing.height = asset.height;
                         existing.duration_ms = asset.duration_ms;
@@ -1263,11 +1463,36 @@ impl ServiceActor {
                         existing.aspect_ratio = asset.aspect_ratio;
                         existing.thumb_256_path = asset.thumb_256_path.take();
                         existing.thumb_1024_path = asset.thumb_1024_path.take();
+                        existing.ai_caption = asset.ai_caption.take();
+                        existing.ai_tags = std::mem::take(&mut asset.ai_tags);
                         existing.phash = asset.phash;
                         existing.visual_vec_f32 = asset.visual_vec_f32.take();
                         existing.transcript_segments = std::mem::take(&mut asset.transcript_segments);
                         existing.ocr_blocks = std::mem::take(&mut asset.ocr_blocks);
                         existing.scenes = std::mem::take(&mut asset.scenes);
+                        existing.vlm_done = asset.vlm_done;
+                        existing.ocr_done = asset.ocr_done;
+                        existing.faces_done = asset.faces_done;
+                        existing.asr_done = asset.asr_done;
+                        existing.scenes_done = asset.scenes_done;
+
+                        if asset.rating != 0 {
+                            existing.rating = asset.rating;
+                        }
+                        if asset.favorite {
+                            existing.favorite = true;
+                        }
+                        if !asset.tags.is_empty() {
+                            existing.tags = asset.tags.clone();
+                        }
+
+                        let locked_faces: Vec<FaceSnippet> = existing
+                            .face_entries
+                            .iter()
+                            .filter(|f| f.locked_person && f.person_id.is_some())
+                            .cloned()
+                            .collect();
+
                         existing.faces.clear();
                         existing.people.clear();
                         let mut new_faces = std::mem::take(&mut asset.face_entries);
@@ -1275,6 +1500,15 @@ impl ServiceActor {
                             f.face_id = cat_mut.next_face_id;
                             cat_mut.next_face_id += 1;
                             existing.faces.push(f.face_id);
+                        }
+                        for lf in locked_faces {
+                            if !new_faces.iter().any(|f| f.person_id == lf.person_id && f.locked_person) {
+                                let mut f = lf;
+                                f.face_id = cat_mut.next_face_id;
+                                cat_mut.next_face_id += 1;
+                                existing.faces.push(f.face_id);
+                                new_faces.push(f);
+                            }
                         }
                         existing.face_entries = new_faces;
                         rebuild_text_blob(existing, &cat_mut.tags, &cat_mut.people);
@@ -1312,6 +1546,42 @@ impl ServiceActor {
                     current: Some(rel_path),
                 });
             }
+            ServiceExtraCmd::ScanAssetEnriched {
+                generation,
+                asset_id,
+                ai_caption,
+                ai_tags,
+                transcript_segments,
+                scenes,
+            } => {
+                if generation != self.scan_generation {
+                    return;
+                }
+                if let Some(cat_mut) = self.catalog.as_mut() {
+                    if let Some(asset) = cat_mut.assets.iter_mut().find(|a| a.id == asset_id) {
+                        if ai_caption.is_some() {
+                            asset.ai_caption = ai_caption;
+                        }
+                        if !ai_tags.is_empty() {
+                            asset.ai_tags = ai_tags;
+                        }
+                        if !transcript_segments.is_empty() {
+                            asset.transcript_segments = transcript_segments;
+                        }
+                        if !scenes.is_empty() {
+                            asset.scenes = scenes;
+                        }
+                        rebuild_text_blob(asset, &cat_mut.tags, &cat_mut.people);
+                        self.ingested_since_persist += 1;
+                    }
+                }
+                if self.ingested_since_persist >= 10 {
+                    self.ingested_since_persist = 0;
+                    let _ = self.persist_catalog();
+                }
+                self.sync_snapshot();
+                self.emit(AppEvent::AssetUpdated { asset: asset_id });
+            }
             ServiceExtraCmd::ScanProgressTick {
                 generation,
                 done,
@@ -1338,6 +1608,7 @@ impl ServiceActor {
                 self.scan_worker = None;
                 self.ingested_since_persist = 0;
                 let _ = self.persist_catalog();
+                self.recompute_unused_cache_bytes();
                 self.sync_snapshot();
             }
             ServiceExtraCmd::ScanCompleted { generation } => {
@@ -1356,7 +1627,16 @@ impl ServiceActor {
                 }
                 let _ = self.shell.set_tray(uv_core::TrayState::Idle);
                 let _ = self.persist_catalog();
+                self.recompute_unused_cache_bytes();
                 self.sync_snapshot();
+
+                if self.pending_watch_rescan {
+                    self.pending_watch_rescan = false;
+                    if let Some(cat) = self.catalog.as_ref() {
+                        let lib_id = cat.library_id.clone();
+                        let _ = self.scan_now_with_mode(lib_id, None, false);
+                    }
+                }
             }
         }
     }
@@ -1373,6 +1653,15 @@ impl ServiceActor {
             } => self.remove_root(library, &path, remove_assets),
             AppCommand::EjectVolume { mount_path } => self.eject_volume(&mount_path),
             AppCommand::ScanNow { library } => self.scan_now(library),
+            AppCommand::UpdateLibraryIndex { library, root } => {
+                self.scan_now_with_mode(library, root, false)
+            }
+            AppCommand::ReindexLibrary { library, root } => {
+                self.scan_now_with_mode(library, root, true)
+            }
+            AppCommand::PurgeUnusedIndexCache { library } => {
+                self.purge_unused_index_cache(library)
+            }
             AppCommand::PauseIndexing { library, paused } => self.pause_indexing(library, paused),
             AppCommand::Search { request, token } => self.search(request, token),
             AppCommand::CancelSearch { token } => self.cancel_search(token),
@@ -1383,6 +1672,10 @@ impl ServiceActor {
             AppCommand::TagAssets { assets, tag } => self.tag_assets(&assets, tag),
             AppCommand::RenamePerson { person, name } => self.rename_person(person, &name),
             AppCommand::RejectFace { face, person } => self.reject_face(face, person),
+            AppCommand::MergePeople { target, sources } => self.merge_people(target, sources),
+            AppCommand::AssignFaceToPerson { face, target_person } => {
+                self.assign_face_to_person(face, target_person)
+            }
             AppCommand::ExportXmp { assets } => self.export_xmp(&assets),
             AppCommand::Shutdown => {
                 if let Some(tok) = self.active_scan_cancel.take() {
@@ -1390,6 +1683,9 @@ impl ServiceActor {
                 }
                 if let Some(handle) = self.scan_worker.take() {
                     let _ = handle.join();
+                }
+                if let Some(mut w) = self.active_watcher.take() {
+                    let _ = w.stop();
                 }
                 let _ = self.shell.set_tray(uv_core::TrayState::Idle);
                 self.persist_catalog()
@@ -1411,11 +1707,16 @@ impl ServiceActor {
             snap.paused = cat.paused;
             snap.counts = compute_counts(cat);
             snap.assets = cat.assets.clone();
+            snap.detached_asset_count = cat.detached_assets.len();
+            snap.unused_cache_bytes = self.cached_unused_cache_bytes;
             snap.tags = cat.tags.clone();
             snap.people_names = cat.people.clone();
             snap.people = build_person_views(cat);
             snap.duplicate_groups = build_duplicate_views(cat);
             snap.smart_folders = cat.smart_folders.clone();
+        } else {
+            snap.detached_asset_count = 0;
+            snap.unused_cache_bytes = 0;
         }
         snap.volumes = self.last_volumes.clone();
         snap.dependencies = self.last_dependencies.clone();
@@ -1437,6 +1738,7 @@ impl ServiceActor {
             next_person_id: 1,
             next_face_id: 1,
             assets: Vec::new(),
+            detached_assets: Vec::new(),
             tags: HashMap::new(),
             people: HashMap::new(),
             smart_folders: default_smart_folders(),
@@ -1444,6 +1746,7 @@ impl ServiceActor {
 
         self.active_library_dir = Some(path.to_path_buf());
         self.catalog = Some(catalog);
+        self.cached_unused_cache_bytes = 0;
         self.search_orchestrator = None;
         if !self.config.headless {
             persist_last_library_dir(path);
@@ -1451,6 +1754,7 @@ impl ServiceActor {
         if self.config.compute_embeddings {
             self.refresh_dependencies_preserving_cuda(Some(path));
         }
+        self.refresh_active_watcher();
         let should_auto_resume = self
             .catalog
             .as_ref()
@@ -1501,6 +1805,7 @@ impl ServiceActor {
                 next_person_id: 1,
                 next_face_id: 1,
                 assets: Vec::new(),
+                detached_assets: Vec::new(),
                 tags: HashMap::new(),
                 people: HashMap::new(),
                 smart_folders: default_smart_folders(),
@@ -1526,12 +1831,14 @@ impl ServiceActor {
 
         self.active_library_dir = Some(lib_dir.clone());
         self.catalog = Some(catalog);
+        self.recompute_unused_cache_bytes();
         if !self.config.headless {
             persist_last_library_dir(&lib_dir);
         }
         if self.config.compute_embeddings {
             self.refresh_dependencies_preserving_cuda(Some(&lib_dir));
         }
+        self.refresh_active_watcher();
         let should_auto_resume = self
             .catalog
             .as_ref()
@@ -1604,15 +1911,29 @@ impl ServiceActor {
                     "no library is currently open".to_owned(),
                 ));
             };
-            if !cat.roots.iter().any(|r| r == &canon) {
-                cat.roots.push(canon);
+            if !cat.roots.iter().any(|r| r == &canon || r == path) {
+                cat.roots.push(canon.clone());
+            }
+            let restored = restore_detached_assets_under_roots(
+                &[path.to_path_buf(), canon],
+                &mut cat.assets,
+                &mut cat.detached_assets,
+            );
+            if restored > 0 {
+                cluster_faces_in_catalog(cat);
+                find_duplicates_and_best_shots(cat);
+                for asset in &mut cat.assets {
+                    rebuild_text_blob(asset, &cat.tags, &cat.people);
+                }
             }
             cat.paused
         };
+        self.recompute_unused_cache_bytes();
         self.persist_catalog()?;
         self.sync_snapshot();
+        self.refresh_active_watcher();
         if !paused {
-            self.scan_now(library)?;
+            self.scan_now_with_mode(library, Some(path.to_path_buf()), false)?;
         }
         Ok(())
     }
@@ -1621,7 +1942,7 @@ impl ServiceActor {
         &mut self,
         library: LibraryId,
         path: &Path,
-        remove_assets: bool,
+        _remove_assets: bool,
     ) -> Result<(), UvError> {
         {
             let Some(cat) = self.catalog.as_ref() else {
@@ -1643,18 +1964,19 @@ impl ServiceActor {
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(cat) = self.catalog.as_mut() {
             cat.roots.retain(|r| r != path && r != &canon);
-            if remove_assets {
-                cat.assets
-                    .retain(|a| !a.path.starts_with(path) && !a.path.starts_with(&canon));
-                cluster_faces_in_catalog(cat);
-                find_duplicates_and_best_shots(cat);
-                for asset in &mut cat.assets {
-                    rebuild_text_blob(asset, &cat.tags, &cat.people);
-                }
+            move_assets_to_detached(&mut cat.assets, &mut cat.detached_assets, |a| {
+                a.path.starts_with(path) || a.path.starts_with(&canon)
+            });
+            cluster_faces_in_catalog(cat);
+            find_duplicates_and_best_shots(cat);
+            for asset in &mut cat.assets {
+                rebuild_text_blob(asset, &cat.tags, &cat.people);
             }
         }
+        self.recompute_unused_cache_bytes();
         self.persist_catalog()?;
         self.sync_snapshot();
+        self.refresh_active_watcher();
         Ok(())
     }
 
@@ -1682,18 +2004,34 @@ impl ServiceActor {
                 }
             }
         }
+        let mount_canon = mount_path.canonicalize().unwrap_or_else(|_| mount_path.to_path_buf());
+        if let Some(cat) = self.catalog.as_mut() {
+            cat.roots.retain(|r| !r.starts_with(mount_path) && !r.starts_with(&mount_canon));
+            move_assets_to_detached(&mut cat.assets, &mut cat.detached_assets, |a| {
+                a.path.starts_with(mount_path) || a.path.starts_with(&mount_canon)
+            });
+            cluster_faces_in_catalog(cat);
+            find_duplicates_and_best_shots(cat);
+            for asset in &mut cat.assets {
+                rebuild_text_blob(asset, &cat.tags, &cat.people);
+            }
+        }
         self.last_volumes = self.volumes.enumerate().unwrap_or_default();
+        self.recompute_unused_cache_bytes();
+        self.persist_catalog()?;
         self.sync_snapshot();
+        self.refresh_active_watcher();
         Ok(())
     }
 
     fn scan_now(&mut self, library: LibraryId) -> Result<(), UvError> {
-        self.scan_now_with_mode(library, false)
+        self.scan_now_with_mode(library, None, false)
     }
 
     fn scan_now_with_mode(
         &mut self,
         library: LibraryId,
+        root: Option<PathBuf>,
         force_reprocess: bool,
     ) -> Result<(), UvError> {
         let Some(lib_dir) = self.active_library_dir.clone() else {
@@ -1701,20 +2039,63 @@ impl ServiceActor {
                 "no library is currently open".to_owned(),
             ));
         };
-        let Some(cat) = self.catalog.as_ref() else {
-            return Err(UvError::InvalidInput(
-                "no library catalog loaded".to_owned(),
-            ));
-        };
-        if cat.library_id != library {
-            return Err(UvError::InvalidInput(format!(
-                "unknown library id {library}"
-            )));
+        {
+            let Some(cat) = self.catalog.as_ref() else {
+                return Err(UvError::InvalidInput(
+                    "no library catalog loaded".to_owned(),
+                ));
+            };
+            if cat.library_id != library {
+                return Err(UvError::InvalidInput(format!(
+                    "unknown library id {library}"
+                )));
+            }
+            if cat.paused {
+                let _ = self.shell.set_tray(uv_core::TrayState::Paused);
+                self.sync_snapshot();
+                return Ok(());
+            }
         }
-        if cat.paused {
-            let _ = self.shell.set_tray(uv_core::TrayState::Paused);
+
+        let (scan_roots, did_restore, known_active, known_detached) = {
+            let cat = self.catalog.as_mut().unwrap();
+            let scan_roots: Vec<PathBuf> = if let Some(target_root) = root {
+                let target_canon = target_root.canonicalize().unwrap_or_else(|_| target_root.clone());
+                if !cat.roots.iter().any(|r| r == &target_root || r == &target_canon) {
+                    return Err(UvError::InvalidInput(format!(
+                        "root '{}' is not registered in this library",
+                        target_root.display()
+                    )));
+                }
+                vec![target_root]
+            } else {
+                cat.roots.clone()
+            };
+
+            let mut did_restore = false;
+            if !force_reprocess {
+                let restored = restore_detached_assets_under_roots(
+                    &scan_roots,
+                    &mut cat.assets,
+                    &mut cat.detached_assets,
+                );
+                if restored > 0 {
+                    cluster_faces_in_catalog(cat);
+                    find_duplicates_and_best_shots(cat);
+                    for asset in &mut cat.assets {
+                        rebuild_text_blob(asset, &cat.tags, &cat.people);
+                    }
+                    did_restore = true;
+                }
+            }
+
+            (scan_roots, did_restore, cat.assets.clone(), cat.detached_assets.clone())
+        };
+
+        if did_restore {
+            self.persist_catalog()?;
+            self.recompute_unused_cache_bytes();
             self.sync_snapshot();
-            return Ok(());
         }
 
         if let Some(prev_cancel) = self.active_scan_cancel.take() {
@@ -1723,12 +2104,6 @@ impl ServiceActor {
         self.scan_generation = self.scan_generation.wrapping_add(1);
         let generation = self.scan_generation;
 
-        let roots = cat.roots.clone();
-        let existing_paths: HashSet<PathBuf> = if force_reprocess {
-            HashSet::new()
-        } else {
-            cat.assets.iter().map(|a| a.path.clone()).collect()
-        };
         let cancel = CancelToken::new();
         self.active_scan_cancel = Some(cancel.clone());
 
@@ -1743,12 +2118,12 @@ impl ServiceActor {
             .name("uv-scan-worker".to_owned())
             .spawn(move || {
                 let mut all_files = Vec::new();
-                for root in &roots {
+                for r in &scan_roots {
                     if cancel.is_cancelled() {
                         let _ = extra_tx.send(ServiceExtraCmd::ScanStopped { generation });
                         return;
                     }
-                    match scan_directory(root, &cancel) {
+                    match scan_directory(r, &cancel) {
                         Ok(mut files) => all_files.append(&mut files),
                         Err(UvError::Cancelled) => {
                             let _ = extra_tx.send(ServiceExtraCmd::ScanStopped { generation });
@@ -1765,6 +2140,9 @@ impl ServiceActor {
                 }
 
                 let total = all_files.len() as u64;
+                if compute_embeddings && total > 0 {
+                    let _ = toolbox.captioner.preload_vocabulary();
+                }
                 let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
                     generation,
                     done: 0,
@@ -1778,48 +2156,140 @@ impl ServiceActor {
                         return;
                     }
                     let done = (idx + 1) as u64;
-                    if !existing_paths.contains(&file.abs_path) {
-                        match ServiceActor::ingest_single_file_with_tools(
-                            &toolbox,
-                            compute_embeddings,
-                            &settings,
-                            &file.abs_path,
-                            &file.rel_path,
-                            &file.file_name,
-                            file.kind,
-                            &cache_dir,
-                        ) {
-                            Ok(asset) => {
-                                let _ = extra_tx.send(ServiceExtraCmd::ScanAssetIngested {
-                                    generation,
-                                    asset: Box::new(asset),
-                                    done,
-                                    total,
-                                    rel_path: file.rel_path,
-                                    replace_existing: force_reprocess,
-                                });
+
+                    let file_canon = file
+                        .abs_path
+                        .canonicalize()
+                        .unwrap_or_else(|_| file.abs_path.clone());
+                    let active_match = known_active.iter().find(|a| {
+                        a.path == file.abs_path
+                            || a.path.canonicalize().unwrap_or_else(|_| a.path.clone()) == file_canon
+                    });
+                    let detached_match = if active_match.is_none() {
+                        known_detached.iter().find(|d| {
+                            d.path == file.abs_path
+                                || d.path.canonicalize().unwrap_or_else(|_| d.path.clone()) == file_canon
+                        })
+                    } else {
+                        None
+                    };
+
+                    let fallback_match = if active_match.is_none() && detached_match.is_none() {
+                        let file_size = file.size_bytes as u64;
+                        let cand = known_active
+                            .iter()
+                            .find(|a| a.file_size_bytes == file_size)
+                            .or_else(|| {
+                                known_detached
+                                    .iter()
+                                    .find(|d| d.file_size_bytes == file_size)
+                            });
+                        if let Some(c) = cand {
+                            if let Ok(ch) = content_hash(&file.abs_path) {
+                                if hex_encode(&ch) == c.content_hash {
+                                    Some(c)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
                             }
-                            Err(err) => {
-                                let _ = event_tx.send(AppEvent::JobFailed {
-                                    asset: None,
-                                    kind: "ingest_asset".to_owned(),
-                                    error: format!("{}: {err}", file.rel_path),
-                                });
-                                let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
-                                    generation,
-                                    done,
-                                    total,
-                                    rel_path: Some(file.rel_path),
-                                });
-                            }
+                        } else {
+                            None
                         }
                     } else {
-                        let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
-                            generation,
-                            done,
-                            total,
-                            rel_path: Some(file.rel_path),
-                        });
+                        None
+                    };
+
+                    let matched_asset = active_match.or(detached_match).or(fallback_match);
+
+                    if !force_reprocess {
+                        if let Some(existing) = matched_asset {
+                            let is_from_detached = known_detached.iter().any(|d| d.id == existing.id)
+                                || existing.path != file.abs_path;
+
+                            let mut check_asset = existing.clone();
+                            check_asset.path = file.abs_path.clone();
+
+                            if is_asset_fully_indexed(&check_asset, &settings, compute_embeddings, &cache_dir) {
+                                if is_from_detached {
+                                    check_asset.rel_path = file.rel_path.clone();
+                                    check_asset.file_name = file.file_name.clone();
+                                    let _ = extra_tx.send(ServiceExtraCmd::ScanAssetIngested {
+                                        generation,
+                                        asset: Box::new(check_asset),
+                                        done,
+                                        total,
+                                        rel_path: file.rel_path,
+                                        replace_existing: true,
+                                    });
+                                } else {
+                                    let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
+                                        generation,
+                                        done,
+                                        total,
+                                        rel_path: Some(file.rel_path),
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    match ServiceActor::ingest_single_file_with_tools(
+                        &toolbox,
+                        compute_embeddings,
+                        &settings,
+                        &file.abs_path,
+                        &file.rel_path,
+                        &file.file_name,
+                        file.kind,
+                        &cache_dir,
+                    ) {
+                        Ok(mut asset) => {
+                            if let Some(existing) = matched_asset {
+                                asset.rating = existing.rating;
+                                asset.favorite = existing.favorite;
+                                asset.tags = existing.tags.clone();
+                                for locked in existing
+                                    .face_entries
+                                    .iter()
+                                    .filter(|f| f.locked_person && f.person_id.is_some())
+                                {
+                                    if let Some(matched_face) = asset.face_entries.iter_mut().find(|f| {
+                                        let dx = (f.bbox[0] - locked.bbox[0]).abs();
+                                        let dy = (f.bbox[1] - locked.bbox[1]).abs();
+                                        dx < 0.15 && dy < 0.15
+                                    }) {
+                                        matched_face.locked_person = true;
+                                        matched_face.person_id = locked.person_id;
+                                    } else {
+                                        asset.face_entries.push(locked.clone());
+                                    }
+                                }
+                            }
+                            let _ = extra_tx.send(ServiceExtraCmd::ScanAssetIngested {
+                                generation,
+                                asset: Box::new(asset),
+                                done,
+                                total,
+                                rel_path: file.rel_path,
+                                replace_existing: matched_asset.is_some() || force_reprocess,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::JobFailed {
+                                asset: None,
+                                kind: "ingest_asset".to_owned(),
+                                error: format!("{}: {err}", file.rel_path),
+                            });
+                            let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
+                                generation,
+                                done,
+                                total,
+                                rel_path: Some(file.rel_path),
+                            });
+                        }
                     }
                 }
 
@@ -1841,6 +2311,19 @@ impl ServiceActor {
         kind: AssetKind,
         cache_dir: &Path,
     ) -> Result<CatalogAsset, UvError> {
+        let (file_size_bytes, modified_at_ms) = if let Ok(meta) = fs::metadata(abs_path) {
+            let sz = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            (sz, mtime)
+        } else {
+            (0, 0)
+        };
+
         let info = toolbox.probe.probe(abs_path)?;
         let chash = content_hash(abs_path)?;
         let chash_hex = hex_encode(&chash);
@@ -1851,10 +2334,17 @@ impl ServiceActor {
         let mut dominant_color = None;
         let mut aspect_ratio = None;
         let mut visual_vec_f32 = None;
+        let mut ai_caption = None;
+        let mut ai_tags = Vec::new();
         let mut transcript_segments = Vec::new();
         let mut ocr_blocks = Vec::new();
         let mut scenes = Vec::new();
         let mut face_entries = Vec::new();
+        let mut vlm_done = false;
+        let mut ocr_done = false;
+        let mut faces_done = false;
+        let mut asr_done = false;
+        let mut scenes_done = false;
 
         match kind {
             AssetKind::Photo => {
@@ -1879,7 +2369,7 @@ impl ServiceActor {
                 let rel_1024 =
                     content_addressed_rel_path(&chash, ThumbVariant::Thumb1024, None, "webp");
                 let out_1024 = cache_dir.join(&rel_1024);
-                if toolbox
+                let hires_ok = toolbox
                     .thumb
                     .generate_with_details(
                         abs_path,
@@ -1887,42 +2377,63 @@ impl ServiceActor {
                             variant: ThumbVariant::Thumb1024,
                             max_edge_px: 1024,
                             ts_ms: None,
-                            out_path: out_1024,
+                            out_path: out_1024.clone(),
                         },
                     )
-                    .is_ok()
-                {
+                    .is_ok();
+                if hires_ok {
                     thumb_1024_path = Some(rel_1024.to_string_lossy().replace('\\', "/"));
                 }
 
-                if compute_embeddings && let Ok(img) = image::open(abs_path) {
-                    let rgba = img.to_rgba8();
-                    let rgba_input = uv_core::RgbaImage {
-                        width: rgba.width(),
-                        height: rgba.height(),
-                        data: rgba.into_raw(),
+                if compute_embeddings {
+                    let analysis_path = if hires_ok && out_1024.is_file() {
+                        &out_1024
+                    } else {
+                        abs_path
                     };
+                    if let Ok(img) = image::open(analysis_path) {
+                        let rgba = img.to_rgba8();
+                        let rgba_input = uv_core::RgbaImage {
+                            width: rgba.width(),
+                            height: rgba.height(),
+                            data: rgba.into_raw(),
+                        };
 
-                    if settings.enable_visual_embeddings
-                        && let Ok(mats) = toolbox.embedder.embed_images_matryoshka(&[
-                            uv_core::ImageInput {
-                                pixels: rgba_input.clone(),
-                            },
-                        ])
-                        && let Some(first) = mats.first()
-                        && let Ok(vec_f32) = first.full_f32.to_f32_vec()
-                    {
-                        visual_vec_f32 = Some(vec_f32);
+                        if settings.enable_visual_embeddings
+                            && let Ok(mats) = toolbox.embedder.embed_images_matryoshka(&[
+                                uv_core::ImageInput {
+                                    pixels: rgba_input.clone(),
+                                },
+                            ])
+                            && let Some(first) = mats.first()
+                            && let Ok(vec_f32) = first.full_f32.to_f32_vec()
+                        {
+                            visual_vec_f32 = Some(vec_f32);
+                        }
+
+                        extract_ocr_and_faces(
+                            toolbox,
+                            settings,
+                            &rgba_input,
+                            0,
+                            &mut ocr_blocks,
+                            &mut face_entries,
+                        );
+
+                        if let Ok(cap_out) = toolbox.captioner.caption_image(&rgba_input) {
+                            ai_caption = Some(cap_out.caption_pt);
+                            ai_tags = cap_out.tags_pt;
+                        }
+                        if settings.enable_visual_embeddings {
+                            vlm_done = true;
+                        }
+                        if settings.enable_ocr {
+                            ocr_done = true;
+                        }
+                        if settings.enable_face_detection {
+                            faces_done = true;
+                        }
                     }
-
-                    extract_ocr_and_faces(
-                        toolbox,
-                        settings,
-                        &rgba_input,
-                        0,
-                        &mut ocr_blocks,
-                        &mut face_entries,
-                    );
                 }
             }
             AssetKind::Video => {
@@ -1933,6 +2444,7 @@ impl ServiceActor {
                 }
                 let duration = info.duration_ms.unwrap_or(5_000).max(500);
                 if settings.enable_scene_detection {
+                    scenes_done = true;
                     let cancel = CancelToken::new();
                     if let Ok(det) =
                         toolbox
@@ -1940,29 +2452,48 @@ impl ServiceActor {
                             .detect(abs_path, &SceneOptions::default(), &cancel)
                     {
                         for s in det {
+                            let rep = s.start_ms + (s.end_ms - s.start_ms) / 2;
                             scenes.push(SceneSnippet {
                                 start_ms: s.start_ms,
                                 end_ms: s.end_ms,
+                                rep_ts_ms: Some(rep),
+                                visual_vec_f32: Vec::new(),
+                                caption: None,
                             });
                         }
                     }
                 }
                 if scenes.is_empty() {
+                    let rep = if duration > 1_000 {
+                        (duration / 4).clamp(500, 3_000)
+                    } else {
+                        0
+                    };
                     scenes.push(SceneSnippet {
                         start_ms: 0,
                         end_ms: duration,
+                        rep_ts_ms: Some(rep),
+                        visual_vec_f32: Vec::new(),
+                        caption: None,
                     });
                 }
 
-                let rep_ts = if duration > 1_000 {
-                    (duration / 4).clamp(500, 3_000)
-                } else {
-                    0
-                };
+                // Sample up to 8 representative scenes
+                if scenes.len() > 8 {
+                    let step = scenes.len() as f64 / 8.0;
+                    let mut sampled = Vec::with_capacity(8);
+                    for i in 0..8 {
+                        let idx = ((i as f64 * step) as usize).min(scenes.len() - 1);
+                        sampled.push(scenes[idx].clone());
+                    }
+                    scenes = sampled;
+                }
+
+                let primary_rep_ts = scenes.first().and_then(|s| s.rep_ts_ms).unwrap_or(0);
                 let rel_256 = content_addressed_rel_path(
                     &chash,
                     ThumbVariant::Thumb256,
-                    Some(rep_ts),
+                    Some(primary_rep_ts),
                     "webp",
                 );
                 let out_256 = cache_dir.join(&rel_256);
@@ -1973,7 +2504,7 @@ impl ServiceActor {
                         ThumbRequest {
                             variant: ThumbVariant::Thumb256,
                             max_edge_px: 256,
-                            ts_ms: Some(rep_ts),
+                            ts_ms: Some(primary_rep_ts),
                             out_path: out_256.clone(),
                         },
                     )
@@ -1992,7 +2523,7 @@ impl ServiceActor {
                 let rel_1024 = content_addressed_rel_path(
                     &chash,
                     ThumbVariant::Thumb1024,
-                    Some(rep_ts),
+                    Some(primary_rep_ts),
                     "webp",
                 );
                 let out_1024 = cache_dir.join(&rel_1024);
@@ -2003,7 +2534,7 @@ impl ServiceActor {
                         ThumbRequest {
                             variant: ThumbVariant::Thumb1024,
                             max_edge_px: 1024,
-                            ts_ms: Some(rep_ts),
+                            ts_ms: Some(primary_rep_ts),
                             out_path: out_1024.clone(),
                         },
                     )
@@ -2055,10 +2586,76 @@ impl ServiceActor {
                             toolbox,
                             settings,
                             &rgba_input,
-                            rep_ts,
+                            primary_rep_ts,
                             &mut ocr_blocks,
                             &mut face_entries,
                         );
+                        if let Ok(cap_out) = toolbox.captioner.caption_image(&rgba_input) {
+                            ai_caption = Some(cap_out.caption_pt);
+                            ai_tags = cap_out.tags_pt;
+                        }
+                        if settings.enable_visual_embeddings {
+                            vlm_done = true;
+                        }
+                        if settings.enable_ocr {
+                            ocr_done = true;
+                        }
+                        if settings.enable_face_detection {
+                            faces_done = true;
+                        }
+                    }
+
+                    // Multi-scene keyframe extraction & visual vectors
+                    if compute_embeddings && settings.enable_visual_embeddings {
+                        for (sc_idx, sc) in scenes.iter_mut().enumerate() {
+                            let sc_ts = sc.rep_ts_ms.unwrap_or(sc.start_ms);
+                            if sc_idx == 0 && visual_vec_f32.is_some() {
+                                sc.visual_vec_f32 = visual_vec_f32.clone().unwrap();
+                                continue;
+                            }
+                            let sc_rel = content_addressed_rel_path(
+                                &chash,
+                                ThumbVariant::Thumb1024,
+                                Some(sc_ts),
+                                "webp",
+                            );
+                            let sc_out = cache_dir.join(&sc_rel);
+                            if toolbox
+                                .thumb
+                                .generate_with_details(
+                                    abs_path,
+                                    ThumbRequest {
+                                        variant: ThumbVariant::Thumb1024,
+                                        max_edge_px: 1024,
+                                        ts_ms: Some(sc_ts),
+                                        out_path: sc_out.clone(),
+                                    },
+                                )
+                                .is_ok()
+                                && let Ok(sc_img) = image::open(&sc_out)
+                            {
+                                let sc_rgba = sc_img.to_rgba8();
+                                let sc_rgba_in = uv_core::RgbaImage {
+                                    width: sc_rgba.width(),
+                                    height: sc_rgba.height(),
+                                    data: sc_rgba.into_raw(),
+                                };
+                                if let Ok(sc_mats) = toolbox.embedder.embed_images_matryoshka(&[
+                                    uv_core::ImageInput {
+                                        pixels: sc_rgba_in.clone(),
+                                    },
+                                ]) && let Some(sc_first) = sc_mats.first()
+                                    && let Ok(sc_vec) = sc_first.full_f32.to_f32_vec()
+                                {
+                                    sc.visual_vec_f32 = sc_vec;
+                                }
+                                if sc_idx <= 3
+                                    && let Ok(cap) = toolbox.captioner.caption_image(&sc_rgba_in)
+                                {
+                                    sc.caption = Some(cap.caption_pt);
+                                }
+                            }
+                        }
                     }
 
                     // Secondary high-res OCR check near 70% duration for videos whose text appears later.
@@ -2108,10 +2705,15 @@ impl ServiceActor {
                 }
 
                 if compute_embeddings && settings.enable_asr {
-                    let max_audio_ms = (settings.max_audio_transcribe_secs.max(1) as i64) * 1000;
+                    asr_done = true;
+                    let audio_range = if settings.max_audio_transcribe_secs == 0 {
+                        0..duration
+                    } else {
+                        0..duration.min((settings.max_audio_transcribe_secs as i64) * 1000)
+                    };
                     let audio_samples = uv_media::FfmpegVideoDecoder::new()
                         .open(abs_path)
-                        .and_then(|mut s| s.audio_samples(0..duration.min(max_audio_ms)));
+                        .and_then(|mut s| s.audio_samples(audio_range));
                     if let Ok(audio) = audio_samples
                         && !audio.samples.is_empty()
                     {
@@ -2126,21 +2728,25 @@ impl ServiceActor {
             }
             AssetKind::Audio => {
                 let duration = info.duration_ms.unwrap_or(5_000).max(500);
-                if compute_embeddings
-                    && settings.enable_asr
-                    && let Ok(mut session) =
+                if compute_embeddings && settings.enable_asr {
+                    asr_done = true;
+                    let audio_range = if settings.max_audio_transcribe_secs == 0 {
+                        0..duration
+                    } else {
+                        0..duration.min((settings.max_audio_transcribe_secs as i64) * 1000)
+                    };
+                    if let Ok(mut session) =
                         uv_core::VideoDecoder::open(&uv_media::FfmpegVideoDecoder::new(), abs_path)
-                    && let Ok(audio) = session.audio_samples(
-                        0..duration.min((settings.max_audio_transcribe_secs.max(5) as i64) * 1000),
-                    )
-                    && !audio.samples.is_empty()
-                {
-                    extract_speech_snippets(
-                        &toolbox.vad,
-                        &toolbox.asr,
-                        &audio,
-                        &mut transcript_segments,
-                    );
+                        && let Ok(audio) = session.audio_samples(audio_range)
+                        && !audio.samples.is_empty()
+                    {
+                        extract_speech_snippets(
+                            &toolbox.vad,
+                            &toolbox.asr,
+                            &audio,
+                            &mut transcript_segments,
+                        );
+                    }
                 }
             }
             AssetKind::Other => {}
@@ -2152,6 +2758,8 @@ impl ServiceActor {
             rel_path: rel_path.to_owned(),
             file_name: file_name.to_owned(),
             kind,
+            file_size_bytes,
+            modified_at_ms,
             width: info.width,
             height: info.height,
             duration_ms: info.duration_ms,
@@ -2166,6 +2774,8 @@ impl ServiceActor {
             aspect_ratio,
             thumb_256_path,
             thumb_1024_path,
+            ai_caption,
+            ai_tags,
             rating: 0,
             favorite: false,
             tags: Vec::new(),
@@ -2181,6 +2791,11 @@ impl ServiceActor {
             text_blob: String::new(),
             visual_vec_f32,
             xmp_exported: false,
+            vlm_done,
+            ocr_done,
+            faces_done,
+            asr_done,
+            scenes_done,
         };
         asset.best_shot_score = compute_asset_quality_score(&asset);
         asset.text_blob = build_asset_text_blob(&asset, &HashMap::new(), &HashMap::new());
@@ -2207,10 +2822,12 @@ impl ServiceActor {
             let _ = self.shell.set_tray(uv_core::TrayState::Paused);
             self.persist_catalog()?;
             self.sync_snapshot();
+            self.refresh_active_watcher();
         } else {
             let _ = self.shell.set_tray(uv_core::TrayState::Idle);
             self.persist_catalog()?;
             self.sync_snapshot();
+            self.refresh_active_watcher();
             let has_roots = self
                 .catalog
                 .as_ref()
@@ -2221,6 +2838,53 @@ impl ServiceActor {
         }
         Ok(())
     }
+
+fn tokenize_search_words(input: &str) -> Vec<String> {
+    normalize_ptbr(input)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn build_rich_search_doc(asset: &CatalogAsset, people_map: &HashMap<PersonId, String>) -> String {
+    let mut doc = String::with_capacity(512);
+    doc.push_str("Arquivo: ");
+    doc.push_str(&asset.file_name);
+    if let Some(cap) = &asset.ai_caption {
+        doc.push_str(". Legenda: ");
+        doc.push_str(cap);
+    }
+    if !asset.ai_tags.is_empty() {
+        doc.push_str(". Tags: ");
+        doc.push_str(&asset.ai_tags.join(", "));
+    }
+    for pid in &asset.people {
+        if let Some(pname) = people_map.get(pid) {
+            doc.push_str(". Pessoa: ");
+            doc.push_str(pname);
+        }
+    }
+    for scene in &asset.scenes {
+        if let Some(scap) = &scene.caption {
+            doc.push_str(". Cena: ");
+            doc.push_str(scap);
+        }
+    }
+    for ocr in &asset.ocr_blocks {
+        doc.push_str(". Texto: ");
+        doc.push_str(&ocr.text);
+    }
+    for seg in &asset.transcript_segments {
+        doc.push_str(". Fala: ");
+        doc.push_str(&seg.text);
+    }
+    if doc.len() < 20 && !asset.text_blob.is_empty() {
+        doc.push_str(". ");
+        doc.push_str(&asset.text_blob);
+    }
+    doc
+}
 
     fn search(&mut self, request: SearchRequest, token: SearchToken) -> Result<(), UvError> {
         let started = Instant::now();
@@ -2291,14 +2955,51 @@ impl ServiceActor {
             .as_deref()
             .unwrap_or(&request.query)
             .trim();
-        let query_tokens = tokenize_ptbr(semantic_text);
+        let query_tokens = Self::tokenize_search_words(semantic_text);
+        let norm_query = normalize_ptbr(semantic_text);
 
         let mut partial_moments = Vec::new();
         let mut speech_hits = 0usize;
         let mut ocr_hits = 0usize;
         let mut face_hits = 0usize;
 
+        // --- BM25 + IDF setup over the catalog ---
+        let total_assets = cat.assets.len();
+        let mut asset_tokens_list: Vec<Vec<String>> = Vec::with_capacity(total_assets);
+        let mut total_doc_len = 0usize;
+
         for asset in &cat.assets {
+            let tokens = Self::tokenize_search_words(&asset.text_blob);
+            total_doc_len += tokens.len();
+            asset_tokens_list.push(tokens);
+        }
+
+        let avgdl = if total_assets > 0 {
+            (total_doc_len as f32 / total_assets as f32).max(1.0)
+        } else {
+            1.0
+        };
+
+        // Compute IDF for each query token
+        let mut idf_map: HashMap<&str, f32> = HashMap::with_capacity(query_tokens.len());
+        for qt in &query_tokens {
+            if !idf_map.contains_key(qt.as_str()) {
+                let df = asset_tokens_list
+                    .iter()
+                    .filter(|tokens| tokens.iter().any(|t| t == qt))
+                    .count();
+                let idf = (((total_assets as f32 - df as f32 + 0.5) / (df as f32 + 0.5))
+                    .ln()
+                    + 1.0)
+                    .max(0.1);
+                idf_map.insert(qt.as_str(), idf);
+            }
+        }
+
+        let k1 = 1.2_f32;
+        let b = 0.75_f32;
+
+        for (asset_idx, asset) in cat.assets.iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
             }
@@ -2312,8 +3013,11 @@ impl ServiceActor {
 
             if !query_tokens.is_empty() {
                 for seg in &asset.transcript_segments {
+                    let seg_tokens = tokenize_ptbr(&seg.text);
                     let norm_seg = normalize_ptbr(&seg.text);
-                    if query_tokens.iter().any(|t| norm_seg.contains(t.as_str())) {
+                    let token_hit = query_tokens.iter().any(|t| seg_tokens.iter().any(|st| st == t));
+                    let phrase_hit = query_tokens.len() >= 2 && norm_seg.contains(&norm_query);
+                    if token_hit || phrase_hit {
                         speech_hits += 1;
                         if matched_start_ms.is_none() {
                             matched_start_ms = Some(seg.start_ms);
@@ -2328,8 +3032,11 @@ impl ServiceActor {
                     }
                 }
                 for blk in &asset.ocr_blocks {
+                    let blk_tokens = tokenize_ptbr(&blk.text);
                     let norm_blk = normalize_ptbr(&blk.text);
-                    if query_tokens.iter().any(|t| norm_blk.contains(t.as_str())) {
+                    let token_hit = query_tokens.iter().any(|t| blk_tokens.iter().any(|bt| bt == t));
+                    let phrase_hit = query_tokens.len() >= 2 && norm_blk.contains(&norm_query);
+                    if token_hit || phrase_hit {
                         ocr_hits += 1;
                         if matched_start_ms.is_none() {
                             matched_start_ms = Some(blk.ts_ms);
@@ -2341,12 +3048,52 @@ impl ServiceActor {
                         });
                     }
                 }
+                if let Some(cap) = &asset.ai_caption {
+                    let cap_tokens = tokenize_ptbr(cap);
+                    let norm_cap = normalize_ptbr(cap);
+                    let token_hit = query_tokens.iter().any(|t| cap_tokens.iter().any(|ct| ct == t));
+                    let phrase_hit = query_tokens.len() >= 2 && norm_cap.contains(&norm_query);
+                    if token_hit || phrase_hit {
+                        evidence.push(Evidence::Meta {
+                            label: "legenda_ia".to_owned(),
+                            value: cap.clone(),
+                        });
+                    }
+                }
+                for tag in &asset.ai_tags {
+                    let tag_tokens = tokenize_ptbr(tag);
+                    if query_tokens.iter().any(|t| tag_tokens.iter().any(|tt| tt == t)) {
+                        evidence.push(Evidence::Meta {
+                            label: "tag_ia".to_owned(),
+                            value: tag.clone(),
+                        });
+                    }
+                }
+                for s in &asset.scenes {
+                    if let Some(scap) = &s.caption {
+                        let scap_tokens = tokenize_ptbr(scap);
+                        let norm_scap = normalize_ptbr(scap);
+                        let token_hit = query_tokens.iter().any(|t| scap_tokens.iter().any(|st| st == t));
+                        let phrase_hit = query_tokens.len() >= 2 && norm_scap.contains(&norm_query);
+                        if token_hit || phrase_hit {
+                            if matched_start_ms.is_none() {
+                                matched_start_ms = s.rep_ts_ms.or(Some(s.start_ms));
+                                matched_end_ms = Some(s.end_ms);
+                            }
+                            evidence.push(Evidence::Meta {
+                                label: "cena_legenda".to_owned(),
+                                value: scap.clone(),
+                            });
+                        }
+                    }
+                }
             }
 
             for pid in &asset.people {
                 if let Some(pname) = cat.people.get(pid) {
-                    let norm_p = normalize_ptbr(pname);
-                    if query_tokens.iter().any(|t| norm_p.contains(t.as_str()))
+                    let p_tokens = tokenize_ptbr(pname);
+                    let token_hit = query_tokens.iter().any(|t| p_tokens.iter().any(|pt| pt == t));
+                    if token_hit
                         || plan.filters.people.contains(pid)
                         || request.filters.people.contains(pid)
                     {
@@ -2360,16 +3107,48 @@ impl ServiceActor {
                 }
             }
 
-            let lex_hits = query_tokens
-                .iter()
-                .filter(|t| asset.text_blob.contains(t.as_str()))
-                .count();
-            if query_tokens.is_empty() || lex_hits > 0 || !evidence.is_empty() {
+            // Word-boundary BM25 computation
+            let asset_tokens = &asset_tokens_list[asset_idx];
+            let dl = asset_tokens.len() as f32;
+
+            let mut bm25_score = 0.0_f32;
+            let mut word_matches = 0usize;
+
+            for qt in &query_tokens {
+                let tf = asset_tokens.iter().filter(|t| *t == qt).count() as f32;
+                if tf > 0.0 {
+                    word_matches += 1;
+                    let idf = idf_map.get(qt.as_str()).copied().unwrap_or(0.1);
+                    let denom = tf + k1 * (1.0 - b + b * (dl / avgdl));
+                    bm25_score += idf * (tf * (k1 + 1.0) / denom);
+                }
+            }
+
+            // Exact phrase match bonus (+2.0)
+            let norm_blob = normalize_ptbr(&asset.text_blob);
+            let phrase_matched = query_tokens.len() >= 2 && norm_blob.contains(&norm_query);
+            if phrase_matched {
+                bm25_score += 2.0;
+            }
+
+            // Exact filename match bonus
+            let norm_fn = normalize_ptbr(&asset.file_name);
+            let fn_matched = !norm_query.is_empty() && (norm_fn == norm_query || norm_fn.contains(&norm_query));
+            if fn_matched {
+                bm25_score += 1.5;
+                if evidence.is_empty() {
+                    evidence.push(Evidence::Meta {
+                        label: "arquivo".to_owned(),
+                        value: asset.file_name.clone(),
+                    });
+                }
+            }
+
+            if query_tokens.is_empty() || word_matches > 0 || phrase_matched || fn_matched || !evidence.is_empty() {
                 let score = if query_tokens.is_empty() {
                     1.0
                 } else {
-                    ((lex_hits as f32) / (query_tokens.len() as f32))
-                        + (evidence.len() as f32 * 0.25)
+                    bm25_score + (evidence.len() as f32 * 0.15)
                 };
                 if evidence.is_empty() {
                     evidence.push(Evidence::Meta {
@@ -2429,7 +3208,7 @@ impl ServiceActor {
             && let Ok(q_full) = q_mat.full_f32.to_f32_vec()
         {
             let q_search = q_mat.search_i8.to_f32_vec().ok();
-            let mut visual_candidates: Vec<(&CatalogAsset, f32)> = Vec::new();
+            let mut visual_candidates: Vec<(&CatalogAsset, f32, Option<&SceneSnippet>)> = Vec::new();
             let mut sum_sim = 0.0_f64;
             let mut sum_sq_sim = 0.0_f64;
 
@@ -2440,8 +3219,10 @@ impl ServiceActor {
                 if !matches_filters(asset, &request.filters, &plan.filters) {
                     continue;
                 }
-                if let Some(vis) = &asset.visual_vec_f32 {
-                    let sim = if vis.len() == q_full.len() {
+
+                // 1) Asset-level visual cosine
+                let asset_sim = if let Some(vis) = &asset.visual_vec_f32 {
+                    if vis.len() == q_full.len() {
                         cosine_similarity_f32(&q_full, vis).unwrap_or(0.0)
                     } else if let Some(qs) = q_search.as_deref()
                         && vis.len() == qs.len()
@@ -2449,11 +3230,45 @@ impl ServiceActor {
                         cosine_similarity_f32(qs, vis).unwrap_or(0.0)
                     } else {
                         0.0
-                    };
-                    let sim_f64 = f64::from(sim);
+                    }
+                } else {
+                    0.0
+                };
+
+                // 2) Multi-scene keyframe visual cosine
+                let mut best_scene: Option<&SceneSnippet> = None;
+                let mut best_scene_sim = 0.0_f32;
+                for scene in &asset.scenes {
+                    if !scene.visual_vec_f32.is_empty() {
+                        let s_sim = if scene.visual_vec_f32.len() == q_full.len() {
+                            cosine_similarity_f32(&q_full, &scene.visual_vec_f32).unwrap_or(0.0)
+                        } else if let Some(qs) = q_search.as_deref()
+                            && scene.visual_vec_f32.len() == qs.len()
+                        {
+                            cosine_similarity_f32(qs, &scene.visual_vec_f32).unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        if s_sim > best_scene_sim {
+                            best_scene_sim = s_sim;
+                            best_scene = Some(scene);
+                        }
+                    }
+                }
+
+                let (final_sim, matching_scene) = if best_scene_sim > asset_sim {
+                    (best_scene_sim * 1.15, best_scene)
+                } else if asset_sim > 0.0 {
+                    (asset_sim, None)
+                } else {
+                    (0.0, None)
+                };
+
+                if final_sim > 0.0 {
+                    let sim_f64 = f64::from(final_sim);
                     sum_sim += sim_f64;
                     sum_sq_sim += sim_f64 * sim_f64;
-                    visual_candidates.push((asset, sim));
+                    visual_candidates.push((asset, final_sim, matching_scene));
                 }
             }
 
@@ -2467,28 +3282,50 @@ impl ServiceActor {
                 0.075
             };
 
-            for (asset, sim) in visual_candidates {
+            for (asset, sim, scene_opt) in visual_candidates {
                 if sim >= threshold {
                     channels.visual_hits += 1;
+                    let scene_id = None;
+                    let scene_ts = scene_opt.and_then(|s| s.rep_ts_ms).or_else(|| scene_opt.map(|s| s.start_ms));
+
                     if let Some(existing) = final_items.iter_mut().find(|m| m.asset == asset.id) {
-                        existing.score += sim;
+                        existing.score += sim * 2.0;
+                        if let Some(ts) = scene_ts {
+                            if existing.start_ms.is_none() {
+                                existing.start_ms = Some(ts);
+                                existing.end_ms = scene_opt.map(|s| s.end_ms);
+                            }
+                        }
                         existing.evidence.push(Evidence::Visual {
                             score: sim,
-                            scene: None,
-                            ts_ms: None,
+                            scene: scene_id,
+                            ts_ms: scene_ts,
                         });
+                        if let Some(scap) = scene_opt.and_then(|s| s.caption.as_ref()) {
+                            existing.evidence.push(Evidence::Meta {
+                                label: "cena_visual".to_owned(),
+                                value: scap.clone(),
+                            });
+                        }
                     } else {
+                        let mut ev = vec![Evidence::Visual {
+                            score: sim,
+                            scene: scene_id,
+                            ts_ms: scene_ts,
+                        }];
+                        if let Some(scap) = scene_opt.and_then(|s| s.caption.as_ref()) {
+                            ev.push(Evidence::Meta {
+                                label: "cena_visual".to_owned(),
+                                value: scap.clone(),
+                            });
+                        }
                         final_items.push(Moment {
                             asset: asset.id,
                             kind: asset.kind,
-                            start_ms: None,
-                            end_ms: asset.duration_ms,
-                            score: sim,
-                            evidence: vec![Evidence::Visual {
-                                score: sim,
-                                scene: None,
-                                ts_ms: None,
-                            }],
+                            start_ms: scene_ts,
+                            end_ms: scene_opt.map(|s| s.end_ms).or(asset.duration_ms),
+                            score: sim * 2.0,
+                            evidence: ev,
                             thumbnail: asset.thumb_256_path.clone(),
                         });
                     }
@@ -2497,19 +3334,27 @@ impl ServiceActor {
         }
 
         final_items.sort_by(|a, b| b.score.total_cmp(&a.score));
-        if request.mode == SearchMode::Deep && !semantic_text.is_empty() && !final_items.is_empty() {
-            let top_n = final_items.len().min(50);
-            let mut docs = Vec::with_capacity(top_n);
-            for m in final_items.iter().take(top_n) {
-                let text = cat
+
+        // Always-on CUDA Reranker: runs in BOTH Fast (top 20) and Deep (top 60)
+        let rerank_top_n = match request.mode {
+            SearchMode::Fast => final_items.len().min(20),
+            SearchMode::Deep => final_items.len().min(60),
+        };
+
+        if self.config.compute_embeddings && !semantic_text.is_empty() && rerank_top_n > 0 {
+            let mut doc_strings = Vec::with_capacity(rerank_top_n);
+            for m in final_items.iter().take(rerank_top_n) {
+                let rich_text = cat
                     .assets
                     .iter()
                     .find(|a| a.id == m.asset)
-                    .map(|a| a.text_blob.as_str())
-                    .unwrap_or("");
-                docs.push(text);
+                    .map(|a| Self::build_rich_search_doc(a, &cat.people))
+                    .unwrap_or_default();
+                doc_strings.push(rich_text);
             }
-            if let Ok(reranked) = self.reranker.rerank(semantic_text, &docs, top_n) {
+            let docs: Vec<&str> = doc_strings.iter().map(|s| s.as_str()).collect();
+
+            if let Ok(reranked) = self.reranker.rerank(semantic_text, &docs, rerank_top_n) {
                 channels.reranked = reranked.len();
                 for (idx, r_score) in reranked {
                     if let Some(m) = final_items.get_mut(idx) {
@@ -2643,6 +3488,20 @@ impl ServiceActor {
                 "person name cannot be empty".to_owned(),
             ));
         }
+
+        // Auto-merge if renamed to an existing non-empty person name (case-insensitive trimmed match)
+        let existing_match = cat.people.iter().find_map(|(&pid, pname)| {
+            if pid != person && pname.trim().eq_ignore_ascii_case(&trimmed) {
+                Some(pid)
+            } else {
+                None
+            }
+        });
+
+        if let Some(existing_pid) = existing_match {
+            return self.merge_people(existing_pid, vec![person]);
+        }
+
         cat.people.insert(person, trimmed);
         for asset in &mut cat.assets {
             if asset.people.contains(&person) {
@@ -2651,6 +3510,117 @@ impl ServiceActor {
         }
         self.persist_catalog()?;
         self.sync_snapshot();
+        Ok(())
+    }
+
+    fn merge_people(&mut self, target: PersonId, sources: Vec<PersonId>) -> Result<(), UvError> {
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        if !cat.people.contains_key(&target) {
+            return Err(UvError::InvalidInput(format!("target person {target} does not exist")));
+        }
+        let source_set: HashSet<PersonId> = sources.into_iter().filter(|&s| s != target).collect();
+        if source_set.is_empty() {
+            return Ok(());
+        }
+
+        let mut updated_assets = Vec::new();
+        for asset in &mut cat.assets {
+            let mut changed = false;
+            for f in &mut asset.face_entries {
+                if let Some(pid) = f.person_id {
+                    if source_set.contains(&pid) {
+                        f.person_id = Some(target);
+                        f.locked_person = true;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let mut pset: Vec<PersonId> = Vec::new();
+                for f in &asset.face_entries {
+                    if let Some(pid) = f.person_id {
+                        if !pset.contains(&pid) {
+                            pset.push(pid);
+                        }
+                    }
+                }
+                asset.people = pset;
+                updated_assets.push(asset.id);
+            }
+        }
+
+        for s in source_set {
+            cat.people.remove(&s);
+        }
+
+        for asset in &mut cat.assets {
+            if updated_assets.contains(&asset.id) {
+                rebuild_text_blob(asset, &cat.tags, &cat.people);
+            }
+        }
+
+        self.persist_catalog()?;
+        self.sync_snapshot();
+        for aid in updated_assets {
+            self.emit(AppEvent::AssetUpdated { asset: aid });
+        }
+        Ok(())
+    }
+
+    fn assign_face_to_person(
+        &mut self,
+        face: i64,
+        target_person: Option<PersonId>,
+    ) -> Result<(), UvError> {
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let pid = match target_person {
+            Some(target) => {
+                if !cat.people.contains_key(&target) {
+                    return Err(UvError::InvalidInput(format!("person {target} not found")));
+                }
+                target
+            }
+            None => {
+                let new_id = cat.next_person_id;
+                cat.next_person_id += 1;
+                cat.people.insert(new_id, format!("Pessoa {new_id}"));
+                new_id
+            }
+        };
+
+        let mut impacted_asset_id = None;
+        for asset in &mut cat.assets {
+            if let Some(f) = asset.face_entries.iter_mut().find(|fe| fe.face_id == face) {
+                f.person_id = Some(pid);
+                f.locked_person = true;
+                impacted_asset_id = Some(asset.id);
+                let mut pset = Vec::new();
+                for fe in &asset.face_entries {
+                    if let Some(p) = fe.person_id {
+                        if !pset.contains(&p) {
+                            pset.push(p);
+                        }
+                    }
+                }
+                asset.people = pset;
+                break;
+            }
+        }
+
+        prune_orphan_people(cat);
+
+        if let Some(aid) = impacted_asset_id {
+            if let Some(asset) = cat.assets.iter_mut().find(|a| a.id == aid) {
+                rebuild_text_blob(asset, &cat.tags, &cat.people);
+            }
+            self.persist_catalog()?;
+            self.sync_snapshot();
+            self.emit(AppEvent::AssetUpdated { asset: aid });
+        }
         Ok(())
     }
 
@@ -2713,6 +3683,181 @@ impl ServiceActor {
         Ok(())
     }
 
+    fn recompute_unused_cache_bytes(&mut self) {
+        if let (Some(lib_dir), Some(cat)) = (&self.active_library_dir, &self.catalog) {
+            self.cached_unused_cache_bytes = calculate_unused_cache_bytes(lib_dir, &cat.assets);
+        } else {
+            self.cached_unused_cache_bytes = 0;
+        }
+    }
+
+    fn refresh_active_watcher(&mut self) {
+        if let Some(mut w) = self.active_watcher.take() {
+            let _ = w.stop();
+        }
+
+        let Some(cat) = self.catalog.as_ref() else {
+            return;
+        };
+
+        if !self.runtime_settings.watch_directories_auto || cat.paused {
+            return;
+        }
+
+        let existing_roots: Vec<PathBuf> = cat
+            .roots
+            .iter()
+            .filter(|r| r.is_dir())
+            .cloned()
+            .collect();
+
+        if existing_roots.is_empty() {
+            return;
+        }
+
+        let watcher_factory = NotifyFileWatcher::new();
+        match FileWatcher::watch(&watcher_factory, &existing_roots) {
+            Ok(session) => {
+                self.active_watcher = Some(session);
+            }
+            Err(err) => {
+                tracing::warn!("Failed to start NotifyFileWatcher on roots: {err}");
+            }
+        }
+    }
+
+    fn poll_active_watcher(&mut self) {
+        let Some(watcher) = self.active_watcher.as_mut() else {
+            return;
+        };
+        let events = match watcher.poll_events() {
+            Ok(evs) => evs,
+            Err(_) => return,
+        };
+        if events.is_empty() {
+            return;
+        }
+
+        let Some(cat) = self.catalog.as_mut() else {
+            return;
+        };
+        let lib_id = cat.library_id.clone();
+        let roots = cat.roots.clone();
+
+        let mut should_trigger_rescan = false;
+        let mut removed_any = false;
+
+        for ev in events {
+            match ev.kind {
+                WatchEventKind::Created
+                | WatchEventKind::Modified
+                | WatchEventKind::Renamed => {
+                    let is_media = uv_ingest::is_supported_media_path(&ev.path).is_some()
+                        || ev
+                            .old_path
+                            .as_ref()
+                            .and_then(|p| uv_ingest::is_supported_media_path(p))
+                            .is_some();
+                    if is_media {
+                        should_trigger_rescan = true;
+                    }
+                }
+                WatchEventKind::Removed => {
+                    let ev_path = &ev.path;
+                    let parent_root_online = roots.iter().any(|r| {
+                        let canon = r.canonicalize().unwrap_or_else(|_| r.clone());
+                        (ev_path.starts_with(r) || ev_path.starts_with(&canon)) && r.is_dir()
+                    });
+                    if parent_root_online {
+                        if let Some(pos) = cat.assets.iter().position(|a| a.path == *ev_path) {
+                            let detached = cat.assets.remove(pos);
+                            if let Some(dpos) = cat.detached_assets.iter().position(|d| {
+                                d.path == detached.path
+                                    || (!d.content_hash.is_empty() && d.content_hash == detached.content_hash)
+                            }) {
+                                cat.detached_assets[dpos] = detached;
+                            } else {
+                                cat.detached_assets.push(detached);
+                            }
+                            removed_any = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if removed_any {
+            cluster_faces_in_catalog(cat);
+            find_duplicates_and_best_shots(cat);
+            for asset in &mut cat.assets {
+                rebuild_text_blob(asset, &cat.tags, &cat.people);
+            }
+            let _ = self.persist_catalog();
+            self.recompute_unused_cache_bytes();
+            self.sync_snapshot();
+        }
+
+        if should_trigger_rescan {
+            if self.active_scan_cancel.is_none() {
+                let _ = self.scan_now_with_mode(lib_id, None, false);
+            } else {
+                self.pending_watch_rescan = true;
+            }
+        }
+    }
+
+    fn purge_unused_index_cache(&mut self, library: LibraryId) -> Result<(), UvError> {
+        let Some(lib_dir) = self.active_library_dir.clone() else {
+            return Err(UvError::InvalidInput("no library is currently open".to_owned()));
+        };
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library catalog loaded".to_owned()));
+        };
+        if cat.library_id != library {
+            return Err(UvError::InvalidInput(format!("unknown library id {library}")));
+        }
+
+        cat.detached_assets.clear();
+
+        let mut used_cache_rel_paths: HashSet<String> = HashSet::new();
+        for asset in &cat.assets {
+            if let Some(t256) = &asset.thumb_256_path {
+                used_cache_rel_paths.insert(t256.replace('\\', "/"));
+            }
+            if let Some(t1024) = &asset.thumb_1024_path {
+                used_cache_rel_paths.insert(t1024.replace('\\', "/"));
+            }
+        }
+
+        let cache_dir = lib_dir.join("cache");
+        if cache_dir.is_dir() {
+            fn prune_cache_files(dir: &Path, base: &Path, used: &HashSet<String>) {
+                if let Ok(entries) = fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            prune_cache_files(&p, base, used);
+                            let _ = fs::remove_dir(&p);
+                        } else if p.is_file() {
+                            if let Ok(rel) = p.strip_prefix(base) {
+                                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                                if !used.contains(&rel_str) {
+                                    let _ = fs::remove_file(&p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            prune_cache_files(&cache_dir, &cache_dir, &used_cache_rel_paths);
+        }
+
+        self.cached_unused_cache_bytes = 0;
+        self.persist_catalog()?;
+        self.sync_snapshot();
+        Ok(())
+    }
+
     fn persist_catalog(&self) -> Result<(), UvError> {
         let (Some(dir), Some(cat)) = (&self.active_library_dir, &self.catalog) else {
             return Ok(());
@@ -2769,6 +3914,7 @@ fn extract_ocr_and_faces(
                 bbox: [fbox.bbox.x1, fbox.bbox.y1, bw, bh],
                 confidence: fbox.confidence,
                 embedding: emb,
+                locked_person: false,
             });
         }
     }
@@ -2864,9 +4010,43 @@ fn prune_orphan_people(cat: &mut LibraryCatalog) -> bool {
     cat.people.len() != before
 }
 
+fn infer_legacy_feature_flags(asset: &mut CatalogAsset) {
+    if !asset.vlm_done && (asset.ai_caption.is_some() || asset.visual_vec_f32.is_some()) {
+        asset.vlm_done = true;
+    }
+    if !asset.ocr_done && !asset.ocr_blocks.is_empty() {
+        asset.ocr_done = true;
+    }
+    if !asset.faces_done && (!asset.face_entries.is_empty() || !asset.faces.is_empty()) {
+        asset.faces_done = true;
+    }
+    if !asset.asr_done && !asset.transcript_segments.is_empty() {
+        asset.asr_done = true;
+    }
+    if !asset.scenes_done && !asset.scenes.is_empty() {
+        asset.scenes_done = true;
+    }
+}
+
 fn sanitize_legacy_catalog_artifacts(cat: &mut LibraryCatalog) {
     let mut stripped_assets = 0usize;
     for asset in &mut cat.assets {
+        infer_legacy_feature_flags(asset);
+        if (asset.file_size_bytes == 0 || asset.modified_at_ms == 0) && asset.path.is_file() {
+            if let Ok(meta) = fs::metadata(&asset.path) {
+                if asset.file_size_bytes == 0 {
+                    asset.file_size_bytes = meta.len();
+                }
+                if asset.modified_at_ms == 0 {
+                    asset.modified_at_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                }
+            }
+        }
         let before = asset.ocr_blocks.len();
         asset
             .ocr_blocks
@@ -2876,6 +4056,9 @@ fn sanitize_legacy_catalog_artifacts(cat: &mut LibraryCatalog) {
             rebuild_text_blob(asset, &cat.tags, &cat.people);
         }
     }
+    for asset in &mut cat.detached_assets {
+        infer_legacy_feature_flags(asset);
+    }
     let pruned = prune_orphan_people(cat);
     if stripped_assets > 0 || pruned {
         for asset in &mut cat.assets {
@@ -2884,40 +4067,158 @@ fn sanitize_legacy_catalog_artifacts(cat: &mut LibraryCatalog) {
     }
 }
 
+fn calculate_unused_cache_bytes(lib_dir: &Path, active_assets: &[CatalogAsset]) -> u64 {
+    let cache_dir = lib_dir.join("cache");
+    if !cache_dir.is_dir() {
+        return 0;
+    }
+    let mut used_cache_rel_paths: HashSet<String> = HashSet::new();
+    for asset in active_assets {
+        if let Some(t256) = &asset.thumb_256_path {
+            used_cache_rel_paths.insert(t256.replace('\\', "/"));
+        }
+        if let Some(t1024) = &asset.thumb_1024_path {
+            used_cache_rel_paths.insert(t1024.replace('\\', "/"));
+        }
+    }
+
+    let mut unused_bytes: u64 = 0;
+    fn walk_cache_size(dir: &Path, base: &Path, used: &HashSet<String>, total_unused: &mut u64) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_cache_size(&p, base, used, total_unused);
+                } else if p.is_file() {
+                    if let Ok(rel) = p.strip_prefix(base) {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if !used.contains(&rel_str) {
+                            if let Ok(meta) = entry.metadata() {
+                                *total_unused = total_unused.saturating_add(meta.len());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    walk_cache_size(&cache_dir, &cache_dir, &used_cache_rel_paths, &mut unused_bytes);
+    unused_bytes
+}
+
+fn move_assets_to_detached(
+    assets: &mut Vec<CatalogAsset>,
+    detached_assets: &mut Vec<CatalogAsset>,
+    predicate: impl Fn(&CatalogAsset) -> bool,
+) {
+    let mut to_move = Vec::new();
+    let mut remaining = Vec::with_capacity(assets.len());
+    for a in assets.drain(..) {
+        if predicate(&a) {
+            to_move.push(a);
+        } else {
+            remaining.push(a);
+        }
+    }
+    *assets = remaining;
+
+    for item in to_move {
+        if let Some(pos) = detached_assets.iter().position(|d| {
+            d.path == item.path
+                || (!d.content_hash.is_empty() && d.content_hash == item.content_hash)
+        }) {
+            detached_assets[pos] = item;
+        } else {
+            detached_assets.push(item);
+        }
+    }
+}
+
+fn restore_detached_assets_under_roots(
+    roots: &[PathBuf],
+    assets: &mut Vec<CatalogAsset>,
+    detached_assets: &mut Vec<CatalogAsset>,
+) -> usize {
+    let mut restored_count = 0;
+    let mut remaining_detached = Vec::new();
+
+    for d in detached_assets.drain(..) {
+        let is_under_root = roots.iter().any(|r| {
+            let canon = r.canonicalize().unwrap_or_else(|_| r.clone());
+            d.path.starts_with(r) || d.path.starts_with(&canon)
+        });
+
+        if is_under_root && d.path.is_file() {
+            if let Some(pos) = assets.iter().position(|a| {
+                a.path == d.path
+                    || (!a.content_hash.is_empty() && a.content_hash == d.content_hash)
+            }) {
+                assets[pos] = d;
+            } else {
+                assets.push(d);
+            }
+            restored_count += 1;
+        } else {
+            remaining_detached.push(d);
+        }
+    }
+
+    *detached_assets = remaining_detached;
+    restored_count
+}
+
 fn cluster_faces_in_catalog(cat: &mut LibraryCatalog) {
     const FACE_CLUSTER_SIM_THRESHOLD: f32 = 0.40;
-    struct Centroid {
+    const MAX_PROTOTYPES_PER_CLUSTER: usize = 5;
+
+    struct PersonClusterModel {
         pid: PersonId,
+        centroid: Vec<f32>,
+        prototypes: Vec<Vec<f32>>,
         sum: Vec<f32>,
-        unit: Vec<f32>,
         count: usize,
     }
-    let mut centroids: Vec<Centroid> = Vec::new();
+
+    let mut clusters: Vec<PersonClusterModel> = Vec::new();
     let mut pid_idx: HashMap<PersonId, usize> = HashMap::new();
 
+    // 1. Initialize clusters with existing assignments (preserving locked faces & named people)
     for asset in &cat.assets {
         for f in &asset.face_entries {
             if let Some(pid) = f.person_id
                 && !f.embedding.is_empty()
             {
                 if let Some(&idx) = pid_idx.get(&pid) {
-                    let c = &mut centroids[idx];
+                    let c = &mut clusters[idx];
                     if c.sum.len() == f.embedding.len() {
                         for (s, &v) in c.sum.iter_mut().zip(&f.embedding) {
                             *s += v;
                         }
                         c.count += 1;
-                        c.unit = c.sum.clone();
-                        l2_normalize_vec(&mut c.unit);
+                        c.centroid = c.sum.clone();
+                        l2_normalize_vec(&mut c.centroid);
+
+                        let mut unit = f.embedding.clone();
+                        l2_normalize_vec(&mut unit);
+                        let max_sim = c
+                            .prototypes
+                            .iter()
+                            .map(|p| cosine_similarity_f32(&unit, p).unwrap_or(0.0))
+                            .fold(0.0_f32, f32::max);
+                        if max_sim < 0.85 && c.prototypes.len() < MAX_PROTOTYPES_PER_CLUSTER {
+                            c.prototypes.push(unit);
+                        }
                     }
                 } else {
                     let mut unit = f.embedding.clone();
                     l2_normalize_vec(&mut unit);
-                    let idx = centroids.len();
-                    centroids.push(Centroid {
+                    let idx = clusters.len();
+                    clusters.push(PersonClusterModel {
                         pid,
+                        centroid: unit.clone(),
+                        prototypes: vec![unit],
                         sum: f.embedding.clone(),
-                        unit,
                         count: 1,
                     });
                     pid_idx.insert(pid, idx);
@@ -2926,36 +4227,66 @@ fn cluster_faces_in_catalog(cat: &mut LibraryCatalog) {
         }
     }
 
+    // 2. Assign unassigned, unlocked faces with pose-tolerant prototype matching
     for asset in &mut cat.assets {
         let mut person_set: Vec<PersonId> = Vec::new();
         for f in &mut asset.face_entries {
+            if f.locked_person && let Some(pid) = f.person_id {
+                if !person_set.contains(&pid) {
+                    person_set.push(pid);
+                }
+                continue;
+            }
             if let Some(pid) = f.person_id {
                 if !person_set.contains(&pid) {
                     person_set.push(pid);
                 }
                 continue;
             }
+
             let mut matched_idx = None;
             let mut best_sim = FACE_CLUSTER_SIM_THRESHOLD;
+
             if !f.embedding.is_empty() {
-                for (c_idx, c) in centroids.iter().enumerate() {
-                    if let Ok(sim) = cosine_similarity_f32(&f.embedding, &c.unit)
-                        && sim >= best_sim
-                    {
+                let mut face_unit = f.embedding.clone();
+                l2_normalize_vec(&mut face_unit);
+
+                for (c_idx, c) in clusters.iter().enumerate() {
+                    let sim_cent = cosine_similarity_f32(&face_unit, &c.centroid).unwrap_or(0.0);
+                    let sim_proto = c
+                        .prototypes
+                        .iter()
+                        .map(|p| cosine_similarity_f32(&face_unit, p).unwrap_or(0.0))
+                        .fold(0.0_f32, f32::max);
+                    let sim = sim_cent.max(sim_proto);
+
+                    if sim >= best_sim {
                         best_sim = sim;
                         matched_idx = Some(c_idx);
                     }
                 }
             }
+
             let pid = if let Some(c_idx) = matched_idx {
-                let c = &mut centroids[c_idx];
+                let c = &mut clusters[c_idx];
                 if c.sum.len() == f.embedding.len() {
                     for (s, &v) in c.sum.iter_mut().zip(&f.embedding) {
                         *s += v;
                     }
                     c.count += 1;
-                    c.unit = c.sum.clone();
-                    l2_normalize_vec(&mut c.unit);
+                    c.centroid = c.sum.clone();
+                    l2_normalize_vec(&mut c.centroid);
+
+                    let mut unit = f.embedding.clone();
+                    l2_normalize_vec(&mut unit);
+                    let max_sim = c
+                        .prototypes
+                        .iter()
+                        .map(|p| cosine_similarity_f32(&unit, p).unwrap_or(0.0))
+                        .fold(0.0_f32, f32::max);
+                    if max_sim < 0.82 && c.prototypes.len() < MAX_PROTOTYPES_PER_CLUSTER {
+                        c.prototypes.push(unit);
+                    }
                 }
                 c.pid
             } else {
@@ -2964,25 +4295,29 @@ fn cluster_faces_in_catalog(cat: &mut LibraryCatalog) {
                 cat.people
                     .entry(new_pid)
                     .or_insert_with(|| format!("Pessoa {new_pid}"));
+
                 if !f.embedding.is_empty() {
                     let mut unit = f.embedding.clone();
                     l2_normalize_vec(&mut unit);
-                    let c_idx = centroids.len();
-                    centroids.push(Centroid {
+                    let c_idx = clusters.len();
+                    clusters.push(PersonClusterModel {
                         pid: new_pid,
+                        centroid: unit.clone(),
+                        prototypes: vec![unit],
                         sum: f.embedding.clone(),
-                        unit,
                         count: 1,
                     });
                     pid_idx.insert(new_pid, c_idx);
                 }
                 new_pid
             };
+
             f.person_id = Some(pid);
             if !person_set.contains(&pid) {
                 person_set.push(pid);
             }
         }
+
         asset.people.clear();
         for pid in person_set {
             if !asset.people.contains(&pid) {
@@ -2991,6 +4326,76 @@ fn cluster_faces_in_catalog(cat: &mut LibraryCatalog) {
         }
     }
     prune_orphan_people(cat);
+}
+
+fn compute_person_merge_suggestions(
+    cat: &LibraryCatalog,
+) -> HashMap<PersonId, Vec<SimilarPersonSuggestion>> {
+    struct CentroidInfo {
+        pid: PersonId,
+        name: String,
+        centroid: Vec<f32>,
+    }
+
+    let mut centroids: Vec<CentroidInfo> = Vec::new();
+    for (&pid, name) in &cat.people {
+        let mut sum = Vec::new();
+        let mut count = 0usize;
+        for asset in &cat.assets {
+            for f in &asset.face_entries {
+                if f.person_id == Some(pid) && !f.embedding.is_empty() {
+                    if sum.is_empty() {
+                        sum = f.embedding.clone();
+                    } else if sum.len() == f.embedding.len() {
+                        for (s, &v) in sum.iter_mut().zip(&f.embedding) {
+                            *s += v;
+                        }
+                    }
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 && !sum.is_empty() {
+            l2_normalize_vec(&mut sum);
+            centroids.push(CentroidInfo {
+                pid,
+                name: name.clone(),
+                centroid: sum,
+            });
+        }
+    }
+
+    let mut suggestions: HashMap<PersonId, Vec<SimilarPersonSuggestion>> = HashMap::new();
+    for (i, c1) in centroids.iter().enumerate() {
+        for c2 in centroids.iter().skip(i + 1) {
+            if let Ok(sim) = cosine_similarity_f32(&c1.centroid, &c2.centroid) {
+                if sim >= 0.35 && sim < 0.999 {
+                    suggestions
+                        .entry(c1.pid)
+                        .or_default()
+                        .push(SimilarPersonSuggestion {
+                            person_id: c2.pid,
+                            name: c2.name.clone(),
+                            similarity: sim,
+                        });
+                    suggestions
+                        .entry(c2.pid)
+                        .or_default()
+                        .push(SimilarPersonSuggestion {
+                            person_id: c1.pid,
+                            name: c1.name.clone(),
+                            similarity: sim,
+                        });
+                }
+            }
+        }
+    }
+
+    for list in suggestions.values_mut() {
+        list.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
+    }
+
+    suggestions
 }
 
 fn compute_asset_quality_score(asset: &CatalogAsset) -> f32 {
@@ -3130,6 +4535,7 @@ fn build_person_views(cat: &LibraryCatalog) -> Vec<PersonClusterView> {
         }
     }
 
+    let merge_suggestions = compute_person_merge_suggestions(cat);
     let mut views: Vec<PersonClusterView> = map
         .into_iter()
         .filter(|(_, acc)| acc.face_count > 0 && !acc.asset_ids.is_empty())
@@ -3145,6 +4551,7 @@ fn build_person_views(cat: &LibraryCatalog) -> Vec<PersonClusterView> {
             cover_asset_id: acc.cover_asset_id,
             cover_thumb_path: acc.cover_thumb_path,
             cover_face_bbox: acc.cover_face_bbox,
+            suggested_merges: merge_suggestions.get(&pid).cloned().unwrap_or_default(),
         })
         .collect();
     views.sort_by(|a, b| {
@@ -3185,6 +4592,10 @@ fn build_asset_text_blob(
     people: &HashMap<PersonId, String>,
 ) -> String {
     let mut parts = vec![asset.file_name.clone(), asset.rel_path.clone()];
+    if let Some(cap) = &asset.ai_caption {
+        parts.push(cap.clone());
+    }
+    parts.extend(asset.ai_tags.iter().cloned());
     if let Some(make) = &asset.camera_make {
         parts.push(make.clone());
     }
@@ -3197,10 +4608,13 @@ fn build_asset_text_blob(
         }
     }
     for pid in &asset.people {
-        if let Some(p) = people.get(pid)
-            && p != &format!("Pessoa {pid}")
-        {
+        if let Some(p) = people.get(pid) {
             parts.push(p.clone());
+        }
+    }
+    for sc in &asset.scenes {
+        if let Some(c) = &sc.caption {
+            parts.push(c.clone());
         }
     }
     for seg in &asset.transcript_segments {

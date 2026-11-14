@@ -22,5 +22,12 @@
 
 ## Consequências
 
-- **Positivas:** Substituição segura de GPUI por Tauri v2 (se necessário no Gate M0), portabilidade futura para macOS/Linux concentrada em `uv-platform`, e testes unitários/integração do núcleo sem dependência de janela ou GPU.
+- **Positivas:** Substituição segura de GPUI por Tauri v2 ou `eframe`/`egui` (adotado na entrega de produção), portabilidade futura para macOS/Linux concentrada em `uv-platform`, e testes unitários/integração do núcleo sem dependência de janela ou GPU.
 - **Negativas:** Maior número de traits e DTOs na fronteira `uv-core` ↔ `AppService`, mitigado por automação de arquitetura em `xtask ci`.
+
+## Nota de Evolução Consolidada (2026-11-14)
+
+1. **Camada de UI em Produção (`uv-app`):** Entregue com **`eframe 0.31` / `egui 0.31`**, mantendo estritamente o isolamento da fronteira `AppService` (`flume`), sem dependências diretas de `rusqlite` ou `ort` na camada visual.
+2. **Ingestão em 2 Estágios:** Pipeline assíncrono particionado entre Estágio 1 (metadados, miniaturas `256`/`1024`, cenas, vetores visuais `768d`, OCR e faces) e Estágio 2 (ASR integral com `ParakeetTranscriber` + VLM com `UncensoredCaptioner`), com rastreamento fino de flags de conclusão por recurso e status `is_asset_fully_indexed`.
+3. **Plataforma e Watcher:** `uv_platform::NotifyFileWatcher` com monitoramento automático ativado por padrão (`watch_directories_auto: true`), coordenado de forma não-destrutiva com o gerenciamento de volumes e detached assets.
+4. **Verificação:** 89 testes verdes no workspace (`cargo test --workspace -- --test-threads=1`), 0 erros e 0 warnings no build release (`cargo build --release -p uv-app -p uv-cli`).

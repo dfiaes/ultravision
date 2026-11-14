@@ -21,12 +21,26 @@
      - **Sem GPU NVIDIA:** não baixa arquivos CUDA, emite mensagem explicativa de incompatibilidade de hardware e mantém fallback **DirectML → CPU**.
 
 3. **Três variantes de instalador Inno Setup 6 (`installer/`):**
-   - `Offline DirectML + CPU` (`UltraVision-Setup.exe`): `BundleModels=1`, `BundleCuda=0` (exclui `models/cuda/`).
-   - `Offline 100% CUDA` (`UltraVision-Setup-CUDA.exe`): `BundleModels=1`, `BundleCuda=1`, validado em build por `uv-cli setup --models-dir models --bundle-cuda --strict`, incluindo todas as DLLs CUDA 13 / cuDNN 9 + DirectML/CPU.
-   - `Online Híbrido` (`UltraVision-Setup-Online.exe`): `BundleModels=0`, executa `setup-dependencies.ps1` com `uv-cli setup --strict --auto-cuda` (e `--latest` opcional via `-LatestHfWeights`), provisionando `models/cuda/` automaticamente quando detecta GPU NVIDIA.
+   - `Offline DirectML + CPU` (`UltraVision-Setup.exe`): `BundleModels=1`, `BundleCuda=0` (exclui `models/cuda/`), gerando executável final de **1.514,13 MB** (~1,51 GB).
+   - `Offline 100% CUDA` (`UltraVision-Setup-CUDA.exe`): `BundleModels=1`, `BundleCuda=1`, validado em build por `uv-cli setup --models-dir models --bundle-cuda --strict`, incluindo todas as DLLs CUDA 13 / cuDNN 9 + DirectML/CPU, gerando executável final de **2.606,23 MB** (~2,61 GB).
+   - `Online Híbrido` (`UltraVision-Setup-Online.exe`): `BundleModels=0`, executa `setup-dependencies.ps1` com `uv-cli setup --strict --auto-cuda` (e `--latest` opcional via `-LatestHfWeights`), provisionando `models/cuda/` automaticamente quando detecta GPU NVIDIA, gerando instalador de **19,07 MB**.
    - Todas as variantes preservam o mesmo `AppId`, encerram instâncias anteriores em `PrepareToInstall`, limpam `{app}\models` legado em `[InstallDelete]` e preservam bibliotecas/catálogo do usuário em `%LOCALAPPDATA%\UltraVision`.
 
 ## Consequências
 
 - **Positivas:** Máxima compatibilidade out-of-the-box em máquinas sem NVIDIA (`UltraVision-Setup.exe` e `Online`), zero dependência de instalação manual de CUDA/cuDNN pelo usuário final (`UltraVision-Setup-CUDA.exe`, `Online` NVIDIA e troca pós-instalação in-app), e prioridade automática de CUDA onde disponível.
-- **Negativas:** A troca `DirectML -> CUDA` em uma sessão que já executou inferência exige reinício rápido do processo devido ao `OnceLock` único da `onnxruntime.dll` no Windows; além disso, o instalador `Offline 100% CUDA` (~2,43 GB) é maior por embarcar as bibliotecas CUDA 13 + cuDNN 9 autocontidas.
+- **Negativas:** A troca `DirectML -> CUDA` em uma sessão que já executou inferência exige reinício rápido do processo devido ao `OnceLock` único da `onnxruntime.dll` no Windows; além disso, o instalador `Offline 100% CUDA` (~2,61 GB) é maior por embarcar as bibliotecas CUDA 13 + cuDNN 9 autocontidas.
+
+## Nota de Verificação e Entrega Consolidada (2026-11-14)
+
+1. **Stack de IA em CUDA:**
+   - `SigLIP 2 Base 224` (`768d` alinhado, `pooler_output`, truncamento Matryoshka para `256d` com renormalização L2 unitária).
+   - `UncensoredCaptioner` (Florence-2 INT8 + vocabulário sintetizado PT-BR/EN com cache `OnceLock` sem censura).
+   - `ParakeetTranscriber` + `SileroVadDetector` (ASR PT-BR sem limite de tempo, `max_audio_transcribe_secs = 0`).
+   - `PpOcrRecognizer` (frames `thumb_1024`, CTC probability decoding calibrado em 0.35).
+   - `SCRFD 10G` + `ArcFace R100` (`512d`, clusterização facial tolerante a poses com até 5 protótipos de pose por pessoa, `locked_person`, `MergePeople`, `AssignFaceToPerson`, auto-merge em renomeações com mesmo nome, `suggested_merges`).
+   - `BgeReranker` (BGE-Reranker-v2-m3 Q8) sempre ativo em CUDA nos modos `Fast` (Top-20) e `Deep` (Top-60).
+2. **Suíte de Testes Verificada:**
+   - `crates/uv-ml`: **21/21 passed**, incluindo **9/9** testes de inferência real em hardware GPU CUDA e DirectML (`real_siglip2_visual_text_alignment_ptbr_and_en`, `real_uncensored_vlm_and_tagger_cuda`, `real_asr_parakeet_tdt_transcription_cuda`, `real_ppocr_detection_and_recognition_cuda`, `real_face_detection_and_arcface_recognition_cuda`, `real_bge_reranker_cuda_batching`, `real_directml_inference_all_models_smoke`, etc.).
+   - Workspace total: **89 passed; 0 failed; 0 ignored** (`cargo test --workspace -- --test-threads=1`).
+3. **Instaladores Validados:** Gerados via `installer/build-installer.ps1 -Variant All` em `dist/`.

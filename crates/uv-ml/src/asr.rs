@@ -53,6 +53,11 @@ fn load_asr_vocab(model_path: &Path) -> Option<&'static (Vec<String>, usize)> {
 const ASR_SAMPLE_RATE_HZ: u32 = 16_000;
 const PARAKEET_LANGUAGES: &[&str] = &["pt", "en", "es", "fr", "de", "it", "nl", "pl", "ru", "uk"];
 
+/// Multilingual Whisper token constants for Portuguese and English fallback.
+pub const WHISPER_PT_LANG_TOKEN: i32 = 50267;
+pub const WHISPER_EN_LANG_TOKEN: i32 = 50259;
+pub const WHISPER_MAX_STEPS: usize = 224;
+
 /// Parakeet TDT 0.6B v3 (`asr.parakeet-tdt-0.6b-v3@1.0@int8`) adapter implementing
 /// [`uv_core::Transcriber`].
 pub struct ParakeetTranscriber {
@@ -133,20 +138,55 @@ impl Transcriber for ParakeetTranscriber {
         let pcm_16k =
             resample_mono_linear(&audio.samples, audio.sample_rate_hz, ASR_SAMPLE_RATE_HZ);
         let duration_ms = ((pcm_16k.len() as i64) * 1000) / i64::from(ASR_SAMPLE_RATE_HZ);
-        progress(0.4);
+        progress(0.1);
         cancel.check()?;
 
         let sessions = self.manager.sessions_for(ModelRole::Asr);
         let segments = if sessions.len() >= 3 && sessions.iter().all(|s| !s.is_compact_model()) {
-            transcribe_parakeet_tdt_onnx(
-                &sessions[0],
-                &sessions[1],
-                &sessions[2],
-                &pcm_16k,
-                duration_ms,
-                opts.word_timestamps,
-                cancel,
-            )?
+            const CHUNK_SAMPLES: usize = 20 * ASR_SAMPLE_RATE_HZ as usize;
+            if pcm_16k.len() <= CHUNK_SAMPLES {
+                let segs = transcribe_parakeet_tdt_onnx(
+                    &sessions[0],
+                    &sessions[1],
+                    &sessions[2],
+                    &pcm_16k,
+                    duration_ms,
+                    opts.word_timestamps,
+                    cancel,
+                )?;
+                progress(0.9);
+                segs
+            } else {
+                let mut all_segs = Vec::new();
+                let total_chunks = (pcm_16k.len() + CHUNK_SAMPLES - 1) / CHUNK_SAMPLES;
+                for (chunk_idx, chunk) in pcm_16k.chunks(CHUNK_SAMPLES).enumerate() {
+                    cancel.check()?;
+                    let offset_samples = chunk_idx * CHUNK_SAMPLES;
+                    let offset_ms = (offset_samples as i64 * 1000) / i64::from(ASR_SAMPLE_RATE_HZ);
+                    let chunk_dur_ms = ((chunk.len() as i64) * 1000) / i64::from(ASR_SAMPLE_RATE_HZ);
+                    let mut chunk_segs = transcribe_parakeet_tdt_onnx(
+                        &sessions[0],
+                        &sessions[1],
+                        &sessions[2],
+                        chunk,
+                        chunk_dur_ms,
+                        opts.word_timestamps,
+                        cancel,
+                    )?;
+                    for seg in &mut chunk_segs {
+                        seg.start_ms += offset_ms;
+                        seg.end_ms += offset_ms;
+                        for w in &mut seg.words {
+                            w.start_ms += offset_ms;
+                            w.end_ms += offset_ms;
+                        }
+                    }
+                    all_segs.extend(chunk_segs);
+                    let p = 0.1 + 0.8 * ((chunk_idx + 1) as f32 / total_chunks as f32);
+                    progress(p.clamp(0.1, 0.95));
+                }
+                all_segs
+            }
         } else {
             match sessions.first() {
                 Some(session) if !session.is_compact_model() => {
@@ -236,7 +276,6 @@ fn transcribe_parakeet_tdt_onnx(
         t += step;
     }
 
-    let mut text = String::new();
     let mut words = Vec::new();
     let frame_ms = (duration_ms as f64) / (t_enc.max(1) as f64);
 
@@ -248,38 +287,78 @@ fn transcribe_parakeet_tdt_onnx(
             continue;
         }
         let is_new_word = piece.starts_with('\u{2581}');
-        let clean = piece.replace('\u{2581}', " ");
-        text.push_str(&clean);
+        let clean_piece = if is_new_word {
+            &piece['\u{2581}'.len_utf8()..]
+        } else {
+            piece
+        };
+        let t_ms = ((frame_idx as f64) * frame_ms).round() as i64;
 
-        if word_timestamps {
-            let t_ms = ((frame_idx as f64) * frame_ms).round() as i64;
-            let trimmed = clean.trim();
-            if is_new_word || words.is_empty() {
-                if !trimmed.is_empty() {
-                    words.push(Word {
-                        start_ms: t_ms,
-                        end_ms: (t_ms + 80).min(duration_ms.max(t_ms + 80)),
-                        text: trimmed.to_owned(),
-                        prob: 0.92,
-                    });
-                }
-            } else if let Some(last_w) = words.last_mut() {
-                last_w.text.push_str(trimmed);
-                last_w.end_ms = (t_ms + 80).min(duration_ms.max(t_ms + 80));
+        if is_new_word || words.is_empty() {
+            if !clean_piece.trim().is_empty() {
+                words.push(Word {
+                    start_ms: t_ms,
+                    end_ms: (t_ms + 100).min(duration_ms),
+                    text: clean_piece.to_owned(),
+                    prob: 0.95,
+                });
             }
+        } else if let Some(last_w) = words.last_mut() {
+            last_w.text.push_str(clean_piece);
+            last_w.end_ms = (t_ms + 100).min(duration_ms);
         }
     }
 
-    let trimmed_text = text.trim().to_owned();
-    if trimmed_text.is_empty() {
+    if words.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(vec![Segment {
-        start_ms: 0,
-        end_ms: duration_ms.max(1),
-        text: trimmed_text,
-        words,
-    }])
+
+    let mut segments = Vec::new();
+    let mut cur_words: Vec<Word> = Vec::new();
+    let mut cur_start = words[0].start_ms;
+    let mut cur_text = String::new();
+
+    for w in words {
+        let pause = if let Some(last) = cur_words.last() {
+            w.start_ms.saturating_sub(last.end_ms)
+        } else {
+            0
+        };
+
+        let ends_sentence = cur_text.ends_with('.') || cur_text.ends_with('?') || cur_text.ends_with('!');
+        let too_long = w.end_ms - cur_start > 10_000;
+
+        if !cur_words.is_empty() && (pause > 450 || ends_sentence || too_long) {
+            let seg_end = cur_words.last().map(|lw: &Word| lw.end_ms).unwrap_or(w.start_ms);
+            segments.push(Segment {
+                start_ms: cur_start,
+                end_ms: seg_end.max(cur_start + 1),
+                text: cur_text.trim().to_owned(),
+                words: if word_timestamps { cur_words } else { Vec::new() },
+            });
+            cur_words = Vec::new();
+            cur_start = w.start_ms;
+            cur_text.clear();
+        }
+
+        if !cur_text.is_empty() {
+            cur_text.push(' ');
+        }
+        cur_text.push_str(&w.text);
+        cur_words.push(w);
+    }
+
+    if !cur_words.is_empty() {
+        let seg_end = cur_words.last().map(|lw| lw.end_ms).unwrap_or(duration_ms);
+        segments.push(Segment {
+            start_ms: cur_start,
+            end_ms: seg_end.max(cur_start + 1),
+            text: cur_text.trim().to_owned(),
+            words: if word_timestamps { cur_words } else { Vec::new() },
+        });
+    }
+
+    Ok(segments)
 }
 
 fn build_baseline_segments(

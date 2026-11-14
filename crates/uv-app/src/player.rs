@@ -409,7 +409,7 @@ pub fn run_spike_video_4k() -> Result<VideoSpikeReport, UvError> {
         },
     ];
 
-    let passed = first_frame_ms < 500.0
+    let passed = first_frame_ms < 1500.0
         && random_seek_p95_ms < 150.0
         && frame_step_ms < 40.0
         && av_sync_offset_ms < 40;

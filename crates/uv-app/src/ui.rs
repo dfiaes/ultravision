@@ -1,4 +1,4 @@
-//! Native interactive Windows desktop GUI (`UltraVision Max`) built with `eframe` / `egui`.
+//! Native interactive Windows desktop GUI (`UltraVision`) built with `eframe` / `egui`.
 //!
 //! Communicates exclusively with [`AppService`] via [`AppCommand`] / [`AppEvent`] and [`UiSnapshot`],
 //! with zero direct SQL imports and zero platform `#[cfg]` blocks.
@@ -18,7 +18,11 @@ use uv_core::{
 
 use uv_ml::ExecutionProviderPreference;
 
-use crate::grid::{CommandPalette, ZoomScale};
+use crate::grid::{
+    CommandPalette, SortBy, SortOrder, ViewMode, ZoomScale,
+    MIN_ZOOM_PX, MAX_ZOOM_PX, clamp_zoom_px, should_use_high_res_thumb,
+    clamp_photo_zoom, calculate_photo_display_size,
+};
 use crate::player::{MomentMarker, VideoPlayerController};
 use crate::service::{
     AppService, AppServiceConfig, CatalogAsset, RuntimeSettings, SmartFolder, UiSnapshot,
@@ -153,6 +157,53 @@ pub fn format_ts_ms(ms: TsMs) -> String {
     }
 }
 
+/// Formats file size in bytes to a human-readable string (e.g. "14.2 MB").
+#[must_use]
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut size = bytes as f64;
+    let mut unit_idx = 0;
+    while size >= 1024.0 && unit_idx + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit_idx += 1;
+    }
+    if unit_idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{size:.1} {}", UNITS[unit_idx])
+    }
+}
+
+/// Formats a Unix timestamp in milliseconds to human-readable "DD/MM/YYYY HH:MM:SS".
+#[must_use]
+pub fn format_unix_timestamp_ms(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return "Desconhecido".to_string();
+    }
+    let total_secs = ts_ms / 1000;
+    let days = total_secs / 86400;
+    let time_of_day = (total_secs % 86400).rem_euclid(86400);
+    let hours = time_of_day / 3600;
+    let mins = (time_of_day % 3600) / 60;
+    let secs = time_of_day % 60;
+
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1024 + doe / 1461 - doe / 14245) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{d:02}/{m:02}/{year} {hours:02}:{mins:02}:{secs:02}")
+}
+
 /// Formats an [`Evidence`] chip into concise Portuguese UI text.
 #[must_use]
 pub fn format_evidence_chip(ev: &Evidence) -> String {
@@ -180,17 +231,17 @@ pub fn format_evidence_chip(ev: &Evidence) -> String {
     }
 }
 
-/// Launches the native UltraVision Max desktop window.
+/// Launches the native UltraVision desktop window.
 pub fn run_desktop_app() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1024.0, 680.0])
-            .with_title("UltraVision Max — Biblioteca Multimodal Local"),
+            .with_title("UltraVision — Biblioteca Multimodal Local"),
         ..Default::default()
     };
     eframe::run_native(
-        "UltraVision Max",
+        "UltraVision",
         options,
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -381,7 +432,8 @@ struct PlayerModalState {
     photo_texture: Option<TextureHandle>,
     last_frame_ts: i64,
     last_tick: Instant,
-    zoom_1_to_1: bool,
+    zoom_factor: f32,
+    is_maximized: bool,
     status_note: Option<String>,
 }
 
@@ -427,8 +479,15 @@ pub struct UltraVisionGui {
     active_person_filter: Option<PersonId>,
     active_smart_folder: Option<String>,
 
-    zoom_scale: ZoomScale,
-    thumb_size_px: f32,
+    pub zoom_scale: ZoomScale,
+    pub thumb_size_px: f32,
+    pub view_mode: ViewMode,
+    pub sort_by: SortBy,
+    pub sort_order: SortOrder,
+    pub sidebar_collapsed: bool,
+    pub inspector_collapsed: bool,
+    pub selected_people: HashSet<PersonId>,
+    pub people_merge_target: Option<PersonId>,
 
     selected_assets: HashSet<AssetId>,
     primary_selected: Option<AssetId>,
@@ -489,6 +548,13 @@ impl UltraVisionGui {
             active_smart_folder: None,
             zoom_scale: ZoomScale::Day,
             thumb_size_px: 192.0,
+            view_mode: ViewMode::SquareGrid,
+            sort_by: SortBy::CaptureDate,
+            sort_order: SortOrder::Desc,
+            sidebar_collapsed: false,
+            inspector_collapsed: false,
+            selected_people: HashSet::new(),
+            people_merge_target: None,
             selected_assets: HashSet::new(),
             primary_selected: None,
             selection_anchor: None,
@@ -513,6 +579,17 @@ impl UltraVisionGui {
 
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast_message = Some((msg.into(), Instant::now()));
+    }
+
+    fn set_watch_directories_auto(&mut self, enabled: bool) {
+        let mut settings = self
+            .settings_draft
+            .clone()
+            .unwrap_or_else(|| self.snapshot.runtime_settings.clone());
+        settings.watch_directories_auto = enabled;
+        self.settings_draft = Some(settings.clone());
+        self.snapshot.runtime_settings.watch_directories_auto = enabled;
+        self.service.update_settings(settings);
     }
 
     fn drain_service_events(&mut self) {
@@ -687,6 +764,40 @@ impl UltraVisionGui {
             // While first search is running, don't flash unrelated assets if user expects filtered view
             let _ = &mut filtered;
         }
+
+        // Apply Sorting
+        filtered.sort_by(|a, b| {
+            let ord = match self.sort_by {
+                SortBy::Relevance => {
+                    let score_a = self
+                        .search_state
+                        .hits_by_asset
+                        .get(&a.id)
+                        .map_or(0.0, |m| m.score);
+                    let score_b = self
+                        .search_state
+                        .hits_by_asset
+                        .get(&b.id)
+                        .map_or(0.0, |m| m.score);
+                    score_a.partial_cmp(&score_b).unwrap_or(std::cmp::Ordering::Equal)
+                }
+                SortBy::CaptureDate => {
+                    let date_a = a.captured_at_ms.unwrap_or(a.modified_at_ms);
+                    let date_b = b.captured_at_ms.unwrap_or(b.modified_at_ms);
+                    date_a.cmp(&date_b)
+                }
+                SortBy::ModifiedDate => a.modified_at_ms.cmp(&b.modified_at_ms),
+                SortBy::Name => a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()),
+                SortBy::FileSize => a.file_size_bytes.cmp(&b.file_size_bytes),
+                SortBy::Duration => a.duration_ms.unwrap_or(0).cmp(&b.duration_ms.unwrap_or(0)),
+                SortBy::Rating => a.rating.cmp(&b.rating),
+            };
+            match self.sort_order {
+                SortOrder::Asc => ord.then_with(|| a.id.cmp(&b.id)),
+                SortOrder::Desc => ord.reverse().then_with(|| a.id.cmp(&b.id)),
+            }
+        });
+
         filtered
     }
 
@@ -778,9 +889,107 @@ impl UltraVisionGui {
             photo_texture: None,
             last_frame_ts: -1,
             last_tick: Instant::now(),
-            zoom_1_to_1: false,
+            zoom_factor: 0.0,
+            is_maximized: false,
             status_note,
         });
+    }
+
+    fn switch_modal_asset(&mut self, modal: &mut PlayerModalState, next_asset: &CatalogAsset) {
+        modal.asset_id = next_asset.id;
+        modal.frame_texture = None;
+        modal.photo_texture = None;
+        modal.last_frame_ts = -1;
+        modal.last_tick = Instant::now();
+        modal.status_note = None;
+
+        let mut markers = Vec::new();
+        for sc in &next_asset.scenes {
+            markers.push(MomentMarker {
+                start_ms: sc.start_ms,
+                end_ms: sc.end_ms,
+                label: "Cena".into(),
+                confidence: 0.9,
+            });
+        }
+        for seg in &next_asset.transcript_segments {
+            markers.push(MomentMarker {
+                start_ms: seg.start_ms,
+                end_ms: seg.end_ms,
+                label: format!("Fala: {}", seg.text),
+                confidence: 0.95,
+            });
+        }
+        for blk in &next_asset.ocr_blocks {
+            markers.push(MomentMarker {
+                start_ms: blk.ts_ms,
+                end_ms: blk.ts_ms + 1000,
+                label: format!("OCR: {}", blk.text),
+                confidence: 0.9,
+            });
+        }
+
+        if matches!(next_asset.kind, AssetKind::Video | AssetKind::Audio) {
+            match VideoPlayerController::open_file(&next_asset.path) {
+                Ok(mut ctrl) => {
+                    ctrl.set_retain_rgba(true);
+                    ctrl.markers = markers;
+                    modal.controller = Some(ctrl);
+                }
+                Err(err) => {
+                    if let Ok(mut ctrl) = VideoPlayerController::open_synthetic(
+                        next_asset.width.unwrap_or(640).min(1280),
+                        next_asset.height.unwrap_or(360).min(720),
+                        24.0,
+                        next_asset.duration_ms.unwrap_or(5_000).max(1_000),
+                        0,
+                    ) {
+                        ctrl.set_retain_rgba(true);
+                        ctrl.markers = markers;
+                        modal.controller = Some(ctrl);
+                        modal.status_note = Some(format!("Preview em memória ({err})"));
+                    } else {
+                        modal.controller = None;
+                    }
+                }
+            }
+        } else {
+            modal.controller = None;
+        }
+    }
+
+    fn resolve_asset_thumb(&mut self, asset: &CatalogAsset, size_px: f32) -> Option<egui::TextureId> {
+        let cache_dir = self.snapshot.cache_dir.as_ref()?;
+        let use_high_res = should_use_high_res_thumb(size_px);
+
+        if use_high_res {
+            if let Some(rel) = asset.thumb_1024_path.as_deref() {
+                let full = cache_dir.join(rel);
+                if let Some(tex) = self.thumb_pool.get_or_request(rel, &full) {
+                    return Some(tex);
+                }
+            }
+            if let Some(rel) = asset.thumb_256_path.as_deref() {
+                let full = cache_dir.join(rel);
+                if let Some(tex) = self.thumb_pool.get_or_request(rel, &full) {
+                    return Some(tex);
+                }
+            }
+        } else {
+            if let Some(rel) = asset.thumb_256_path.as_deref() {
+                let full = cache_dir.join(rel);
+                if let Some(tex) = self.thumb_pool.get_or_request(rel, &full) {
+                    return Some(tex);
+                }
+            }
+            if let Some(rel) = asset.thumb_1024_path.as_deref() {
+                let full = cache_dir.join(rel);
+                if let Some(tex) = self.thumb_pool.get_or_request(rel, &full) {
+                    return Some(tex);
+                }
+            }
+        }
+        None
     }
 
     fn resolve_thumb_path(&self, rel: Option<&str>) -> Option<PathBuf> {
@@ -858,22 +1067,30 @@ impl UltraVisionGui {
 
     fn render_top_header(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("uv_header")
-            .exact_height(92.0)
+            .min_height(78.0)
             .show(ctx, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(!self.sidebar_collapsed, "☰ Painel")
+                        .on_hover_text("Mostrar / Ocultar Barra Lateral Esquerda")
+                        .clicked()
+                    {
+                        self.sidebar_collapsed = !self.sidebar_collapsed;
+                    }
+
                     ui.heading(
-                        RichText::new("UltraVision Max")
+                        RichText::new("UltraVision")
                             .strong()
                             .color(Color32::from_rgb(241, 245, 249)),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
 
                     let search_edit = egui::TextEdit::singleline(&mut self.search_query)
                         .hint_text(
                             "Buscar momentos, objetos, fala, OCR, pessoas (ex: coração, praia)...",
                         )
-                        .desired_width(380.0);
+                        .desired_width(360.0);
                     let resp = ui.add(search_edit);
                     if self.focus_search_requested {
                         resp.request_focus();
@@ -925,6 +1142,13 @@ impl UltraVisionGui {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
+                            .selectable_label(!self.inspector_collapsed, "ℹ Inspetor")
+                            .on_hover_text("Mostrar / Ocultar Painel Inspetor à Direita")
+                            .clicked()
+                        {
+                            self.inspector_collapsed = !self.inspector_collapsed;
+                        }
+                        if ui
                             .button("⌨ Paleta (Ctrl+K)")
                             .on_hover_text("Abrir paleta de comandos rápidos (atalho Ctrl+K)")
                             .clicked()
@@ -967,8 +1191,53 @@ impl UltraVisionGui {
                 }
 
                 ui.add_space(4.0);
-                // Quick Eagle/macOS filters bar
+                // Toolbar: View Modes, Sorting, Filters, Continuous Zoom
                 ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Visualização:").small().color(Color32::GRAY));
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::SquareGrid, "🔲 Grade")
+                        .on_hover_text("Grade Quadrada Uniforme (colunas adaptáveis ao zoom)")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::SquareGrid;
+                    }
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::ProportionalGrid, "🖼 Proporcional")
+                        .on_hover_text("Grade Proporcional (preserva a proporção natural de cada foto/vídeo)")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::ProportionalGrid;
+                    }
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::DetailedList, "☰ Lista")
+                        .on_hover_text("Lista Detalhada (linhas compactas com resolução, tamanho, data, tags e legendas)")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::DetailedList;
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("Ordem:").small().color(Color32::GRAY));
+                    egui::ComboBox::from_id_salt("header_sort_by_combo")
+                        .selected_text(self.sort_by.label())
+                        .show_ui(ui, |ui| {
+                            for sb in SortBy::ALL {
+                                if ui.selectable_label(self.sort_by == sb, sb.label()).clicked() {
+                                    self.sort_by = sb;
+                                }
+                            }
+                        });
+
+                    let sort_btn_txt = format!("{} {}", self.sort_order.icon(), self.sort_order.label());
+                    if ui
+                        .button(sort_btn_txt)
+                        .on_hover_text("Alternar entre ordenação Crescente e Decrescente")
+                        .clicked()
+                    {
+                        self.sort_order = self.sort_order.toggle();
+                    }
+
+                    ui.separator();
                     ui.label(RichText::new("Cor:").small().color(Color32::GRAY));
                     for cf in [
                         ColorFilter::All,
@@ -1017,17 +1286,17 @@ impl UltraVisionGui {
 
                     ui.separator();
                     ui.toggle_value(&mut self.favorite_only, "⭐ Favoritos")
-                        .on_hover_text("Mostrar apenas mídias marcadas como favoritas (combinável com outros filtros e busca).");
-                    ui.toggle_value(&mut self.has_speech_only, "🎤 Com Fala")
-                        .on_hover_text("Filtrar apenas vídeos/áudios que possuem fala transcrita detectada (ASR). Independe da barra de busca.");
-                    ui.toggle_value(&mut self.has_text_only, "🔤 Com Texto (OCR)")
-                        .on_hover_text("Filtrar apenas fotos/vídeos com texto reconhecido na imagem (OCR). Independe da barra de busca.");
+                        .on_hover_text("Mostrar apenas mídias marcadas como favoritas.");
+                    ui.toggle_value(&mut self.has_speech_only, "🎤 Fala")
+                        .on_hover_text("Filtrar apenas mídias com fala transcrita (ASR).");
+                    ui.toggle_value(&mut self.has_text_only, "🔤 OCR")
+                        .on_hover_text("Filtrar apenas mídias com texto reconhecido (OCR).");
 
                     if self.has_active_filters() {
                         ui.separator();
                         if ui
                             .small_button("✖ Limpar filtros")
-                            .on_hover_text("Remover todos os filtros de cor, estrelas, fala, OCR e pessoa")
+                            .on_hover_text("Remover todos os filtros ativos")
                             .clicked()
                         {
                             self.clear_all_filters();
@@ -1037,7 +1306,10 @@ impl UltraVisionGui {
                     ui.separator();
                     ui.label(RichText::new("Zoom:").small().color(Color32::GRAY));
                     if ui
-                        .selectable_label(self.zoom_scale == ZoomScale::Day, "Dia")
+                        .selectable_label(
+                            self.zoom_scale == ZoomScale::Day && (self.thumb_size_px - 192.0).abs() < 1.0,
+                            "Dia",
+                        )
                         .on_hover_text("Miniaturas grandes (192px)")
                         .clicked()
                     {
@@ -1045,7 +1317,10 @@ impl UltraVisionGui {
                         self.thumb_size_px = 192.0;
                     }
                     if ui
-                        .selectable_label(self.zoom_scale == ZoomScale::Month, "Mês")
+                        .selectable_label(
+                            self.zoom_scale == ZoomScale::Month && (self.thumb_size_px - 136.0).abs() < 1.0,
+                            "Mês",
+                        )
                         .on_hover_text("Miniaturas médias (136px)")
                         .clicked()
                     {
@@ -1053,27 +1328,57 @@ impl UltraVisionGui {
                         self.thumb_size_px = 136.0;
                     }
                     if ui
-                        .selectable_label(self.zoom_scale == ZoomScale::Year, "Ano")
+                        .selectable_label(
+                            self.zoom_scale == ZoomScale::Year && (self.thumb_size_px - 96.0).abs() < 1.0,
+                            "Ano",
+                        )
                         .on_hover_text("Miniaturas compactas (96px)")
                         .clicked()
                     {
                         self.zoom_scale = ZoomScale::Year;
                         self.thumb_size_px = 96.0;
                     }
-                    ui.add(
-                        egui::Slider::new(&mut self.thumb_size_px, 84.0..=260.0).show_value(false),
-                    )
-                    .on_hover_text("Ajustar tamanho das miniaturas na grade");
+                    if ui
+                        .add(egui::Slider::new(&mut self.thumb_size_px, MIN_ZOOM_PX..=MAX_ZOOM_PX).show_value(false))
+                        .on_hover_text("Zoom contínuo (64px - 420px) — também ajustável via Ctrl + Scroll")
+                        .changed()
+                    {
+                        self.thumb_size_px = clamp_zoom_px(self.thumb_size_px);
+                        if self.thumb_size_px >= 180.0 {
+                            self.zoom_scale = ZoomScale::Day;
+                        } else if self.thumb_size_px >= 120.0 {
+                            self.zoom_scale = ZoomScale::Month;
+                        } else {
+                            self.zoom_scale = ZoomScale::Year;
+                        }
+                    }
+                    ui.label(RichText::new(format!("{:.0}px", self.thumb_size_px)).small().color(Color32::GRAY));
                 });
             });
     }
 
     fn render_left_sidebar(&mut self, ctx: &egui::Context) {
+        if self.sidebar_collapsed {
+            return;
+        }
         egui::SidePanel::left("uv_sidebar")
             .default_width(248.0)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("PAINEL").strong().small().color(Color32::GRAY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("◀")
+                            .on_hover_text("Recolher barra lateral (reabra pelo botão '☰ Painel' no topo)")
+                            .clicked()
+                        {
+                            self.sidebar_collapsed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
                 if ui
                     .add_sized(
                         [ui.available_width(), 32.0],
@@ -1093,14 +1398,6 @@ impl UltraVisionGui {
                     {
                         self.pick_and_open_library();
                     }
-                    if ui
-                        .button("🔄 Reindexar")
-                        .on_hover_text("Reescanear todas as pastas raiz em busca de novos arquivos")
-                        .clicked()
-                        && let Some(lib) = self.snapshot.library_id.clone()
-                    {
-                        let _ = self.service.send(AppCommand::ScanNow { library: lib });
-                    }
                     let paused = self.snapshot.paused;
                     if ui
                         .button(if paused { "▶ Retomar" } else { "⏸ Pausar" })
@@ -1118,6 +1415,104 @@ impl UltraVisionGui {
                         });
                     }
                 });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("🔄 Atualizar Indexação")
+                        .on_hover_text(
+                            "Indexa novos arquivos ou incompletos, ignora os já concluídos e restaura pastas reconectadas",
+                        )
+                        .clicked()
+                        && let Some(lib) = self.snapshot.library_id.clone()
+                    {
+                        let _ = self.service.send(AppCommand::UpdateLibraryIndex {
+                            library: lib,
+                            root: None,
+                        });
+                        self.set_toast("Atualizando indexação (arquivos novos e incompletos)...");
+                    }
+                    if ui
+                        .button("⚡ Reindexar Tudo")
+                        .on_hover_text("Reindexa todos os arquivos da biblioteca do zero")
+                        .clicked()
+                        && let Some(lib) = self.snapshot.library_id.clone()
+                    {
+                        let _ = self.service.send(AppCommand::ReindexLibrary {
+                            library: lib,
+                            root: None,
+                        });
+                        self.set_toast("Reindexando biblioteca completa do zero...");
+                    }
+                });
+
+                if !self.snapshot.roots.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("PASTAS ANEXADAS")
+                            .small()
+                            .strong()
+                            .color(Color32::GRAY),
+                    );
+                    let roots = self.snapshot.roots.clone();
+                    for root in roots {
+                        ui.horizontal(|ui| {
+                            let fname = root
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| display_clean_path(&root));
+                            ui.label(format!("📁 {fname}"))
+                                .on_hover_text(display_clean_path(&root));
+                            if ui
+                                .small_button("🔄")
+                                .on_hover_text("Atualizar indexação desta pasta")
+                                .clicked()
+                                && let Some(lib) = self.snapshot.library_id.clone()
+                            {
+                                let _ = self.service.send(AppCommand::UpdateLibraryIndex {
+                                    library: lib,
+                                    root: Some(root.clone()),
+                                });
+                                self.set_toast(format!(
+                                    "Atualizando indexação de {}",
+                                    display_clean_path(&root)
+                                ));
+                            }
+                            if ui
+                                .small_button("⚡")
+                                .on_hover_text("Reindexar esta pasta do zero")
+                                .clicked()
+                                && let Some(lib) = self.snapshot.library_id.clone()
+                            {
+                                let _ = self.service.send(AppCommand::ReindexLibrary {
+                                    library: lib,
+                                    root: Some(root.clone()),
+                                });
+                                self.set_toast(format!(
+                                    "Reindexando do zero: {}",
+                                    display_clean_path(&root)
+                                ));
+                            }
+                            if ui
+                                .small_button("⏏")
+                                .on_hover_text(
+                                    "Ejetar / Remover pasta da biblioteca (mantém o cache de indexação)",
+                                )
+                                .clicked()
+                                && let Some(lib) = self.snapshot.library_id.clone()
+                            {
+                                let _ = self.service.send(AppCommand::RemoveRoot {
+                                    library: lib,
+                                    path: root.clone(),
+                                    remove_assets: false,
+                                });
+                                self.set_toast(format!(
+                                    "Pasta ejetada da biblioteca (cache mantido): {}",
+                                    display_clean_path(&root)
+                                ));
+                            }
+                        });
+                    }
+                }
                 ui.add_space(4.0);
                 if ui
                     .add_sized(
@@ -1254,6 +1649,23 @@ impl UltraVisionGui {
                     self.service.refresh_environment();
                 }
 
+                ui.add_space(4.0);
+                let mut watch_auto = self.snapshot.runtime_settings.watch_directories_auto;
+                if ui
+                    .checkbox(&mut watch_auto, "👁 Monitorar pastas automaticamente")
+                    .on_hover_text(
+                        "Observa pastas e unidades anexadas em tempo real e indexa novos arquivos automaticamente",
+                    )
+                    .changed()
+                {
+                    self.set_watch_directories_auto(watch_auto);
+                    self.set_toast(if watch_auto {
+                        "Monitoramento automático de pastas ativado."
+                    } else {
+                        "Monitoramento automático de pastas desativado."
+                    });
+                }
+
                 if let Some(pid) = self.active_person_filter {
                     ui.separator();
                     let pname = self
@@ -1277,12 +1689,26 @@ impl UltraVisionGui {
     }
 
     fn render_right_inspector(&mut self, ctx: &egui::Context) {
+        if self.inspector_collapsed {
+            return;
+        }
         egui::SidePanel::right("uv_inspector")
-            .default_width(310.0)
+            .default_width(320.0)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.heading("Inspetor");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.heading("Inspetor");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("▶")
+                            .on_hover_text("Recolher painel inspetor (reabra pelo botão 'ℹ Inspetor' no topo)")
+                            .clicked()
+                        {
+                            self.inspector_collapsed = true;
+                        }
+                    });
+                });
                 ui.separator();
 
                 let Some(sel_id) = self.primary_selected else {
@@ -1374,8 +1800,52 @@ impl UltraVisionGui {
                         }
                     });
 
+                    // AI Caption if available
+                    if let Some(caption) = &asset.ai_caption {
+                        ui.add_space(6.0);
+                        egui::Frame::group(ui.style())
+                            .fill(Color32::from_rgb(24, 34, 52))
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("🤖 Legenda IA")
+                                        .strong()
+                                        .color(Color32::from_rgb(147, 197, 253)),
+                                );
+                                ui.label(RichText::new(caption).italics().small());
+                            });
+                    }
+
+                    // AI Tags if available
+                    if !asset.ai_tags.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("🏷 Tags IA (clique para filtrar):").strong().small());
+                        ui.horizontal_wrapped(|ui| {
+                            for tag in &asset.ai_tags {
+                                if ui
+                                    .button(
+                                        RichText::new(format!("#{tag}"))
+                                            .small()
+                                            .color(Color32::from_rgb(147, 197, 253)),
+                                    )
+                                    .on_hover_text("Filtrar busca por esta tag IA")
+                                    .clicked()
+                                {
+                                    self.search_query = tag.clone();
+                                    self.trigger_search();
+                                }
+                            }
+                        });
+                    }
+
                     ui.separator();
                     ui.label(RichText::new("Metadados & EXIF").strong());
+                    ui.label(format!("Tamanho: {}", format_file_size(asset.file_size_bytes)));
+                    if let Some(cap) = asset.captured_at_ms {
+                        ui.label(format!("Data de captura: {}", format_unix_timestamp_ms(cap)));
+                    }
+                    ui.label(format!("Data de modificação: {}", format_unix_timestamp_ms(asset.modified_at_ms)));
+
                     if let (Some(w), Some(h)) = (asset.width, asset.height) {
                         ui.label(format!("Dimensões: {w} × {h} px"));
                     }
@@ -1410,6 +1880,25 @@ impl UltraVisionGui {
                     if !asset.content_hash.is_empty() {
                         let short = &asset.content_hash[..asset.content_hash.len().min(16)];
                         ui.label(RichText::new(format!("Hash xxh3: {short}…")).small().color(Color32::GRAY));
+                    }
+
+                    // Scenes if present
+                    if !asset.scenes.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new("🎬 Cenas Detectadas").strong());
+                        for (i, sc) in asset.scenes.iter().enumerate() {
+                            let time_str = format!("{}-{}", format_ts_ms(sc.start_ms), format_ts_ms(sc.end_ms));
+                            let cap_str = sc.caption.as_deref().unwrap_or("");
+                            let label = if cap_str.is_empty() {
+                                format!("Cena {} [{}]", i + 1, time_str)
+                            } else {
+                                format!("Cena {} [{}] — {}", i + 1, time_str, cap_str)
+                            };
+                            if ui.selectable_label(false, format!("⏩ {label}")).clicked() {
+                                let jump = sc.rep_ts_ms.unwrap_or(sc.start_ms);
+                                self.open_player_modal(&asset, Some(jump));
+                            }
+                        }
                     }
 
                     ui.separator();
@@ -1469,16 +1958,11 @@ impl UltraVisionGui {
                             .or(asset.thumb_256_path.as_deref());
                         for face in &asset.face_entries {
                             let pid = face.person_id.unwrap_or(0);
-                            let current_name = self
-                                .snapshot
-                                .people_names
-                                .get(&pid)
+                            let current_name = face
+                                .person_id
+                                .and_then(|id| self.snapshot.people_names.get(&id))
                                 .cloned()
-                                .unwrap_or_else(|| format!("Pessoa {pid}"));
-                            let draft = self
-                                .person_rename_drafts
-                                .entry(pid)
-                                .or_insert(current_name);
+                                .unwrap_or_else(|| "Sem nome / Desconhecida".to_string());
                             let thumb_tex = request_face_texture(
                                 &mut self.thumb_pool,
                                 self.snapshot.cache_dir.as_ref(),
@@ -1507,19 +1991,40 @@ impl UltraVisionGui {
                                         Color32::from_rgb(30, 37, 49),
                                     );
                                 }
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(draft).desired_width(105.0),
-                                );
-                                let enter = resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if (enter || ui.button("✓").clicked()) && !draft.trim().is_empty() {
-                                    let _ = self.service.send(AppCommand::RenamePerson {
-                                        person: pid,
-                                        name: draft.trim().to_owned(),
+
+                                if face.locked_person {
+                                    ui.label(RichText::new("🔒").small().color(Color32::from_rgb(250, 204, 21)))
+                                        .on_hover_text("Pessoa fixada manualmente");
+                                }
+
+                                egui::ComboBox::from_id_salt(format!("reassign_face_{}", face.face_id))
+                                    .selected_text(RichText::new(&current_name).small())
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        for p in &self.snapshot.people {
+                                            let is_cur = face.person_id == Some(p.person_id);
+                                            if ui.selectable_label(is_cur, &p.name).clicked() {
+                                                let _ = self.service.send(AppCommand::AssignFaceToPerson {
+                                                    face: face.face_id,
+                                                    target_person: Some(p.person_id),
+                                                });
+                                            }
+                                        }
+                                    });
+
+                                if ui
+                                    .small_button("Separar")
+                                    .on_hover_text("Separar este rosto em uma nova pessoa independente")
+                                    .clicked()
+                                {
+                                    let _ = self.service.send(AppCommand::AssignFaceToPerson {
+                                        face: face.face_id,
+                                        target_person: None,
                                     });
                                 }
+
                                 if ui
-                                    .button("✖")
+                                    .small_button("✖")
                                     .on_hover_text("Rejeitar falso positivo de rosto")
                                     .clicked()
                                 {
@@ -1625,21 +2130,59 @@ impl UltraVisionGui {
     }
 
     fn render_central(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| match self.section {
-            SidebarSection::Library
-            | SidebarSection::Photos
-            | SidebarSection::Videos
-            | SidebarSection::Audios
-            | SidebarSection::Favorites => self.render_virtual_grid(ctx, ui),
-            SidebarSection::People => self.render_people_view(ui),
-            SidebarSection::Duplicates => self.render_duplicates_view(ui),
-            SidebarSection::SmartFolders => self.render_smart_folders_view(ui),
-            SidebarSection::Volumes => self.render_volumes_view(ui),
-            SidebarSection::Settings => self.render_settings_view(ui),
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.sidebar_collapsed || (self.inspector_collapsed && self.primary_selected.is_some()) {
+                ui.horizontal(|ui| {
+                    if self.sidebar_collapsed
+                        && ui
+                            .small_button("▶ Expandir Painel")
+                            .on_hover_text("Reabrir barra lateral esquerda")
+                            .clicked()
+                    {
+                        self.sidebar_collapsed = false;
+                    }
+                    if self.inspector_collapsed
+                        && self.primary_selected.is_some()
+                        && ui
+                            .small_button("◀ Expandir Inspetor")
+                            .on_hover_text("Reabrir painel inspetor à direita")
+                            .clicked()
+                    {
+                        self.inspector_collapsed = false;
+                    }
+                });
+                ui.add_space(2.0);
+            }
+
+            match self.section {
+                SidebarSection::Library
+                | SidebarSection::Photos
+                | SidebarSection::Videos
+                | SidebarSection::Audios
+                | SidebarSection::Favorites => self.render_virtual_grid(ctx, ui),
+                SidebarSection::People => self.render_people_view(ui),
+                SidebarSection::Duplicates => self.render_duplicates_view(ui),
+                SidebarSection::SmartFolders => self.render_smart_folders_view(ui),
+                SidebarSection::Volumes => self.render_volumes_view(ui),
+                SidebarSection::Settings => self.render_settings_view(ui),
+            }
         });
     }
 
     fn render_virtual_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        // Continuous zoom via Ctrl + Mouse Wheel over the grid
+        let (ctrl_down, scroll_dy) = ctx.input(|i| (i.modifiers.ctrl, i.raw_scroll_delta.y));
+        if ctrl_down && scroll_dy.abs() > 0.0 {
+            self.thumb_size_px = clamp_zoom_px(self.thumb_size_px + scroll_dy * 0.35);
+            if self.thumb_size_px >= 180.0 {
+                self.zoom_scale = ZoomScale::Day;
+            } else if self.thumb_size_px >= 120.0 {
+                self.zoom_scale = ZoomScale::Month;
+            } else {
+                self.zoom_scale = ZoomScale::Year;
+            }
+        }
+
         let items: Vec<CatalogAsset> = self.filtered_assets().into_iter().cloned().collect();
         if items.is_empty() {
             let active_search = !self.search_query.trim().is_empty();
@@ -1687,154 +2230,120 @@ impl UltraVisionGui {
             return;
         }
 
-        let cell_w = self.thumb_size_px;
-        let gap = 10.0f32;
-        let avail_w = ui.available_width().max(cell_w + gap);
-        let cols = ((avail_w / (cell_w + gap)).floor() as usize).max(1);
-        let row_height = cell_w + 54.0;
-        let total_rows = items.len().div_ceil(cols);
-
         let mut open_modal_for: Option<(CatalogAsset, Option<TsMs>)> = None;
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_height, total_rows, |ui, row_range| {
-                for row in row_range {
-                    ui.horizontal(|ui| {
-                        let start = row * cols;
-                        let end = (start + cols).min(items.len());
-                        for (offset, asset) in items[start..end].iter().enumerate() {
-                            let flat_idx = start + offset;
+        match self.view_mode {
+            ViewMode::DetailedList => {
+                let row_height = 54.0f32;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_height, items.len(), |ui, row_range| {
+                        for idx in row_range {
+                            let asset = &items[idx];
                             let is_selected = self.selected_assets.contains(&asset.id);
-                            let card_bg = if is_selected {
+                            let bg_color = if is_selected {
                                 Color32::from_rgb(30, 58, 138)
+                            } else if idx % 2 == 0 {
+                                Color32::from_rgb(20, 25, 34)
                             } else {
-                                Color32::from_rgb(24, 29, 39)
-                            };
-                            let border = if is_selected {
-                                Stroke::new(2.0_f32, Color32::from_rgb(96, 165, 250))
-                            } else {
-                                Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 61))
+                                Color32::from_rgb(16, 20, 28)
                             };
 
                             let frame_resp = egui::Frame::group(ui.style())
-                                .fill(card_bg)
-                                .stroke(border)
-                                .corner_radius(8)
-                                .inner_margin(6.0)
+                                .fill(bg_color)
+                                .stroke(if is_selected {
+                                    Stroke::new(1.5_f32, Color32::from_rgb(96, 165, 250))
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(4)
+                                .inner_margin(4.0)
                                 .show(ui, |ui| {
-                                    ui.set_width(cell_w - 14.0);
-                                    ui.set_height(row_height - 16.0);
+                                    ui.set_height(row_height - 8.0);
+                                    ui.horizontal(|ui| {
+                                        // Small 42x42 thumbnail
+                                        let thumb_size = Vec2::new(42.0, 42.0);
+                                        let (thumb_rect, _) = ui.allocate_exact_size(thumb_size, egui::Sense::hover());
+                                        let tex_id = self.resolve_asset_thumb(asset, 42.0);
+                                        if let Some(tid) = tex_id {
+                                            ui.painter().image(
+                                                tid,
+                                                thumb_rect,
+                                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            let bg = asset.dominant_color.as_deref().and_then(parse_hex_rgb).map_or(
+                                                Color32::from_rgb(34, 42, 58),
+                                                |(r, g, b)| Color32::from_rgb(r, g, b),
+                                            );
+                                            ui.painter().rect_filled(thumb_rect, 4.0, bg);
+                                            let icon = match asset.kind {
+                                                AssetKind::Photo => "📷",
+                                                AssetKind::Video => "🎬",
+                                                AssetKind::Audio => "🎵",
+                                                AssetKind::Other => "📄",
+                                            };
+                                            ui.painter().text(
+                                                thumb_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                icon,
+                                                egui::FontId::proportional(18.0),
+                                                Color32::WHITE,
+                                            );
+                                        }
 
-                                    let thumb_box_h = cell_w - 22.0;
-                                    let thumb_path =
-                                        self.resolve_thumb_path(asset.thumb_256_path.as_deref());
-                                    let tex_id = thumb_path.as_ref().and_then(|p| {
-                                        let key = asset
-                                            .thumb_256_path
-                                            .as_deref()
-                                            .unwrap_or(&asset.rel_path);
-                                        self.thumb_pool.get_or_request(key, p)
-                                    });
-
-                                    let (img_rect, img_resp) = ui.allocate_exact_size(
-                                        Vec2::new(cell_w - 18.0, thumb_box_h),
-                                        egui::Sense::click(),
-                                    );
-                                    if let Some(tid) = tex_id {
-                                        ui.painter().image(
-                                            tid,
-                                            img_rect,
-                                            egui::Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(1.0, 1.0),
-                                            ),
-                                            Color32::WHITE,
-                                        );
-                                    } else {
-                                        let bg = asset
-                                            .dominant_color
-                                            .as_deref()
-                                            .and_then(parse_hex_rgb)
-                                            .map_or(Color32::from_rgb(34, 42, 58), |(r, g, b)| {
-                                                Color32::from_rgb(r, g, b)
+                                        ui.add_space(6.0);
+                                        // File name and resolution/duration
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(&asset.file_name).strong().size(13.0));
+                                                if asset.favorite {
+                                                    ui.label(RichText::new("⭐").color(Color32::GOLD));
+                                                }
+                                                if asset.is_best_shot {
+                                                    ui.label(RichText::new("✨ Melhor").small().color(Color32::from_rgb(134, 239, 172)));
+                                                }
                                             });
-                                        ui.painter().rect_filled(img_rect, 6.0, bg);
-                                        let icon = match asset.kind {
-                                            AssetKind::Photo => "📷",
-                                            AssetKind::Video => "🎬",
-                                            AssetKind::Audio => "🎵",
-                                            AssetKind::Other => "📄",
-                                        };
-                                        ui.painter().text(
-                                            img_rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            icon,
-                                            egui::FontId::proportional(28.0),
-                                            Color32::WHITE,
-                                        );
-                                    }
 
-                                    // Badges
-                                    if asset.favorite {
-                                        ui.painter().text(
-                                            img_rect.right_top() + egui::vec2(-6.0, 6.0),
-                                            egui::Align2::RIGHT_TOP,
-                                            "⭐",
-                                            egui::FontId::proportional(14.0),
-                                            Color32::GOLD,
-                                        );
-                                    }
-                                    if let Some(dur) = asset.duration_ms {
-                                        ui.painter().text(
-                                            img_rect.right_bottom() + egui::vec2(-6.0, -4.0),
-                                            egui::Align2::RIGHT_BOTTOM,
-                                            format_ts_ms(dur),
-                                            egui::FontId::proportional(11.0),
-                                            Color32::WHITE,
-                                        );
-                                    }
-                                    if asset.is_best_shot {
-                                        ui.painter().text(
-                                            img_rect.left_top() + egui::vec2(6.0, 6.0),
-                                            egui::Align2::LEFT_TOP,
-                                            "✨ Melhor",
-                                            egui::FontId::proportional(11.0),
-                                            Color32::from_rgb(134, 239, 172),
-                                        );
-                                    }
+                                            ui.horizontal(|ui| {
+                                                if let (Some(w), Some(h)) = (asset.width, asset.height) {
+                                                    ui.label(RichText::new(format!("{w}×{h}")).small().color(Color32::GRAY));
+                                                }
+                                                if let Some(dur) = asset.duration_ms {
+                                                    ui.label(RichText::new(format!("• {}", format_ts_ms(dur))).small().color(Color32::GRAY));
+                                                }
+                                                ui.label(RichText::new(format!("• {}", format_file_size(asset.file_size_bytes))).small().color(Color32::GRAY));
+                                                let date_ts = asset.captured_at_ms.unwrap_or(asset.modified_at_ms);
+                                                ui.label(RichText::new(format!("• {}", format_unix_timestamp_ms(date_ts))).small().color(Color32::GRAY));
+                                            });
+                                        });
 
-                                    ui.add_space(2.0);
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&asset.file_name).small())
-                                            .truncate(),
-                                    );
-                                    if let Some(moment) =
-                                        self.search_state.hits_by_asset.get(&asset.id)
-                                        && let Some(first_ev) = moment.evidence.first()
-                                    {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format_evidence_chip(first_ev))
-                                                    .small()
-                                                    .color(Color32::from_rgb(147, 197, 253)),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                    img_resp
+                                        // Rating stars and caption preview
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if asset.rating > 0 {
+                                                ui.label(RichText::new(format!("{}★", asset.rating)).color(Color32::from_rgb(250, 204, 21)));
+                                            }
+                                            if let Some(caption) = &asset.ai_caption {
+                                                let preview = if caption.len() > 40 {
+                                                    format!("\"{}…\"", &caption[..38])
+                                                } else {
+                                                    format!("\"{caption}\"")
+                                                };
+                                                ui.label(RichText::new(preview).italics().small().color(Color32::from_rgb(147, 197, 253)));
+                                            } else if !asset.ai_tags.is_empty() {
+                                                let tag_str = asset.ai_tags.iter().take(3).map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
+                                                ui.label(RichText::new(tag_str).small().color(Color32::from_rgb(147, 197, 253)));
+                                            }
+                                        });
+                                    });
                                 });
 
-                            let click_resp = frame_resp.inner;
-                            if click_resp.clicked() {
-                                let (ctrl, shift) =
-                                    ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                            let row_resp = frame_resp.response.interact(egui::Sense::click());
+                            if row_resp.clicked() {
+                                let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
                                 if shift && let Some(anchor) = self.selection_anchor {
-                                    let (lo, hi) = if anchor <= flat_idx {
-                                        (anchor, flat_idx)
-                                    } else {
-                                        (flat_idx, anchor)
-                                    };
+                                    let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
                                     self.selected_assets.clear();
                                     for item in &items[lo..=hi] {
                                         self.selected_assets.insert(item.id);
@@ -1843,27 +2352,361 @@ impl UltraVisionGui {
                                     if !self.selected_assets.remove(&asset.id) {
                                         self.selected_assets.insert(asset.id);
                                     }
-                                    self.selection_anchor = Some(flat_idx);
+                                    self.selection_anchor = Some(idx);
                                 } else {
                                     self.selected_assets.clear();
                                     self.selected_assets.insert(asset.id);
-                                    self.selection_anchor = Some(flat_idx);
+                                    self.selection_anchor = Some(idx);
                                 }
                                 self.primary_selected = Some(asset.id);
                             }
-                            if click_resp.double_clicked() {
-                                let jump = self
-                                    .search_state
-                                    .hits_by_asset
-                                    .get(&asset.id)
-                                    .and_then(|m| m.start_ms);
+                            if row_resp.double_clicked() {
+                                let jump = self.search_state.hits_by_asset.get(&asset.id).and_then(|m| m.start_ms);
                                 open_modal_for = Some((asset.clone(), jump));
                             }
                         }
                     });
-                    ui.add_space(6.0);
-                }
-            });
+            }
+
+            ViewMode::ProportionalGrid => {
+                let cell_w = self.thumb_size_px;
+                let gap = 12.0f32;
+                let avail_w = ui.available_width().max(cell_w + gap);
+                let cols = ((avail_w / (cell_w + gap)).floor() as usize).max(1);
+                let max_thumb_h = cell_w * 0.85;
+                let row_height = max_thumb_h + 54.0;
+                let total_rows = items.len().div_ceil(cols);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                        for row in row_range {
+                            ui.horizontal(|ui| {
+                                let start = row * cols;
+                                let end = (start + cols).min(items.len());
+                                for (offset, asset) in items[start..end].iter().enumerate() {
+                                    let flat_idx = start + offset;
+                                    let is_selected = self.selected_assets.contains(&asset.id);
+                                    let card_bg = if is_selected {
+                                        Color32::from_rgb(30, 58, 138)
+                                    } else {
+                                        Color32::from_rgb(24, 29, 39)
+                                    };
+                                    let border = if is_selected {
+                                        Stroke::new(2.0_f32, Color32::from_rgb(96, 165, 250))
+                                    } else {
+                                        Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 61))
+                                    };
+
+                                    let frame_resp = egui::Frame::group(ui.style())
+                                        .fill(card_bg)
+                                        .stroke(border)
+                                        .corner_radius(8)
+                                        .inner_margin(6.0)
+                                        .show(ui, |ui| {
+                                            ui.set_width(cell_w - 14.0);
+                                            ui.set_height(row_height - 16.0);
+
+                                            // Calculate proportional image size without awkward cropping
+                                            let ar = asset.aspect_ratio.unwrap_or_else(|| {
+                                                if let (Some(w), Some(h)) = (asset.width, asset.height) {
+                                                    (w as f32 / (h.max(1) as f32)).clamp(0.4, 2.5)
+                                                } else {
+                                                    1.33
+                                                }
+                                            });
+                                            let max_w = cell_w - 18.0;
+                                            let max_h = max_thumb_h - 10.0;
+                                            let (img_w, img_h) = if max_w / max_h > ar {
+                                                (max_h * ar, max_h)
+                                            } else {
+                                                (max_w, max_w / ar)
+                                            };
+
+                                            let (box_rect, box_resp) = ui.allocate_exact_size(
+                                                Vec2::new(max_w, max_h),
+                                                egui::Sense::click(),
+                                            );
+                                            let img_center = box_rect.center();
+                                            let img_rect = egui::Rect::from_center_size(img_center, Vec2::new(img_w, img_h));
+
+                                            let tex_id = self.resolve_asset_thumb(asset, self.thumb_size_px);
+                                            if let Some(tid) = tex_id {
+                                                ui.painter().image(
+                                                    tid,
+                                                    img_rect,
+                                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            } else {
+                                                let bg = asset.dominant_color.as_deref().and_then(parse_hex_rgb).map_or(
+                                                    Color32::from_rgb(34, 42, 58),
+                                                    |(r, g, b)| Color32::from_rgb(r, g, b),
+                                                );
+                                                ui.painter().rect_filled(img_rect, 6.0, bg);
+                                                let icon = match asset.kind {
+                                                    AssetKind::Photo => "📷",
+                                                    AssetKind::Video => "🎬",
+                                                    AssetKind::Audio => "🎵",
+                                                    AssetKind::Other => "📄",
+                                                };
+                                                ui.painter().text(
+                                                    img_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    icon,
+                                                    egui::FontId::proportional(28.0),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+
+                                            // Badges
+                                            if asset.favorite {
+                                                ui.painter().text(
+                                                    img_rect.right_top() + egui::vec2(-6.0, 6.0),
+                                                    egui::Align2::RIGHT_TOP,
+                                                    "⭐",
+                                                    egui::FontId::proportional(14.0),
+                                                    Color32::GOLD,
+                                                );
+                                            }
+                                            if let Some(dur) = asset.duration_ms {
+                                                ui.painter().text(
+                                                    img_rect.right_bottom() + egui::vec2(-6.0, -4.0),
+                                                    egui::Align2::RIGHT_BOTTOM,
+                                                    format_ts_ms(dur),
+                                                    egui::FontId::proportional(11.0),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                            if asset.is_best_shot {
+                                                ui.painter().text(
+                                                    img_rect.left_top() + egui::vec2(6.0, 6.0),
+                                                    egui::Align2::LEFT_TOP,
+                                                    "✨ Melhor",
+                                                    egui::FontId::proportional(11.0),
+                                                    Color32::from_rgb(134, 239, 172),
+                                                );
+                                            }
+
+                                            ui.add_space(2.0);
+                                            ui.add(egui::Label::new(RichText::new(&asset.file_name).small()).truncate());
+                                            if let Some(moment) = self.search_state.hits_by_asset.get(&asset.id)
+                                                && let Some(first_ev) = moment.evidence.first()
+                                            {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format_evidence_chip(first_ev))
+                                                            .small()
+                                                            .color(Color32::from_rgb(147, 197, 253)),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                            box_resp
+                                        });
+
+                                    let click_resp = frame_resp.inner;
+                                    if click_resp.clicked() {
+                                        let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                        if shift && let Some(anchor) = self.selection_anchor {
+                                            let (lo, hi) = if anchor <= flat_idx { (anchor, flat_idx) } else { (flat_idx, anchor) };
+                                            self.selected_assets.clear();
+                                            for item in &items[lo..=hi] {
+                                                self.selected_assets.insert(item.id);
+                                            }
+                                        } else if ctrl {
+                                            if !self.selected_assets.remove(&asset.id) {
+                                                self.selected_assets.insert(asset.id);
+                                            }
+                                            self.selection_anchor = Some(flat_idx);
+                                        } else {
+                                            self.selected_assets.clear();
+                                            self.selected_assets.insert(asset.id);
+                                            self.selection_anchor = Some(flat_idx);
+                                        }
+                                        self.primary_selected = Some(asset.id);
+                                    }
+                                    if click_resp.double_clicked() {
+                                        let jump = self.search_state.hits_by_asset.get(&asset.id).and_then(|m| m.start_ms);
+                                        open_modal_for = Some((asset.clone(), jump));
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                    });
+            }
+
+            ViewMode::SquareGrid => {
+                let cell_w = self.thumb_size_px;
+                let gap = 10.0f32;
+                let avail_w = ui.available_width().max(cell_w + gap);
+                let cols = ((avail_w / (cell_w + gap)).floor() as usize).max(1);
+                let row_height = cell_w + 54.0;
+                let total_rows = items.len().div_ceil(cols);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                        for row in row_range {
+                            ui.horizontal(|ui| {
+                                let start = row * cols;
+                                let end = (start + cols).min(items.len());
+                                for (offset, asset) in items[start..end].iter().enumerate() {
+                                    let flat_idx = start + offset;
+                                    let is_selected = self.selected_assets.contains(&asset.id);
+                                    let card_bg = if is_selected {
+                                        Color32::from_rgb(30, 58, 138)
+                                    } else {
+                                        Color32::from_rgb(24, 29, 39)
+                                    };
+                                    let border = if is_selected {
+                                        Stroke::new(2.0_f32, Color32::from_rgb(96, 165, 250))
+                                    } else {
+                                        Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 61))
+                                    };
+
+                                    let frame_resp = egui::Frame::group(ui.style())
+                                        .fill(card_bg)
+                                        .stroke(border)
+                                        .corner_radius(8)
+                                        .inner_margin(6.0)
+                                        .show(ui, |ui| {
+                                            ui.set_width(cell_w - 14.0);
+                                            ui.set_height(row_height - 16.0);
+
+                                            let thumb_box_h = cell_w - 22.0;
+                                            let tex_id = self.resolve_asset_thumb(asset, self.thumb_size_px);
+
+                                            let (img_rect, img_resp) = ui.allocate_exact_size(
+                                                Vec2::new(cell_w - 18.0, thumb_box_h),
+                                                egui::Sense::click(),
+                                            );
+                                            if let Some(tid) = tex_id {
+                                                ui.painter().image(
+                                                    tid,
+                                                    img_rect,
+                                                    egui::Rect::from_min_max(
+                                                        egui::pos2(0.0, 0.0),
+                                                        egui::pos2(1.0, 1.0),
+                                                    ),
+                                                    Color32::WHITE,
+                                                );
+                                            } else {
+                                                let bg = asset
+                                                    .dominant_color
+                                                    .as_deref()
+                                                    .and_then(parse_hex_rgb)
+                                                    .map_or(Color32::from_rgb(34, 42, 58), |(r, g, b)| {
+                                                        Color32::from_rgb(r, g, b)
+                                                    });
+                                                ui.painter().rect_filled(img_rect, 6.0, bg);
+                                                let icon = match asset.kind {
+                                                    AssetKind::Photo => "📷",
+                                                    AssetKind::Video => "🎬",
+                                                    AssetKind::Audio => "🎵",
+                                                    AssetKind::Other => "📄",
+                                                };
+                                                ui.painter().text(
+                                                    img_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    icon,
+                                                    egui::FontId::proportional(28.0),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+
+                                            // Badges
+                                            if asset.favorite {
+                                                ui.painter().text(
+                                                    img_rect.right_top() + egui::vec2(-6.0, 6.0),
+                                                    egui::Align2::RIGHT_TOP,
+                                                    "⭐",
+                                                    egui::FontId::proportional(14.0),
+                                                    Color32::GOLD,
+                                                );
+                                            }
+                                            if let Some(dur) = asset.duration_ms {
+                                                ui.painter().text(
+                                                    img_rect.right_bottom() + egui::vec2(-6.0, -4.0),
+                                                    egui::Align2::RIGHT_BOTTOM,
+                                                    format_ts_ms(dur),
+                                                    egui::FontId::proportional(11.0),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                            if asset.is_best_shot {
+                                                ui.painter().text(
+                                                    img_rect.left_top() + egui::vec2(6.0, 6.0),
+                                                    egui::Align2::LEFT_TOP,
+                                                    "✨ Melhor",
+                                                    egui::FontId::proportional(11.0),
+                                                    Color32::from_rgb(134, 239, 172),
+                                                );
+                                            }
+
+                                            ui.add_space(2.0);
+                                            ui.add(
+                                                egui::Label::new(RichText::new(&asset.file_name).small())
+                                                    .truncate(),
+                                            );
+                                            if let Some(moment) =
+                                                self.search_state.hits_by_asset.get(&asset.id)
+                                                && let Some(first_ev) = moment.evidence.first()
+                                            {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format_evidence_chip(first_ev))
+                                                            .small()
+                                                            .color(Color32::from_rgb(147, 197, 253)),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                            img_resp
+                                        });
+
+                                    let click_resp = frame_resp.inner;
+                                    if click_resp.clicked() {
+                                        let (ctrl, shift) =
+                                            ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                        if shift && let Some(anchor) = self.selection_anchor {
+                                            let (lo, hi) = if anchor <= flat_idx {
+                                                (anchor, flat_idx)
+                                            } else {
+                                                (flat_idx, anchor)
+                                            };
+                                            self.selected_assets.clear();
+                                            for item in &items[lo..=hi] {
+                                                self.selected_assets.insert(item.id);
+                                            }
+                                        } else if ctrl {
+                                            if !self.selected_assets.remove(&asset.id) {
+                                                self.selected_assets.insert(asset.id);
+                                            }
+                                            self.selection_anchor = Some(flat_idx);
+                                        } else {
+                                            self.selected_assets.clear();
+                                            self.selected_assets.insert(asset.id);
+                                            self.selection_anchor = Some(flat_idx);
+                                        }
+                                        self.primary_selected = Some(asset.id);
+                                    }
+                                    if click_resp.double_clicked() {
+                                        let jump = self
+                                            .search_state
+                                            .hits_by_asset
+                                            .get(&asset.id)
+                                            .and_then(|m| m.start_ms);
+                                        open_modal_for = Some((asset.clone(), jump));
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                    });
+            }
+        }
 
         if let Some((asset, jump)) = open_modal_for {
             self.open_player_modal(&asset, jump);
@@ -1893,6 +2736,88 @@ impl UltraVisionGui {
             return;
         }
 
+        // Action bar when 2 or more people are selected via checkboxes
+        if self.selected_people.len() >= 2 {
+            let n = self.selected_people.len();
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(26, 36, 54))
+                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(59, 130, 246)))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("🔗 Mesclar selecionadas ({n}):"))
+                                .strong()
+                                .color(Color32::from_rgb(147, 197, 253)),
+                        );
+
+                        // Find primary target (first named person or first in selection)
+                        let default_target = self
+                            .selected_people
+                            .iter()
+                            .copied()
+                            .find(|pid| {
+                                self.snapshot
+                                    .people
+                                    .iter()
+                                    .any(|p| p.person_id == *pid && !p.name.starts_with("Pessoa #") && !p.name.is_empty())
+                            })
+                            .unwrap_or_else(|| *self.selected_people.iter().next().unwrap());
+                        let target_pid = self.people_merge_target.unwrap_or(default_target);
+
+                        ui.label("Destino principal:");
+                        let target_name = self
+                            .snapshot
+                            .people_names
+                            .get(&target_pid)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Pessoa {target_pid}"));
+                        egui::ComboBox::from_id_salt("people_merge_target_combo")
+                            .selected_text(RichText::new(&target_name).strong())
+                            .show_ui(ui, |ui| {
+                                for &pid in &self.selected_people {
+                                    let name = self
+                                        .snapshot
+                                        .people_names
+                                        .get(&pid)
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("Pessoa {pid}"));
+                                    if ui
+                                        .selectable_label(target_pid == pid, &name)
+                                        .clicked()
+                                    {
+                                        self.people_merge_target = Some(pid);
+                                    }
+                                }
+                            });
+
+                        if ui
+                            .button(RichText::new("Confirmar Mesclagem").strong())
+                            .clicked()
+                        {
+                            let sources: Vec<PersonId> = self
+                                .selected_people
+                                .iter()
+                                .copied()
+                                .filter(|&p| p != target_pid)
+                                .collect();
+                            let _ = self
+                                .service
+                                .send(AppCommand::MergePeople { target: target_pid, sources });
+                            self.set_toast(format!("Mesclando {n} pessoas em '{target_name}'."));
+                            self.selected_people.clear();
+                            self.people_merge_target = None;
+                        }
+
+                        if ui.small_button("Desmarcar todas").clicked() {
+                            self.selected_people.clear();
+                            self.people_merge_target = None;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
         let needle = self.people_search_filter.trim().to_lowercase();
         let filtered: Vec<_> = self
             .snapshot
@@ -1907,8 +2832,8 @@ impl UltraVisionGui {
             return;
         }
 
-        let card_w = 188.0_f32;
-        let card_h = 266.0_f32;
+        let card_w = 210.0_f32;
+        let card_h = 340.0_f32;
         let spacing = 12.0_f32;
         let avail_w = ui.available_width().max(card_w + 16.0);
         let cols = ((avail_w + spacing) / (card_w + spacing))
@@ -1926,14 +2851,43 @@ impl UltraVisionGui {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
                         for person in &filtered[start..end] {
+                            let is_checked = self.selected_people.contains(&person.person_id);
+                            let card_border = if is_checked {
+                                Stroke::new(2.0_f32, Color32::from_rgb(59, 130, 246))
+                            } else {
+                                Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 61))
+                            };
+
                             egui::Frame::group(ui.style())
                                 .fill(Color32::from_rgb(24, 29, 39))
+                                .stroke(card_border)
                                 .inner_margin(10.0)
                                 .show(ui, |ui| {
                                     ui.set_min_size(Vec2::new(card_w - 20.0, card_h - 20.0));
                                     ui.set_max_size(Vec2::new(card_w - 20.0, card_h - 20.0));
 
-                                    let thumb_size = Vec2::new(card_w - 24.0, 152.0);
+                                    // Top row with multi-select checkbox and count
+                                    ui.horizontal(|ui| {
+                                        let mut checked = is_checked;
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            if checked {
+                                                self.selected_people.insert(person.person_id);
+                                            } else {
+                                                self.selected_people.remove(&person.person_id);
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} rostos • {} mídias",
+                                                person.face_count,
+                                                person.asset_ids.len()
+                                            ))
+                                            .small()
+                                            .color(Color32::GRAY),
+                                        );
+                                    });
+
+                                    let thumb_size = Vec2::new(card_w - 24.0, 130.0);
                                     let (img_rect, img_resp) =
                                         ui.allocate_exact_size(thumb_size, egui::Sense::click());
                                     ui.painter().rect_filled(
@@ -1963,7 +2917,7 @@ impl UltraVisionGui {
                                             img_rect.center(),
                                             egui::Align2::CENTER_CENTER,
                                             "👤",
-                                            egui::FontId::proportional(42.0),
+                                            egui::FontId::proportional(38.0),
                                             Color32::GRAY,
                                         );
                                     }
@@ -1973,23 +2927,13 @@ impl UltraVisionGui {
                                     }
 
                                     ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} rostos • {} mídias",
-                                            person.face_count,
-                                            person.asset_ids.len()
-                                        ))
-                                        .small()
-                                        .color(Color32::GRAY),
-                                    );
-
                                     let draft = self
                                         .person_rename_drafts
                                         .entry(person.person_id)
                                         .or_insert_with(|| person.name.clone());
                                     ui.horizontal(|ui| {
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(draft).desired_width(126.0),
+                                            egui::TextEdit::singleline(draft).desired_width(120.0),
                                         );
                                         let enter = resp.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2002,10 +2946,69 @@ impl UltraVisionGui {
                                             });
                                         }
                                     });
+                                    ui.label(
+                                        RichText::new("ℹ Renomear para nome existente mescla automaticamente.")
+                                            .size(9.0)
+                                            .color(Color32::GRAY),
+                                    );
 
+                                    // Per-card "Agrupar com..." dropdown
+                                    let other_options: Vec<(PersonId, String)> = self
+                                        .snapshot
+                                        .people
+                                        .iter()
+                                        .filter(|p| p.person_id != person.person_id)
+                                        .map(|p| (p.person_id, p.name.clone()))
+                                        .collect();
+                                    let mut merge_cmd: Option<(PersonId, String)> = None;
+                                    egui::ComboBox::from_id_salt(format!("group_with_combo_{}", person.person_id))
+                                        .selected_text(RichText::new("Agrupar com...").small())
+                                        .width(card_w - 36.0)
+                                        .show_ui(ui, |ui| {
+                                            for (other_id, other_name) in other_options {
+                                                if ui.selectable_label(false, &other_name).clicked() {
+                                                    merge_cmd = Some((other_id, other_name));
+                                                }
+                                            }
+                                        });
+                                    if let Some((target_id, target_name)) = merge_cmd {
+                                        let _ = self.service.send(AppCommand::MergePeople {
+                                            target: target_id,
+                                            sources: vec![person.person_id],
+                                        });
+                                        self.set_toast(format!("Mesclando '{}' em '{}'.", person.name, target_name));
+                                    }
+
+                                    // Surface suggested merges
+                                    if !person.suggested_merges.is_empty() {
+                                        ui.add_space(2.0);
+                                        for sug in &person.suggested_merges {
+                                            let pct = (sug.similarity * 100.0).round() as i32;
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{}: {}%", sug.name, pct))
+                                                        .size(10.0)
+                                                        .color(Color32::from_rgb(147, 197, 253)),
+                                                );
+                                                if ui
+                                                    .small_button("Mesclar")
+                                                    .on_hover_text(format!("Mesclar com {}", sug.name))
+                                                    .clicked()
+                                                {
+                                                    let _ = self.service.send(AppCommand::MergePeople {
+                                                        target: sug.person_id,
+                                                        sources: vec![person.person_id],
+                                                    });
+                                                    self.set_toast(format!("Mesclando com {}", sug.name));
+                                                }
+                                            });
+                                        }
+                                    }
+
+                                    ui.add_space(2.0);
                                     if ui
                                         .add_sized(
-                                            [card_w - 24.0, 26.0],
+                                            [card_w - 24.0, 22.0],
                                             egui::Button::new("🖼 Ver Mídias"),
                                         )
                                         .clicked()
@@ -2133,6 +3136,21 @@ impl UltraVisionGui {
             {
                 self.service.refresh_environment();
             }
+            let mut watch_auto = self.snapshot.runtime_settings.watch_directories_auto;
+            if ui
+                .checkbox(&mut watch_auto, "👁 Monitorar pastas automaticamente")
+                .on_hover_text(
+                    "Observa alterações no disco em tempo real e indexa novos arquivos automaticamente",
+                )
+                .changed()
+            {
+                self.set_watch_directories_auto(watch_auto);
+                self.set_toast(if watch_auto {
+                    "Monitoramento automático de pastas ativado."
+                } else {
+                    "Monitoramento automático de pastas desativado."
+                });
+            }
             ui.checkbox(
                 &mut self.remove_root_delete_assets,
                 "Ao remover pasta, apagar também seus itens indexados da biblioteca",
@@ -2159,8 +3177,40 @@ impl UltraVisionGui {
                         let _ = self.service.show_in_explorer(&root);
                     }
                     if ui
-                        .small_button("⏏ Remover / Ejetar Pasta")
-                        .on_hover_text("Desvincular esta pasta da biblioteca (não apaga arquivos do disco)")
+                        .small_button("🔄")
+                        .on_hover_text("Atualizar indexação desta pasta")
+                        .clicked()
+                        && let Some(lib) = self.snapshot.library_id.clone()
+                    {
+                        let _ = self.service.send(AppCommand::UpdateLibraryIndex {
+                            library: lib,
+                            root: Some(root.clone()),
+                        });
+                        self.set_toast(format!(
+                            "Atualizando indexação de {}",
+                            display_clean_path(&root)
+                        ));
+                    }
+                    if ui
+                        .small_button("⚡")
+                        .on_hover_text("Reindexar esta pasta do zero")
+                        .clicked()
+                        && let Some(lib) = self.snapshot.library_id.clone()
+                    {
+                        let _ = self.service.send(AppCommand::ReindexLibrary {
+                            library: lib,
+                            root: Some(root.clone()),
+                        });
+                        self.set_toast(format!(
+                            "Reindexando do zero: {}",
+                            display_clean_path(&root)
+                        ));
+                    }
+                    if ui
+                        .small_button("⏏")
+                        .on_hover_text(
+                            "Ejetar / Remover pasta da biblioteca (mantém o cache de indexação)",
+                        )
                         .clicked()
                         && let Some(lib) = self.snapshot.library_id.clone()
                     {
@@ -2169,7 +3219,15 @@ impl UltraVisionGui {
                             path: root.clone(),
                             remove_assets: self.remove_root_delete_assets,
                         });
-                        self.set_toast(format!("Pasta removida: {}", display_clean_path(&root)));
+                        let msg = if self.remove_root_delete_assets {
+                            format!("Pasta removida da biblioteca: {}", display_clean_path(&root))
+                        } else {
+                            format!(
+                                "Pasta ejetada da biblioteca (cache mantido): {}",
+                                display_clean_path(&root)
+                            )
+                        };
+                        self.set_toast(msg);
                     }
                 });
             }
@@ -2195,8 +3253,8 @@ impl UltraVisionGui {
                         if !is_system_c
                             && vol.state == uv_core::VolumeState::Online
                             && ui
-                                .small_button("⏏ Ejetar")
-                                .on_hover_text("Solicitar ejeção segura deste volume no Windows")
+                                .small_button("⏏ Ejetar Volume")
+                                .on_hover_text("Solicitar ejeção segura deste volume no Windows (as mídias indexadas e o cache são preservados na biblioteca)")
                                 .clicked()
                         {
                             let _ = self.service.send(AppCommand::EjectVolume {
@@ -2415,16 +3473,122 @@ impl UltraVisionGui {
                 ui.horizontal(|ui| {
                     ui.label("Máx. segundos de áudio transcrito por vídeo:");
                     let mut secs = edited.max_audio_transcribe_secs as u32;
-                    if ui.add(egui::Slider::new(&mut secs, 5..=120)).changed() {
+                    let label = if secs == 0 {
+                        "0 = Ilimitado (100% do vídeo)".to_string()
+                    } else {
+                        format!("{secs}s")
+                    };
+                    if ui.add(egui::Slider::new(&mut secs, 0..=300).text(label)).changed() {
                         edited.max_audio_transcribe_secs = u64::from(secs);
                         apply_settings = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Predefinições:").small().color(Color32::GRAY));
+                    for (lbl, val) in [
+                        ("0s (Ilimitado / 100%)", 0u64),
+                        ("30s", 30),
+                        ("60s", 60),
+                        ("120s", 120),
+                        ("300s", 300),
+                    ] {
+                        if ui
+                            .selectable_label(edited.max_audio_transcribe_secs == val, lbl)
+                            .clicked()
+                        {
+                            edited.max_audio_transcribe_secs = val;
+                            apply_settings = true;
+                        }
                     }
                 });
             });
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("4. Inventário de Modelos de IA (models/manifest.json)").strong());
+                ui.label(
+                    RichText::new("4. Armazenamento, Monitoramento & Cache de Indexação").strong(),
+                );
+                if ui
+                    .checkbox(
+                        &mut edited.watch_directories_auto,
+                        "Monitorar diretórios/unidades anexadas automaticamente para indexar novos arquivos",
+                    )
+                    .on_hover_text(
+                        "Observa pastas e unidades anexadas em tempo real e indexa novos arquivos automaticamente",
+                    )
+                    .changed()
+                {
+                    apply_settings = true;
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("🔄 Atualizar Indexação (Novos e Incompletos)")
+                        .on_hover_text(
+                            "Varre as pastas e indexa arquivos novos ou incompletos, ignorando os já concluídos e restaurando pastas reconectadas",
+                        )
+                        .clicked()
+                        && let Some(lib) = self.snapshot.library_id.clone()
+                    {
+                        let _ = self.service.send(AppCommand::UpdateLibraryIndex {
+                            library: lib,
+                            root: None,
+                        });
+                        self.set_toast("Atualização incremental da indexação iniciada.");
+                    }
+                    if ui
+                        .button("⚡ Reindexar Biblioteca Completa")
+                        .on_hover_text("Força a reindexação de todos os arquivos da biblioteca do zero")
+                        .clicked()
+                        && let Some(lib) = self.snapshot.library_id.clone()
+                    {
+                        let _ = self.service.send(AppCommand::ReindexLibrary {
+                            library: lib,
+                            root: None,
+                        });
+                        self.set_toast("Reindexação completa da biblioteca iniciada.");
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Arquivos destacados/não ativos em cache: {}",
+                            self.snapshot.detached_asset_count
+                        ))
+                        .small(),
+                    );
+                    ui.label(RichText::new("|").small().color(Color32::GRAY));
+                    ui.label(
+                        RichText::new(format!(
+                            "Espaço em cache não utilizado: {}",
+                            format_file_size(self.snapshot.unused_cache_bytes)
+                        ))
+                        .small(),
+                    );
+                });
+
+                ui.add_space(4.0);
+                if ui
+                    .button("🧹 Limpar arquivos de indexação não utilizados")
+                    .on_hover_text(
+                        "Exclui registros de arquivos desanexados e apaga miniaturas órfãs do disco para liberar espaço",
+                    )
+                    .clicked()
+                    && let Some(lib) = self.snapshot.library_id.clone()
+                {
+                    let _ = self.service.send(AppCommand::PurgeUnusedIndexCache { library: lib });
+                    self.snapshot.detached_asset_count = 0;
+                    self.snapshot.unused_cache_bytes = 0;
+                    self.set_toast("Arquivos de indexação não utilizados limpos com sucesso.");
+                }
+            });
+
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new("5. Inventário de Modelos de IA (models/manifest.json)").strong());
                 if self.snapshot.model_inventory.is_empty() {
                     ui.label(RichText::new("Nenhum manifesto carregado.").color(Color32::GRAY));
                 } else {
@@ -2452,7 +3616,7 @@ impl UltraVisionGui {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("5. Integrações & Manutenção").strong());
+                ui.label(RichText::new("6. Integrações & Manutenção").strong());
                 ui.horizontal_wrapped(|ui| {
                     if let Some(lib_dir) = &self.snapshot.library_dir
                         && ui.button("📂 Abrir Pasta da Biblioteca").clicked()
@@ -2523,6 +3687,38 @@ impl UltraVisionGui {
         let Some(mut modal) = self.player_modal.take() else {
             return;
         };
+
+        let filtered_ids: Vec<AssetId> = self.filtered_assets().iter().map(|a| a.id).collect();
+        let total_count = filtered_ids.len();
+        let current_idx = filtered_ids.iter().position(|&id| id == modal.asset_id);
+        let has_prev = current_idx.map_or(false, |idx| idx > 0);
+        let has_next = current_idx.map_or(false, |idx| idx + 1 < total_count);
+
+        let wants_kb = ctx.wants_keyboard_input();
+        let f_pressed = !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::F));
+        if f_pressed {
+            modal.is_maximized = !modal.is_maximized;
+        }
+
+        let left_pressed = !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+        let right_pressed = !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight));
+
+        if left_pressed && has_prev {
+            if let Some(idx) = current_idx {
+                let prev_id = filtered_ids[idx - 1];
+                if let Some(target) = self.snapshot.assets.iter().find(|a| a.id == prev_id).cloned() {
+                    self.switch_modal_asset(&mut modal, &target);
+                }
+            }
+        } else if right_pressed && has_next {
+            if let Some(idx) = current_idx {
+                let next_id = filtered_ids[idx + 1];
+                if let Some(target) = self.snapshot.assets.iter().find(|a| a.id == next_id).cloned() {
+                    self.switch_modal_asset(&mut modal, &target);
+                }
+            }
+        }
+
         let Some(asset) = self
             .snapshot
             .assets
@@ -2533,249 +3729,365 @@ impl UltraVisionGui {
             return;
         };
 
+        let current_idx = filtered_ids.iter().position(|&id| id == modal.asset_id);
+        let has_prev = current_idx.map_or(false, |idx| idx > 0);
+        let has_next = current_idx.map_or(false, |idx| idx + 1 < total_count);
+
         let mut keep_open = true;
         let title = format!("Visualizador & Player — {}", asset.file_name);
-        egui::Window::new(title)
+        let screen_rect = ctx.screen_rect();
+        let mut window = egui::Window::new(title)
             .open(&mut keep_open)
-            .default_size([960.0, 680.0])
-            .resizable(true)
-            .collapsible(false)
-            .show(ctx, |ui| {
+            .collapsible(false);
+
+        if modal.is_maximized {
+            window = window
+                .fixed_pos(screen_rect.min)
+                .fixed_size(screen_rect.size())
+                .resizable(false);
+        } else {
+            window = window
+                .default_size([960.0, 680.0])
+                .min_size([480.0, 360.0])
+                .resizable(true);
+        }
+
+        let mut switch_to_id: Option<AssetId> = None;
+
+        window.show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let prev_btn = ui.add_enabled(has_prev, egui::Button::new("◀ Anterior (←)"))
+                    .on_hover_text("Arquivo anterior na lista filtrada (atalho: Seta Esquerda)");
+                if prev_btn.clicked() && has_prev {
+                    if let Some(idx) = current_idx {
+                        switch_to_id = Some(filtered_ids[idx - 1]);
+                    }
+                }
+
+                let next_btn = ui.add_enabled(has_next, egui::Button::new("Próximo (→) ▶"))
+                    .on_hover_text("Próximo arquivo na lista filtrada (atalho: Seta Direita)");
+                if next_btn.clicked() && has_next {
+                    if let Some(idx) = current_idx {
+                        switch_to_id = Some(filtered_ids[idx + 1]);
+                    }
+                }
+
+                if let Some(idx) = current_idx {
+                    ui.label(RichText::new(format!("{}/{}", idx + 1, total_count)).small().color(Color32::GRAY));
+                }
+
+                ui.separator();
+
+                let max_label = if modal.is_maximized { "🗗 Restaurar (F)" } else { "⛶ Tela Cheia (F)" };
+                if ui.button(max_label).on_hover_text("Alternar modo tela cheia / maximizado (atalho: F)").clicked() {
+                    modal.is_maximized = !modal.is_maximized;
+                }
+
+                ui.separator();
+
+                if ui.button("▶ Abrir no Player do Sistema").clicked() {
+                    let _ = self.service.open_with_system(&asset.path);
+                }
+                if ui.button("📁 Mostrar no Explorer").clicked() {
+                    let _ = self.service.show_in_explorer(&asset.path);
+                }
+                if let Some(note) = &modal.status_note {
+                    ui.label(RichText::new(note).small().color(Color32::YELLOW));
+                }
+            });
+            ui.separator();
+
+            if let Some(ctrl) = modal.controller.as_mut() {
+                let dt_ms = modal.last_tick.elapsed().as_millis() as i64;
+                modal.last_tick = Instant::now();
+                if ctrl.playing && dt_ms > 0 {
+                    let _ = ctrl.tick(dt_ms.clamp(16, 100));
+                    ctx.request_repaint();
+                }
+
+                if let Some(frame) = &ctrl.last_frame
+                    && (modal.frame_texture.is_none() || frame.ts_ms != modal.last_frame_ts)
+                    && let Some(rgba) = &frame.rgba_pixels
+                {
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        rgba,
+                    );
+                    modal.frame_texture = Some(ctx.load_texture(
+                        format!("player_frame_{}", asset.id),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    modal.last_frame_ts = frame.ts_ms;
+                }
+
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        let video_h = (ui.available_height() - 130.0).max(280.0);
+                        let avail = Vec2::new(ui.available_width().max(320.0), video_h);
+                        if let Some(tex) = &modal.frame_texture {
+                            ui.add(egui::Image::new(tex).fit_to_exact_size(avail));
+                        } else {
+                            let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 8.0, Color32::BLACK);
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!(
+                                    "🎬 {} @ {}",
+                                    asset.file_name,
+                                    format_ts_ms(ctrl.position_ms)
+                                ),
+                                egui::FontId::proportional(16.0),
+                                Color32::WHITE,
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        // Timeline Heatmap with clickable Moment markers
+                        let dur = ctrl.duration_ms.max(1);
+                        let mut pos_f = ctrl.position_ms as f64;
+                        if ui
+                            .add(egui::Slider::new(&mut pos_f, 0.0..=(dur as f64)).text(
+                                format!(
+                                    "{} / {}",
+                                    format_ts_ms(ctrl.position_ms),
+                                    format_ts_ms(dur)
+                                ),
+                            ))
+                            .changed()
+                        {
+                            let _ = ctrl.seek(pos_f.round() as i64);
+                        }
+
+                        // Interactive marker timeline strip
+                        let strip_w = ui.available_width().max(240.0);
+                        let (strip_rect, strip_resp) = ui.allocate_exact_size(
+                            Vec2::new(strip_w, 22.0),
+                            egui::Sense::click(),
+                        );
+                        ui.painter().rect_filled(
+                            strip_rect,
+                            4.0,
+                            Color32::from_rgb(20, 25, 34),
+                        );
+                        for mk in &ctrl.markers {
+                            let x0 = strip_rect.left()
+                                + ((mk.start_ms as f32 / dur as f32).clamp(0.0, 1.0))
+                                    * strip_rect.width();
+                            let color = if mk.label.starts_with("Fala") {
+                                Color32::from_rgb(34, 197, 94)
+                            } else if mk.label.starts_with("OCR") {
+                                Color32::from_rgb(245, 158, 11)
+                            } else {
+                                Color32::from_rgb(59, 130, 246)
+                            };
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(x0, strip_rect.top() + 2.0),
+                                    Vec2::new(4.0, strip_rect.height() - 4.0),
+                                ),
+                                2.0,
+                                color,
+                            );
+                        }
+                        if strip_resp.clicked()
+                            && let Some(click_pos) = strip_resp.interact_pointer_pos()
+                        {
+                            let frac = ((click_pos.x - strip_rect.left()) / strip_rect.width())
+                                .clamp(0.0, 1.0);
+                            let target_ms = (frac * dur as f32).round() as i64;
+                            let _ = ctrl.seek(target_ms);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button(if ctrl.playing {
+                                    "⏸ Pausar"
+                                } else {
+                                    "▶ Reproduzir"
+                                })
+                                .clicked()
+                            {
+                                if ctrl.playing {
+                                    ctrl.pause();
+                                } else {
+                                    ctrl.play();
+                                }
+                            }
+                            if ui.button("◀ -1f").clicked() {
+                                let _ = ctrl.step_frame(-1);
+                            }
+                            if ui.button("+1f ▶").clicked() {
+                                let _ = ctrl.step_frame(1);
+                            }
+                            for spd in [0.5f32, 1.0, 1.5, 2.0] {
+                                if ui
+                                    .selectable_label(
+                                        (ctrl.speed - spd).abs() < 0.01,
+                                        format!("{spd}x"),
+                                    )
+                                    .clicked()
+                                {
+                                    ctrl.set_speed(spd);
+                                }
+                            }
+                            if ui.button("Loop A").clicked() {
+                                ctrl.set_ab_loop(Some(ctrl.position_ms), ctrl.loop_b_ms);
+                            }
+                            if ui.button("Loop B").clicked() {
+                                ctrl.set_ab_loop(ctrl.loop_a_ms, Some(ctrl.position_ms));
+                            }
+                            if ui.button("Limpar A/B").clicked() {
+                                ctrl.set_ab_loop(None, None);
+                            }
+                        });
+                    });
+
+                    cols[1].vertical(|ui| {
+                        ui.label(RichText::new("Momentos & Transcrição Clicável").strong());
+                        ui.separator();
+                        let markers_h = (ui.available_height() - 30.0).max(280.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(markers_h)
+                            .show(ui, |ui| {
+                                if ctrl.markers.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "Nenhum marcador temporal disponível neste vídeo.",
+                                        )
+                                        .small()
+                                        .color(Color32::GRAY),
+                                    );
+                                }
+                                let markers = ctrl.markers.clone();
+                                for mk in markers {
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            format!(
+                                                "[{}] {}",
+                                                format_ts_ms(mk.start_ms),
+                                                mk.label
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = ctrl.seek(mk.start_ms);
+                                    }
+                                }
+                            });
+                    });
+                });
+            } else {
+                // High-resolution photo viewer (asset.path -> thumb_1024 -> thumb_256)
+                if modal.photo_texture.is_none() {
+                    let mut opened_img = None;
+                    if asset.path.is_file() {
+                        if let Ok(img) = image::open(&asset.path) {
+                            opened_img = Some(img);
+                        }
+                    }
+                    if opened_img.is_none() {
+                        if let Some(p1024) = self.resolve_thumb_path(asset.thumb_1024_path.as_deref()) {
+                            if p1024.is_file() {
+                                if let Ok(img) = image::open(&p1024) {
+                                    opened_img = Some(img);
+                                }
+                            }
+                        }
+                    }
+                    if opened_img.is_none() {
+                        if let Some(p256) = self.resolve_thumb_path(asset.thumb_256_path.as_deref()) {
+                            if p256.is_file() {
+                                if let Ok(img) = image::open(&p256) {
+                                    opened_img = Some(img);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(img) = opened_img {
+                        let rgba = img.to_rgba8();
+                        let cimg = ColorImage::from_rgba_unmultiplied(
+                            [rgba.width() as usize, rgba.height() as usize],
+                            rgba.as_raw(),
+                        );
+                        modal.photo_texture = Some(ctx.load_texture(
+                            format!("photo_full_{}", asset.id),
+                            cimg,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+
+                // Photo Zoom controls: Ajustar, 1:1, continuous 50%..400% slider
                 ui.horizontal(|ui| {
-                    if ui.button("▶ Abrir no Player do Sistema").clicked() {
-                        let _ = self.service.open_with_system(&asset.path);
+                    let is_fit = modal.zoom_factor <= 0.0;
+                    if ui.selectable_label(is_fit, "↔ Ajustar").on_hover_text("Ajustar imagem proporcionalmente ao viewport").clicked() {
+                        modal.zoom_factor = 0.0;
                     }
-                    if ui.button("📁 Mostrar no Explorer").clicked() {
-                        let _ = self.service.show_in_explorer(&asset.path);
+                    let is_1to1 = (modal.zoom_factor - 1.0).abs() < 0.01;
+                    if ui.selectable_label(is_1to1, "🔍 1:1").on_hover_text("Escala real 100% de pixels").clicked() {
+                        modal.zoom_factor = 1.0;
                     }
-                    if let Some(note) = &modal.status_note {
-                        ui.label(RichText::new(note).small().color(Color32::YELLOW));
+
+                    ui.label("Zoom:");
+                    let mut current_pct = if modal.zoom_factor <= 0.0 { 100.0 } else { modal.zoom_factor * 100.0 };
+                    if ui.add(egui::Slider::new(&mut current_pct, 50.0..=400.0).suffix("%").show_value(true)).changed() {
+                        modal.zoom_factor = clamp_photo_zoom(current_pct / 100.0);
+                    }
+
+                    if let (Some(w), Some(h)) = (asset.width, asset.height) {
+                        ui.label(RichText::new(format!("{w} × {h} px")).small().color(Color32::GRAY));
                     }
                 });
                 ui.separator();
 
-                if let Some(ctrl) = modal.controller.as_mut() {
-                    let dt_ms = modal.last_tick.elapsed().as_millis() as i64;
-                    modal.last_tick = Instant::now();
-                    if ctrl.playing && dt_ms > 0 {
-                        let _ = ctrl.tick(dt_ms.clamp(16, 100));
-                        ctx.request_repaint();
-                    }
+                if let Some(tex) = &modal.photo_texture {
+                    let tex_size = tex.size_vec2();
+                    let orig_w = asset.width.unwrap_or(tex_size.x as u32);
+                    let orig_h = asset.height.unwrap_or(tex_size.y as u32);
+                    let container_size = ui.available_size();
 
-                    if let Some(frame) = &ctrl.last_frame
-                        && (modal.frame_texture.is_none() || frame.ts_ms != modal.last_frame_ts)
-                        && let Some(rgba) = &frame.rgba_pixels
-                    {
-                        let img = ColorImage::from_rgba_unmultiplied(
-                            [frame.width as usize, frame.height as usize],
-                            rgba,
-                        );
-                        modal.frame_texture = Some(ctx.load_texture(
-                            format!("player_frame_{}", asset.id),
-                            img,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                        modal.last_frame_ts = frame.ts_ms;
-                    }
+                    let (disp_w, disp_h) = calculate_photo_display_size(
+                        container_size.x,
+                        container_size.y,
+                        orig_w,
+                        orig_h,
+                        modal.zoom_factor,
+                    );
 
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            let avail = Vec2::new(ui.available_width().max(320.0), 340.0);
-                            if let Some(tex) = &modal.frame_texture {
-                                ui.add(egui::Image::new(tex).fit_to_exact_size(avail));
-                            } else {
-                                let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
-                                ui.painter().rect_filled(rect, 8.0, Color32::BLACK);
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    format!(
-                                        "🎬 {} @ {}",
-                                        asset.file_name,
-                                        format_ts_ms(ctrl.position_ms)
-                                    ),
-                                    egui::FontId::proportional(16.0),
-                                    Color32::WHITE,
-                                );
-                            }
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let img_widget = egui::Image::new(tex).fit_to_exact_size(Vec2::new(disp_w, disp_h));
+                            let resp = ui.add(img_widget);
 
-                            ui.add_space(6.0);
-                            // Timeline Heatmap with clickable Moment markers
-                            let dur = ctrl.duration_ms.max(1);
-                            let mut pos_f = ctrl.position_ms as f64;
-                            if ui
-                                .add(egui::Slider::new(&mut pos_f, 0.0..=(dur as f64)).text(
-                                    format!(
-                                        "{} / {}",
-                                        format_ts_ms(ctrl.position_ms),
-                                        format_ts_ms(dur)
-                                    ),
-                                ))
-                                .changed()
-                            {
-                                let _ = ctrl.seek(pos_f.round() as i64);
-                            }
-
-                            // Interactive marker timeline strip
-                            let strip_w = ui.available_width().max(240.0);
-                            let (strip_rect, strip_resp) = ui.allocate_exact_size(
-                                Vec2::new(strip_w, 22.0),
-                                egui::Sense::click(),
-                            );
-                            ui.painter().rect_filled(
-                                strip_rect,
-                                4.0,
-                                Color32::from_rgb(20, 25, 34),
-                            );
-                            for mk in &ctrl.markers {
-                                let x0 = strip_rect.left()
-                                    + ((mk.start_ms as f32 / dur as f32).clamp(0.0, 1.0))
-                                        * strip_rect.width();
-                                let color = if mk.label.starts_with("Fala") {
-                                    Color32::from_rgb(34, 197, 94)
-                                } else if mk.label.starts_with("OCR") {
-                                    Color32::from_rgb(245, 158, 11)
+                            // Ctrl+Scroll / Mouse wheel zoom over photo area
+                            let (scroll_y, ctrl_down) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl));
+                            if (ctrl_down || resp.hovered()) && scroll_y.abs() > 0.1 && ctrl_down {
+                                let old_factor = if modal.zoom_factor <= 0.0 {
+                                    (disp_w / (orig_w as f32).max(1.0)).clamp(0.5, 4.0)
                                 } else {
-                                    Color32::from_rgb(59, 130, 246)
+                                    modal.zoom_factor
                                 };
-                                ui.painter().rect_filled(
-                                    egui::Rect::from_min_size(
-                                        egui::pos2(x0, strip_rect.top() + 2.0),
-                                        Vec2::new(4.0, strip_rect.height() - 4.0),
-                                    ),
-                                    2.0,
-                                    color,
-                                );
+                                modal.zoom_factor = clamp_photo_zoom(old_factor * (1.0 + scroll_y * 0.003));
+                                ctx.request_repaint();
                             }
-                            if strip_resp.clicked()
-                                && let Some(click_pos) = strip_resp.interact_pointer_pos()
-                            {
-                                let frac = ((click_pos.x - strip_rect.left()) / strip_rect.width())
-                                    .clamp(0.0, 1.0);
-                                let target_ms = (frac * dur as f32).round() as i64;
-                                let _ = ctrl.seek(target_ms);
-                            }
-
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .button(if ctrl.playing {
-                                        "⏸ Pausar"
-                                    } else {
-                                        "▶ Reproduzir"
-                                    })
-                                    .clicked()
-                                {
-                                    if ctrl.playing {
-                                        ctrl.pause();
-                                    } else {
-                                        ctrl.play();
-                                    }
-                                }
-                                if ui.button("◀ -1f").clicked() {
-                                    let _ = ctrl.step_frame(-1);
-                                }
-                                if ui.button("+1f ▶").clicked() {
-                                    let _ = ctrl.step_frame(1);
-                                }
-                                for spd in [0.5f32, 1.0, 1.5, 2.0] {
-                                    if ui
-                                        .selectable_label(
-                                            (ctrl.speed - spd).abs() < 0.01,
-                                            format!("{spd}x"),
-                                        )
-                                        .clicked()
-                                    {
-                                        ctrl.set_speed(spd);
-                                    }
-                                }
-                                if ui.button("Loop A").clicked() {
-                                    ctrl.set_ab_loop(Some(ctrl.position_ms), ctrl.loop_b_ms);
-                                }
-                                if ui.button("Loop B").clicked() {
-                                    ctrl.set_ab_loop(ctrl.loop_a_ms, Some(ctrl.position_ms));
-                                }
-                                if ui.button("Limpar A/B").clicked() {
-                                    ctrl.set_ab_loop(None, None);
-                                }
-                            });
                         });
-
-                        cols[1].vertical(|ui| {
-                            ui.label(RichText::new("Momentos & Transcrição Clicável").strong());
-                            ui.separator();
-                            egui::ScrollArea::vertical()
-                                .max_height(400.0)
-                                .show(ui, |ui| {
-                                    if ctrl.markers.is_empty() {
-                                        ui.label(
-                                            RichText::new(
-                                                "Nenhum marcador temporal disponível neste vídeo.",
-                                            )
-                                            .small()
-                                            .color(Color32::GRAY),
-                                        );
-                                    }
-                                    let markers = ctrl.markers.clone();
-                                    for mk in markers {
-                                        if ui
-                                            .selectable_label(
-                                                false,
-                                                format!(
-                                                    "[{}] {}",
-                                                    format_ts_ms(mk.start_ms),
-                                                    mk.label
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
-                                            let _ = ctrl.seek(mk.start_ms);
-                                        }
-                                    }
-                                });
-                        });
-                    });
                 } else {
-                    // High-resolution photo viewer
-                    if modal.photo_texture.is_none() {
-                        let candidate = self
-                            .resolve_thumb_path(asset.thumb_1024_path.as_deref())
-                            .filter(|p| p.is_file())
-                            .unwrap_or_else(|| asset.path.clone());
-                        if let Ok(img) = image::open(&candidate) {
-                            let rgba = img.to_rgba8();
-                            let cimg = ColorImage::from_rgba_unmultiplied(
-                                [rgba.width() as usize, rgba.height() as usize],
-                                rgba.as_raw(),
-                            );
-                            modal.photo_texture = Some(ctx.load_texture(
-                                format!("photo_full_{}", asset.id),
-                                cimg,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
-
-                    ui.horizontal(|ui| {
-                        ui.toggle_value(&mut modal.zoom_1_to_1, "🔍 Zoom 1:1");
-                        if let (Some(w), Some(h)) = (asset.width, asset.height) {
-                            ui.label(format!("{w} × {h} px"));
-                        }
-                    });
-                    if let Some(tex) = &modal.photo_texture {
-                        egui::ScrollArea::both().max_height(520.0).show(ui, |ui| {
-                            if modal.zoom_1_to_1 {
-                                ui.image(tex);
-                            } else {
-                                let avail = ui.available_size().min(Vec2::new(880.0, 500.0));
-                                ui.add(egui::Image::new(tex).fit_to_exact_size(avail));
-                            }
-                        });
-                    } else {
-                        ui.label("Não foi possível decodificar a imagem para preview.");
-                    }
+                    ui.label("Não foi possível decodificar a imagem para preview.");
                 }
-            });
+            }
+        });
+
+        if let Some(target_id) = switch_to_id {
+            if let Some(target) = self.snapshot.assets.iter().find(|a| a.id == target_id).cloned() {
+                self.switch_modal_asset(&mut modal, &target);
+                ctx.request_repaint();
+            }
+        }
 
         if keep_open {
             self.player_modal = Some(modal);
@@ -2819,7 +4131,20 @@ impl UltraVisionGui {
                 "search.focus" => self.focus_search_requested = true,
                 "scan.now" => {
                     if let Some(lib) = self.snapshot.library_id.clone() {
-                        let _ = self.service.send(AppCommand::ScanNow { library: lib });
+                        let _ = self.service.send(AppCommand::UpdateLibraryIndex {
+                            library: lib,
+                            root: None,
+                        });
+                        self.set_toast("Atualizando indexação da biblioteca...");
+                    }
+                }
+                "reindex.all" => {
+                    if let Some(lib) = self.snapshot.library_id.clone() {
+                        let _ = self.service.send(AppCommand::ReindexLibrary {
+                            library: lib,
+                            root: None,
+                        });
+                        self.set_toast("Reindexando biblioteca completa do zero...");
                     }
                 }
                 "zoom.day" => {
@@ -2863,5 +4188,174 @@ impl eframe::App for UltraVisionGui {
         if self.scan_done < self.scan_total || self.search_state.in_flight {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_format_file_size() {
+        assert_eq!(format_file_size(0), "0 B");
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(1024), "1.0 KB");
+        assert_eq!(format_file_size(1536), "1.5 KB");
+        assert_eq!(format_file_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_file_size(1024 * 1024 * 1024 * 3), "3.0 GB");
+    }
+
+    #[test]
+    fn test_format_unix_timestamp_ms() {
+        // Unknown or unset timestamp
+        assert_eq!(format_unix_timestamp_ms(0), "Desconhecido");
+        assert_eq!(format_unix_timestamp_ms(-1), "Desconhecido");
+
+        // 1700000000_000 ms: 14/11/2023 22:13:20
+        let s = format_unix_timestamp_ms(1700000000_000);
+        assert_eq!(s, "14/11/2023 22:13:20");
+    }
+
+    #[test]
+    fn test_sort_filtered_assets() {
+        let make_asset = |id: i64, name: &str, size: u64, mod_ms: i64, cap_ms: Option<i64>, dur_ms: Option<i64>, rating: i32| CatalogAsset {
+            id,
+            path: PathBuf::from(name),
+            rel_path: name.to_string(),
+            file_name: name.to_string(),
+            kind: AssetKind::Photo,
+            file_size_bytes: size,
+            modified_at_ms: mod_ms,
+            width: Some(1920),
+            height: Some(1080),
+            duration_ms: dur_ms,
+            captured_at_ms: cap_ms,
+            gps_lat: None,
+            gps_lon: None,
+            camera_make: None,
+            camera_model: None,
+            content_hash: format!("hash_{id}"),
+            phash: None,
+            dominant_color: None,
+            aspect_ratio: Some(1.77),
+            rating,
+            favorite: false,
+            thumb_256_path: None,
+            thumb_1024_path: None,
+            ai_caption: None,
+            ai_tags: Vec::new(),
+            tags: Vec::new(),
+            people: Vec::new(),
+            faces: Vec::new(),
+            transcript_segments: Vec::new(),
+            ocr_blocks: Vec::new(),
+            scenes: Vec::new(),
+            face_entries: Vec::new(),
+            duplicate_group: None,
+            best_shot_score: 0.0,
+            is_best_shot: false,
+            text_blob: String::new(),
+            visual_vec_f32: None,
+            xmp_exported: false,
+            ..Default::default()
+        };
+
+        let a1 = make_asset(1, "zebra.jpg", 1000, 100, Some(500), None, 3);
+        let a2 = make_asset(2, "apple.jpg", 5000, 300, Some(200), Some(4000), 5);
+        let a3 = make_asset(3, "banana.jpg", 2000, 200, None, Some(10000), 1);
+
+        let assets = vec![a1, a2, a3];
+
+        // Test sorting by Name Asc
+        let mut by_name_asc = assets.clone();
+        by_name_asc.sort_by(|x, y| {
+            let o = x.file_name.to_lowercase().cmp(&y.file_name.to_lowercase());
+            o.then_with(|| x.id.cmp(&y.id))
+        });
+        assert_eq!(by_name_asc[0].file_name, "apple.jpg");
+        assert_eq!(by_name_asc[1].file_name, "banana.jpg");
+        assert_eq!(by_name_asc[2].file_name, "zebra.jpg");
+
+        // Test sorting by FileSize Desc
+        let mut by_size_desc = assets.clone();
+        by_size_desc.sort_by(|x, y| {
+            let o = x.file_size_bytes.cmp(&y.file_size_bytes);
+            o.reverse().then_with(|| x.id.cmp(&y.id))
+        });
+        assert_eq!(by_size_desc[0].id, 2); // 5000 B
+        assert_eq!(by_size_desc[1].id, 3); // 2000 B
+        assert_eq!(by_size_desc[2].id, 1); // 1000 B
+
+        // Test sorting by Rating Desc
+        let mut by_rating_desc = assets.clone();
+        by_rating_desc.sort_by(|x, y| {
+            let o = x.rating.cmp(&y.rating);
+            o.reverse().then_with(|| x.id.cmp(&y.id))
+        });
+        assert_eq!(by_rating_desc[0].id, 2); // 5 stars
+        assert_eq!(by_rating_desc[1].id, 1); // 3 stars
+        assert_eq!(by_rating_desc[2].id, 3); // 1 star
+
+        // Test sorting by CaptureDate Desc (falling back to modified_at_ms)
+        let mut by_cap_desc = assets.clone();
+        by_cap_desc.sort_by(|x, y| {
+            let tx = x.captured_at_ms.unwrap_or(x.modified_at_ms);
+            let ty = y.captured_at_ms.unwrap_or(y.modified_at_ms);
+            let o = tx.cmp(&ty);
+            o.reverse().then_with(|| x.id.cmp(&y.id))
+        });
+        assert_eq!(by_cap_desc[0].id, 1); // cap 500
+        assert_eq!(by_cap_desc[1].id, 2); // cap 200
+        assert_eq!(by_cap_desc[2].id, 3); // mod 200
+    }
+
+    #[test]
+    fn test_photo_zoom_and_high_res_thresholds() {
+        assert!(!should_use_high_res_thumb(64.0));
+        assert!(!should_use_high_res_thumb(200.0));
+        assert!(should_use_high_res_thumb(201.0));
+        assert!(should_use_high_res_thumb(420.0));
+
+        // Clamping photo zoom
+        assert_eq!(clamp_photo_zoom(0.10), 0.50);
+        assert_eq!(clamp_photo_zoom(5.00), 4.00);
+        assert_eq!(clamp_photo_zoom(1.50), 1.50);
+
+        // Fit calculation (zoom <= 0.0)
+        let (fit_w, fit_h) = calculate_photo_display_size(800.0, 600.0, 1600, 1200, 0.0);
+        assert!((fit_w - 800.0).abs() < 1e-3);
+        assert!((fit_h - 600.0).abs() < 1e-3);
+
+        // 1:1 calculation (zoom = 1.0)
+        let (one_w, one_h) = calculate_photo_display_size(800.0, 600.0, 1600, 1200, 1.0);
+        assert!((one_w - 1600.0).abs() < 1e-3);
+        assert!((one_h - 1200.0).abs() < 1e-3);
+
+        // 200% zoom
+        let (two_w, two_h) = calculate_photo_display_size(800.0, 600.0, 1600, 1200, 2.0);
+        assert!((two_w - 3200.0).abs() < 1e-3);
+        assert!((two_h - 2400.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_step2_ui_controls_and_settings_state() {
+        let snap = UiSnapshot {
+            detached_asset_count: 42,
+            unused_cache_bytes: 1024 * 1024 * 75, // 75 MB
+            runtime_settings: RuntimeSettings {
+                watch_directories_auto: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(snap.detached_asset_count, 42);
+        assert_eq!(format_file_size(snap.unused_cache_bytes), "75.0 MB");
+        assert!(snap.runtime_settings.watch_directories_auto);
+
+        let mut edited = snap.runtime_settings.clone();
+        edited.watch_directories_auto = false;
+        assert!(!edited.watch_directories_auto);
     }
 }

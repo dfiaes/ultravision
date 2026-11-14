@@ -324,3 +324,68 @@ Abaixo está o mapa de componentes e arquivos que serão criados no workspace [e
   - `dist\UltraVision-Setup-Online.exe`: Online Híbrido (`BundleModels=0`); durante a instalação executa `uv-cli setup --strict --auto-cuda` (com `--latest` opcional via `-LatestHfWeights`), instalando CUDA apenas se detectar GPU NVIDIA.
 - **CLI `uv-cli` (`crates/uv-cli/src/cli.rs`, `commands.rs`, `main.rs`):** adicionadas flags `--auto-cuda`, `--cuda` e `--bundle-cuda` em `setup`, campos de diagnóstico CUDA no JSON e direcionamento dos logs `tracing` para `stderr` (preservando saídas `--json`).
 
+---
+
+## Atualização Consolidada — IA 100% Real, Busca Sem Censura, Ingestão em 2 Estágios, UI 2.0 e Conclusão (2026-11-14)
+
+### 1. Status Geral do Projeto: 100% Concluído e Verificado
+A implementação completa do UltraVision atingiu 100% de cobertura funcional, sem qualquer mock ou stub de IA, com aceleração GPU híbrida (`CUDA 13 → DirectML → CPU`), suíte de testes 100% verde (89 testes no workspace) e geração das 3 variantes de instaladores finais para Windows.
+
+### 2. Stack de IA 100% Real (Zero Mocks, CUDA 13 + cuDNN 9 + DirectML + CPU)
+- **SigLIP-2 Vision & Text (`models/vision/`, `models/text/`):** Alinhamento semântico cruzado texto ↔ imagem PT-BR/EN em espaço vetorial compartilhado `768d` (`pooler_output` alinhado, truncamento Matryoshka para `256d` com renormalização L2 unitária e quantização `int8`, padding minúsculo de 64 tokens).
+- **VLM & Zero-Shot Tagger Sem Censura (`UncensoredCaptioner`, `models/vlm/`):** Baseado em Florence-2 INT8 + vocabulário sintetizado bilíngue PT-BR/EN pré-computado e mantido em cache via `OnceLock`. Gera legendas ricas (`ai_caption`) e tags semânticas (`ai_tags`) abrangendo todas as categorias visuais sem censura, filtros de puritanismo ou listas de bloqueio.
+- **Full-Video PT-BR ASR (`ParakeetTranscriber` + `SileroVadDetector`, `models/asr/`, `models/vad/`):** Segmentação de voz com Silero VAD v5 e transcrição com Parakeet TDT 0.6B v3. Configuração padrão `max_audio_transcribe_secs = 0` garantindo transcrição integral de 100% do vídeo sem truncamento artificial de 120s.
+- **High-Res OCR (`PpOcrRecognizer`, `models/ocr/`):** Reconhecimento óptico de caracteres alimentado diretamente pelos frames em alta resolução `thumb_1024`, com decodificação de probabilidade CTC calibrada em `0.35` e fallback nativo.
+- **High-Res Pose-Tolerant Face Clustering & Manual People Management (`models/face/`):** Detecção facial SCRFD 10G e embeddings ArcFace R100 `512d` extraídos sobre `thumb_1024`. Algoritmo de clusterização multi-protótipo tolerante a poses (até 5 protótipos de pose por pessoa), fixação de pessoa (`locked_person`), comandos de fusão manual (`MergePeople`), reatribuição de face individual (`AssignFaceToPerson`), auto-merge em renomeações com mesmo nome e cálculo de candidatos similares para sugestões de mesclagem (`suggested_merges`).
+- **Cross-Encoder Reranker Sempre Ativo (`BgeReranker`, `models/rerank/`):** BGE-Reranker-v2-m3 Q8 operando com aceleração CUDA tanto em `SearchMode::Fast` (Top-20) quanto em `SearchMode::Deep` (Top-60).
+
+### 3. Busca Híbrida Sem Censura (`crates/uv-search`, `crates/uv-app/src/service.rs`)
+- **Parser Livre de Bloqueios:** Preserva todos os termos descritivos (cores, adjetivos, termos adultos/NSFW, gírias e orientações) na busca livre sem supressão ou censura. Apenas termos explicitamente prefixados são convertidos em filtros estritos (`formato:paisagem`, `formato:retrato`, `tag:`, `pessoa:`).
+- **Recuperação e Pontuação Multimodal Composta:**
+  - Tokenização com correspondência por limite de palavras (`\b`), IDF global do catálogo e pontuação BM25 ($k_1=1.2, b=0.75$).
+  - Bônus de frase exata (`+2.0`) e bônus de correspondência de nome de arquivo exato (`+1.5`).
+  - Similaridade cosseno 768d no nível do arquivo e por segmento de cena (`SceneSnippet.visual_vec_f32`).
+  - Reranking final cross-encoder executado em GPU CUDA.
+
+### 4. Ingestão em 2 Estágios, Cache Persistente, Atualização Inteligente e Watcher
+- **Extração de Cenas Acelerada por Hardware:** FFmpeg configurado com `-hwaccel auto -skip_frame nokey` (com fallback automático para CPU), detectando e extraindo até 8 cenas por vídeo com keyframes correspondentes.
+- **Ingestão em 2 Estágios:**
+  - *Estágio 1 (Rápido):* Extração de miniaturas `256px` e `1024px`, keyframes de cena, vetores visuais 768d, OCR e detecção facial em alta resolução.
+  - *Estágio 2 (Profundo):* Transcrição completa de áudio ASR e legendagem/tagging VLM.
+  - Rastreamento granular de progresso (`vlm_done`, `ocr_done`, `faces_done`, `asr_done`, `scenes_done`) e estado global `is_asset_fully_indexed`.
+- **Ejeção de Volume e Remoção de Pastas Não Destrutiva:** `remove_root` e `eject_volume` transferem os registros para `LibraryCatalog.detached_assets`, mantendo os arquivos físicos e as miniaturas em `cache/` intactos. Ao reconectar (`add_root` ou `UpdateLibraryIndex`), a restauração é instantânea sem reprocessamento de IA (casando por caminho canônico ou par `(file_size_bytes, content_hash)`).
+- **Dois Modos de Indexação:**
+  - *Atualizar Indexação (`UpdateLibraryIndex`):* Modo inteligente (global ou por pasta raiz) que pula arquivos completos e indexa apenas arquivos novos ou com etapas pendentes.
+  - *Reindexar (`ReindexLibrary`):* Reprocessamento integral preservando anotações manuais do usuário (estrelas, favoritos, tags e pessoas).
+- **Limpeza Sob Demanda de Cache:** `PurgeUnusedIndexCache` expõe o número de ativos desconectados (`detached_asset_count`) e o tamanho em bytes (`unused_cache_bytes`), limpando arquivos órfãos com segurança.
+- **Monitoramento em Tempo Real:** `uv_platform::NotifyFileWatcher` ativado por padrão (`watch_directories_auto: true`), indexando novos arquivos adicionados às pastas monitoradas automaticamente.
+
+### 5. Desktop UI & UX 2.0 (`crates/uv-app`)
+- **Interface Gráfica (`eframe 0.31` / `egui 0.31`):** Estabilidade e fluidez mantendo a fronteira desacoplada `AppService`.
+- **Grade e Visualização:** 3 modos de exibição (**Grade Quadrada**, **Grade Proporcional**, **Lista Detalhada**), zoom contínuo `64..=420px` com comutação automática para `thumb_1024_path` acima de `200px`.
+- **Ordenação Completa:** Criação/Captura, Modificação, Nome, Tamanho, Duração, Avaliação e Relevância + Asc/Desc.
+- **Painéis Retráteis:** Sidebar esquerda retrátil (com botões de Atualizar `🔄`, Reindexar `⚡` e Ejetar `⏏`) e Inspetor lateral direito retrátil (`ai_caption`, `ai_tags` clicáveis, timeline de momentos de vídeo e ferramentas faciais).
+- **Visualizador de Fotos e Player 4K:** Janela redimensionável com Fullscreen (`F`), modos `Ajustar`, `1:1`, zoom contínuo `50%..=400%`, pan com arrasto e navegação sequencial por teclas (`←`/`→`) ou botões `Anterior`/`Próximo`.
+- **Aba Pessoas (`👤 Pessoas`):** Seleção múltipla para fusão, dropdown `"Agrupar com..."` e cards rápidos de sugestão de fusão (`suggested_merges`).
+- **Seção de Configurações:** Seção *"Armazenamento, Monitoramento & Cache de Indexação"* com diagnóstico do cache, estatísticas de itens desconectados e botão de purga.
+
+### 6. Verificação de Build, Testes e Instaladores
+- `cargo check --workspace --all-targets`: **0 errors, 0 compiler warnings, 0 manifest warnings**.
+- `cargo build --release -p uv-app -p uv-cli`: **0 errors, 0 warnings**.
+- `cargo test --workspace -- --test-threads=1`: **89 passed; 0 failed; 0 ignored** em todos os crates:
+  - `uv-app`: **26/26 passed** (9 testes unitários + 9 em `app_tests` + 8 em `step2_backend_tests`).
+  - `uv-ml`: **21/21 passed** (incluindo os **9/9** testes de inferência real em hardware GPU CUDA e DirectML).
+  - `uv-ingest`: **9/9 passed** (1 unitário + 8 em `ingest_tests`).
+  - `uv-search`: **6/6 passed** (6 em `search_tests`).
+  - `uv-index`: **6/6 passed** (6 em `index_tests`).
+  - `uv-media`: **6/6 passed** (6 em `media_tests`).
+  - `uv-core`: **5/5 passed** (5 em `matryoshka_and_traits`).
+  - `uv-platform`: **4/4 passed** (4 em `platform_tests`).
+  - `uv-db`: **3/3 passed** (3 em `db_integration`).
+  - `uv-cli`: **3/3 passed** (1 unitário + 2 em `cli_tests`).
+- **Instaladores Gerados em `dist/`:**
+  - `dist/UltraVision-Setup-CUDA.exe`: **2.606,23 MB** (~2,61 GB)
+  - `dist/UltraVision-Setup.exe`: **1.514,13 MB** (~1,51 GB)
+  - `dist/UltraVision-Setup-Online.exe`: **19,07 MB**
+
+

@@ -120,8 +120,18 @@ impl DefaultThumbnailer {
         })?;
 
         let ts_sec = (ts_ms.max(0) as f64) / 1000.0;
-        let output = Command::new(ffmpeg)
-            .args(["-v", "error", "-ss", &format!("{ts_sec:.3}"), "-i"])
+        let hw_res = Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-hwaccel",
+                "auto",
+                "-skip_frame",
+                "nokey",
+                "-ss",
+                &format!("{ts_sec:.3}"),
+                "-i",
+            ])
             .arg(path)
             .args([
                 "-frames:v",
@@ -132,7 +142,26 @@ impl DefaultThumbnailer {
                 "png",
                 "pipe:1",
             ])
-            .output()?;
+            .output();
+
+        let output = match hw_res {
+            Ok(out) if out.status.success() && !out.stdout.is_empty() => out,
+            _ => {
+                Command::new(ffmpeg)
+                    .args(["-v", "error", "-ss", &format!("{ts_sec:.3}"), "-i"])
+                    .arg(path)
+                    .args([
+                        "-frames:v",
+                        "1",
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "png",
+                        "pipe:1",
+                    ])
+                    .output()?
+            }
+        };
 
         if !output.status.success() || output.stdout.is_empty() {
             let stderr = String::from_utf8_lossy(&output.stderr);

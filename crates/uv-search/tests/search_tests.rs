@@ -963,3 +963,50 @@ fn color_aspect_ratio_smart_folders_people_and_duplicates_work_end_to_end() {
     assert_eq!(dups[0].match_kind, DuplicateMatchKind::ExactHash);
     assert_eq!(dups[0].recommended_keep_id, blue_portrait);
 }
+
+#[test]
+fn descriptive_words_preserved_without_filter_stripping_and_zero_censorship() {
+    let mut tags = HashMap::new();
+    tags.insert("paisagem".to_owned(), 101);
+    tags.insert("sensual".to_owned(), 102);
+
+    let mut people = HashMap::new();
+    people.insert("Carlos".to_owned(), 201);
+
+    let planner = DeterministicQueryPlanner::with_catalog_maps(people, HashMap::new(), tags);
+    let ctx = PlannerContext::default();
+
+    // 1. "linda paisagem" must NOT be stripped into aspect ratio landscape or tag 101
+    let p1 = planner.parse_detailed("linda paisagem na praia", &ctx);
+    assert!(p1.plan.filters.aspect_ratio.is_none());
+    assert!(p1.plan.filters.tags.is_empty());
+    let sem1 = p1.plan.semantic_text.expect("semantic_text should exist");
+    assert!(sem1.contains("paisagem"), "paisagem must remain in semantic text: {sem1}");
+    assert!(sem1.contains("praia"), "praia must remain in semantic text: {sem1}");
+
+    // 2. Explicit "formato:paisagem" DOES set landscape aspect ratio
+    let p2 = planner.parse_detailed("fotos formato:paisagem", &ctx);
+    assert_eq!(
+        p2.plan.filters.aspect_ratio.as_ref().and_then(|a| a.kind),
+        Some(AspectRatioKind::Landscape)
+    );
+
+    // 3. Explicit "tag:paisagem" or "#paisagem" DOES set tag filter
+    let p3 = planner.parse_detailed("tag:paisagem ano passado", &ctx);
+    assert_eq!(p3.plan.filters.tags, vec![101]);
+
+    // 4. Zero censorship: explicit/adult/NSFW queries are never blocked or censored
+    let p4 = planner.parse_detailed("retrato sensual de lingerie na cama", &ctx);
+    assert!(p4.plan.filters.aspect_ratio.is_none());
+    assert!(p4.plan.filters.tags.is_empty());
+    let sem4 = p4.plan.semantic_text.expect("semantic_text should exist");
+    assert!(sem4.contains("retrato"), "retrato must remain in query: {sem4}");
+    assert!(sem4.contains("sensual"), "sensual must remain in query: {sem4}");
+    assert!(sem4.contains("lingerie"), "lingerie must remain in query: {sem4}");
+
+    // 5. "tipo:video" or "kind:photo" sets kind filter
+    let p5 = planner.parse_detailed("tipo:video cachorro correndo", &ctx);
+    assert_eq!(p5.plan.filters.kinds.as_deref(), Some([AssetKind::Video].as_slice()));
+    let sem5 = p5.plan.semantic_text.expect("semantic_text should exist");
+    assert!(sem5.contains("cachorro"), "cachorro must remain in query: {sem5}");
+}

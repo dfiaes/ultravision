@@ -406,7 +406,8 @@ pub fn model_ids_for_role(role: ModelRole) -> &'static [ModelId] {
         ModelRole::Ocr => &[model_ids::OCR_PPOCRV6_SMALL],
         ModelRole::Face => &[model_ids::FACE_SCRFD_2_5G, model_ids::FACE_ARCFACE_R100],
         ModelRole::Rerank => &[model_ids::RERANK_BGE_V2_M3],
-        ModelRole::Llm | ModelRole::Vlm => &[],
+        ModelRole::Vlm => &[model_ids::VLM_FLORENCE2_BASE],
+        ModelRole::Llm => &[],
     }
 }
 

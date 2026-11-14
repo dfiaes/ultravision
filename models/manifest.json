@@ -12,8 +12,8 @@
       "license": "Apache-2.0",
       "max_tokens": 64,
       "prefixes": {
-        "query": "task: search result | query: ",
-        "document": "title: none | text: "
+        "query": "",
+        "document": ""
       },
       "files": [
         {
@@ -206,6 +206,58 @@
           "sha256": "8bf8afbfd11306bd872018c53bfdf2e160a56f8edbcf49933324404791c148d3",
           "blake3": "6b125367faacadc927af65361f5d64bbe95c2befe6e3c337b72830193f59b34b",
           "url": "https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX/resolve/main/tokenizer.json"
+        }
+      ]
+    },
+    {
+      "id": "vlm.florence2-base@1.0@int8",
+      "role": "vlm",
+      "name": "Florence-2-base-ft INT8 (Multitask VLM + Detailed Captioner)",
+      "version": "1.0.0",
+      "dtype": "int8",
+      "license": "MIT",
+      "files": [
+        {
+          "path": "vlm/config.json",
+          "bytes": 5432,
+          "sha256": "d90c22ed72eb55291f183fcd9b98ebd3bd3d92bfcffb6c7f6e1606085e793525",
+          "blake3": "49b3e6ee3b919fc583fe8e4994ca519d07042be756bf0b6d9943a143a0f31063",
+          "url": "https://huggingface.co/onnx-community/Florence-2-base-ft/resolve/main/config.json"
+        },
+        {
+          "path": "vlm/tokenizer.json",
+          "bytes": 2297961,
+          "sha256": "d69dcdb2323e124ac4f800cb9863ddccea0d7bb11e16125e8df3bd60f2f8aeac",
+          "blake3": "5d7415bbdbb683bb8c0c2d8de2294856a3de8153e323e04170ce93d2199e63f1",
+          "url": "https://huggingface.co/onnx-community/Florence-2-base-ft/resolve/main/tokenizer.json"
+        },
+        {
+          "path": "vlm/vision_encoder_int8.onnx",
+          "bytes": 93746478,
+          "sha256": "d7876c1ab0f7ec11998942ca189e99a775c5a4a912b813c7745d0f6fa9343487",
+          "blake3": "4190134eaf3b6b64bfe1362df510d48d2ed6a2704604521903772fa198197ed2",
+          "url": "https://huggingface.co/onnx-community/Florence-2-base-ft/resolve/main/onnx/vision_encoder_int8.onnx"
+        },
+        {
+          "path": "vlm/encoder_model_int8.onnx",
+          "bytes": 43651493,
+          "sha256": "f4ad7a68f1fb875d3bcf735ea14a7021b7ba7e83baf7cf10289881b4ed6d9b85",
+          "blake3": "5fd1d9d7991f77b9ebb00c89a1b1ac1db3af2c02dd2407c4444fe732cbd3241d",
+          "url": "https://huggingface.co/onnx-community/Florence-2-base-ft/resolve/main/onnx/encoder_model_int8.onnx"
+        },
+        {
+          "path": "vlm/embed_tokens_int8.onnx",
+          "bytes": 39390433,
+          "sha256": "6b2258db1c8ee9b160576ccde3cd3814d83a2edaed0dd1c6ca9ff3c38fa62214",
+          "blake3": "7ec57cbb4d2194de1501cdc20f6d2989d15468cf5c8564812814cd7c390edab6",
+          "url": "https://huggingface.co/onnx-community/Florence-2-base-ft/resolve/main/onnx/embed_tokens_int8.onnx"
+        },
+        {
+          "path": "vlm/decoder_model_merged_int8.onnx",
+          "bytes": 98177697,
+          "sha256": "f22f52f980c33df0efa15932c2f3db6d9d3595ce6387eca938b8cfe23dc4c641",
+          "blake3": "0c24cdef7ef47bcf12167bb49b78cececf561d5ce48fc03610bf48292062cdf6",
+          "url": "https://huggingface.co/onnx-community/Florence-2-base-ft/resolve/main/onnx/decoder_model_merged_int8.onnx"
         }
       ]
     }

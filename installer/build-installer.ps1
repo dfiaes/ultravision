@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Automated build script for the UltraVision Max Windows installer (Inno Setup 6).
+    Automated build script for the UltraVision Windows installer (Inno Setup 6).
 
 .DESCRIPTION
     Runs workspace tests (unless -SkipTests), compiles uv-app and uv-cli in release mode
@@ -50,7 +50,7 @@ try {
         }
     }
 
-    Write-Host "=== UltraVision Max Installer Build (v$Version) ===" -ForegroundColor Cyan
+    Write-Host "=== UltraVision Installer Build (v$Version) ===" -ForegroundColor Cyan
 
     # 1. Locate Inno Setup 6 compiler (ISCC.exe)
     $isccCandidates = @(

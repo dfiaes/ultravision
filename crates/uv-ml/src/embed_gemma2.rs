@@ -12,6 +12,7 @@ use uv_core::{
 use crate::manager::{ModelManagerConfig, OrtModelManager};
 use crate::ort_runtime::{
     OrtSessionHandle, blake3_weighted_projection, f32_slice_to_f16_bytes, l2_normalize_in_place,
+    pool_masked_hidden_state,
 };
 use crate::semantics::{
     SHARED_SEMANTIC_DIM, concept_activations_from_text, concept_activations_from_visual,
@@ -333,6 +334,43 @@ impl EmbeddingGemma2Embedder {
         Ok(out)
     }
 
+    /// Computes full 768-dimensional L2-normalized embedding for a text query (PT-BR / EN).
+    pub fn embed_text_768(&self, text: &str) -> Result<Vec<f32>, UvError> {
+        let _guard = self.manager.acquire(ModelRole::EmbedText)?;
+        let sessions = self.manager.sessions_for(ModelRole::EmbedText);
+        match sessions.first() {
+            Some(session) if !session.is_compact_model() => self.infer_text_onnx(session, text),
+            _ => {
+                let prompt = format_gemma2_prompt(text, TextRole::Query, None);
+                let mut v = self.infer_text_deterministic(&prompt);
+                l2_normalize_in_place(&mut v)?;
+                Ok(v)
+            }
+        }
+    }
+
+    /// Computes full 768-dimensional L2-normalized embedding for an image.
+    pub fn embed_image_768(&self, image: &RgbaImage) -> Result<Vec<f32>, UvError> {
+        validate_rgba_image(image)?;
+        let _guard = self.manager.acquire(ModelRole::EmbedVision)?;
+        let sessions = self.manager.sessions_for(ModelRole::EmbedVision);
+        match sessions.first() {
+            Some(session) if !session.is_compact_model() => self.infer_image_onnx(session, image),
+            _ => {
+                let mut v = self.infer_image_deterministic(image);
+                l2_normalize_in_place(&mut v)?;
+                Ok(v)
+            }
+        }
+    }
+
+    /// Computes direct cosine similarity between an image and a text description in PT-BR or EN.
+    pub fn visual_text_similarity(&self, image: &RgbaImage, text: &str) -> Result<f32, UvError> {
+        let v_img = self.embed_image_768(image)?;
+        let v_txt = self.embed_text_768(text)?;
+        uv_core::cosine_similarity_f32(&v_img, &v_txt)
+    }
+
     fn build_matryoshka(
         &self,
         space: Space,
@@ -378,8 +416,9 @@ impl EmbeddingGemma2Embedder {
         let (input_ids, attention_mask) = if let Some(tokenizer) =
             load_text_tokenizer(session.model_path())
         {
+            let lower_text = text.to_lowercase();
             let encoding = tokenizer
-                .encode(text, true)
+                .encode(lower_text.as_str(), true)
                 .map_err(|e| UvError::Inference(format!("text tokenizer encode failed: {e}")))?;
             const SIGLIP_MAX_LEN: usize = 64;
             let raw_ids = encoding.get_ids();
@@ -419,9 +458,16 @@ impl EmbeddingGemma2Embedder {
         let (shape, raw) = if in_names.len() <= 1 {
             session.run_i64_output(&[1, seq_len], &input_ids, out_idx)?
         } else {
-            session.run_i64_pair(&[1, seq_len], &input_ids, &attention_mask)?
+            session.run_i64_pair_output(&[1, seq_len], &input_ids, &attention_mask, out_idx)?
         };
-        pool_hidden_output(&shape, &raw, self.full_dim)
+
+        if shape.len() == 2 && shape[1] as usize == self.full_dim {
+            let mut vec768 = raw[..self.full_dim].to_vec();
+            l2_normalize_in_place(&mut vec768)?;
+            return Ok(vec768);
+        }
+
+        pool_masked_hidden_state(&shape, &raw, self.full_dim, Some(&attention_mask))
     }
 
     fn infer_image_onnx(
@@ -437,7 +483,14 @@ impl EmbeddingGemma2Embedder {
             .unwrap_or_else(|| if out_names.len() >= 2 { 1 } else { 0 });
         let (shape, raw) =
             session.run_f32_output(&[1, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE], &nchw, out_idx)?;
-        pool_hidden_output(&shape, &raw, self.full_dim)
+
+        if shape.len() == 2 && shape[1] as usize == self.full_dim {
+            let mut vec768 = raw[..self.full_dim].to_vec();
+            l2_normalize_in_place(&mut vec768)?;
+            return Ok(vec768);
+        }
+
+        pool_masked_hidden_state(&shape, &raw, self.full_dim, None)
     }
 
     fn infer_audio_onnx(
@@ -708,14 +761,46 @@ fn preprocess_normalized_224(image: &RgbaImage, mean: [f32; 3], std: [f32; 3]) -
     let w = image.width as usize;
     let h = image.height as usize;
 
+    if w == 0 || h == 0 {
+        return out;
+    }
+
+    let scale_x = w as f32 / VISION_INPUT_SIZE as f32;
+    let scale_y = h as f32 / VISION_INPUT_SIZE as f32;
+
     for dy in 0..VISION_INPUT_SIZE {
-        let sy = (dy * h) / VISION_INPUT_SIZE;
+        let src_y = (dy as f32 + 0.5) * scale_y - 0.5;
+        let y0 = (src_y.floor() as isize).clamp(0, (h - 1) as isize) as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = (src_y - y0 as f32).clamp(0.0, 1.0);
+        let inv_fy = 1.0 - fy;
+
         for dx in 0..VISION_INPUT_SIZE {
-            let sx = (dx * w) / VISION_INPUT_SIZE;
-            let src = (sy * w + sx) * 4;
+            let src_x = (dx as f32 + 0.5) * scale_x - 0.5;
+            let x0 = (src_x.floor() as isize).clamp(0, (w - 1) as isize) as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = (src_x - x0 as f32).clamp(0.0, 1.0);
+            let inv_fx = 1.0 - fx;
+
+            let w00 = inv_fx * inv_fy;
+            let w10 = fx * inv_fy;
+            let w01 = inv_fx * fy;
+            let w11 = fx * fy;
+
+            let idx00 = (y0 * w + x0) * 4;
+            let idx10 = (y0 * w + x1) * 4;
+            let idx01 = (y1 * w + x0) * 4;
+            let idx11 = (y1 * w + x1) * 4;
+
             let dst = dy * VISION_INPUT_SIZE + dx;
+
             for c in 0..3 {
-                let norm = (image.data[src + c] as f32) / 255.0;
+                let p00 = image.data[idx00 + c] as f32;
+                let p10 = image.data[idx10 + c] as f32;
+                let p01 = image.data[idx01 + c] as f32;
+                let p11 = image.data[idx11 + c] as f32;
+                let val = w00 * p00 + w10 * p10 + w01 * p01 + w11 * p11;
+                let norm = val / 255.0;
                 out[c * plane + dst] = (norm - mean[c]) / std[c];
             }
         }
