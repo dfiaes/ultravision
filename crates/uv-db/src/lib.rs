@@ -1,0 +1,23 @@
+//! SQLite WAL persistence, migrations, FTS5, vector tables, and priority writer actor for UltraVision.
+
+pub mod actor;
+pub mod conn;
+pub mod error;
+pub mod repos;
+
+pub use actor::{DbHandle, DbWriterActor, WriterConfig};
+pub use conn::{
+    DbCheckReport, apply_ro_pragmas, apply_rw_pragmas, db_check, open_in_memory, open_ro, open_rw,
+    run_migrations,
+};
+pub use error::{OptionalExt, SqliteResultExt, db_err, now_unix_ms, with_savepoint};
+pub use repos::{
+    AlbumRecord, AssetFtsHit, AssetRecord, AssetRepo, AssetStatus, CapturedSrc, DerivativeKind,
+    DerivativeRecord, DerivativeRepo, FaceRecord, FrameReason, FrameRecord, FrameRepo, JobRecord,
+    JobRepo, JobState, ModelRecord, ModelRepo, NewAsset, NewDerivative, NewFace, NewFrame, NewJob,
+    NewOcrBlock, NewPlace, NewScene, NewSearchEvent, NewSearchImpression, NewTranscriptSegment,
+    NewTranscriptWord, NewVectorEntry, OcrFtsHit, PersonFaceRepo, PersonRecord, PersonSummary,
+    SceneRecord, SceneRepo, SearchRepo, SmartFolderRecord, StoredVectorRow, TagAlbumRepo,
+    TagRecord, TranscriptFtsHit, VolumeRecord, VolumeRepo, append_asset_filter_clauses,
+    sanitize_fts5_query,
+};

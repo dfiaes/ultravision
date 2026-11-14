@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "fixtures": [
+    {
+      "id": "photos-1k",
+      "gate": "D3",
+      "rel_path": "photos-1k",
+      "description": "1,000 test photos for M0 ingestion benchmark",
+      "required": false
+    },
+    {
+      "id": "queries-jsonl",
+      "gate": "D4",
+      "rel_path": "queries.jsonl",
+      "description": "Reference search queries for Recall@10 and p95 latency",
+      "required": false
+    },
+    {
+      "id": "video-4k",
+      "gate": "D6",
+      "rel_path": "video-4k",
+      "description": "4K H.264/HEVC reference clips for playback & seek spike",
+      "required": false
+    }
+  ]
+}

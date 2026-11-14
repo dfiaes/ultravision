@@ -1,0 +1,13 @@
+//! PT-BR query normalizer/parser, composite multimodal search orchestrator, and Moment/Evidence builder.
+
+pub mod normalizer;
+pub mod orchestrator;
+pub mod parser;
+
+pub use normalizer::{fold_diacritics_char, normalize_ptbr, tokenize_ptbr};
+pub use orchestrator::{
+    SearchEmbedder, SearchOrchestrator, SearchOutput, parse_smart_folder_query,
+};
+pub use parser::{DetailedQueryPlan, DeterministicQueryPlanner, days_from_civil};
+pub use uv_db::{PersonSummary, SmartFolderRecord};
+pub use uv_index::{DuplicateAssetInfo, DuplicateGroup, DuplicateMatchKind, DuplicateOptions};

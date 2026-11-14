@@ -1,0 +1,2224 @@
+//! End-to-end ingestion orchestrator integrating `uv-platform`, `uv-media`, `uv-ml`, `uv-db`,
+//! and `uv-index`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use uv_core::{
+    AssetId, AssetKind, AudioInput, AudioSamples, CancelToken, FaceDetector, FaceEncoder, FrameId,
+    FrameRef, ImageInput, MediaProbe, Ocr, PixelFormat, ProgressSink, Rect, RefKind, RgbaImage,
+    SceneDetector, SceneId, SceneOptions, SceneSpan, TextRole, ThumbRequest, ThumbVariant,
+    TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions, VectorIndex,
+    VideoDecoder, VolumeKind, VolumeProvider, VolumeState, WatchEvent, WatchEventKind,
+};
+use uv_db::{
+    AssetRecord, AssetRepo, AssetStatus, CapturedSrc, DbHandle, DerivativeKind, DerivativeRepo,
+    FrameReason, FrameRepo, JobRecord, NewAsset, NewDerivative, NewFace, NewFrame, NewJob,
+    NewOcrBlock, NewScene, NewTranscriptSegment, NewTranscriptWord, PersonFaceRepo, SceneRepo,
+    SearchRepo, VolumeRecord, VolumeRepo, now_unix_ms,
+};
+use uv_index::SqliteVecIndex;
+use uv_media::{
+    DefaultMediaProbe, DefaultThumbnailer, FfmpegSceneDetector, FfmpegVideoDecoder,
+    content_addressed_rel_path, content_hash, hamming_distance, phash_file, phash_from_rgba,
+    quick_hash,
+};
+use uv_ml::{
+    ArcFaceEncoder, EmbeddingGemma2Embedder, ParakeetTranscriber, PpOcrRecognizer,
+    ScrfdFaceDetector, SileroVadDetector,
+};
+use uv_platform::WindowsVolumeProvider;
+
+use crate::organize::{
+    BestShotOptions, BurstGroup, DuplicateGroup, DuplicateOptions, FaceClusterOptions,
+    FaceClusterReport, OrganizationReport, cluster_faces, compute_rgba_sharpness_and_quality,
+    find_duplicates, select_best_shots,
+};
+use crate::pipeline::{
+    IngestConfig, IngestProfile, IngestStats, dynamic_to_rgba, load_wav_mono_16k,
+    matryoshka_to_vector_parts, write_waveform_png,
+};
+use crate::queue::{JobPriority, JobQueue, RetryDisposition, compute_input_key, job_kinds};
+use crate::scanner::{DiscoveredFile, classify_extension, normalize_rel_path, scan_directory};
+
+const STAGE_OFFSET_PROBE: i32 = 0;
+const STAGE_OFFSET_THUMB: i32 = 1;
+const STAGE_OFFSET_SCENE: i32 = 2;
+const STAGE_OFFSET_KEYFRAMES: i32 = 3;
+const STAGE_OFFSET_VAD: i32 = 4;
+const STAGE_OFFSET_ASR: i32 = 5;
+const STAGE_OFFSET_OCR: i32 = 6;
+const STAGE_OFFSET_FACE: i32 = 7;
+const STAGE_OFFSET_EMBED_VISUAL: i32 = 8;
+const STAGE_OFFSET_EMBED_AUDIO: i32 = 9;
+const STAGE_OFFSET_EMBED_TEXT: i32 = 10;
+
+/// Orchestrates directory scanning, D9 incremental reconciliation, crash recovery, and
+/// multimodal AI/media pipeline execution.
+pub struct IngestOrchestrator {
+    db: DbHandle,
+    vec_index: Arc<SqliteVecIndex>,
+    config: IngestConfig,
+    worker_id: String,
+    probe: DefaultMediaProbe,
+    thumb: DefaultThumbnailer,
+    scene_detector: FfmpegSceneDetector,
+    video_decoder: FfmpegVideoDecoder,
+    embedder: EmbeddingGemma2Embedder,
+    vad: SileroVadDetector,
+    transcriber: ParakeetTranscriber,
+    ocr: PpOcrRecognizer,
+    face_detector: ScrfdFaceDetector,
+    face_encoder: ArcFaceEncoder,
+    volume_provider: WindowsVolumeProvider,
+}
+
+impl IngestOrchestrator {
+    /// Creates an orchestrator backed by `db` and `vec_index`.
+    pub fn new(db: DbHandle, vec_index: Arc<SqliteVecIndex>, config: IngestConfig) -> Self {
+        let manager = Arc::new(uv_ml::OrtModelManager::from_default_models(
+            uv_ml::ModelManagerConfig::default(),
+        ));
+        Self {
+            db,
+            vec_index,
+            config,
+            worker_id: "uv-ingest-worker-1".to_owned(),
+            probe: DefaultMediaProbe::new(),
+            thumb: DefaultThumbnailer::new(),
+            scene_detector: FfmpegSceneDetector::new(),
+            video_decoder: FfmpegVideoDecoder::new(),
+            embedder: EmbeddingGemma2Embedder::new(Arc::clone(&manager)),
+            vad: SileroVadDetector::new(Arc::clone(&manager)),
+            transcriber: ParakeetTranscriber::new(Arc::clone(&manager)),
+            ocr: PpOcrRecognizer::new(Arc::clone(&manager)),
+            face_detector: ScrfdFaceDetector::new(Arc::clone(&manager)),
+            face_encoder: ArcFaceEncoder::new(manager),
+            volume_provider: WindowsVolumeProvider::new(),
+        }
+    }
+
+    pub fn db(&self) -> &DbHandle {
+        &self.db
+    }
+
+    pub fn vec_index(&self) -> &Arc<SqliteVecIndex> {
+        &self.vec_index
+    }
+
+    pub fn config(&self) -> &IngestConfig {
+        &self.config
+    }
+
+    /// Requeues any `running` jobs whose worker lease expired prior to `now_unix_ms()`.
+    pub fn recover_expired_leases(&self) -> Result<usize, UvError> {
+        let now_ms = now_unix_ms();
+        self.db
+            .write_bulk(move |conn| JobQueue::recover_expired_leases(conn, now_ms))
+    }
+
+    /// Resolves (or registers a deterministic fallback) [`VolumeRecord`] for `root`.
+    pub fn ensure_volume_for_root(&self, root: &Path) -> Result<String, UvError> {
+        let now_ms = now_unix_ms();
+        let record = match self.volume_provider.identify(root) {
+            Ok(info) => VolumeRecord {
+                id: info.id,
+                label: info.label,
+                kind: info.kind,
+                serial: info.serial,
+                mount_path: info.mount_path.map(|p| p.to_string_lossy().into_owned()),
+                fs: info.fs,
+                total_bytes: info
+                    .total_bytes
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                free_bytes: info
+                    .free_bytes
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                last_seen_at: Some(now_ms),
+                state: info.state,
+            },
+            Err(_) => {
+                let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                let digest = blake3::hash(canon.to_string_lossy().as_bytes());
+                let guid = format!("uv-local-{}", &digest.to_hex()[..16]);
+                VolumeRecord {
+                    id: guid,
+                    label: root
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "local".to_owned()),
+                    kind: VolumeKind::Fixed,
+                    serial: None,
+                    mount_path: Some(canon.to_string_lossy().into_owned()),
+                    fs: None,
+                    total_bytes: None,
+                    free_bytes: None,
+                    last_seen_at: Some(now_ms),
+                    state: VolumeState::Online,
+                }
+            }
+        };
+
+        let vol_id = record.id.clone();
+        self.db
+            .write_bulk(move |conn| VolumeRepo::upsert(conn, &record))?;
+        Ok(vol_id)
+    }
+
+    /// Runs full crash recovery, directory scan, D9 incremental reconciliation, and job execution
+    /// over `root`.
+    pub fn ingest_root(
+        &self,
+        root: &Path,
+        cancel: &CancelToken,
+        progress: Option<&dyn ProgressSink>,
+    ) -> Result<IngestStats, UvError> {
+        cancel.check()?;
+        std::fs::create_dir_all(&self.config.cache_dir)?;
+
+        let mut stats = IngestStats {
+            leases_recovered: self.recover_expired_leases()?,
+            ..IngestStats::default()
+        };
+
+        let volume_id = self.ensure_volume_for_root(root)?;
+        let discovered = scan_directory(root, cancel)?;
+        stats.scanned = discovered.len();
+
+        let existing = self.load_assets_for_volume(&volume_id)?;
+        let mut by_rel_path: HashMap<String, AssetRecord> = existing
+            .iter()
+            .map(|a| (a.rel_path.clone(), a.clone()))
+            .collect();
+        let seen_rel_paths: HashSet<String> =
+            discovered.iter().map(|f| f.rel_path.clone()).collect();
+        let mut claimed_ids: HashSet<AssetId> = HashSet::new();
+        let mut pending_unmatched: Vec<DiscoveredFile> = Vec::new();
+        let mut touched_assets: Vec<(AssetId, PathBuf, String)> = Vec::new();
+
+        // Pass A: exact rel_path matches (fast skip when size + mtime match).
+        for file in discovered {
+            cancel.check()?;
+            if let Some(rec) = by_rel_path.get(&file.rel_path).cloned() {
+                claimed_ids.insert(rec.id);
+                let same_meta = rec.size_bytes == file.size_bytes && rec.mtime_ns == file.mtime_ns;
+                if same_meta && rec.status == AssetStatus::Ready {
+                    stats.skipped_unchanged += 1;
+                    continue;
+                }
+                if same_meta && rec.status == AssetStatus::Missing {
+                    let asset_id = rec.id;
+                    let now_ms = now_unix_ms();
+                    self.db.write_bulk(move |conn| {
+                        AssetRepo::set_status(conn, asset_id, AssetStatus::Ready, None, now_ms)
+                    })?;
+                    stats.restored += 1;
+                    stats.skipped_unchanged += 1;
+                    continue;
+                }
+
+                let qhash = quick_hash(&file.abs_path)?;
+                if rec.quick_hash.as_deref() == Some(qhash.as_slice())
+                    && rec.status == AssetStatus::Ready
+                {
+                    self.update_asset_stat_metadata(
+                        rec.id,
+                        file.size_bytes,
+                        file.mtime_ns,
+                        &qhash,
+                    )?;
+                    stats.skipped_unchanged += 1;
+                    continue;
+                }
+
+                let chash = content_hash(&file.abs_path)?;
+                if rec.content_hash.as_deref() == Some(chash.as_slice()) {
+                    if rec.status == AssetStatus::Ready {
+                        self.update_asset_stat_metadata(
+                            rec.id,
+                            file.size_bytes,
+                            file.mtime_ns,
+                            &qhash,
+                        )?;
+                        stats.skipped_unchanged += 1;
+                        continue;
+                    }
+                    if rec.status == AssetStatus::Missing {
+                        let asset_id = rec.id;
+                        let now_ms = now_unix_ms();
+                        self.update_asset_stat_metadata(
+                            asset_id,
+                            file.size_bytes,
+                            file.mtime_ns,
+                            &qhash,
+                        )?;
+                        self.db.write_bulk(move |conn| {
+                            AssetRepo::set_status(conn, asset_id, AssetStatus::Ready, None, now_ms)
+                        })?;
+                        stats.restored += 1;
+                        stats.skipped_unchanged += 1;
+                        continue;
+                    }
+                }
+
+                // Content genuinely changed -> invalidate old derivatives/vectors and re-enqueue.
+                self.invalidate_asset_artifacts(rec.id)?;
+                let asset_id = self.upsert_asset_record(
+                    &volume_id,
+                    &file,
+                    &qhash,
+                    &chash,
+                    AssetStatus::Pending,
+                )?;
+                let enq = self.enqueue_stages_for_asset(
+                    asset_id,
+                    &volume_id,
+                    file.kind,
+                    &chash,
+                    self.config.default_priority,
+                )?;
+                stats.jobs_enqueued += enq;
+                stats.modified += 1;
+                touched_assets.push((asset_id, file.abs_path, file.rel_path));
+            } else {
+                pending_unmatched.push(file);
+            }
+        }
+
+        // Pass B: newly discovered paths -> move/rename match vs brand-new asset.
+        for file in pending_unmatched {
+            cancel.check()?;
+            let qhash = quick_hash(&file.abs_path)?;
+            let chash = content_hash(&file.abs_path)?;
+            let candidates = self.find_assets_by_content_hash(&chash)?;
+
+            let moved_match = candidates.into_iter().find(|old| {
+                old.volume_id == volume_id
+                    && !seen_rel_paths.contains(&old.rel_path)
+                    && !claimed_ids.contains(&old.id)
+            });
+
+            if let Some(old) = moved_match {
+                claimed_ids.insert(old.id);
+                by_rel_path.remove(&old.rel_path);
+                let now_ms = now_unix_ms();
+                let new_rel = file.rel_path.clone();
+                let new_name = file.file_name.clone();
+                let new_ext = file.ext.clone();
+                let new_size = file.size_bytes;
+                let new_mtime = file.mtime_ns;
+                let qh_clone = qhash.to_vec();
+                let old_id = old.id;
+                let was_missing = old.status == AssetStatus::Missing;
+                let vol_clone = volume_id.clone();
+
+                self.db.write_bulk(move |conn| {
+                    AssetRepo::update_location(
+                        conn,
+                        old_id,
+                        &vol_clone,
+                        &new_rel,
+                        &new_name,
+                        now_ms,
+                    )?;
+                    conn.execute(
+                        "UPDATE assets SET ext = ?2, size_bytes = ?3, mtime_ns = ?4, quick_hash = ?5, updated_at = ?6 WHERE id = ?1",
+                        rusqlite::params![old_id, new_ext, new_size, new_mtime, qh_clone, now_ms],
+                    )
+                    .map_err(|e| UvError::Database(e.to_string()))?;
+                    if was_missing {
+                        AssetRepo::set_status(conn, old_id, AssetStatus::Ready, None, now_ms)?;
+                    }
+                    AssetRepo::refresh_fts(conn, old_id)
+                })?;
+
+                stats.moved_or_renamed += 1;
+            } else {
+                let asset_id = self.upsert_asset_record(
+                    &volume_id,
+                    &file,
+                    &qhash,
+                    &chash,
+                    AssetStatus::Pending,
+                )?;
+                let enq = self.enqueue_stages_for_asset(
+                    asset_id,
+                    &volume_id,
+                    file.kind,
+                    &chash,
+                    self.config.default_priority,
+                )?;
+                stats.jobs_enqueued += enq;
+                stats.added += 1;
+                touched_assets.push((asset_id, file.abs_path, file.rel_path));
+            }
+        }
+
+        // Pass C: mark vanished assets on this volume as missing (preserving vectors & derivatives).
+        for rec in existing {
+            if !seen_rel_paths.contains(&rec.rel_path)
+                && !claimed_ids.contains(&rec.id)
+                && rec.status != AssetStatus::Missing
+            {
+                let asset_id = rec.id;
+                let now_ms = now_unix_ms();
+                self.db.write_bulk(move |conn| {
+                    AssetRepo::set_status(conn, asset_id, AssetStatus::Missing, None, now_ms)
+                })?;
+                stats.missing_marked += 1;
+            }
+        }
+
+        let mut path_map: HashMap<AssetId, PathBuf> = HashMap::new();
+        for (aid, abs_path, _) in &touched_assets {
+            path_map.insert(*aid, abs_path.clone());
+        }
+
+        self.drain_queue_for_root(root, &path_map, cancel, progress, &mut stats)?;
+        if self.config.profile == IngestProfile::Full
+            && (stats.added + stats.modified > 0 || stats.jobs_executed > 0)
+        {
+            self.organize_library()?;
+        }
+        Ok(stats)
+    }
+
+    /// Clusters detected faces by `vec_face` cosine similarity and updates `people`.
+    pub fn cluster_faces(&self, opts: &FaceClusterOptions) -> Result<FaceClusterReport, UvError> {
+        cluster_faces(&self.db, opts)
+    }
+
+    /// Detects exact (`content_hash`) and near (`phash` / `vec_visual`) duplicate groups.
+    pub fn find_duplicates(&self, opts: &DuplicateOptions) -> Result<Vec<DuplicateGroup>, UvError> {
+        let conn = self.db.read_conn()?;
+        find_duplicates(&conn, opts)
+    }
+
+    /// Groups temporal burst sequences and selects the sharpest/highest-quality best shot.
+    pub fn select_best_shots(&self, opts: &BestShotOptions) -> Result<Vec<BurstGroup>, UvError> {
+        select_best_shots(&self.db, Some(&self.config.cache_dir), opts)
+    }
+
+    /// Runs all Section 5 library organization jobs (`cluster_faces`, `find_duplicates`, `select_best_shots`).
+    pub fn organize_library(&self) -> Result<OrganizationReport, UvError> {
+        let face_clusters = self.cluster_faces(&FaceClusterOptions::default())?;
+        let duplicate_groups = self.find_duplicates(&DuplicateOptions::default())?;
+        let burst_groups = self.select_best_shots(&BestShotOptions::default())?;
+        Ok(OrganizationReport {
+            face_clusters,
+            duplicate_groups,
+            burst_groups,
+        })
+    }
+
+    /// Processes incremental filesystem [`WatchEvent`]s under `root` and drains resulting jobs.
+    pub fn handle_watch_events(
+        &self,
+        root: &Path,
+        events: &[WatchEvent],
+        cancel: &CancelToken,
+        progress: Option<&dyn ProgressSink>,
+    ) -> Result<IngestStats, UvError> {
+        cancel.check()?;
+        let volume_id = self.ensure_volume_for_root(root)?;
+        let mut stats = IngestStats::default();
+        let mut path_map = HashMap::new();
+
+        for ev in events {
+            cancel.check()?;
+            match ev.kind {
+                WatchEventKind::Created | WatchEventKind::Modified => {
+                    if !ev.path.is_file() {
+                        continue;
+                    }
+                    let Some(kind) = ev
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .and_then(classify_extension)
+                    else {
+                        continue;
+                    };
+                    let Ok(rel_path) = normalize_rel_path(root, &ev.path) else {
+                        continue;
+                    };
+                    let meta = std::fs::metadata(&ev.path)?;
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+                        .unwrap_or(0);
+                    let file_name = ev
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let ext = ev
+                        .path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+                    let file = DiscoveredFile {
+                        abs_path: ev.path.clone(),
+                        rel_path: rel_path.clone(),
+                        file_name,
+                        ext,
+                        kind,
+                        size_bytes: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+                        mtime_ns,
+                        ctime_ns: None,
+                    };
+                    let qhash = quick_hash(&ev.path)?;
+                    let chash = content_hash(&ev.path)?;
+
+                    let existing = {
+                        let conn = self.db.read_conn()?;
+                        AssetRepo::get_by_path(&conn, &volume_id, &rel_path)?
+                    };
+
+                    if let Some(rec) = existing {
+                        if rec.content_hash.as_deref() == Some(chash.as_slice())
+                            && rec.status == AssetStatus::Ready
+                        {
+                            self.update_asset_stat_metadata(
+                                rec.id,
+                                file.size_bytes,
+                                file.mtime_ns,
+                                &qhash,
+                            )?;
+                            stats.skipped_unchanged += 1;
+                            continue;
+                        }
+                        self.invalidate_asset_artifacts(rec.id)?;
+                        stats.modified += 1;
+                    } else {
+                        stats.added += 1;
+                    }
+
+                    let asset_id = self.upsert_asset_record(
+                        &volume_id,
+                        &file,
+                        &qhash,
+                        &chash,
+                        AssetStatus::Pending,
+                    )?;
+                    stats.jobs_enqueued += self.enqueue_stages_for_asset(
+                        asset_id,
+                        &volume_id,
+                        kind,
+                        &chash,
+                        JobPriority::INTERACTIVE,
+                    )?;
+                    path_map.insert(asset_id, ev.path.clone());
+                }
+                WatchEventKind::Removed => {
+                    let Ok(rel_path) = normalize_rel_path(root, &ev.path) else {
+                        continue;
+                    };
+                    let existing = {
+                        let conn = self.db.read_conn()?;
+                        AssetRepo::get_by_path(&conn, &volume_id, &rel_path)?
+                    };
+                    if let Some(rec) = existing {
+                        let now_ms = now_unix_ms();
+                        self.db.write_bulk(move |conn| {
+                            AssetRepo::set_status(conn, rec.id, AssetStatus::Missing, None, now_ms)
+                        })?;
+                        stats.missing_marked += 1;
+                    }
+                }
+                WatchEventKind::Renamed => {
+                    let Some(old_path) = ev.old_path.as_deref() else {
+                        continue;
+                    };
+                    let (Ok(old_rel), Ok(new_rel)) = (
+                        normalize_rel_path(root, old_path),
+                        normalize_rel_path(root, &ev.path),
+                    ) else {
+                        continue;
+                    };
+                    let existing = {
+                        let conn = self.db.read_conn()?;
+                        AssetRepo::get_by_path(&conn, &volume_id, &old_rel)?
+                    };
+                    if let Some(rec) = existing {
+                        let new_name = ev
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let now_ms = now_unix_ms();
+                        let vol_clone = volume_id.clone();
+                        self.db.write_bulk(move |conn| {
+                            AssetRepo::update_location(
+                                conn, rec.id, &vol_clone, &new_rel, &new_name, now_ms,
+                            )?;
+                            AssetRepo::refresh_fts(conn, rec.id)
+                        })?;
+                        stats.moved_or_renamed += 1;
+                    }
+                }
+            }
+        }
+
+        self.drain_queue_for_root(root, &path_map, cancel, progress, &mut stats)?;
+        if self.config.profile == IngestProfile::Full
+            && (stats.added + stats.modified > 0 || stats.jobs_executed > 0)
+        {
+            self.organize_library()?;
+        }
+        Ok(stats)
+    }
+
+    /// Drains all runnable jobs currently queued for assets belonging to `root`.
+    pub fn drain_queue_for_root(
+        &self,
+        root: &Path,
+        known_paths: &HashMap<AssetId, PathBuf>,
+        cancel: &CancelToken,
+        progress: Option<&dyn ProgressSink>,
+        stats: &mut IngestStats,
+    ) -> Result<(), UvError> {
+        let mut completed_assets: HashSet<AssetId> = HashSet::new();
+        let total_hint = known_paths.len().max(1);
+
+        loop {
+            cancel.check()?;
+            let now_ms = now_unix_ms();
+            let worker = self.worker_id.clone();
+            let lease_ms = self.config.lease_ms;
+            let Some(job) = self.db.write_bulk(move |conn| {
+                JobQueue::lease_next(conn, &worker, None, now_ms, lease_ms)
+            })?
+            else {
+                break;
+            };
+
+            let Some(asset_id) = job.asset_id else {
+                let ts = now_unix_ms();
+                let handled = match job.kind.as_str() {
+                    job_kinds::CLUSTER_FACES => {
+                        self.cluster_faces(&FaceClusterOptions::default())?;
+                        true
+                    }
+                    job_kinds::FIND_DUPLICATES => {
+                        self.find_duplicates(&DuplicateOptions::default())?;
+                        true
+                    }
+                    job_kinds::SELECT_BEST_SHOTS => {
+                        self.select_best_shots(&BestShotOptions::default())?;
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    self.db
+                        .write_bulk(move |conn| JobQueue::mark_done(conn, job.id, None, ts))?;
+                    stats.jobs_executed += 1;
+                } else {
+                    self.db.write_bulk(move |conn| {
+                        JobQueue::mark_skipped(conn, job.id, "missing_asset_id", ts)
+                    })?;
+                    stats.jobs_skipped += 1;
+                }
+                continue;
+            };
+
+            let asset = {
+                let conn = self.db.read_conn()?;
+                AssetRepo::get_by_id(&conn, asset_id)?
+            };
+            let Some(asset) = asset else {
+                let ts = now_unix_ms();
+                self.db.write_bulk(move |conn| {
+                    JobQueue::mark_skipped(conn, job.id, "asset_not_found", ts)
+                })?;
+                stats.jobs_skipped += 1;
+                continue;
+            };
+
+            let abs_path = known_paths.get(&asset_id).cloned().unwrap_or_else(|| {
+                let mut p = root.to_path_buf();
+                for part in asset.rel_path.split('/') {
+                    if !part.is_empty() {
+                        p.push(part);
+                    }
+                }
+                p
+            });
+
+            if !abs_path.exists() {
+                let ts = now_unix_ms();
+                self.db.write_bulk(move |conn| {
+                    JobQueue::mark_skipped(conn, job.id, "file_missing", ts)
+                })?;
+                stats.jobs_skipped += 1;
+                continue;
+            }
+
+            let res = self.execute_job(&job, &asset, &abs_path, cancel, stats);
+            let finish_ms = now_unix_ms();
+
+            match res {
+                Ok(JobOutcome::Done) => {
+                    self.db.write_bulk(move |conn| {
+                        JobQueue::mark_done(conn, job.id, None, finish_ms)
+                    })?;
+                    stats.jobs_executed += 1;
+                    self.finalize_asset_if_no_remaining_jobs(asset_id, finish_ms)?;
+                    if completed_assets.insert(asset_id)
+                        && let Some(sink) = progress
+                    {
+                        sink.report(
+                            completed_assets.len().min(total_hint) as u64,
+                            total_hint as u64,
+                            Some(&asset.rel_path),
+                        );
+                    }
+                }
+                Ok(JobOutcome::Skipped(reason)) => {
+                    self.db.write_bulk(move |conn| {
+                        JobQueue::mark_skipped(conn, job.id, &reason, finish_ms)
+                    })?;
+                    stats.jobs_skipped += 1;
+                    self.finalize_asset_if_no_remaining_jobs(asset_id, finish_ms)?;
+                }
+                Err(UvError::Cancelled) => {
+                    let _ = self.db.write_bulk(move |conn| {
+                        JobQueue::cancel_for_asset(conn, asset_id, finish_ms)
+                    });
+                    return Err(UvError::Cancelled);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let msg_clone = msg.clone();
+                    let disp = self.db.write_bulk(move |conn| {
+                        JobQueue::mark_failed(conn, job.id, &msg_clone, finish_ms, 0)
+                    })?;
+                    stats.jobs_failed += 1;
+                    if matches!(disp, RetryDisposition::Exhausted { .. }) {
+                        self.db.write_bulk(move |conn| {
+                            AssetRepo::set_status(
+                                conn,
+                                asset_id,
+                                AssetStatus::Error,
+                                Some(&msg),
+                                finish_ms,
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn execute_job(
+        &self,
+        job: &JobRecord,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        cancel: &CancelToken,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        let now_ms = now_unix_ms();
+        let job_id = job.id;
+        let worker = self.worker_id.clone();
+        let lease_ms = self.config.lease_ms;
+        self.db.write_bulk(move |conn| {
+            JobQueue::renew_lease(conn, job_id, &worker, now_ms, lease_ms).map(|_| ())
+        })?;
+
+        match job.kind.as_str() {
+            job_kinds::PROBE => self.run_probe_stage(asset, abs_path),
+            job_kinds::THUMB => self.run_thumb_stage(asset, abs_path, stats),
+            job_kinds::SCENE_DETECT => self.run_scene_detect_stage(asset, abs_path, cancel),
+            job_kinds::KEYFRAMES => self.run_keyframes_stage(asset, abs_path, cancel),
+            job_kinds::VAD => self.run_vad_stage(asset, abs_path),
+            job_kinds::ASR => self.run_asr_stage(asset, abs_path, cancel, stats),
+            job_kinds::OCR => self.run_ocr_stage(asset, abs_path, stats),
+            job_kinds::FACES => self.run_face_stage(asset, abs_path, stats),
+            job_kinds::EMBED_VISUAL => self.run_embed_visual_stage(asset, abs_path, stats),
+            job_kinds::EMBED_AUDIO => self.run_embed_audio_stage(asset, abs_path, stats),
+            job_kinds::EMBED_TEXT => self.run_embed_text_stage(asset, stats),
+            other => Ok(JobOutcome::Skipped(format!("unknown_job_kind:{other}"))),
+        }
+    }
+
+    fn run_probe_stage(&self, asset: &AssetRecord, abs_path: &Path) -> Result<JobOutcome, UvError> {
+        let meta = self.probe.probe(abs_path)?;
+        let phash = match asset.kind {
+            AssetKind::Photo => Some(phash_file(abs_path)? as i64),
+            _ => None,
+        };
+        let aspect = match (meta.width, meta.height) {
+            (Some(w), Some(h)) if h > 0 => Some((w as f64) / (h as f64)),
+            _ => None,
+        };
+        let now_ms = now_unix_ms();
+        let asset_id = asset.id;
+        let captured_src = meta
+            .captured_at_ms
+            .map(|_| CapturedSrc::Exif.as_str().to_owned());
+
+        self.db.write_bulk(move |conn| {
+            conn.execute(
+                "
+                UPDATE assets SET
+                  mime = COALESCE(?2, mime),
+                  width = COALESCE(?3, width),
+                  height = COALESCE(?4, height),
+                  duration_ms = COALESCE(?5, duration_ms),
+                  orientation = COALESCE(?6, orientation),
+                  rotation = COALESCE(?7, rotation),
+                  has_audio = COALESCE(?8, has_audio),
+                  captured_at = COALESCE(?9, captured_at),
+                  captured_src = COALESCE(?10, captured_src),
+                  gps_lat = COALESCE(?11, gps_lat),
+                  gps_lon = COALESCE(?12, gps_lon),
+                  gps_alt = COALESCE(?13, gps_alt),
+                  camera_make = COALESCE(?14, camera_make),
+                  camera_model = COALESCE(?15, camera_model),
+                  lens = COALESCE(?16, lens),
+                  iso = COALESCE(?17, iso),
+                  f_number = COALESCE(?18, f_number),
+                  exposure = COALESCE(?19, exposure),
+                  focal_len = COALESCE(?20, focal_len),
+                  codec_video = COALESCE(?21, codec_video),
+                  codec_audio = COALESCE(?22, codec_audio),
+                  fps = COALESCE(?23, fps),
+                  bitrate_bps = COALESCE(?24, bitrate_bps),
+                  color_primaries = COALESCE(?25, color_primaries),
+                  hdr = COALESCE(?26, hdr),
+                  phash = COALESCE(?27, phash),
+                  aspect_ratio = COALESCE(?28, aspect_ratio),
+                  updated_at = ?29
+                WHERE id = ?1
+                ",
+                rusqlite::params![
+                    asset_id,
+                    meta.mime,
+                    meta.width.map(|v| v as i32),
+                    meta.height.map(|v| v as i32),
+                    meta.duration_ms,
+                    meta.orientation.map(|v| v as i32),
+                    meta.rotation.map(|v| v as i32),
+                    meta.has_audio.map(i64::from),
+                    meta.captured_at_ms,
+                    captured_src,
+                    meta.gps_lat,
+                    meta.gps_lon,
+                    meta.gps_alt,
+                    meta.camera_make,
+                    meta.camera_model,
+                    meta.lens,
+                    meta.iso.map(|v| v as i32),
+                    meta.f_number.map(|v| v as f64),
+                    meta.exposure,
+                    meta.focal_len.map(|v| v as f64),
+                    meta.codec_video,
+                    meta.codec_audio,
+                    meta.fps.map(|v| v as f64),
+                    meta.bitrate_bps
+                        .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                    meta.color_primaries,
+                    meta.hdr.map(i64::from),
+                    phash,
+                    aspect,
+                    now_ms,
+                ],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            AssetRepo::refresh_fts(conn, asset_id)
+        })?;
+
+        Ok(JobOutcome::Done)
+    }
+
+    fn run_thumb_stage(
+        &self,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        let chash = asset.content_hash.as_deref().unwrap_or(&[]);
+        let hash16 = to_hash16(chash);
+        let now_ms = now_unix_ms();
+
+        match asset.kind {
+            AssetKind::Photo => {
+                let rel_256 =
+                    content_addressed_rel_path(&hash16, ThumbVariant::Thumb256, None, "webp");
+                let rel_1024 =
+                    content_addressed_rel_path(&hash16, ThumbVariant::Thumb1024, None, "webp");
+                let out_256 = self.config.cache_dir.join(&rel_256);
+                let out_1024 = self.config.cache_dir.join(&rel_1024);
+
+                let d256 = self.thumb.generate_with_details(
+                    abs_path,
+                    ThumbRequest {
+                        variant: ThumbVariant::Thumb256,
+                        max_edge_px: 256,
+                        ts_ms: None,
+                        out_path: out_256,
+                    },
+                )?;
+                let d1024 = self.thumb.generate_with_details(
+                    abs_path,
+                    ThumbRequest {
+                        variant: ThumbVariant::Thumb1024,
+                        max_edge_px: 1024,
+                        ts_ms: None,
+                        out_path: out_1024,
+                    },
+                )?;
+
+                let asset_id = asset.id;
+                let dominant = d256.result.dominant_color.clone();
+                let aspect = d256.aspect_ratio as f64;
+                let phash = d256.phash as i64;
+                let rel_256_str = rel_to_slash(&rel_256);
+                let rel_1024_str = rel_to_slash(&rel_1024);
+
+                self.db.write_bulk(move |conn| {
+                    conn.execute(
+                        "UPDATE assets SET dominant_color = COALESCE(?2, dominant_color), aspect_ratio = ?3, phash = COALESCE(phash, ?4), updated_at = ?5 WHERE id = ?1",
+                        rusqlite::params![asset_id, dominant, aspect, phash, now_ms],
+                    )
+                    .map_err(|e| UvError::Database(e.to_string()))?;
+                    DerivativeRepo::upsert(
+                        conn,
+                        &NewDerivative {
+                            asset_id,
+                            kind: DerivativeKind::Thumb256,
+                            variant: "256".to_owned(),
+                            rel_path: rel_256_str,
+                            width: Some(d256.result.width as i32),
+                            height: Some(d256.result.height as i32),
+                            ts_ms: None,
+                            bytes: Some(i64::try_from(d256.result.bytes).unwrap_or(i64::MAX)),
+                            created_at: now_ms,
+                        },
+                    )?;
+                    DerivativeRepo::upsert(
+                        conn,
+                        &NewDerivative {
+                            asset_id,
+                            kind: DerivativeKind::Thumb1024,
+                            variant: "1024".to_owned(),
+                            rel_path: rel_1024_str,
+                            width: Some(d1024.result.width as i32),
+                            height: Some(d1024.result.height as i32),
+                            ts_ms: None,
+                            bytes: Some(i64::try_from(d1024.result.bytes).unwrap_or(i64::MAX)),
+                            created_at: now_ms,
+                        },
+                    )?;
+                    Ok(())
+                })?;
+                stats.thumbs_generated += 1;
+                Ok(JobOutcome::Done)
+            }
+            AssetKind::Video => {
+                let rel_256 =
+                    content_addressed_rel_path(&hash16, ThumbVariant::Thumb256, Some(0), "webp");
+                let rel_poster =
+                    content_addressed_rel_path(&hash16, ThumbVariant::Thumb1024, Some(0), "webp");
+                let out_256 = self.config.cache_dir.join(&rel_256);
+                let out_poster = self.config.cache_dir.join(&rel_poster);
+
+                if let (Ok(d256), Ok(d1024)) = (
+                    self.thumb.generate_with_details(
+                        abs_path,
+                        ThumbRequest {
+                            variant: ThumbVariant::Thumb256,
+                            max_edge_px: 256,
+                            ts_ms: Some(0),
+                            out_path: out_256,
+                        },
+                    ),
+                    self.thumb.generate_with_details(
+                        abs_path,
+                        ThumbRequest {
+                            variant: ThumbVariant::Thumb1024,
+                            max_edge_px: 1024,
+                            ts_ms: Some(0),
+                            out_path: out_poster,
+                        },
+                    ),
+                ) {
+                    let asset_id = asset.id;
+                    let dominant = d256.result.dominant_color;
+                    let aspect = d256.aspect_ratio as f64;
+                    let rel_256_str = rel_to_slash(&rel_256);
+                    let rel_poster_str = rel_to_slash(&rel_poster);
+                    self.db.write_bulk(move |conn| {
+                        conn.execute(
+                            "UPDATE assets SET dominant_color = COALESCE(?2, dominant_color), aspect_ratio = ?3, updated_at = ?4 WHERE id = ?1",
+                            rusqlite::params![asset_id, dominant, aspect, now_ms],
+                        )
+                        .map_err(|e| UvError::Database(e.to_string()))?;
+                        DerivativeRepo::upsert(
+                            conn,
+                            &NewDerivative {
+                                asset_id,
+                                kind: DerivativeKind::Thumb256,
+                                variant: "256".to_owned(),
+                                rel_path: rel_256_str,
+                                width: Some(d256.result.width as i32),
+                                height: Some(d256.result.height as i32),
+                                ts_ms: Some(0),
+                                bytes: Some(i64::try_from(d256.result.bytes).unwrap_or(i64::MAX)),
+                                created_at: now_ms,
+                            },
+                        )?;
+                        DerivativeRepo::upsert(
+                            conn,
+                            &NewDerivative {
+                                asset_id,
+                                kind: DerivativeKind::Poster,
+                                variant: "poster".to_owned(),
+                                rel_path: rel_poster_str,
+                                width: Some(d1024.result.width as i32),
+                                height: Some(d1024.result.height as i32),
+                                ts_ms: Some(0),
+                                bytes: Some(i64::try_from(d1024.result.bytes).unwrap_or(i64::MAX)),
+                                created_at: now_ms,
+                            },
+                        )?;
+                        Ok(())
+                    })?;
+                    stats.thumbs_generated += 1;
+                    return Ok(JobOutcome::Done);
+                }
+
+                // Fallback via VideoDecoder first frame.
+                let mut session = self.video_decoder.open(abs_path)?;
+                if let Some(frame) = session.next_frame()? {
+                    let rgba = frame_ref_to_rgba(&frame)?;
+                    let ts_ms = frame.ts_ms;
+                    let rel = content_addressed_rel_path(
+                        &hash16,
+                        ThumbVariant::Thumb1024,
+                        Some(ts_ms),
+                        "png",
+                    );
+                    let out_path = self.config.cache_dir.join(&rel);
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let img = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.data)
+                        .ok_or_else(|| {
+                            UvError::Media("invalid RGBA buffer from video frame".to_owned())
+                        })?;
+                    img.save(&out_path)
+                        .map_err(|e| UvError::Media(format!("save video poster: {e}")))?;
+                    let byte_size = std::fs::metadata(&out_path)?.len() as i64;
+                    let asset_id = asset.id;
+                    let w = rgba.width as i32;
+                    let h = rgba.height as i32;
+                    let rel_str = rel_to_slash(&rel);
+                    self.db.write_bulk(move |conn| {
+                        DerivativeRepo::upsert(
+                            conn,
+                            &NewDerivative {
+                                asset_id,
+                                kind: DerivativeKind::Poster,
+                                variant: "poster".to_owned(),
+                                rel_path: rel_str,
+                                width: Some(w),
+                                height: Some(h),
+                                ts_ms: Some(ts_ms),
+                                bytes: Some(byte_size),
+                                created_at: now_ms,
+                            },
+                        )?;
+                        Ok(())
+                    })?;
+                    stats.thumbs_generated += 1;
+                }
+                Ok(JobOutcome::Done)
+            }
+            AssetKind::Audio => {
+                let samples = self.load_audio_samples(abs_path)?;
+                let rel = PathBuf::from(format!(
+                    "{}/{}/{}_waveform.png",
+                    hex::encode(&hash16[0..1]),
+                    hex::encode(&hash16[1..2]),
+                    hex::encode(hash16)
+                ));
+                let out_path = self.config.cache_dir.join(&rel);
+                let (w, h, dominant) = write_waveform_png(&samples, &out_path)?;
+                let byte_size = std::fs::metadata(&out_path)?.len() as i64;
+                let asset_id = asset.id;
+                let aspect = (w as f64) / (h as f64);
+                let rel_str = rel_to_slash(&rel);
+
+                self.db.write_bulk(move |conn| {
+                    conn.execute(
+                        "UPDATE assets SET dominant_color = ?2, aspect_ratio = ?3, updated_at = ?4 WHERE id = ?1",
+                        rusqlite::params![asset_id, dominant, aspect, now_ms],
+                    )
+                    .map_err(|e| UvError::Database(e.to_string()))?;
+                    DerivativeRepo::upsert(
+                        conn,
+                        &NewDerivative {
+                            asset_id,
+                            kind: DerivativeKind::Waveform,
+                            variant: "waveform".to_owned(),
+                            rel_path: rel_str,
+                            width: Some(w as i32),
+                            height: Some(h as i32),
+                            ts_ms: None,
+                            bytes: Some(byte_size),
+                            created_at: now_ms,
+                        },
+                    )?;
+                    Ok(())
+                })?;
+                stats.thumbs_generated += 1;
+                Ok(JobOutcome::Done)
+            }
+            AssetKind::Other => Ok(JobOutcome::Skipped("not_applicable".to_owned())),
+        }
+    }
+
+    fn run_scene_detect_stage(
+        &self,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        cancel: &CancelToken,
+    ) -> Result<JobOutcome, UvError> {
+        let opts = SceneOptions::default();
+        let mut scenes = self
+            .scene_detector
+            .detect(abs_path, &opts, cancel)
+            .unwrap_or_default();
+        if scenes.is_empty() {
+            let dur = asset.duration_ms.unwrap_or(1000).max(1);
+            scenes.push(SceneSpan {
+                seq: 0,
+                start_ms: 0,
+                end_ms: dur,
+                keyframe_ts_ms: dur / 2,
+                avg_motion: None,
+                quality: Some(1.0),
+            });
+        }
+        let new_scenes: Vec<NewScene> = scenes
+            .into_iter()
+            .map(|s| NewScene {
+                seq: s.seq as i32,
+                start_ms: s.start_ms,
+                end_ms: s.end_ms,
+                keyframe_ts_ms: s.keyframe_ts_ms,
+                detector: "ffmpeg_scdet".to_owned(),
+                threshold: Some(opts.threshold as f64),
+                avg_motion: s.avg_motion.map(|v| v as f64),
+                quality: s.quality.map(|v| v as f64),
+            })
+            .collect();
+        let asset_id = asset.id;
+        self.db.write_bulk(move |conn| {
+            SceneRepo::upsert_batch(conn, asset_id, &new_scenes).map(|_| ())
+        })?;
+        Ok(JobOutcome::Done)
+    }
+
+    fn run_keyframes_stage(
+        &self,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        cancel: &CancelToken,
+    ) -> Result<JobOutcome, UvError> {
+        let Ok(mut session) = self.video_decoder.open(abs_path) else {
+            return Ok(JobOutcome::Skipped("video_decoder_unavailable".to_owned()));
+        };
+        let scenes = self.load_scenes_for_asset(asset.id)?;
+        let mut timestamps: Vec<(Option<SceneId>, TsMs)> = if !scenes.is_empty() {
+            scenes
+                .into_iter()
+                .take(self.config.max_keyframes_per_video)
+                .map(|(sid, start, end)| (Some(sid), (start + end) / 2))
+                .collect()
+        } else {
+            let dur = asset.duration_ms.unwrap_or(1000).max(1);
+            let step = (dur / 4).max(1);
+            (0..4)
+                .map(|i| (None, (i * step).min(dur - 1)))
+                .take(self.config.max_keyframes_per_video)
+                .collect()
+        };
+        if timestamps.is_empty() {
+            timestamps.push((None, 0));
+        }
+
+        let chash = asset.content_hash.as_deref().unwrap_or(&[]);
+        let hash16 = to_hash16(chash);
+        let mut extracted: Vec<(Option<SceneId>, TsMs, i64, String, i64)> = Vec::new();
+        for (scene_id, ts_ms) in timestamps {
+            cancel.check()?;
+            if session.seek(ts_ms).is_ok()
+                && let Some(frame) = session.next_frame()?
+            {
+                let rgba = frame_ref_to_rgba(&frame)?;
+                let phash = phash_from_rgba(&rgba)? as i64;
+                let rel = content_addressed_rel_path(
+                    &hash16,
+                    ThumbVariant::Thumb1024,
+                    Some(ts_ms),
+                    "png",
+                );
+                let out_path = self.config.cache_dir.join(&rel);
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if let Some(buf) = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.data) {
+                    buf.save(&out_path)
+                        .map_err(|e| UvError::Media(format!("save keyframe png: {e}")))?;
+                    let bytes = std::fs::metadata(&out_path)?.len() as i64;
+                    extracted.push((scene_id, ts_ms, phash, rel_to_slash(&rel), bytes));
+                }
+            }
+        }
+
+        if extracted.is_empty() {
+            while let Some(frame) = session.next_frame()? {
+                if extracted.len() >= self.config.max_keyframes_per_video {
+                    break;
+                }
+                let rgba = frame_ref_to_rgba(&frame)?;
+                let phash = phash_from_rgba(&rgba)? as i64;
+                let rel = content_addressed_rel_path(
+                    &hash16,
+                    ThumbVariant::Thumb1024,
+                    Some(frame.ts_ms),
+                    "png",
+                );
+                let out_path = self.config.cache_dir.join(&rel);
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if let Some(buf) = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.data) {
+                    buf.save(&out_path).map_err(|e| {
+                        UvError::Media(format!("save sequential keyframe png: {e}"))
+                    })?;
+                    let bytes = std::fs::metadata(&out_path)?.len() as i64;
+                    extracted.push((None, frame.ts_ms, phash, rel_to_slash(&rel), bytes));
+                }
+            }
+        }
+
+        let now_ms = now_unix_ms();
+        let asset_id = asset.id;
+        let width_opt = asset.width;
+        let height_opt = asset.height;
+        self.db.write_bulk(move |conn| {
+            for (scene_id_opt, ts_ms, phash, rel, byte_size) in extracted {
+                let resolved_scene = match scene_id_opt {
+                    Some(sid) => Some(sid),
+                    None => SceneRepo::find_scene_at(conn, asset_id, ts_ms)?,
+                };
+                FrameRepo::upsert(
+                    conn,
+                    &NewFrame {
+                        asset_id,
+                        scene_id: resolved_scene,
+                        ts_ms,
+                        reason: FrameReason::Keyframe,
+                        thumb_path: Some(rel.clone()),
+                        phash: Some(phash),
+                    },
+                )?;
+                DerivativeRepo::upsert(
+                    conn,
+                    &NewDerivative {
+                        asset_id,
+                        kind: DerivativeKind::Keyframe,
+                        variant: format!("kf_{ts_ms}"),
+                        rel_path: rel,
+                        width: width_opt,
+                        height: height_opt,
+                        ts_ms: Some(ts_ms),
+                        bytes: Some(byte_size),
+                        created_at: now_ms,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+
+        Ok(JobOutcome::Done)
+    }
+
+    fn run_vad_stage(&self, asset: &AssetRecord, abs_path: &Path) -> Result<JobOutcome, UvError> {
+        let audio = self.load_audio_samples(abs_path)?;
+        let _segments = self.vad.detect(&audio, &VadOptions::default())?;
+        let _ = asset.id;
+        Ok(JobOutcome::Done)
+    }
+
+    fn run_asr_stage(
+        &self,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        cancel: &CancelToken,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        if !self.config.enable_transcribe {
+            return Ok(JobOutcome::Skipped("transcribe_disabled".to_owned()));
+        }
+        let audio = self.load_audio_samples(abs_path)?;
+        let speech = self.vad.detect(&audio, &VadOptions::default())?;
+        if speech.is_empty() && audio.samples.is_empty() {
+            return Ok(JobOutcome::Skipped("no_audio_samples".to_owned()));
+        }
+        let transcript =
+            self.transcriber
+                .transcribe(&audio, &TranscribeOptions::default(), &|_| {}, cancel)?;
+        let now_ms = now_unix_ms();
+        let asset_id = asset.id;
+        let model_id = self.transcriber.model_id().to_owned();
+        let lang = transcript.lang.clone();
+        let seg_count = transcript.segments.len();
+
+        self.db.write_bulk(move |conn| {
+            for seg in transcript.segments {
+                let words: Vec<NewTranscriptWord> = seg
+                    .words
+                    .into_iter()
+                    .map(|w| NewTranscriptWord {
+                        start_ms: w.start_ms,
+                        end_ms: w.end_ms,
+                        word: w.text,
+                        prob: Some(w.prob as f64),
+                    })
+                    .collect();
+                let scene_id = SceneRepo::find_scene_at(conn, asset_id, seg.start_ms)?;
+                SearchRepo::insert_transcript_segment(
+                    conn,
+                    &NewTranscriptSegment {
+                        asset_id,
+                        scene_id,
+                        start_ms: seg.start_ms,
+                        end_ms: seg.end_ms,
+                        text: seg.text,
+                        lang: Some(lang.clone()),
+                        speaker_label: None,
+                        avg_logprob: None,
+                        no_speech_prob: None,
+                        model_id: model_id.to_string(),
+                        created_at: now_ms,
+                        words,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        stats.transcript_segments_written += seg_count;
+        Ok(JobOutcome::Done)
+    }
+
+    fn run_ocr_stage(
+        &self,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        match asset.kind {
+            AssetKind::Photo => {
+                if !self.config.enable_photo_ocr {
+                    return Ok(JobOutcome::Skipped("not_implemented_m0".to_owned()));
+                }
+                let img = image::open(abs_path)
+                    .map_err(|e| UvError::Media(format!("open image for OCR: {e}")))?;
+                let rgba = dynamic_to_rgba(&img);
+                let lines = self.ocr.recognize(&rgba)?;
+                self.persist_ocr_lines(asset.id, None, None, 0, &lines)?;
+                stats.ocr_frames_processed += 1;
+                Ok(JobOutcome::Done)
+            }
+            AssetKind::Video => {
+                if !self.config.enable_video_ocr {
+                    return Ok(JobOutcome::Skipped("not_implemented_m0".to_owned()));
+                }
+                let frames = self.load_frames_for_asset(asset.id)?;
+                if frames.is_empty() {
+                    return Ok(JobOutcome::Skipped("no_keyframes".to_owned()));
+                }
+                let mut prev_phash: Option<u64> = None;
+                for frame in frames {
+                    let Some(rel_path) = frame.thumb_path else {
+                        continue;
+                    };
+                    let full_path = self
+                        .config
+                        .cache_dir
+                        .join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    if !full_path.exists() {
+                        continue;
+                    }
+                    let img = image::open(&full_path)
+                        .map_err(|e| UvError::Media(format!("open keyframe for OCR: {e}")))?;
+                    let rgba = dynamic_to_rgba(&img);
+                    let curr_phash = match frame.phash {
+                        Some(v) => v as u64,
+                        None => phash_from_rgba(&rgba)?,
+                    };
+
+                    if let Some(prev) = prev_phash
+                        && hamming_distance(prev, curr_phash) <= self.config.phash_ocr_threshold
+                    {
+                        stats.ocr_frames_skipped_phash += 1;
+                        continue;
+                    }
+
+                    let lines = self.ocr.recognize(&rgba)?;
+                    self.persist_ocr_lines(
+                        asset.id,
+                        frame.scene_id,
+                        Some(frame.id),
+                        frame.ts_ms,
+                        &lines,
+                    )?;
+                    prev_phash = Some(curr_phash);
+                    stats.ocr_frames_processed += 1;
+                }
+                Ok(JobOutcome::Done)
+            }
+            AssetKind::Audio | AssetKind::Other => {
+                Ok(JobOutcome::Skipped("not_applicable".to_owned()))
+            }
+        }
+    }
+
+    fn run_face_stage(
+        &self,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        match asset.kind {
+            AssetKind::Photo => {
+                if !self.config.enable_photo_faces {
+                    return Ok(JobOutcome::Skipped("not_implemented_m0".to_owned()));
+                }
+                let img = image::open(abs_path)
+                    .map_err(|e| UvError::Media(format!("open image for face detection: {e}")))?;
+                let rgba = dynamic_to_rgba(&img);
+                let count = self.detect_and_store_faces(asset.id, &rgba, None, None, None)?;
+                stats.faces_detected += count;
+                Ok(JobOutcome::Done)
+            }
+            AssetKind::Video => {
+                if self.config.profile != IngestProfile::Full || !self.config.enable_photo_faces {
+                    return Ok(JobOutcome::Skipped("not_implemented_m0".to_owned()));
+                }
+                let frames = self.load_frames_for_asset(asset.id)?;
+                if frames.is_empty() {
+                    return Ok(JobOutcome::Skipped("no_keyframes".to_owned()));
+                }
+                for frame in frames {
+                    let Some(rel_path) = frame.thumb_path else {
+                        continue;
+                    };
+                    let full_path = self
+                        .config
+                        .cache_dir
+                        .join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    if !full_path.exists() {
+                        continue;
+                    }
+                    let img = image::open(&full_path).map_err(|e| {
+                        UvError::Media(format!("open keyframe for face detection: {e}"))
+                    })?;
+                    let rgba = dynamic_to_rgba(&img);
+                    let count = self.detect_and_store_faces(
+                        asset.id,
+                        &rgba,
+                        frame.scene_id,
+                        Some(frame.id),
+                        Some(frame.ts_ms),
+                    )?;
+                    stats.faces_detected += count;
+                }
+                Ok(JobOutcome::Done)
+            }
+            AssetKind::Audio | AssetKind::Other => {
+                Ok(JobOutcome::Skipped("not_applicable".to_owned()))
+            }
+        }
+    }
+
+    fn detect_and_store_faces(
+        &self,
+        asset_id: AssetId,
+        rgba: &RgbaImage,
+        scene_id: Option<SceneId>,
+        frame_id: Option<FrameId>,
+        ts_ms: Option<TsMs>,
+    ) -> Result<usize, UvError> {
+        let detections = self.face_detector.detect(rgba)?;
+        if detections.is_empty() {
+            return Ok(0);
+        }
+
+        let crops: Vec<RgbaImage> = detections
+            .iter()
+            .map(|d| crop_rgba(rgba, &d.bbox))
+            .collect();
+        let sharpness_metrics: Vec<(f64, f64)> = crops
+            .iter()
+            .map(compute_rgba_sharpness_and_quality)
+            .collect();
+        let embeddings = self.face_encoder.embed(&crops)?;
+        let now_ms = now_unix_ms();
+        let emb_model = self.face_encoder.model_id().to_string();
+
+        let face_ids = self.db.write_bulk(move |conn| {
+            let mut ids = Vec::with_capacity(detections.len());
+            for (det, (blur_score, quality)) in detections.into_iter().zip(sharpness_metrics) {
+                let id = PersonFaceRepo::insert_face(
+                    conn,
+                    &NewFace {
+                        asset_id,
+                        scene_id,
+                        frame_id,
+                        ts_ms,
+                        x1: det.bbox.x1 as f64,
+                        y1: det.bbox.y1 as f64,
+                        x2: det.bbox.x2 as f64,
+                        y2: det.bbox.y2 as f64,
+                        det_confidence: Some(det.confidence as f64),
+                        quality: Some(quality),
+                        blur_score: Some(blur_score),
+                        pose_yaw: None,
+                        pose_pitch: None,
+                        embedding_model: emb_model.clone(),
+                        person_id: None,
+                        cluster_id: None,
+                        cluster_conf: None,
+                        created_at: now_ms,
+                    },
+                )?;
+                ids.push(id);
+            }
+            Ok(ids)
+        })?;
+
+        let mut items = Vec::with_capacity(face_ids.len());
+        for (face_id, emb) in face_ids.iter().zip(embeddings) {
+            items.push(uv_core::VectorItem {
+                space: emb.space,
+                model: emb.model,
+                dim: emb.dim,
+                data: emb.data,
+                ref_kind: RefKind::Face,
+                ref_id: Some(*face_id),
+                asset: asset_id,
+                scene: scene_id,
+                frame: frame_id,
+                ts_ms,
+            });
+        }
+        let refs: Vec<(&uv_core::VectorItem, Option<&[f32]>)> =
+            items.iter().map(|i| (i, None)).collect();
+        self.vec_index.upsert_with_full_blobs(&refs)?;
+        Ok(face_ids.len())
+    }
+
+    fn run_embed_visual_stage(
+        &self,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        match asset.kind {
+            AssetKind::Photo => {
+                let img = image::open(abs_path)
+                    .map_err(|e| UvError::Media(format!("open image for embedding: {e}")))?;
+                let rgba = dynamic_to_rgba(&img);
+                let mats = self
+                    .embedder
+                    .embed_images_matryoshka(&[ImageInput { pixels: rgba }])?;
+                let Some(mat) = mats.first() else {
+                    return Err(UvError::Inference(
+                        "embedder returned empty batch for photo".to_owned(),
+                    ));
+                };
+                let (item, full) = matryoshka_to_vector_parts(
+                    mat,
+                    RefKind::Photo,
+                    asset.id,
+                    asset.id,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.vec_index
+                    .upsert_with_full_blobs(&[(&item, Some(&full))])?;
+                stats.embeddings_computed += 1;
+                Ok(JobOutcome::Done)
+            }
+            AssetKind::Video => {
+                let frames = self.load_frames_for_asset(asset.id)?;
+                if frames.is_empty() {
+                    let fallback = RgbaImage {
+                        width: 64,
+                        height: 64,
+                        data: vec![128; 64 * 64 * 4],
+                    };
+                    let mats = self
+                        .embedder
+                        .embed_images_matryoshka(&[ImageInput { pixels: fallback }])?;
+                    if let Some(mat) = mats.first() {
+                        let (item, full) = matryoshka_to_vector_parts(
+                            mat,
+                            RefKind::Photo,
+                            asset.id,
+                            asset.id,
+                            None,
+                            None,
+                            Some(0),
+                        )?;
+                        self.vec_index
+                            .upsert_with_full_blobs(&[(&item, Some(&full))])?;
+                        stats.embeddings_computed += 1;
+                    }
+                    return Ok(JobOutcome::Done);
+                }
+
+                let mut inputs = Vec::with_capacity(frames.len());
+                let mut meta = Vec::with_capacity(frames.len());
+                for frame in frames {
+                    let Some(rel_path) = frame.thumb_path else {
+                        continue;
+                    };
+                    let full_path = self
+                        .config
+                        .cache_dir
+                        .join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    if !full_path.exists() {
+                        continue;
+                    }
+                    let img = image::open(&full_path)
+                        .map_err(|e| UvError::Media(format!("open keyframe for embedding: {e}")))?;
+                    inputs.push(ImageInput {
+                        pixels: dynamic_to_rgba(&img),
+                    });
+                    meta.push((frame.id, frame.scene_id, frame.ts_ms));
+                }
+                if inputs.is_empty() {
+                    return Ok(JobOutcome::Done);
+                }
+                let mats = self.embedder.embed_images_matryoshka(&inputs)?;
+                let mut owned = Vec::with_capacity(mats.len() + 1);
+                for (idx, (mat, (fid, sid, ts_ms))) in mats.iter().zip(meta.iter()).enumerate() {
+                    let kind = if sid.is_some() {
+                        RefKind::Scene
+                    } else {
+                        RefKind::Photo
+                    };
+                    owned.push(matryoshka_to_vector_parts(
+                        mat,
+                        kind,
+                        sid.unwrap_or(*fid),
+                        asset.id,
+                        *sid,
+                        Some(*fid),
+                        Some(*ts_ms),
+                    )?);
+                    if idx == 0 {
+                        owned.push(matryoshka_to_vector_parts(
+                            mat,
+                            RefKind::Photo,
+                            asset.id,
+                            asset.id,
+                            *sid,
+                            Some(*fid),
+                            Some(*ts_ms),
+                        )?);
+                    }
+                }
+                let refs: Vec<(&uv_core::VectorItem, Option<&[f32]>)> =
+                    owned.iter().map(|(i, f)| (i, Some(f.as_slice()))).collect();
+                self.vec_index.upsert_with_full_blobs(&refs)?;
+                stats.embeddings_computed += owned.len();
+                Ok(JobOutcome::Done)
+            }
+            AssetKind::Audio | AssetKind::Other => {
+                Ok(JobOutcome::Skipped("not_applicable".to_owned()))
+            }
+        }
+    }
+
+    fn run_embed_audio_stage(
+        &self,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        let audio = self.load_audio_samples(abs_path)?;
+        if audio.samples.is_empty() {
+            return Ok(JobOutcome::Skipped("no_audio_samples".to_owned()));
+        }
+        let mats = self
+            .embedder
+            .embed_audio_matryoshka(&[AudioInput { samples: audio }])?;
+        let Some(mat) = mats.first() else {
+            return Ok(JobOutcome::Done);
+        };
+        let (item, full) = matryoshka_to_vector_parts(
+            mat,
+            RefKind::AudioWindow,
+            asset.id,
+            asset.id,
+            None,
+            None,
+            Some(0),
+        )?;
+        self.vec_index
+            .upsert_with_full_blobs(&[(&item, Some(&full))])?;
+        stats.embeddings_computed += 1;
+        Ok(JobOutcome::Done)
+    }
+
+    fn run_embed_text_stage(
+        &self,
+        asset: &AssetRecord,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        let combined_text = {
+            let conn = self.db.read_conn()?;
+            let mut parts: Vec<String> = vec![asset.file_name.clone()];
+            let mut ocr_stmt = conn
+                .prepare("SELECT text FROM ocr_blocks WHERE asset_id = ?1 ORDER BY id")
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            let ocr_rows = ocr_stmt
+                .query_map(rusqlite::params![asset.id], |r| r.get::<_, String>(0))
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            for r in ocr_rows {
+                parts.push(r.map_err(|e| UvError::Database(e.to_string()))?);
+            }
+            let mut tr_stmt = conn
+                .prepare(
+                    "SELECT text FROM transcript_segments WHERE asset_id = ?1 ORDER BY start_ms",
+                )
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            let tr_rows = tr_stmt
+                .query_map(rusqlite::params![asset.id], |r| r.get::<_, String>(0))
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            for r in tr_rows {
+                parts.push(r.map_err(|e| UvError::Database(e.to_string()))?);
+            }
+            parts.join(" ")
+        };
+
+        if combined_text.trim().is_empty() {
+            return Ok(JobOutcome::Skipped("empty_text".to_owned()));
+        }
+
+        let mat = self.embedder.embed_text_with_title(
+            &combined_text,
+            TextRole::Document,
+            Some(&asset.file_name),
+        )?;
+        let (item, full) = matryoshka_to_vector_parts(
+            &mat,
+            RefKind::TranscriptSegment,
+            asset.id,
+            asset.id,
+            None,
+            None,
+            None,
+        )?;
+        self.vec_index
+            .upsert_with_full_blobs(&[(&item, Some(&full))])?;
+        stats.embeddings_computed += 1;
+        Ok(JobOutcome::Done)
+    }
+
+    fn persist_ocr_lines(
+        &self,
+        asset_id: AssetId,
+        scene_id: Option<SceneId>,
+        frame_id: Option<FrameId>,
+        ts_ms: TsMs,
+        lines: &[uv_core::OcrLine],
+    ) -> Result<(), UvError> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let now_ms = now_unix_ms();
+        let model_id = self.ocr.model_id().to_string();
+        let owned = lines.to_vec();
+        self.db.write_bulk(move |conn| {
+            for line in owned {
+                SearchRepo::insert_ocr_block(
+                    conn,
+                    &NewOcrBlock {
+                        asset_id,
+                        scene_id,
+                        frame_id,
+                        ts_ms,
+                        x1: line.bbox.x1 as f64,
+                        y1: line.bbox.y1 as f64,
+                        x2: line.bbox.x2 as f64,
+                        y2: line.bbox.y2 as f64,
+                        text: line.text,
+                        confidence: Some(line.confidence as f64),
+                        lang: line.lang,
+                        model_id: model_id.to_string(),
+                        created_at: now_ms,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn load_audio_samples(&self, abs_path: &Path) -> Result<AudioSamples, UvError> {
+        if let Some(wav) = load_wav_mono_16k(abs_path)? {
+            return Ok(wav);
+        }
+
+        if let Ok(output) = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(abs_path)
+            .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
+            .output()
+            && output.status.success()
+            && !output.stdout.is_empty()
+            && output.stdout.len().is_multiple_of(4)
+        {
+            let (chunks, _) = output.stdout.as_chunks::<4>();
+            let samples: Vec<f32> = chunks.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            return Ok(AudioSamples {
+                sample_rate_hz: 16_000,
+                samples,
+            });
+        }
+
+        Ok(AudioSamples {
+            sample_rate_hz: 16_000,
+            samples: vec![0.0_f32; 16_000],
+        })
+    }
+
+    fn enqueue_stages_for_asset(
+        &self,
+        asset_id: AssetId,
+        volume_id: &str,
+        kind: AssetKind,
+        content_hash: &[u8],
+        base_priority: i32,
+    ) -> Result<usize, UvError> {
+        let now_ms = now_unix_ms();
+        let stages: &[(&str, i32)] = match kind {
+            AssetKind::Photo if self.config.profile == IngestProfile::Full => &[
+                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+                (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
+                (job_kinds::FACES, STAGE_OFFSET_FACE),
+                (job_kinds::OCR, STAGE_OFFSET_OCR),
+                (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+            ],
+            AssetKind::Photo => &[
+                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+                (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
+                (job_kinds::FACES, STAGE_OFFSET_FACE),
+                (job_kinds::OCR, STAGE_OFFSET_OCR),
+            ],
+            AssetKind::Video if self.config.profile == IngestProfile::Full => &[
+                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+                (job_kinds::SCENE_DETECT, STAGE_OFFSET_SCENE),
+                (job_kinds::KEYFRAMES, STAGE_OFFSET_KEYFRAMES),
+                (job_kinds::FACES, STAGE_OFFSET_FACE),
+                (job_kinds::OCR, STAGE_OFFSET_OCR),
+                (job_kinds::VAD, STAGE_OFFSET_VAD),
+                (job_kinds::ASR, STAGE_OFFSET_ASR),
+                (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
+                (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
+                (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+            ],
+            AssetKind::Video => &[
+                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+                (job_kinds::SCENE_DETECT, STAGE_OFFSET_SCENE),
+                (job_kinds::KEYFRAMES, STAGE_OFFSET_KEYFRAMES),
+                (job_kinds::OCR, STAGE_OFFSET_OCR),
+                (job_kinds::VAD, STAGE_OFFSET_VAD),
+                (job_kinds::ASR, STAGE_OFFSET_ASR),
+                (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
+                (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
+                (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+            ],
+            AssetKind::Audio => &[
+                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+                (job_kinds::VAD, STAGE_OFFSET_VAD),
+                (job_kinds::ASR, STAGE_OFFSET_ASR),
+                (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
+                (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+            ],
+            AssetKind::Other => &[],
+        };
+
+        let chash_owned = content_hash.to_vec();
+        let vol_owned = volume_id.to_owned();
+        let model_tag = self.config.model_version_tag.clone();
+        let max_attempts = self.config.max_attempts;
+        let jobs: Vec<NewJob> = stages
+            .iter()
+            .map(|(stage_kind, offset)| {
+                let input_key = compute_input_key(
+                    stage_kind,
+                    Some(asset_id),
+                    Some(&chash_owned),
+                    &model_tag,
+                    "{}",
+                );
+                NewJob {
+                    kind: (*stage_kind).to_owned(),
+                    asset_id: Some(asset_id),
+                    volume_id: Some(vol_owned.clone()),
+                    priority: base_priority + *offset,
+                    max_attempts,
+                    input_key,
+                    payload_json: Some("{}".to_owned()),
+                    created_at: now_ms,
+                }
+            })
+            .collect();
+
+        let total = jobs.len();
+        self.db.write_bulk(move |conn| {
+            for job in &jobs {
+                let _ = JobQueue::enqueue(conn, job)?;
+            }
+            Ok(total)
+        })
+    }
+
+    fn upsert_asset_record(
+        &self,
+        volume_id: &str,
+        file: &DiscoveredFile,
+        quick_hash: &[u8],
+        content_hash: &[u8],
+        status: AssetStatus,
+    ) -> Result<AssetId, UvError> {
+        let now_ms = now_unix_ms();
+        let new_asset = NewAsset {
+            volume_id: volume_id.to_owned(),
+            rel_path: file.rel_path.clone(),
+            file_name: file.file_name.clone(),
+            ext: file.ext.clone(),
+            kind: file.kind,
+            mime: None,
+            size_bytes: file.size_bytes,
+            mtime_ns: file.mtime_ns,
+            ctime_ns: file.ctime_ns,
+            content_hash: Some(content_hash.to_vec()),
+            quick_hash: Some(quick_hash.to_vec()),
+            phash: None,
+            dominant_color: None,
+            aspect_ratio: None,
+            burst_group_id: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            orientation: None,
+            rotation: None,
+            has_audio: None,
+            captured_at: None,
+            captured_src: None,
+            gps_lat: None,
+            gps_lon: None,
+            gps_alt: None,
+            camera_make: None,
+            camera_model: None,
+            lens: None,
+            iso: None,
+            f_number: None,
+            exposure: None,
+            focal_len: None,
+            codec_video: None,
+            codec_audio: None,
+            fps: None,
+            bitrate_bps: None,
+            color_primaries: None,
+            hdr: None,
+            rating: 0,
+            favorite: false,
+            note: None,
+            status,
+            error: None,
+            indexed_at: None,
+            now_ms,
+        };
+        self.db
+            .write_bulk(move |conn| AssetRepo::upsert(conn, &new_asset))
+    }
+
+    fn update_asset_stat_metadata(
+        &self,
+        asset_id: AssetId,
+        size_bytes: i64,
+        mtime_ns: i64,
+        quick_hash: &[u8],
+    ) -> Result<(), UvError> {
+        let now_ms = now_unix_ms();
+        let qh = quick_hash.to_vec();
+        self.db.write_bulk(move |conn| {
+            conn.execute(
+                "UPDATE assets SET size_bytes = ?2, mtime_ns = ?3, quick_hash = ?4, updated_at = ?5 WHERE id = ?1",
+                rusqlite::params![asset_id, size_bytes, mtime_ns, qh, now_ms],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn invalidate_asset_artifacts(&self, asset_id: AssetId) -> Result<(), UvError> {
+        let now_ms = now_unix_ms();
+        self.vec_index.delete_asset(asset_id)?;
+        self.db.write_bulk(move |conn| {
+            conn.execute(
+                "DELETE FROM transcript_fts WHERE rowid IN (SELECT id FROM transcript_segments WHERE asset_id = ?1)",
+                rusqlite::params![asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM ocr_fts WHERE rowid IN (SELECT id FROM ocr_blocks WHERE asset_id = ?1)",
+                rusqlite::params![asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM ocr_blocks WHERE asset_id = ?1",
+                rusqlite::params![asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM transcript_segments WHERE asset_id = ?1",
+                rusqlite::params![asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM faces WHERE asset_id = ?1",
+                rusqlite::params![asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM frames WHERE asset_id = ?1",
+                rusqlite::params![asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM scenes WHERE asset_id = ?1",
+                rusqlite::params![asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM derivatives WHERE asset_id = ?1",
+                rusqlite::params![asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            JobQueue::cancel_for_asset(conn, asset_id, now_ms)?;
+            Ok(())
+        })
+    }
+
+    fn finalize_asset_if_no_remaining_jobs(
+        &self,
+        asset_id: AssetId,
+        now_ms: i64,
+    ) -> Result<(), UvError> {
+        self.db.write_bulk(move |conn| {
+            let remaining: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE asset_id = ?1 AND state IN ('queued', 'running')",
+                    rusqlite::params![asset_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            if remaining == 0 {
+                let any_failed: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM jobs WHERE asset_id = ?1 AND state = 'failed'",
+                        rusqlite::params![asset_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| UvError::Database(e.to_string()))?;
+                if any_failed == 0 {
+                    AssetRepo::set_status(conn, asset_id, AssetStatus::Ready, None, now_ms)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn load_assets_for_volume(&self, volume_id: &str) -> Result<Vec<AssetRecord>, UvError> {
+        let conn = self.db.read_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT rel_path FROM assets WHERE volume_id = ?1 ORDER BY id")
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        let rels: Vec<String> = stmt
+            .query_map(rusqlite::params![volume_id], |r| r.get(0))
+            .map_err(|e| UvError::Database(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| UvError::Database(e.to_string()))?;
+
+        let mut out = Vec::with_capacity(rels.len());
+        for rel in rels {
+            if let Some(rec) = AssetRepo::get_by_path(&conn, volume_id, &rel)? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    fn find_assets_by_content_hash(&self, hash: &[u8]) -> Result<Vec<AssetRecord>, UvError> {
+        let conn = self.db.read_conn()?;
+        AssetRepo::find_by_content_hash(&conn, hash)
+    }
+
+    fn load_scenes_for_asset(
+        &self,
+        asset_id: AssetId,
+    ) -> Result<Vec<(SceneId, i64, i64)>, UvError> {
+        let conn = self.db.read_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, start_ms, end_ms FROM scenes WHERE asset_id = ?1 ORDER BY seq")
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params![asset_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| UvError::Database(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        Ok(rows)
+    }
+
+    fn load_frames_for_asset(&self, asset_id: AssetId) -> Result<Vec<FrameRow>, UvError> {
+        let conn = self.db.read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, scene_id, ts_ms, phash, thumb_path FROM frames WHERE asset_id = ?1 ORDER BY ts_ms, id",
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params![asset_id], |r| {
+                Ok(FrameRow {
+                    id: r.get(0)?,
+                    scene_id: r.get(1)?,
+                    ts_ms: r.get(2)?,
+                    phash: r.get(3)?,
+                    thumb_path: r.get(4)?,
+                })
+            })
+            .map_err(|e| UvError::Database(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        Ok(rows)
+    }
+}
+
+struct FrameRow {
+    id: FrameId,
+    scene_id: Option<SceneId>,
+    ts_ms: TsMs,
+    phash: Option<i64>,
+    thumb_path: Option<String>,
+}
+
+enum JobOutcome {
+    Done,
+    Skipped(String),
+}
+
+fn to_hash16(bytes: &[u8]) -> [u8; 16] {
+    if bytes.len() >= 16 {
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&bytes[..16]);
+        out
+    } else {
+        let digest = blake3::hash(bytes);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest.as_bytes()[..16]);
+        out
+    }
+}
+
+fn rel_to_slash(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn frame_ref_to_rgba(frame: &FrameRef<'_>) -> Result<RgbaImage, UvError> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w == 0 || h == 0 {
+        return Err(UvError::Media("empty decoded video frame".to_owned()));
+    }
+    match frame.format {
+        PixelFormat::Rgba8 => {
+            let row_bytes = w * 4;
+            let mut data = Vec::with_capacity(row_bytes * h);
+            for y in 0..h {
+                let start = y * frame.stride;
+                let end = start + row_bytes;
+                if end > frame.data.len() {
+                    return Err(UvError::Media("truncated RGBA8 frame buffer".to_owned()));
+                }
+                data.extend_from_slice(&frame.data[start..end]);
+            }
+            Ok(RgbaImage {
+                width: frame.width,
+                height: frame.height,
+                data,
+            })
+        }
+        PixelFormat::Yuv420p | PixelFormat::Nv12 => {
+            // Neutral grayscale luminance fallback if YUV planar buffer is returned directly.
+            let mut data = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                let row_start = y * frame.stride.max(w);
+                for x in 0..w {
+                    let luma = frame.data.get(row_start + x).copied().unwrap_or(128);
+                    data.extend_from_slice(&[luma, luma, luma, 255]);
+                }
+            }
+            Ok(RgbaImage {
+                width: frame.width,
+                height: frame.height,
+                data,
+            })
+        }
+    }
+}
+
+fn crop_rgba(image: &RgbaImage, bbox: &Rect) -> RgbaImage {
+    let x0 = (bbox.x1.max(0.0).floor() as u32).min(image.width.saturating_sub(1));
+    let y0 = (bbox.y1.max(0.0).floor() as u32).min(image.height.saturating_sub(1));
+    let x1 = (bbox.x2.ceil() as u32).max(x0 + 1).min(image.width);
+    let y1 = (bbox.y2.ceil() as u32).max(y0 + 1).min(image.height);
+    let w = (x1 - x0).max(1);
+    let h = (y1 - y0).max(1);
+    let mut data = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for y in y0..y1 {
+        let row_start = ((y * image.width + x0) as usize) * 4;
+        let row_end = ((y * image.width + x1) as usize) * 4;
+        data.extend_from_slice(&image.data[row_start..row_end]);
+    }
+    RgbaImage {
+        width: w,
+        height: h,
+        data,
+    }
+}

@@ -1,0 +1,28 @@
+//! UltraVision CLI library exposing M0 gate checks, indexing, search, benchmarks, and evaluation.
+
+pub mod cli;
+pub mod commands;
+pub mod fixtures;
+pub mod metrics;
+pub mod report;
+
+pub use cli::{
+    BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
+    CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
+    IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
+};
+pub use commands::{
+    BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,
+    PeopleOut, SearchMomentOut, SearchOut, SetupOut, run_bench_ingest, run_bench_search,
+    run_bench_suite, run_bench_thumbs, run_cli, run_db_check, run_duplicates, run_eval, run_index,
+    run_people, run_search, run_setup,
+};
+pub use fixtures::{
+    LabeledQuery, PTBR_THEMES, default_100_labeled_queries, ensure_photos_fixture,
+    ensure_queries_and_golden, expected_rel_path, load_labeled_queries, resolve_library_paths,
+};
+pub use metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
+pub use report::{
+    BuildEnvInfo, M0BenchmarkSuiteReport, render_eval_markdown, render_suite_markdown,
+    write_json_pretty,
+};

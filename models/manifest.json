@@ -1,0 +1,213 @@
+{
+  "schema": 1,
+  "models": [
+    {
+      "id": "embed.embeddinggemma2.text@1.0@fp16",
+      "role": "embed",
+      "name": "SigLIP 2 Base 224 (text, multilingual PT-BR/EN)",
+      "version": "1.0.0",
+      "dim": 768,
+      "search_dim": 256,
+      "dtype": "int8",
+      "license": "Apache-2.0",
+      "max_tokens": 64,
+      "prefixes": {
+        "query": "task: search result | query: ",
+        "document": "title: none | text: "
+      },
+      "files": [
+        {
+          "path": "text/model.onnx",
+          "bytes": 283438275,
+          "sha256": "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400",
+          "blake3": "a5c20b92a1217d4001c0f499e48e57c7f1f95eec59510dea87d62953b4008833",
+          "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/text_model_int8.onnx"
+        },
+        {
+          "path": "text/tokenizer.json",
+          "bytes": 34363039,
+          "sha256": "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+          "blake3": "8a31cc8f07b9c073ae104d8c79302f5e325cd4e73df81cde2f7e07d05bf1bdab",
+          "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/tokenizer.json"
+        }
+      ]
+    },
+    {
+      "id": "embed.embeddinggemma2.vision@1.0@fp16",
+      "role": "embed",
+      "name": "SigLIP 2 Base 224 (vision)",
+      "version": "1.0.0",
+      "dim": 768,
+      "search_dim": 256,
+      "dtype": "int8",
+      "license": "Apache-2.0",
+      "input": {
+        "normalize": "siglip",
+        "size": 224
+      },
+      "files": [
+        {
+          "path": "vision/model.onnx",
+          "bytes": 94553333,
+          "sha256": "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70",
+          "blake3": "85bfb080c82005a4423e3ddfac21ebd9e615499fca70fed7cb553eb296832ba2",
+          "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/vision_model_int8.onnx"
+        }
+      ]
+    },
+    {
+      "id": "vad.silero@5.0@fp32",
+      "role": "vad",
+      "name": "Silero VAD v5",
+      "version": "5.0.0",
+      "dtype": "fp32",
+      "license": "MIT",
+      "files": [
+        {
+          "path": "vad/silero_vad.onnx",
+          "bytes": 2327524,
+          "sha256": "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
+          "blake3": "bd861b19a51c83ee067b54d7d8b7f40bc11bafcc526506edc00b163e1c53bb8e",
+          "url": "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx"
+        }
+      ]
+    },
+    {
+      "id": "asr.parakeet-tdt-0.6b-v3@1.0@int8",
+      "role": "asr",
+      "name": "Parakeet TDT 0.6B v3",
+      "version": "3.0.0",
+      "dtype": "int8",
+      "license": "CC-BY-4.0",
+      "languages": [
+        "pt",
+        "en",
+        "es",
+        "fr",
+        "de",
+        "it",
+        "nl",
+        "pl",
+        "ru",
+        "uk"
+      ],
+      "files": [
+        {
+          "path": "asr/nemo128.onnx",
+          "bytes": 139764,
+          "sha256": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
+          "blake3": "45c31fc9296461324ce2788deb5e0a00b1d9879db27c6816d5a8e65ffb629cee",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx"
+        },
+        {
+          "path": "asr/encoder-model.int8.onnx",
+          "bytes": 652183999,
+          "sha256": "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+          "blake3": "7e3a439e12c51a80242135b1bc5c4237fd2907ad5df4a83d6cd1663e2408c9c5",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx"
+        },
+        {
+          "path": "asr/decoder_joint-model.int8.onnx",
+          "bytes": 18202004,
+          "sha256": "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+          "blake3": "ae6d56ad9f55627bc745184cfab7c86271875c9c73f30cc4e954c29132c36ab2",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.int8.onnx"
+        },
+        {
+          "path": "asr/vocab.txt",
+          "bytes": 93939,
+          "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+          "blake3": "2609f23eb2e123e568f7bfa26ca772c053856733a255a95080cde91cd1af2bbc",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/vocab.txt"
+        }
+      ]
+    },
+    {
+      "id": "ocr.ppocrv6.small@6.0@fp32",
+      "role": "ocr",
+      "name": "PP-OCRv3/Latin small",
+      "version": "6.0.0",
+      "dtype": "fp32",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "path": "ocr/det.onnx",
+          "bytes": 2429873,
+          "sha256": "ee40e80071ba3a320d4efda75f3e22047a7d049e9bf7bcaaf9daea23fc21b935",
+          "blake3": "f716a578cd0f9c5334f663fd093d15a2ef677660711b33884655611df9ae3b8c",
+          "url": "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v3/det.onnx"
+        },
+        {
+          "path": "ocr/rec.onnx",
+          "bytes": 7862832,
+          "sha256": "614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409",
+          "blake3": "a40d58d905305bda6fdb9f9bdd7390754b948f322391afb9042b34873e758b1f",
+          "url": "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/rec.onnx"
+        },
+        {
+          "path": "ocr/dict.txt",
+          "bytes": 1634,
+          "sha256": "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff",
+          "blake3": "6fb0a1c242889f168307d466afa513d0402d278a99b6ffa2b4a4120a88c5aaa5",
+          "url": "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/dict.txt"
+        }
+      ]
+    },
+    {
+      "id": "face.scrfd@1.0@fp16",
+      "role": "face_det",
+      "name": "SCRFD 10G (buffalo_l)",
+      "version": "1.0.0",
+      "license": "MIT",
+      "files": [
+        {
+          "path": "face/det.onnx",
+          "bytes": 16923827,
+          "sha256": "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+          "blake3": "fa3e5d8c62722a7b7122dc185245236589dcf0b3b5c9c5561cc742ce356fba56",
+          "url": "https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx"
+        }
+      ]
+    },
+    {
+      "id": "face.arcface-r100@1.0@fp16",
+      "role": "face_emb",
+      "name": "ArcFace R100 (buffalo_l)",
+      "version": "1.0.0",
+      "dim": 512,
+      "license": "MIT",
+      "files": [
+        {
+          "path": "face/emb.onnx",
+          "bytes": 174383860,
+          "sha256": "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+          "blake3": "c9cc033a308d5cbe0006b8f2d695f13fe716c985cc4b676ad5c0a20a497a07cc",
+          "url": "https://huggingface.co/immich-app/buffalo_l/resolve/main/recognition/model.onnx"
+        }
+      ]
+    },
+    {
+      "id": "rerank.bge-reranker-v2-m3@1.0@q8",
+      "role": "rerank",
+      "name": "bge-reranker-v2-m3",
+      "version": "1.0.0",
+      "license": "MIT",
+      "files": [
+        {
+          "path": "rerank/model.onnx",
+          "bytes": 570727094,
+          "sha256": "912fc1215c2dbff6499700534bd8d31253af01573861abbfc43afd1fab6cce5d",
+          "blake3": "d26e2ca6024ff175f609ed840d1b9abdc95da7ff37441f6b4c7b6824e4d1f01c",
+          "url": "https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX/resolve/main/onnx/model_int8.onnx"
+        },
+        {
+          "path": "rerank/tokenizer.json",
+          "bytes": 17082900,
+          "sha256": "8bf8afbfd11306bd872018c53bfdf2e160a56f8edbcf49933324404791c148d3",
+          "blake3": "6b125367faacadc927af65361f5d64bbe95c2befe6e3c337b72830193f59b34b",
+          "url": "https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX/resolve/main/tokenizer.json"
+        }
+      ]
+    }
+  ]
+}

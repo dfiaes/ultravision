@@ -1,0 +1,10 @@
+[package]
+name = "uv-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core domain types, pure math invariants, service definitions, and decoupled traits for UltraVision"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

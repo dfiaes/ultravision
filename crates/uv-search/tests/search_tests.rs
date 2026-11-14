@@ -1,0 +1,965 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use uv_core::{
+    AppEvent, AspectRatioFilter, AspectRatioKind, AssetFilter, AssetId, AssetKind, CancelToken,
+    DateRange, Evidence, PlannerContext, RefKind, SceneId, SearchMode, SearchRequest, SearchToken,
+    Space, TextRole, TsMs, UvError, VectorItem, model_ids,
+};
+use uv_db::{
+    AssetRepo, AssetStatus, CapturedSrc, DerivativeKind, DerivativeRepo, NewAsset, NewDerivative,
+    NewFace, NewOcrBlock, NewPlace, NewScene, NewTranscriptSegment, PersonFaceRepo, SceneRepo,
+    SearchRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
+};
+use uv_index::SqliteVecIndex;
+use uv_ml::{BgeReranker, EmbeddingGemma2Embedder};
+use uv_search::{
+    DeterministicQueryPlanner, DuplicateMatchKind, DuplicateOptions, SearchOrchestrator,
+    days_from_civil, normalize_ptbr, tokenize_ptbr,
+};
+
+const MS_PER_DAY: i64 = 86_400_000;
+
+fn seed_volume(conn: &rusqlite::Connection, vol_id: &str) {
+    VolumeRepo::upsert(
+        conn,
+        &VolumeRecord {
+            id: vol_id.to_owned(),
+            label: "Test".to_owned(),
+            kind: uv_core::VolumeKind::Fixed,
+            serial: None,
+            mount_path: None,
+            fs: None,
+            total_bytes: None,
+            free_bytes: None,
+            last_seen_at: None,
+            state: uv_core::VolumeState::Online,
+        },
+    )
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_asset(
+    conn: &rusqlite::Connection,
+    vol_id: &str,
+    rel_path: &str,
+    kind: AssetKind,
+    captured_at: i64,
+    rating: i32,
+    favorite: bool,
+    duration_ms: Option<i64>,
+) -> AssetId {
+    seed_volume(conn, vol_id);
+    AssetRepo::upsert(
+        conn,
+        &NewAsset {
+            volume_id: vol_id.to_owned(),
+            rel_path: rel_path.to_owned(),
+            file_name: rel_path.to_owned(),
+            ext: Some(match kind {
+                AssetKind::Video => "mp4".to_owned(),
+                AssetKind::Audio => "mp3".to_owned(),
+                _ => "jpg".to_owned(),
+            }),
+            kind,
+            mime: Some(match kind {
+                AssetKind::Video => "video/mp4".to_owned(),
+                AssetKind::Audio => "audio/mpeg".to_owned(),
+                _ => "image/jpeg".to_owned(),
+            }),
+            size_bytes: 2048,
+            mtime_ns: 1000,
+            ctime_ns: None,
+            content_hash: None,
+            quick_hash: None,
+            phash: None,
+            dominant_color: None,
+            aspect_ratio: None,
+            burst_group_id: None,
+            width: Some(1920),
+            height: Some(1080),
+            duration_ms,
+            orientation: None,
+            rotation: None,
+            has_audio: Some(matches!(kind, AssetKind::Video | AssetKind::Audio)),
+            captured_at: Some(captured_at),
+            captured_src: Some(CapturedSrc::Exif),
+            gps_lat: None,
+            gps_lon: None,
+            gps_alt: None,
+            camera_make: None,
+            camera_model: None,
+            lens: None,
+            iso: None,
+            f_number: None,
+            exposure: None,
+            focal_len: None,
+            codec_video: None,
+            codec_audio: None,
+            fps: None,
+            bitrate_bps: None,
+            color_primaries: None,
+            hdr: None,
+            rating,
+            favorite,
+            note: None,
+            status: AssetStatus::Ready,
+            error: None,
+            indexed_at: Some(1000),
+            now_ms: 1000,
+        },
+    )
+    .unwrap()
+}
+
+fn upsert_visual_vec(
+    index: &SqliteVecIndex,
+    embedder: &EmbeddingGemma2Embedder,
+    asset_id: AssetId,
+    scene_id: Option<SceneId>,
+    ts_ms: Option<TsMs>,
+    text_proxy: &str,
+) {
+    let mat = embedder
+        .embed_text_with_title(text_proxy, TextRole::Query, None)
+        .unwrap();
+    let full = mat.full_f32.to_f32_vec().unwrap();
+    let item = VectorItem {
+        space: Space::Visual,
+        model: model_ids::EMBED_GEMMA2_VISION,
+        dim: mat.search_i8.dim,
+        data: mat.search_i8.data,
+        ref_kind: if scene_id.is_some() {
+            RefKind::Scene
+        } else {
+            RefKind::Photo
+        },
+        ref_id: scene_id.or(Some(asset_id)),
+        asset: asset_id,
+        scene: scene_id,
+        frame: None,
+        ts_ms,
+    };
+    index
+        .upsert_with_full_blobs(&[(&item, Some(full.as_slice()))])
+        .unwrap();
+}
+
+#[test]
+fn ptbr_normalizer_and_query_planner() {
+    assert_eq!(
+        normalize_ptbr("São Paulo — Ação! 2023"),
+        "sao paulo — acao! 2023"
+    );
+    assert_eq!(
+        tokenize_ptbr("São Paulo — Ação! 2023"),
+        vec!["sao", "paulo", "acao", "2023"]
+    );
+    assert_eq!(
+        tokenize_ptbr("Florianópolis, verão/2023!"),
+        vec!["florianopolis", "verao", "2023"]
+    );
+
+    let mut people = HashMap::new();
+    people.insert("Ana".to_owned(), 7);
+    let mut places = HashMap::new();
+    places.insert("Florianópolis".to_owned(), 11);
+    let mut tags = HashMap::new();
+    tags.insert("Férias".to_owned(), 3);
+
+    let planner = DeterministicQueryPlanner::with_catalog_maps(people, places, tags);
+    // 2025-05-15 12:00:00 UTC
+    let now_ms = days_from_civil(2025, 5, 15) * MS_PER_DAY + 43_200_000;
+    let ctx = PlannerContext {
+        now_unix_ms: now_ms,
+        known_people: vec!["Ana".to_owned()],
+        known_places: vec!["Florianópolis".to_owned()],
+        known_tags: vec!["Férias".to_owned()],
+    };
+
+    let fav_yesterday = planner.parse_detailed("fotos favoritas de ontem", &ctx);
+    assert_eq!(
+        fav_yesterday.plan.filters.kinds.as_deref(),
+        Some([AssetKind::Photo].as_slice())
+    );
+    assert!(fav_yesterday.plan.filters.favorite_only);
+    let expected_yesterday_start = days_from_civil(2025, 5, 14) * MS_PER_DAY;
+    assert_eq!(
+        fav_yesterday.plan.filters.date,
+        Some(DateRange {
+            start_ms: Some(expected_yesterday_start),
+            end_ms: Some(expected_yesterday_start + MS_PER_DAY - 1),
+        })
+    );
+
+    let videos_speech = planner.parse_detailed("vídeos com fala rating:4 ano passado", &ctx);
+    assert_eq!(
+        videos_speech.plan.filters.kinds.as_deref(),
+        Some([AssetKind::Video].as_slice())
+    );
+    assert_eq!(videos_speech.plan.filters.has_speech, Some(true));
+    assert_eq!(videos_speech.plan.filters.min_rating, Some(4));
+    assert_eq!(
+        videos_speech.plan.filters.date,
+        Some(DateRange {
+            start_ms: Some(days_from_civil(2024, 1, 1) * MS_PER_DAY),
+            end_ms: Some(days_from_civil(2025, 1, 1) * MS_PER_DAY - 1),
+        })
+    );
+
+    let this_month = planner.parse_detailed("este mês", &ctx);
+    assert_eq!(
+        this_month.plan.filters.date,
+        Some(DateRange {
+            start_ms: Some(days_from_civil(2025, 5, 1) * MS_PER_DAY),
+            end_ms: Some(days_from_civil(2025, 6, 1) * MS_PER_DAY - 1),
+        })
+    );
+
+    let composite = planner.parse_detailed("Ana surfando em Florianópolis em 2023", &ctx);
+    assert_eq!(composite.plan.filters.people, vec![7]);
+    assert_eq!(composite.plan.filters.places, vec![11]);
+    assert_eq!(
+        composite.plan.filters.date,
+        Some(DateRange {
+            start_ms: Some(days_from_civil(2023, 1, 1) * MS_PER_DAY),
+            end_ms: Some(days_from_civil(2024, 1, 1) * MS_PER_DAY - 1),
+        })
+    );
+    assert!(composite.plan.lexical_terms.iter().any(|t| t == "surfando"));
+}
+
+#[test]
+fn visual_search_cachorro_na_praia_under_150ms() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    let ts_2024 = days_from_civil(2024, 2, 10) * MS_PER_DAY;
+    let mut dog_asset: AssetId = 0;
+    let mut pending_vecs: Vec<(AssetId, &str)> = Vec::new();
+
+    index
+        .with_conn(|conn| {
+            dog_asset = seed_asset(
+                conn,
+                "vol-1",
+                "cachorro_na_praia.jpg",
+                AssetKind::Photo,
+                ts_2024,
+                5,
+                true,
+                None,
+            );
+            pending_vecs.push((dog_asset, "cachorro na praia"));
+            let distractors = [
+                ("montanha_neve.jpg", "montanha coberta de neve inverno"),
+                ("carro_vermelho.jpg", "carro esportivo estacionado na rua"),
+                ("notebook_mesa.jpg", "notebook programacao escritorio"),
+                ("jantar_massa.jpg", "prato de macarrao restaurante"),
+                ("gato_sofa.jpg", "gato dormindo no sofa sala"),
+                ("floresta_verde.jpg", "trilha na floresta arvores altas"),
+                ("show_rock.jpg", "banda tocando guitarra palco"),
+                ("ponte_noite.jpg", "ponte iluminada cidade noite"),
+                ("cafe_manha.jpg", "xicara de cafe pao de queijo"),
+                ("bicicleta_parque.jpg", "bicicleta no parque ciclovia"),
+                ("livro_biblioteca.jpg", "estante de livros antigos"),
+            ];
+
+            for (idx, (name, desc)) in distractors.iter().enumerate() {
+                let id = seed_asset(
+                    conn,
+                    "vol-1",
+                    name,
+                    AssetKind::Photo,
+                    ts_2024 + idx as i64 * 1000,
+                    0,
+                    false,
+                    None,
+                );
+                pending_vecs.push((id, desc));
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    for (asset_id, desc) in pending_vecs {
+        upsert_visual_vec(&index, &embedder, asset_id, None, None, desc);
+    }
+
+    // Warm pass + measured pass
+    let req = SearchRequest {
+        query: "cachorro na praia".to_owned(),
+        mode: SearchMode::Fast,
+        filters: AssetFilter::default(),
+        limit: 10,
+        group_into_moments: true,
+    };
+    let _ = orchestrator.search_sync(&req).unwrap();
+
+    let mut events = Vec::new();
+    let cancel = CancelToken::new();
+    let out = orchestrator
+        .search(&req, SearchToken(42), &cancel, &mut |ev| events.push(ev))
+        .unwrap();
+
+    assert!(
+        !out.moments.is_empty(),
+        "expected moments for cachorro na praia"
+    );
+    assert_eq!(out.moments[0].asset, dog_asset);
+    assert!(
+        out.took_ms < 150,
+        "warm search should complete in <150ms, took {}ms",
+        out.took_ms
+    );
+
+    assert!(matches!(
+        events.first(),
+        Some(AppEvent::SearchStarted { .. })
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AppEvent::SearchPartial { .. })),
+        "expected SearchPartial before SearchFinished"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AppEvent::SearchFinished { .. })
+    ));
+
+    // Cancellation path
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let mut cancel_events = Vec::new();
+    let cancel_res = orchestrator.search(&req, SearchToken(43), &cancelled, &mut |ev| {
+        cancel_events.push(ev)
+    });
+    assert!(matches!(cancel_res, Err(UvError::Cancelled)));
+    assert!(
+        !cancel_events
+            .iter()
+            .any(|e| matches!(e, AppEvent::SearchFinished { .. }))
+    );
+}
+
+#[test]
+fn composite_search_ana_surfando_florianopolis_2023() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    let ts_2023_june = days_from_civil(2023, 6, 15) * MS_PER_DAY;
+    let ts_2023_july = days_from_civil(2023, 7, 1) * MS_PER_DAY;
+    let ts_2021_jan = days_from_civil(2021, 1, 10) * MS_PER_DAY;
+
+    let mut ana_surf_asset: AssetId = 0;
+    let mut pedro_surf_asset: AssetId = 0;
+    let mut ana_2021_asset: AssetId = 0;
+    let mut pending_vecs: Vec<(AssetId, Option<SceneId>, Option<TsMs>, &str)> = Vec::new();
+
+    index
+        .with_conn(|conn| {
+            let ana_id = PersonFaceRepo::create_person(conn, "Ana", 1000).unwrap();
+            let pedro_id = PersonFaceRepo::create_person(conn, "Pedro", 1000).unwrap();
+            let floripa_id = TagAlbumRepo::create_place(
+                conn,
+                &NewPlace {
+                    name: "Florianópolis".to_owned(),
+                    lat: Some(-27.5954),
+                    lon: Some(-48.5480),
+                    radius_m: Some(15_000),
+                    kind: Some("manual".to_owned()),
+                    source: Some("manual".to_owned()),
+                    created_at: 1000,
+                },
+            )
+            .unwrap();
+
+            // Video 1: Ana + surfing in Scene 1 (Florianópolis, 2023)
+            ana_surf_asset = seed_asset(
+                conn,
+                "vol-1",
+                "ferias_floripa_ana.mp4",
+                AssetKind::Video,
+                ts_2023_june,
+                5,
+                false,
+                Some(20_000),
+            );
+            TagAlbumRepo::link_asset_place(
+                conn,
+                ana_surf_asset,
+                floripa_id,
+                Some(1.0),
+                Some("manual"),
+            )
+            .unwrap();
+            let ana_scenes = SceneRepo::upsert_batch(
+                conn,
+                ana_surf_asset,
+                &[
+                    NewScene {
+                        seq: 0,
+                        start_ms: 0,
+                        end_ms: 4000,
+                        keyframe_ts_ms: 1500,
+                        detector: "pyscenedetect".to_owned(),
+                        threshold: Some(0.3),
+                        avg_motion: None,
+                        quality: None,
+                    },
+                    NewScene {
+                        seq: 1,
+                        start_ms: 10_000,
+                        end_ms: 14_500,
+                        keyframe_ts_ms: 12_000,
+                        detector: "pyscenedetect".to_owned(),
+                        threshold: Some(0.3),
+                        avg_motion: None,
+                        quality: None,
+                    },
+                ],
+            )
+            .unwrap();
+            DerivativeRepo::upsert(
+                conn,
+                &NewDerivative {
+                    asset_id: ana_surf_asset,
+                    kind: DerivativeKind::Thumb256,
+                    variant: "default".to_owned(),
+                    rel_path: "thumbs/ana_surf_12s.jpg".to_owned(),
+                    width: Some(256),
+                    height: Some(144),
+                    ts_ms: Some(12_000),
+                    bytes: Some(4096),
+                    created_at: 1000,
+                },
+            )
+            .unwrap();
+
+            PersonFaceRepo::insert_face(
+                conn,
+                &NewFace {
+                    asset_id: ana_surf_asset,
+                    scene_id: Some(ana_scenes[1]),
+                    frame_id: None,
+                    ts_ms: Some(11_500),
+                    x1: 0.2,
+                    y1: 0.2,
+                    x2: 0.4,
+                    y2: 0.5,
+                    det_confidence: Some(0.98),
+                    quality: Some(0.9),
+                    blur_score: None,
+                    pose_yaw: None,
+                    pose_pitch: None,
+                    embedding_model: model_ids::FACE_ARCFACE_R100.to_string(),
+                    person_id: Some(ana_id),
+                    cluster_id: None,
+                    cluster_conf: None,
+                    created_at: 1000,
+                },
+            )
+            .unwrap();
+
+            pending_vecs.push((
+                ana_surf_asset,
+                Some(ana_scenes[0]),
+                Some(1500),
+                "almoco no restaurante centro",
+            ));
+            pending_vecs.push((
+                ana_surf_asset,
+                Some(ana_scenes[1]),
+                Some(12_000),
+                "surfando",
+            ));
+
+            // Video 2: Pedro surfing in Florianópolis, 2023 (no Ana!)
+            pedro_surf_asset = seed_asset(
+                conn,
+                "vol-1",
+                "pedro_ondas_floripa.mp4",
+                AssetKind::Video,
+                ts_2023_july,
+                5,
+                true,
+                Some(18_000),
+            );
+            TagAlbumRepo::link_asset_place(
+                conn,
+                pedro_surf_asset,
+                floripa_id,
+                Some(1.0),
+                Some("manual"),
+            )
+            .unwrap();
+            let pedro_scenes = SceneRepo::upsert_batch(
+                conn,
+                pedro_surf_asset,
+                &[NewScene {
+                    seq: 0,
+                    start_ms: 5000,
+                    end_ms: 9500,
+                    keyframe_ts_ms: 7000,
+                    detector: "pyscenedetect".to_owned(),
+                    threshold: Some(0.3),
+                    avg_motion: None,
+                    quality: None,
+                }],
+            )
+            .unwrap();
+            PersonFaceRepo::insert_face(
+                conn,
+                &NewFace {
+                    asset_id: pedro_surf_asset,
+                    scene_id: Some(pedro_scenes[0]),
+                    frame_id: None,
+                    ts_ms: Some(7000),
+                    x1: 0.3,
+                    y1: 0.2,
+                    x2: 0.5,
+                    y2: 0.5,
+                    det_confidence: Some(0.95),
+                    quality: Some(0.9),
+                    blur_score: None,
+                    pose_yaw: None,
+                    pose_pitch: None,
+                    embedding_model: model_ids::FACE_ARCFACE_R100.to_string(),
+                    person_id: Some(pedro_id),
+                    cluster_id: None,
+                    cluster_conf: None,
+                    created_at: 1000,
+                },
+            )
+            .unwrap();
+            pending_vecs.push((
+                pedro_surf_asset,
+                Some(pedro_scenes[0]),
+                Some(7000),
+                "surfando",
+            ));
+
+            // Video 3: Ana surfing in Florianópolis in 2021 (excluded by 2023 date filter)
+            ana_2021_asset = seed_asset(
+                conn,
+                "vol-1",
+                "ana_floripa_2021.mp4",
+                AssetKind::Video,
+                ts_2021_jan,
+                5,
+                true,
+                Some(12_000),
+            );
+            TagAlbumRepo::link_asset_place(
+                conn,
+                ana_2021_asset,
+                floripa_id,
+                Some(1.0),
+                Some("manual"),
+            )
+            .unwrap();
+            let old_scenes = SceneRepo::upsert_batch(
+                conn,
+                ana_2021_asset,
+                &[NewScene {
+                    seq: 0,
+                    start_ms: 1000,
+                    end_ms: 4000,
+                    keyframe_ts_ms: 2500,
+                    detector: "pyscenedetect".to_owned(),
+                    threshold: Some(0.3),
+                    avg_motion: None,
+                    quality: None,
+                }],
+            )
+            .unwrap();
+            PersonFaceRepo::insert_face(
+                conn,
+                &NewFace {
+                    asset_id: ana_2021_asset,
+                    scene_id: Some(old_scenes[0]),
+                    frame_id: None,
+                    ts_ms: Some(2500),
+                    x1: 0.2,
+                    y1: 0.2,
+                    x2: 0.4,
+                    y2: 0.5,
+                    det_confidence: Some(0.99),
+                    quality: Some(0.9),
+                    blur_score: None,
+                    pose_yaw: None,
+                    pose_pitch: None,
+                    embedding_model: model_ids::FACE_ARCFACE_R100.to_string(),
+                    person_id: Some(ana_id),
+                    cluster_id: None,
+                    cluster_conf: None,
+                    created_at: 1000,
+                },
+            )
+            .unwrap();
+            pending_vecs.push((ana_2021_asset, Some(old_scenes[0]), Some(2500), "surfando"));
+
+            Ok(())
+        })
+        .unwrap();
+
+    for (asset_id, scene_id, ts_ms, text_proxy) in pending_vecs {
+        upsert_visual_vec(&index, &embedder, asset_id, scene_id, ts_ms, text_proxy);
+    }
+
+    let req = SearchRequest {
+        query: "Ana surfando em Florianópolis em 2023".to_owned(),
+        mode: SearchMode::Fast,
+        filters: AssetFilter::default(),
+        limit: 10,
+        group_into_moments: true,
+    };
+    let moments = orchestrator.search_sync(&req).unwrap();
+
+    assert!(
+        !moments.is_empty(),
+        "composite search should return Ana's 2023 surfing moment"
+    );
+    assert!(
+        moments.iter().all(|m| m.asset != ana_2021_asset),
+        "2021 asset must be excluded by 2023 date filter"
+    );
+    assert_eq!(
+        moments[0].asset, ana_surf_asset,
+        "Ana surfing scene must outrank Pedro surfing without Ana"
+    );
+    assert!(
+        moments[0].start_ms.unwrap_or(-1) >= 10_000
+            && moments[0].end_ms.unwrap_or(i64::MAX) <= 14_500,
+        "top moment should localize to Ana's surfing scene, got {:?}..{:?}",
+        moments[0].start_ms,
+        moments[0].end_ms
+    );
+    assert_eq!(
+        moments[0].thumbnail.as_deref(),
+        Some("thumbs/ana_surf_12s.jpg")
+    );
+    assert!(
+        moments[0]
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Person { name, .. } if name == "Ana"))
+    );
+    assert!(
+        moments[0]
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Place { name, .. } if name == "Florianópolis"))
+    );
+    assert!(
+        moments[0]
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Visual { .. }))
+    );
+
+    if let Some(pedro_moment) = moments.iter().find(|m| m.asset == pedro_surf_asset) {
+        assert!(moments[0].score > pedro_moment.score);
+    }
+}
+
+#[test]
+fn deep_mode_moment_grouping_and_search_logs() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let reranker = Arc::new(BgeReranker::default());
+    let orchestrator =
+        SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), Some(reranker));
+
+    let ts = days_from_civil(2024, 9, 20) * MS_PER_DAY;
+    let mut video_id: AssetId = 0;
+
+    index
+        .with_conn(|conn| {
+            video_id = seed_asset(
+                conn,
+                "vol-1",
+                "aula_receita_bolo.mp4",
+                AssetKind::Video,
+                ts,
+                4,
+                true,
+                Some(40_000),
+            );
+            // Segment 1 at 1000..2000ms (merges with OCR at 3500ms into 0..5000ms window)
+            SearchRepo::insert_transcript_segment(
+                conn,
+                &NewTranscriptSegment {
+                    asset_id: video_id,
+                    scene_id: None,
+                    start_ms: 1000,
+                    end_ms: 2000,
+                    text: "hoje vamos preparar uma receita de bolo caseiro".to_owned(),
+                    lang: Some("pt".to_owned()),
+                    speaker_label: None,
+                    avg_logprob: Some(-0.2),
+                    no_speech_prob: Some(0.05),
+                    model_id: model_ids::ASR_PARAKEET_V3.to_string(),
+                    created_at: 1000,
+                    words: Vec::new(),
+                },
+            )
+            .unwrap();
+            // Segment 2 at 25000..27000ms (separate 5s window)
+            SearchRepo::insert_transcript_segment(
+                conn,
+                &NewTranscriptSegment {
+                    asset_id: video_id,
+                    scene_id: None,
+                    start_ms: 25_000,
+                    end_ms: 27_000,
+                    text: "segunda parte da receita de bolo caseiro no forno".to_owned(),
+                    lang: Some("pt".to_owned()),
+                    speaker_label: None,
+                    avg_logprob: Some(-0.2),
+                    no_speech_prob: Some(0.05),
+                    model_id: model_ids::ASR_PARAKEET_V3.to_string(),
+                    created_at: 1000,
+                    words: Vec::new(),
+                },
+            )
+            .unwrap();
+            // OCR block at 3500ms (within 5s of 1000..2000 -> merges into window 1!)
+            SearchRepo::insert_ocr_block(
+                conn,
+                &NewOcrBlock {
+                    asset_id: video_id,
+                    scene_id: None,
+                    frame_id: None,
+                    ts_ms: 3500,
+                    x1: 0.1,
+                    y1: 0.1,
+                    x2: 0.8,
+                    y2: 0.2,
+                    text: "RECEITA BOLO CASEIRO".to_owned(),
+                    confidence: Some(0.95),
+                    lang: Some("pt".to_owned()),
+                    model_id: model_ids::OCR_PPOCRV6_SMALL.to_string(),
+                    created_at: 1000,
+                },
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    let req = SearchRequest {
+        query: "receita bolo caseiro".to_owned(),
+        mode: SearchMode::Deep,
+        filters: AssetFilter::default(),
+        limit: 10,
+        group_into_moments: true,
+    };
+    let cancel = CancelToken::new();
+    let out = orchestrator
+        .search(&req, SearchToken(99), &cancel, &mut |_| {})
+        .unwrap();
+
+    assert!(out.search_event_id > 0);
+    assert_eq!(
+        out.moments.len(),
+        2,
+        "1000..3500ms should merge into one 5s window and 25000..27000ms should remain separate, got {:?}",
+        out.moments
+    );
+    let first_window = out
+        .moments
+        .iter()
+        .find(|m| m.start_ms.unwrap_or(i64::MAX) <= 2000)
+        .expect("expected first window moment");
+    assert!(first_window.end_ms.unwrap_or(0) >= 3500);
+    assert!(
+        first_window
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Speech { .. }))
+    );
+    assert!(
+        first_window
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Ocr { .. }))
+    );
+
+    let (ev_count, imp_count) = index
+        .with_conn(|conn| {
+            let ev: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM search_events WHERE id = ?1",
+                    [out.search_event_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let imp: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM search_impressions WHERE event_id = ?1",
+                    [out.search_event_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            Ok((ev, imp))
+        })
+        .unwrap();
+
+    assert_eq!(ev_count, 1);
+    assert_eq!(imp_count, 2);
+}
+
+#[test]
+fn color_aspect_ratio_smart_folders_people_and_duplicates_work_end_to_end() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+    let ts = days_from_civil(2025, 3, 15) * MS_PER_DAY;
+
+    let (blue_portrait, red_landscape, smart_id, person_id) = index
+        .with_conn(|conn| {
+            let a1 = seed_asset(
+                conn,
+                "vol-c",
+                "mar_vertical.jpg",
+                AssetKind::Photo,
+                ts,
+                5,
+                true,
+                None,
+            );
+            let a2 = seed_asset(
+                conn,
+                "vol-c",
+                "carro_horizontal.jpg",
+                AssetKind::Photo,
+                ts + 1000,
+                4,
+                false,
+                None,
+            );
+            let a3 = seed_asset(
+                conn,
+                "vol-c",
+                "mar_vertical_copia.jpg",
+                AssetKind::Photo,
+                ts + 2000,
+                3,
+                false,
+                None,
+            );
+
+            conn.execute(
+                "UPDATE assets SET dominant_color = '#1E50DC', aspect_ratio = 0.75, width = 900, height = 1200, phash = 100, content_hash = X'AABB' WHERE id = ?1",
+                [a1],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE assets SET dominant_color = '#DC2820', aspect_ratio = 1.77, width = 1920, height = 1080, phash = 999999, content_hash = X'CCDD' WHERE id = ?1",
+                [a2],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE assets SET dominant_color = '#2458D4', aspect_ratio = 0.75, width = 600, height = 800, phash = 100, content_hash = X'AABB' WHERE id = ?1",
+                [a3],
+            )
+            .unwrap();
+
+            let pid = PersonFaceRepo::create_person(conn, "Carlos", 1000).unwrap();
+            PersonFaceRepo::insert_face(
+                conn,
+                &NewFace {
+                    asset_id: a1,
+                    scene_id: None,
+                    frame_id: None,
+                    ts_ms: None,
+                    x1: 0.1,
+                    y1: 0.1,
+                    x2: 0.5,
+                    y2: 0.5,
+                    det_confidence: Some(0.95),
+                    quality: Some(0.9),
+                    blur_score: Some(250.0),
+                    pose_yaw: None,
+                    pose_pitch: None,
+                    embedding_model: model_ids::FACE_ARCFACE_R100.to_string(),
+                    person_id: Some(pid),
+                    cluster_id: Some(1),
+                    cluster_conf: Some(0.95),
+                    created_at: 1000,
+                },
+            )
+            .unwrap();
+
+            let sf_json = serde_json::to_string(&SearchRequest {
+                query: String::new(),
+                mode: SearchMode::Fast,
+                filters: AssetFilter {
+                    dominant_color: Some("azul".to_owned()),
+                    aspect_ratio: Some(AspectRatioFilter {
+                        kind: Some(AspectRatioKind::Portrait),
+                        ..Default::default()
+                    }),
+                    favorite_only: true,
+                    ..Default::default()
+                },
+                limit: 50,
+                group_into_moments: true,
+            })
+            .unwrap();
+            let sf_id =
+                TagAlbumRepo::create_smart_folder(conn, "Favoritas Azuis Verticais", &sf_json, 1000)
+                    .unwrap();
+
+            Ok((a1, a2, sf_id, pid))
+        })
+        .unwrap();
+
+    // 1. PT-BR parser extracts dominant_color and aspect_ratio cleanly
+    let planner = DeterministicQueryPlanner::new();
+    let plan = planner.parse_detailed("fotos cor:azul verticais", &PlannerContext::default());
+    assert_eq!(plan.plan.filters.dominant_color.as_deref(), Some("azul"));
+    assert_eq!(
+        plan.plan.filters.aspect_ratio.as_ref().and_then(|a| a.kind),
+        Some(AspectRatioKind::Portrait)
+    );
+    assert!(plan.plan.semantic_text.is_none());
+
+    // 2. Search using parsed color + aspect filter hits only the blue portrait assets
+    let blue_hits = orchestrator
+        .search_sync(&SearchRequest {
+            query: "fotos cor:azul vertical".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    let blue_ids: Vec<AssetId> = blue_hits.iter().map(|m| m.asset).collect();
+    assert!(blue_ids.contains(&blue_portrait));
+    assert!(!blue_ids.contains(&red_landscape));
+
+    // 3. Smart folder evaluation runs saved query_json
+    let cancel = CancelToken::new();
+    let sf_out = orchestrator
+        .eval_smart_folder(smart_id, SearchToken(77), &cancel, &mut |_| {})
+        .unwrap();
+    assert_eq!(sf_out.moments.len(), 1);
+    assert_eq!(sf_out.moments[0].asset, blue_portrait);
+
+    // 4. People summary listing
+    let people = orchestrator.list_people(false).unwrap();
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0].id, person_id);
+    assert_eq!(people[0].face_count, 1);
+    assert_eq!(people[0].asset_count, 1);
+
+    // 5. Duplicate group listing
+    let dups = orchestrator
+        .list_duplicate_groups(&DuplicateOptions::default())
+        .unwrap();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].match_kind, DuplicateMatchKind::ExactHash);
+    assert_eq!(dups[0].recommended_keep_id, blue_portrait);
+}

@@ -1,0 +1,78 @@
+[workspace]
+resolver = "3"
+members = [
+    "xtask",
+    "crates/uv-core",
+    "crates/uv-db",
+    "crates/uv-index",
+    "crates/uv-ml",
+    "crates/uv-media",
+    "crates/uv-ingest",
+    "crates/uv-platform",
+    "crates/uv-search",
+    "crates/uv-app",
+    "crates/uv-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["UltraVision Contributors"]
+
+[workspace.dependencies]
+uv-core = { path = "crates/uv-core" }
+uv-db = { path = "crates/uv-db" }
+uv-index = { path = "crates/uv-index" }
+uv-ml = { path = "crates/uv-ml" }
+uv-media = { path = "crates/uv-media" }
+uv-ingest = { path = "crates/uv-ingest" }
+uv-platform = { path = "crates/uv-platform" }
+uv-search = { path = "crates/uv-search" }
+
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bitflags = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+flume = "0.11"
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+hex = "0.4"
+blake3 = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+ort = "2.0.0-rc.9"
+image = "0.25"
+fast_image_resize = "5"
+kamadak-exif = "0.6"
+notify = "7"
+
+[profile.dev]
+opt-level = 1
+debug = 1
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 2
+lto = "thin"
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

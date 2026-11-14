@@ -1,0 +1,38 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Packaging and distribution
+/dist/
+*.zip
+
+# Logs, dumps, and temporary files
+*.log
+*.tmp
+*.temp
+*.dump
+*.bak
+
+# Runtime and local databases / caches
+library.db*
+library.json
+minha-biblioteca/
+/cache/
+*.sqlite
+*.db-wal
+*.db-shm
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Model weights, tokenizers, vocabularies, and runtime DLLs (pinned in models/manifest.json)
+# Manifest itself is tracked; large binary weights and runtimes are ignored.
+/models/*
+!/models/manifest.json
+*.onnx
+*.onnx_data
+*.bin
+*.dll

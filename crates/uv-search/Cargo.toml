@@ -1,0 +1,16 @@
+[package]
+name = "uv-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PT-BR query normalizer/parser, composite multimodal search orchestrator, and Moment/Evidence builder for UltraVision"
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+uv-core.workspace = true
+uv-db.workspace = true
+uv-index.workspace = true
+uv-ml.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "uv-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vector index, RRF fusion, 768d Matryoshka re-ranking, and lightweight linear personalization for UltraVision"
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+tracing.workspace = true
+uv-core.workspace = true
+uv-db.workspace = true

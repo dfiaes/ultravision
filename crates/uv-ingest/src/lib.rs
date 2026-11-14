@@ -1,0 +1,41 @@
+//! Idempotent ingestion job queue, lease recovery, and multimodal pipeline orchestration.
+
+pub mod orchestrator;
+pub mod organize;
+pub mod pipeline;
+pub mod queue;
+pub mod scanner;
+
+pub use orchestrator::IngestOrchestrator;
+pub use organize::{
+    BestShotOptions, BurstCandidate, BurstGroup, DuplicateAssetInfo, DuplicateGroup,
+    DuplicateMatchKind, DuplicateOptions, FaceClusterOptions, FaceClusterReport,
+    FaceClusterSummary, OrganizationReport, cluster_faces, compute_rgba_sharpness_and_quality,
+    find_duplicates, select_best_shots,
+};
+pub use pipeline::{
+    IngestConfig, IngestProfile, IngestStats, dynamic_to_rgba, f32_bytes_to_vec, load_wav_mono_16k,
+    matryoshka_to_vector_parts, write_waveform_png,
+};
+pub use queue::{
+    BACKOFF_SCHEDULE_MS, DEFAULT_LEASE_MS, DEFAULT_LEASE_RENEW_MS, DEFAULT_MAX_ATTEMPTS,
+    JobPriority, JobQueue, RetryDisposition, backoff_delay_ms, compute_input_key, job_kinds,
+};
+pub use scanner::{
+    DiscoveredFile, classify_extension, is_supported_media_path, normalize_rel_path, scan_directory,
+};
+pub use uv_db::{JobRecord, JobState};
+
+pub fn crate_name() -> &'static str {
+    "uv-ingest"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crate_name;
+
+    #[test]
+    fn skeleton_compiles() {
+        assert_eq!(crate_name(), "uv-ingest");
+    }
+}
