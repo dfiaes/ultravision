@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | F0 | Integridade de dados e gate confiável | concluída | 19 | 19 |
 | F1 | Responsividade sobre JSON | em andamento | 15 | 8 |
-| F2 | SQLite como armazenamento único | em andamento | 14 | 7 |
+| F2 | SQLite como armazenamento único | em andamento | 15 | 8 |
 | F3 | Qualidade de busca, tags e conteúdo sem censura | pendente | 10 | 0 |
 | F4 | Throughput de indexação | pendente | 8 | 0 |
 | F5 | UX e produto | pendente | 14 | 0 |

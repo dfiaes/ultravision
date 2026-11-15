@@ -13,3 +13,4 @@
 | A6 | 2026-11-15 | Assets “detached” aparecem nas páginas do DB, mas não em `snapshot.assets` | `AssetRepo::list_page` não filtra status/detached | Grade e inspetor podem divergir | `F1.2`/`F2.5` follow-up |
 | A7 | 2026-11-15 | Com busca ativa, a grade volta ao catálogo completo; resultados não são paginados | `filtered_assets` usa `assets` quando há query | Busca em 50k ainda não é paginada | `F2.6` follow-up |
 | A8 | 2026-11-15 | Páginas não carregam vetores/embeddings nem OCR/transcrição/cenas; detalhes sob demanda pendentes | `CatalogDbStore::load_page` | Inspetor limitado no modo DB | `F1.2` |
+| A9 | 2026-11-15 | Fallback SQL de vetores compara BLOB f32[768] com dimensão i8 e devolve zero candidatos; a matriz f16 funciona | `uv-index` stage-1 | Busca vetorial por linha quebrada fora do fast path | `F2.15` |

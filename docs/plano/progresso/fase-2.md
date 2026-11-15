@@ -10,7 +10,7 @@
 | F2.4 | Serviço grava pelo `DbWriterActor`; `LibraryCatalog` em memória deixa de ser fonte de verdade; transações e `busy_timeout` | S | feito | 3e0a9bf | store DB + `open_library`/`persist_catalog`; `xtask ci` verde | Gravação em transação direta; `DbWriterActor`/incremental em F2.12; cenas/OCR/transcrição em F2.14 |
 | F2.5 | Grade paginada por consulta leve (keyset, não `OFFSET`); detalhes sob demanda no inspetor | S | feito | 3c82c58 | páginas 2/2/1; `paged_assets`; botão “Carregar mais”; teste | Busca não paginada; prefetch automático e detalhes sob demanda pendentes |
 | F2.6 | Busca do app passa pelo `SearchOrchestrator`; remover a busca BM25/vetorial duplicada; avaliar o caminho do app, não só o CLI | S | feito | b8ebb93 | orquestrador no modo DB; ids remapeados; teste DB-only; `xtask ci` verde | Fallback JSON mantido; busca ainda síncrona no ator |
-| F2.7 | Vetores em matriz contígua f16 por espaço, carregada sob demanda; interface pronta para ANN; orçamento de memória documentado | S | pendente | — | — | — |
+| F2.7 | Vetores em matriz contígua f16 por espaço, carregada sob demanda; interface pronta para ANN; orçamento de memória documentado | S | feito | 4da5065 | matriz f16 + cache LRU 512 MiB; kNN matricial; testes; `xtask ci` verde | 768d ≈ 1.556 B/linha; fallback SQL com bug f32/i8 (F2.15) |
 | F2.8 | Unificar ingestão no `IngestOrchestrator` com fila `jobs`, leases e retomada | S | pendente | — | — | — |
 | F2.9 | Exportar/importar biblioteca e backup do banco; verificação de integridade | H | pendente | — | — | — |
 | F2.10 | Testes de concorrência/corrupção: WAL, dois leitores + escritor, `busy_timeout`, fila com backpressure, crash no meio da escrita, `integrity_check` e restauração | S | pendente | — | — | — |
@@ -18,6 +18,7 @@
 | F2.12 | `DbWriterActor` + gravação incremental: não sincronizar o catálogo inteiro a cada persist; fila interativa/bulk, `busy_timeout` e testes | S | pendente | — | — | — |
 | F2.13 | Persistir `preview_unavailable` e `locked_person`; corrigir o mapeamento de `bbox` (largura/altura vs x2/y2) no importador/store; migração 0004 e testes | S | feito | 6c99111 | migração v4; round-trip preserva flags e bbox; `xtask ci` verde | DBs antigos precisam de reimportação para corrigir geometria |
 | F2.14 | Round-trip de cenas, OCR e transcrições no DB e no importador (repos de listagem) | S | pendente | — | — | — |
+| F2.15 | Corrigir o fallback SQL de vetores: `vec_visual` grava f32[768] mas o stage-1 compara `blob.len() == i8 dim`; decodificar por tamanho e cobrir com teste | S | pendente | — | — | — |
 
 ## Aceite (50k sintéticos, hardware D9)
 
