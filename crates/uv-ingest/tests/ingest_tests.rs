@@ -12,7 +12,7 @@ use uv_core::{
 use uv_db::{
     AssetRepo, AssetStatus, DbWriterActor, DerivativeKind, DerivativeRepo, FrameReason, FrameRepo,
     JobRepo, JobState, NewAsset, NewFace, NewFrame, NewJob, PersonFaceRepo, SearchRepo,
-    VolumeRecord, VolumeRepo, WriterConfig, now_unix_ms,
+    StageStatusRepo, VolumeRecord, VolumeRepo, WriterConfig, now_unix_ms,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::{
@@ -1286,6 +1286,235 @@ fn select_best_shots_ranks_burst_by_sharpness_resolution_and_face_quality() {
         rec2.burst_group_id.as_deref(),
         Some(groups[0].burst_group_id.as_str())
     );
+    drop(conn);
+
+    db.shutdown().expect("shutdown");
+}
+
+/// F2.16: a `Full` photo ingest leaves per-stage evidence in `asset_stage_status`, with the real
+/// model id, the execution provider and `mode = "local"`. Jobs without a stage must not invent one.
+#[test]
+fn stage_provenance_is_persisted_for_done_stages() {
+    let temp = TempDir::new("stage_done");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    write_unique_png(&root.join("praia.png"), 7, 0);
+
+    let (orch, db, _vec_index) = setup_orchestrator(&temp, IngestProfile::Full);
+    let cancel = CancelToken::new();
+    let stats = orch.ingest_root(&root, &cancel, None).expect("full ingest");
+    assert_eq!(stats.added, 1);
+
+    let conn = db.read_conn().expect("read");
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let asset = AssetRepo::get_by_path(&conn, &vol, "praia.png")
+        .expect("get asset")
+        .expect("asset exists");
+    let stages = StageStatusRepo::list_for_asset(&conn, asset.id).expect("list stages");
+    let find = |key: &str| stages.iter().find(|record| record.stage == key);
+
+    let visual = find("visual_embedding").expect("visual_embedding stage must be recorded");
+    assert_eq!(visual.status, "done");
+    assert_eq!(
+        visual.model_id.as_deref(),
+        Some(model_ids::EMBED_GEMMA2_VISION.as_str()),
+        "the stage must name the vision tower that produced the vector"
+    );
+    assert_eq!(visual.mode.as_deref(), Some("local"));
+    assert!(
+        matches!(
+            visual.provider.as_deref(),
+            Some("cuda" | "directml" | "cpu")
+        ),
+        "provider must be a real execution provider, got {:?}",
+        visual.provider
+    );
+
+    let faces = find("faces").expect("faces stage must be recorded");
+    assert_eq!(faces.status, "done");
+    assert_eq!(
+        faces.model_id.as_deref(),
+        Some(model_ids::FACE_SCRFD_2_5G.as_str())
+    );
+
+    let ocr = find("ocr").expect("ocr stage must be recorded");
+    assert_eq!(ocr.status, "done");
+    assert_eq!(
+        ocr.model_id.as_deref(),
+        Some(model_ids::OCR_PPOCRV6_SMALL.as_str())
+    );
+
+    let tags = find("tags").expect("embed_text must stamp the tags stage");
+    assert_eq!(tags.status, "done");
+    assert_eq!(
+        tags.model_id.as_deref(),
+        Some(model_ids::EMBED_GEMMA2_TEXT.as_str())
+    );
+
+    // No stage is invented for probe/thumb/vad/embed_audio or the photo's absent scene stage.
+    for unmapped in ["probe", "thumb", "vad", "embed_audio", "scenes"] {
+        assert!(
+            find(unmapped).is_none(),
+            "{unmapped} must not be written by this profile"
+        );
+    }
+    drop(conn);
+
+    db.shutdown().expect("shutdown");
+}
+
+/// F2.16: an M0 photo ingest skips faces/OCR; the persisted stage must say `skipped` and keep the
+/// reason instead of looking like success.
+#[test]
+fn stage_provenance_keeps_the_skip_reason() {
+    let temp = TempDir::new("stage_skipped");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    write_unique_png(&root.join("retrato.png"), 8, 0);
+
+    let (orch, db, _vec_index) = setup_orchestrator(&temp, IngestProfile::M0Default);
+    let cancel = CancelToken::new();
+    orch.ingest_root(&root, &cancel, None).expect("m0 ingest");
+
+    let conn = db.read_conn().expect("read");
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let asset = AssetRepo::get_by_path(&conn, &vol, "retrato.png")
+        .expect("get asset")
+        .expect("asset exists");
+    let stages = StageStatusRepo::list_for_asset(&conn, asset.id).expect("list stages");
+
+    for key in ["faces", "ocr"] {
+        let record = stages
+            .iter()
+            .find(|record| record.stage == key)
+            .unwrap_or_else(|| panic!("{key} stage must be recorded"));
+        assert_eq!(record.status, "skipped", "{key} must be skipped in M0");
+        assert_eq!(
+            record.error.as_deref(),
+            Some("not_implemented_m0"),
+            "{key} must keep the skip reason"
+        );
+        assert!(
+            record.model_id.is_none(),
+            "{key} skipped has no model evidence"
+        );
+    }
+
+    let visual = stages
+        .iter()
+        .find(|record| record.stage == "visual_embedding")
+        .expect("visual stage");
+    assert_eq!(visual.status, "done");
+    assert!(visual.model_id.is_some());
+
+    drop(conn);
+    db.shutdown().expect("shutdown");
+}
+
+/// F2.16: `scene_detect`/`keyframes` share the app's `scenes` stage; a scene job that runs records
+/// `done` with the ffmpeg detector id and the CPU provider.
+#[test]
+fn scene_detect_job_stamps_the_scenes_stage() {
+    let temp = TempDir::new("stage_scenes");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    let video_path = root.join("clip.mp4");
+    fs::write(&video_path, b"synthetic-mp4-container").expect("write dummy mp4");
+
+    let (orch, db, _vec_index) = setup_orchestrator(&temp, IngestProfile::M0Default);
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let now_ms = now_unix_ms();
+    let asset_id = db
+        .write_bulk(move |conn| {
+            let aid = AssetRepo::upsert(
+                conn,
+                &NewAsset {
+                    volume_id: vol.clone(),
+                    rel_path: "clip.mp4".to_owned(),
+                    file_name: "clip.mp4".to_owned(),
+                    ext: Some("mp4".to_owned()),
+                    kind: AssetKind::Video,
+                    mime: None,
+                    size_bytes: 23,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    content_hash: Some(vec![9u8; 16]),
+                    quick_hash: Some(vec![9u8; 16]),
+                    phash: None,
+                    dominant_color: None,
+                    aspect_ratio: None,
+                    burst_group_id: None,
+                    width: Some(32),
+                    height: Some(32),
+                    duration_ms: Some(3000),
+                    orientation: None,
+                    rotation: None,
+                    has_audio: Some(false),
+                    captured_at: None,
+                    captured_src: None,
+                    gps_lat: None,
+                    gps_lon: None,
+                    gps_alt: None,
+                    camera_make: None,
+                    camera_model: None,
+                    lens: None,
+                    iso: None,
+                    f_number: None,
+                    exposure: None,
+                    focal_len: None,
+                    codec_video: None,
+                    codec_audio: None,
+                    fps: None,
+                    bitrate_bps: None,
+                    color_primaries: None,
+                    hdr: None,
+                    rating: 0,
+                    favorite: false,
+                    note: None,
+                    status: AssetStatus::Pending,
+                    error: None,
+                    indexed_at: None,
+                    now_ms,
+                },
+            )?;
+            JobQueue::enqueue(
+                conn,
+                &NewJob {
+                    kind: job_kinds::SCENE_DETECT.to_owned(),
+                    asset_id: Some(aid),
+                    volume_id: Some(vol),
+                    priority: JobPriority::INTERACTIVE,
+                    max_attempts: 4,
+                    input_key: compute_input_key(
+                        job_kinds::SCENE_DETECT,
+                        Some(aid),
+                        Some(&[9u8; 16]),
+                        "m0",
+                        "v",
+                    ),
+                    payload_json: None,
+                    created_at: now_ms,
+                },
+            )?;
+            Ok(aid)
+        })
+        .expect("seed video asset");
+
+    let mut path_map = std::collections::HashMap::new();
+    path_map.insert(asset_id, video_path);
+    let mut stats = uv_ingest::IngestStats::default();
+    orch.drain_queue_for_root(&root, &path_map, &CancelToken::new(), None, &mut stats)
+        .expect("drain scene job");
+    assert_eq!(stats.jobs_executed, 1);
+
+    let conn = db.read_conn().expect("read");
+    let scenes = StageStatusRepo::get(&conn, asset_id, "scenes")
+        .expect("get scenes stage")
+        .expect("scenes stage must be recorded");
+    assert_eq!(scenes.status, "done");
+    assert_eq!(scenes.model_id.as_deref(), Some("ffmpeg.scene-detect"));
+    assert_eq!(scenes.provider.as_deref(), Some("cpu"));
+    assert_eq!(scenes.mode.as_deref(), Some("local"));
     drop(conn);
 
     db.shutdown().expect("shutdown");

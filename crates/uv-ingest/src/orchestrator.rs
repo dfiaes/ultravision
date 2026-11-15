@@ -7,17 +7,18 @@ use std::process::Command;
 use std::sync::Arc;
 
 use uv_core::{
-    AssetId, AssetKind, AudioInput, AudioSamples, CancelToken, FaceDetector, FaceEncoder, FrameId,
-    FrameRef, ImageInput, MediaProbe, Ocr, PixelFormat, ProgressSink, Rect, RefKind, RgbaImage,
-    SceneDetector, SceneId, SceneOptions, SceneSpan, TextRole, ThumbRequest, ThumbVariant,
-    TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions, VectorIndex,
-    VideoDecoder, VolumeKind, VolumeProvider, VolumeState, WatchEvent, WatchEventKind,
+    AssetId, AssetKind, AudioInput, AudioSamples, CancelToken, Embedder, FaceDetector, FaceEncoder,
+    FrameId, FrameRef, ImageInput, MediaProbe, ModelRole, Ocr, PixelFormat, ProgressSink, Rect,
+    RefKind, RgbaImage, SceneDetector, SceneId, SceneOptions, SceneSpan, TextRole, ThumbRequest,
+    ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions,
+    VectorIndex, VideoDecoder, VolumeKind, VolumeProvider, VolumeState, WatchEvent, WatchEventKind,
+    model_ids,
 };
 use uv_db::{
     AssetRecord, AssetRepo, AssetStatus, CapturedSrc, DbHandle, DerivativeKind, DerivativeRepo,
     FrameReason, FrameRepo, JobRecord, NewAsset, NewDerivative, NewFace, NewFrame, NewJob,
     NewOcrBlock, NewScene, NewTranscriptSegment, NewTranscriptWord, PersonFaceRepo, SceneRepo,
-    SearchRepo, VolumeRecord, VolumeRepo, now_unix_ms,
+    SearchRepo, StageStatusRecord, StageStatusRepo, VolumeRecord, VolumeRepo, now_unix_ms,
 };
 use uv_index::SqliteVecIndex;
 use uv_media::{
@@ -55,6 +56,28 @@ const STAGE_OFFSET_EMBED_VISUAL: i32 = 8;
 const STAGE_OFFSET_EMBED_AUDIO: i32 = 9;
 const STAGE_OFFSET_EMBED_TEXT: i32 = 10;
 
+/// Stage keys persisted in `asset_stage_status`, matching the app's `STAGE_KEYS` (`db_store.rs`).
+/// Only stages the app knows about are written; see [`stage_for_job_kind`].
+const STAGE_VISUAL_EMBEDDING: &str = "visual_embedding";
+const STAGE_SCENES: &str = "scenes";
+const STAGE_FACES: &str = "faces";
+const STAGE_OCR: &str = "ocr";
+const STAGE_ASR: &str = "asr";
+const STAGE_TAGS: &str = "tags";
+
+/// Scene/keyframe detector identifier, matching the `scenes.detector` column.
+const SCENE_DETECTOR_MODEL: &str = "ffmpeg.scene-detect";
+
+/// `asset_stage_status.status` values (the app reads exactly these strings).
+const STAGE_STATUS_PENDING: &str = "pending";
+const STAGE_STATUS_RUNNING: &str = "running";
+const STAGE_STATUS_DONE: &str = "done";
+const STAGE_STATUS_FAILED: &str = "failed";
+const STAGE_STATUS_SKIPPED: &str = "skipped";
+
+/// Execution mode recorded for every completed stage. Ingestion always runs on-device.
+const STAGE_MODE_LOCAL: &str = "local";
+
 /// Orchestrates directory scanning, D9 incremental reconciliation, crash recovery, and
 /// multimodal AI/media pipeline execution.
 pub struct IngestOrchestrator {
@@ -73,6 +96,8 @@ pub struct IngestOrchestrator {
     face_detector: ScrfdFaceDetector,
     face_encoder: ArcFaceEncoder,
     volume_provider: WindowsVolumeProvider,
+    /// Shared model manager, used only to read the active execution provider of each stage.
+    manager: Arc<uv_ml::OrtModelManager>,
 }
 
 impl IngestOrchestrator {
@@ -109,8 +134,9 @@ impl IngestOrchestrator {
             transcriber: ParakeetTranscriber::new(Arc::clone(&manager)),
             ocr: PpOcrRecognizer::new(Arc::clone(&manager)),
             face_detector: ScrfdFaceDetector::new(Arc::clone(&manager)),
-            face_encoder: ArcFaceEncoder::new(manager),
+            face_encoder: ArcFaceEncoder::new(Arc::clone(&manager)),
             volume_provider: WindowsVolumeProvider::new(),
+            manager,
         }
     }
 
@@ -694,8 +720,14 @@ impl IngestOrchestrator {
 
             match res {
                 Ok(JobOutcome::Done) => {
+                    let stage =
+                        self.stage_record(asset_id, &job.kind, STAGE_STATUS_DONE, None, finish_ms);
                     self.db.write_bulk(move |conn| {
-                        JobQueue::mark_done(conn, job.id, None, finish_ms)
+                        JobQueue::mark_done(conn, job.id, None, finish_ms)?;
+                        if let Some(record) = stage.as_ref() {
+                            StageStatusRepo::upsert(conn, record)?;
+                        }
+                        Ok(())
                     })?;
                     stats.jobs_executed += 1;
                     self.finalize_asset_if_no_remaining_jobs(asset_id, finish_ms)?;
@@ -710,15 +742,38 @@ impl IngestOrchestrator {
                     }
                 }
                 Ok(JobOutcome::Skipped(reason)) => {
+                    let stage = self.stage_record(
+                        asset_id,
+                        &job.kind,
+                        STAGE_STATUS_SKIPPED,
+                        Some(reason.clone()),
+                        finish_ms,
+                    );
                     self.db.write_bulk(move |conn| {
-                        JobQueue::mark_skipped(conn, job.id, &reason, finish_ms)
+                        JobQueue::mark_skipped(conn, job.id, &reason, finish_ms)?;
+                        if let Some(record) = stage.as_ref() {
+                            StageStatusRepo::upsert(conn, record)?;
+                        }
+                        Ok(())
                     })?;
                     stats.jobs_skipped += 1;
                     self.finalize_asset_if_no_remaining_jobs(asset_id, finish_ms)?;
                 }
                 Err(UvError::Cancelled) => {
+                    // The job is requeued for the next run: the stage keeps no success evidence.
+                    let stage = self.stage_record(
+                        asset_id,
+                        &job.kind,
+                        STAGE_STATUS_PENDING,
+                        None,
+                        finish_ms,
+                    );
                     let _ = self.db.write_bulk(move |conn| {
-                        JobQueue::cancel_for_asset(conn, asset_id, finish_ms)
+                        JobQueue::cancel_for_asset(conn, asset_id, finish_ms)?;
+                        if let Some(record) = stage.as_ref() {
+                            StageStatusRepo::upsert(conn, record)?;
+                        }
+                        Ok(())
                     });
                     return Err(UvError::Cancelled);
                 }
@@ -726,8 +781,19 @@ impl IngestOrchestrator {
                     let msg = err.to_string();
                     stats.failed_jobs.push(format!("{}: {msg}", asset.rel_path));
                     let msg_clone = msg.clone();
+                    let stage = self.stage_record(
+                        asset_id,
+                        &job.kind,
+                        STAGE_STATUS_FAILED,
+                        Some(msg.clone()),
+                        finish_ms,
+                    );
                     let disp = self.db.write_bulk(move |conn| {
-                        JobQueue::mark_failed(conn, job.id, &msg_clone, finish_ms, 0)
+                        let disp = JobQueue::mark_failed(conn, job.id, &msg_clone, finish_ms, 0)?;
+                        if let Some(record) = stage.as_ref() {
+                            StageStatusRepo::upsert(conn, record)?;
+                        }
+                        Ok(disp)
                     })?;
                     stats.jobs_failed += 1;
                     if matches!(disp, RetryDisposition::Exhausted { .. }) {
@@ -810,8 +876,23 @@ impl IngestOrchestrator {
         let job_id = job.id;
         let worker = self.worker_id.clone();
         let lease_ms = self.config.lease_ms;
+        let asset_id = asset.id;
+        let running_stage = stage_for_job_kind(&job.kind).map(|stage| StageStatusRecord {
+            asset_id,
+            stage: stage.to_owned(),
+            status: STAGE_STATUS_RUNNING.to_owned(),
+            model_id: None,
+            provider: None,
+            mode: None,
+            error: None,
+            updated_at: now_ms,
+        });
         self.db.write_bulk(move |conn| {
-            JobQueue::renew_lease(conn, job_id, &worker, now_ms, lease_ms).map(|_| ())
+            JobQueue::renew_lease(conn, job_id, &worker, now_ms, lease_ms)?;
+            if let Some(record) = running_stage.as_ref() {
+                StageStatusRepo::upsert(conn, record)?;
+            }
+            Ok(())
         })?;
 
         match job.kind.as_str() {
@@ -827,6 +908,73 @@ impl IngestOrchestrator {
             job_kinds::EMBED_AUDIO => self.run_embed_audio_stage(asset, abs_path, stats),
             job_kinds::EMBED_TEXT => self.run_embed_text_stage(asset, stats),
             other => Ok(JobOutcome::Skipped(format!("unknown_job_kind:{other}"))),
+        }
+    }
+
+    /// Builds the `asset_stage_status` row for `job_kind`, or `None` when the job has no stage.
+    ///
+    /// Provenance is only attached to `done` stages: `skipped`/`failed` carry the reason and no
+    /// model/provider, and `pending` (cancelled) carries nothing because no evidence was produced.
+    fn stage_record(
+        &self,
+        asset_id: AssetId,
+        job_kind: &str,
+        status: &str,
+        error: Option<String>,
+        now_ms: i64,
+    ) -> Option<StageStatusRecord> {
+        let stage = stage_for_job_kind(job_kind)?;
+        let done = status == STAGE_STATUS_DONE;
+        Some(StageStatusRecord {
+            asset_id,
+            stage: stage.to_owned(),
+            status: status.to_owned(),
+            model_id: done.then(|| self.stage_model_id(job_kind)),
+            provider: done.then(|| self.stage_provider(job_kind)),
+            mode: done.then(|| STAGE_MODE_LOCAL.to_owned()),
+            error,
+            updated_at: now_ms,
+        })
+    }
+
+    /// Real model id backing `job_kind`, falling back to [`IngestConfig::model_version_tag`].
+    ///
+    /// The visual embedding uses the vision tower id (the same id the produced `vec_map` row
+    /// carries), not [`Embedder::model_id`] (which reports the text tower).
+    fn stage_model_id(&self, job_kind: &str) -> String {
+        let model_id = match job_kind {
+            job_kinds::EMBED_VISUAL => model_ids::EMBED_GEMMA2_VISION.to_string(),
+            job_kinds::EMBED_TEXT => self.embedder.model_id().to_string(),
+            job_kinds::FACES => self.face_detector.model_id().to_string(),
+            job_kinds::OCR => self.ocr.model_id().to_string(),
+            job_kinds::ASR => self.transcriber.model_id().to_string(),
+            job_kinds::SCENE_DETECT | job_kinds::KEYFRAMES => SCENE_DETECTOR_MODEL.to_owned(),
+            _ => String::new(),
+        };
+        if model_id.is_empty() {
+            self.config.model_version_tag.clone()
+        } else {
+            model_id
+        }
+    }
+
+    /// Execution provider actually backing `job_kind`: `cuda`/`directml`/`cpu`.
+    ///
+    /// Non-ONNX stages (scene detection/keyframes via ffmpeg) and roles the manager has not loaded
+    /// report `cpu`; the deterministic fallback is not a hardware provider either.
+    fn stage_provider(&self, job_kind: &str) -> String {
+        let role = match job_kind {
+            job_kinds::EMBED_VISUAL => Some(ModelRole::EmbedVision),
+            job_kinds::EMBED_TEXT => Some(ModelRole::EmbedText),
+            job_kinds::FACES => Some(ModelRole::Face),
+            job_kinds::OCR => Some(ModelRole::Ocr),
+            job_kinds::ASR => Some(ModelRole::Asr),
+            _ => None,
+        };
+        match role.and_then(|role| self.manager.backend_for(role)) {
+            Some(uv_ml::ExecutionProviderKind::Cuda) => "cuda".to_owned(),
+            Some(uv_ml::ExecutionProviderKind::DirectML) => "directml".to_owned(),
+            _ => "cpu".to_owned(),
         }
     }
 
@@ -2244,6 +2392,28 @@ struct FrameRow {
     ts_ms: TsMs,
     phash: Option<i64>,
     thumb_path: Option<String>,
+}
+
+/// Maps a `jobs.kind` to the `asset_stage_status.stage` key the app persists (`STAGE_KEYS`).
+///
+/// Deliberately unmapped:
+/// - `ingest_asset` — bookkeeping job, not an AI stage;
+/// - `probe`/`thumb` — probe columns and derivatives the app already reads directly;
+/// - `vad` — intermediate step of `asr`, not a catalog stage;
+/// - `embed_audio` — `AssetStages` has no audio-embedding field yet, so inventing a key would
+///   make the app log "unknown stage key" and drop it;
+/// - `cluster_faces`/`find_duplicates`/`select_best_shots` — library-wide organization jobs with
+///   no `asset_id` (see `drain_queue_for_root`).
+fn stage_for_job_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        job_kinds::EMBED_VISUAL => Some(STAGE_VISUAL_EMBEDDING),
+        job_kinds::SCENE_DETECT | job_kinds::KEYFRAMES => Some(STAGE_SCENES),
+        job_kinds::FACES => Some(STAGE_FACES),
+        job_kinds::OCR => Some(STAGE_OCR),
+        job_kinds::ASR => Some(STAGE_ASR),
+        job_kinds::EMBED_TEXT => Some(STAGE_TAGS),
+        _ => None,
+    }
 }
 
 enum JobOutcome {

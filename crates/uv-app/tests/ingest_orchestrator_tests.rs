@@ -10,9 +10,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::{ImageBuffer, Rgba};
-use uv_app::service::{AppService, AppServiceConfig, CatalogDbStore, LibraryCatalog};
-use uv_core::{AppCommand, AppEvent, LibraryId, VectorIndex};
-use uv_db::{AssetRepo, now_unix_ms};
+use uv_app::service::{AppService, AppServiceConfig, CatalogDbStore, LibraryCatalog, StageStatus};
+use uv_core::{
+    AppCommand, AppEvent, AssetFilter, LibraryId, SearchMode, SearchRequest, SearchToken,
+    VectorIndex,
+};
+use uv_db::{AssetRepo, StageStatusRepo, now_unix_ms};
 use uv_index::SqliteVecIndex;
 
 struct TempWorkspace {
@@ -145,6 +148,27 @@ fn wait_until(timeout: Duration, what: &str, mut condition: impl FnMut() -> bool
 fn db_counts(db_path: &Path) -> uv_core::LibraryCounts {
     let conn = uv_db::open_rw(db_path).expect("open library.db");
     AssetRepo::counts(&conn).expect("asset counts")
+}
+
+/// Runs one search and drains events until its `SearchFinished` (F2.6).
+fn run_search(service: &AppService, token: SearchToken, query: &str) -> Vec<AppEvent> {
+    service
+        .send(AppCommand::Search {
+            token,
+            request: SearchRequest {
+                query: query.to_owned(),
+                mode: SearchMode::Fast,
+                filters: AssetFilter::default(),
+                limit: 20,
+                group_into_moments: false,
+            },
+        })
+        .expect("send search");
+    collect_events_until(service, Duration::from_secs(10), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::SearchFinished { token: t, .. } if *t == token))
+    })
 }
 
 /// Creates a DB library whose root is empty, opens it (the open-time scan finds nothing) and then
@@ -580,4 +604,162 @@ fn reopening_a_db_library_recovers_an_expired_lease() {
     assert_eq!(snapshot.counts.total_assets, 2);
 
     reopened.shutdown().expect("shutdown reopened service");
+}
+
+/// F2.16: a DB scan writes `asset_stage_status` provenance, so the completion reload sees
+/// `visual_embedding` as `Done` and gets the visual vector back into the in-memory catalog. The
+/// F2.6 DB search must keep working against the same rows.
+#[test]
+fn db_scan_persists_stage_provenance_and_reloads_the_visual_vector() {
+    let workspace = TempWorkspace::new("provenance");
+    let (service, root, lib_dir) = open_empty_db_library(&workspace);
+    let db_path = lib_dir.join("library.db");
+
+    write_png(&root.join("praia.png"), 61);
+    service.drain_events();
+    service
+        .send(AppCommand::ScanNow {
+            library: LibraryId::new("lib-1"),
+        })
+        .expect("send scan now");
+    wait_until(Duration::from_secs(30), "the queue to drain", || {
+        let counts = db_counts(&db_path);
+        counts.total_assets == 1 && counts.pending_jobs == 0
+    });
+    let _ = collect_events_until(&service, Duration::from_secs(30), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetPageLoaded { .. }))
+    });
+
+    // 1. The DB holds real evidence: no stage may stay `pending` after the scan.
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db");
+        let asset_id: i64 = conn
+            .query_row("SELECT id FROM assets LIMIT 1", [], |row| row.get(0))
+            .expect("asset row id");
+        let stages = StageStatusRepo::list_for_asset(&conn, asset_id).expect("list stages");
+        assert!(
+            !stages.is_empty(),
+            "the orchestrator must write asset_stage_status rows"
+        );
+
+        let visual = stages
+            .iter()
+            .find(|record| record.stage == "visual_embedding")
+            .expect("visual_embedding stage must exist");
+        assert_eq!(visual.status, "done");
+        assert!(
+            visual.model_id.as_deref().is_some_and(|id| !id.is_empty()),
+            "a done stage must name the model that produced it"
+        );
+        assert!(
+            matches!(
+                visual.provider.as_deref(),
+                Some("cuda" | "directml" | "cpu")
+            ),
+            "provider must be a real execution provider, got {:?}",
+            visual.provider
+        );
+        assert_eq!(visual.mode.as_deref(), Some("local"));
+        assert!(visual.updated_at > 0);
+
+        // The headless test profile is M0: photo faces/OCR are skipped, with the reason kept.
+        for key in ["faces", "ocr"] {
+            let record = stages
+                .iter()
+                .find(|record| record.stage == key)
+                .unwrap_or_else(|| panic!("{key} stage must be recorded"));
+            assert_eq!(record.status, "skipped");
+            assert_eq!(record.error.as_deref(), Some("not_implemented_m0"));
+        }
+
+        // Jobs without a stage must not invent one.
+        for unmapped in ["probe", "thumb", "vad", "embed_audio"] {
+            assert!(
+                !stages.iter().any(|record| record.stage == unmapped),
+                "{unmapped} must not be persisted as a stage"
+            );
+        }
+    }
+
+    // 2. The reload reconstructs the stage and the vector from the DB.
+    wait_until(
+        Duration::from_secs(10),
+        "the reloaded visual vector and stage",
+        || {
+            service.snapshot().assets.iter().any(|asset| {
+                asset.file_name == "praia.png"
+                    && asset.stages.visual_embedding.status == StageStatus::Done
+                    && asset
+                        .visual_vec_f32
+                        .as_ref()
+                        .is_some_and(|vector| !vector.is_empty())
+            })
+        },
+    );
+    let snapshot = service.snapshot();
+    let photo = snapshot
+        .assets
+        .iter()
+        .find(|asset| asset.file_name == "praia.png")
+        .expect("photo in the snapshot");
+    assert_eq!(photo.stages.visual_embedding.status, StageStatus::Done);
+    assert!(
+        photo
+            .visual_vec_f32
+            .as_ref()
+            .is_some_and(|vector| !vector.is_empty()),
+        "the visual vector must survive the reload"
+    );
+
+    // 3. A load/save round-trip must preserve the vector now that the stage is `done` (the store
+    //    only writes vectors backed by provenance and never deletes a proven one).
+    {
+        let store = CatalogDbStore::new(&db_path);
+        let catalog = store.load().expect("load catalog");
+        store.save(&catalog).expect("save catalog back");
+        let reloaded = store.load().expect("reload catalog");
+        let photo = reloaded
+            .assets
+            .iter()
+            .find(|asset| asset.file_name == "praia.png")
+            .expect("photo after round-trip");
+        assert_eq!(photo.stages.visual_embedding.status, StageStatus::Done);
+        assert!(
+            photo
+                .visual_vec_f32
+                .as_ref()
+                .is_some_and(|vector| !vector.is_empty()),
+            "a save must not drop the vector of a done stage"
+        );
+        let vec_stats = SqliteVecIndex::open(&db_path)
+            .expect("open vec index")
+            .stats()
+            .expect("vec stats");
+        assert!(
+            vec_stats.visual_count >= 1,
+            "the save must keep the visual vector in the index"
+        );
+    }
+
+    // 4. F2.6 search still works against the DB after provenance was persisted.
+    let token = SearchToken(901);
+    let events = run_search(&service, token, "praia");
+    let items = events
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::SearchFinished {
+                token: t, items, ..
+            } if *t == token => Some(items.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("SearchFinished must be forwarded: {events:?}"));
+    assert_eq!(items.len(), 1, "the file name must match one asset");
+    assert_eq!(
+        items[0].asset, photo.id,
+        "the search result must map back to the catalog asset"
+    );
+
+    service.shutdown().expect("shutdown service");
 }
