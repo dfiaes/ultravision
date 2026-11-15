@@ -66,7 +66,14 @@ pub fn eject_drive(drive: &str) -> std::io::Result<()> {
         let mut cmd = Command::new("powershell");
         cmd.args(["-NoProfile", "-Command", &script]);
         configure_no_window(&mut cmd);
-        cmd.output()?;
+        let output = cmd.output()?;
+        if !output.status.success() {
+            return Err(std::io::Error::other(format!(
+                "powershell eject failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
         Ok(())
     }
     #[cfg(not(windows))]

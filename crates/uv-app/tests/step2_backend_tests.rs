@@ -628,7 +628,7 @@ fn test_nondestructive_remove_root_and_restore() {
         .send(AppCommand::RemoveRoot {
             library: lib_id.clone(),
             path: photos_dir.clone(),
-            remove_assets: true,
+            remove_assets: false,
         })
         .expect("remove root");
 
@@ -868,6 +868,180 @@ fn test_smart_update_skips_indexed_and_reindexes_incomplete() {
 }
 
 #[test]
+fn remove_root_with_remove_assets_deletes_entries_and_cached_thumbs() {
+    let ws = TempWorkspace::new("destructive_root");
+    let lib_dir = ws.path.join("lib");
+    let photos_dir = ws.path.join("photos");
+    fs::create_dir_all(&photos_dir).expect("mkdir photos");
+    let original = photos_dir.join("photo1.png");
+    write_sample_png(&original, 30, 120, 220);
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::CreateLibrary {
+            path: lib_dir,
+            name: "Destructive".into(),
+        })
+        .expect("create");
+    let open_evs = collect_events_until(&service, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+    });
+    let lib_id = open_evs
+        .iter()
+        .find_map(|e| match e {
+            AppEvent::LibraryOpened { library, .. } => Some(library.clone()),
+            _ => None,
+        })
+        .expect("library opened");
+
+    service
+        .send(AppCommand::AddRoot {
+            library: lib_id.clone(),
+            path: photos_dir.clone(),
+        })
+        .expect("add root");
+    let _ = collect_events_until(&service, Duration::from_secs(5), |evs| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                AppEvent::ScanProgress {
+                    done: 1,
+                    total: 1,
+                    ..
+                }
+            )
+        })
+    });
+    std::thread::sleep(Duration::from_millis(100));
+
+    let snap = service.snapshot();
+    assert_eq!(snap.assets.len(), 1);
+    let thumb256 = snap.assets[0]
+        .thumb_256_path
+        .clone()
+        .expect("thumb 256 path");
+    let thumb1024 = snap.assets[0]
+        .thumb_1024_path
+        .clone()
+        .expect("thumb 1024 path");
+    let cache_dir = snap.cache_dir.clone().expect("cache dir");
+    assert!(cache_dir.join(&thumb256).is_file());
+    assert!(cache_dir.join(&thumb1024).is_file());
+
+    service
+        .send(AppCommand::RemoveRoot {
+            library: lib_id,
+            path: photos_dir.clone(),
+            remove_assets: true,
+        })
+        .expect("remove root");
+
+    std::thread::sleep(Duration::from_millis(300));
+    let snap = service.snapshot();
+    assert!(snap.assets.is_empty(), "catalog entries must be removed");
+    assert_eq!(snap.detached_asset_count, 0, "nothing must stay detached");
+    assert!(!cache_dir.join(&thumb256).exists());
+    assert!(!cache_dir.join(&thumb1024).exists());
+    assert!(
+        original.is_file(),
+        "original media files must never be deleted"
+    );
+}
+
+#[test]
+fn destructive_root_removal_keeps_thumbs_shared_with_other_roots() {
+    let ws = TempWorkspace::new("shared_thumbs");
+    let lib_dir = ws.path.join("lib");
+    let root_a = ws.path.join("root_a");
+    let root_b = ws.path.join("root_b");
+    let cache_dir = lib_dir.join("cache");
+    fs::create_dir_all(&root_a).expect("mkdir root_a");
+    fs::create_dir_all(&root_b).expect("mkdir root_b");
+    fs::create_dir_all(cache_dir.join("thumbs")).expect("mkdir cache");
+    write_sample_png(&root_a.join("one.png"), 90, 140, 210);
+    write_sample_png(&root_b.join("two.png"), 30, 60, 120);
+    let shared_thumb = "thumbs/shared.webp";
+    fs::write(cache_dir.join(shared_thumb), b"shared thumbnail").expect("write shared thumb");
+
+    let make_asset = |id: i64, path: PathBuf, name: &str| CatalogAsset {
+        id,
+        path,
+        rel_path: name.to_string(),
+        file_name: name.to_string(),
+        kind: AssetKind::Photo,
+        thumb_256_path: Some(shared_thumb.to_string()),
+        thumb_1024_path: Some(shared_thumb.to_string()),
+        ..Default::default()
+    };
+    let catalog = LibraryCatalog {
+        library_id: uv_core::LibraryId::new("lib-1"),
+        name: "SharedThumbs".into(),
+        roots: vec![root_a.clone(), root_b.clone()],
+        paused: true,
+        next_asset_id: 3,
+        next_tag_id: 1,
+        next_person_id: 1,
+        next_face_id: 1,
+        assets: vec![
+            make_asset(1, root_a.join("one.png"), "one.png"),
+            make_asset(2, root_b.join("two.png"), "two.png"),
+        ],
+        detached_assets: Vec::new(),
+        tags: std::collections::HashMap::new(),
+        people: std::collections::HashMap::new(),
+        smart_folders: Vec::new(),
+    };
+    fs::write(
+        lib_dir.join("library.json"),
+        serde_json::to_string_pretty(&catalog).expect("serialize catalog"),
+    )
+    .expect("write catalog");
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("open");
+    let open_evs = collect_events_until(&service, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+    });
+    let lib_id = open_evs
+        .iter()
+        .find_map(|e| match e {
+            AppEvent::LibraryOpened { library, .. } => Some(library.clone()),
+            _ => None,
+        })
+        .expect("library opened");
+    assert_eq!(service.snapshot().assets.len(), 2);
+
+    service
+        .send(AppCommand::RemoveRoot {
+            library: lib_id,
+            path: root_a,
+            remove_assets: true,
+        })
+        .expect("remove root a");
+
+    std::thread::sleep(Duration::from_millis(300));
+    let snap = service.snapshot();
+    assert_eq!(snap.assets.len(), 1);
+    assert!(snap.assets[0].path.starts_with(&root_b));
+    assert!(
+        cache_dir.join(shared_thumb).is_file(),
+        "thumbnail referenced by another asset must survive"
+    );
+}
+
+#[test]
 fn test_purge_unused_index_cache_removes_detached_and_orphans() {
     let ws = TempWorkspace::new("purge_cache");
     let lib_dir = ws.path.join("lib");
@@ -930,7 +1104,7 @@ fn test_purge_unused_index_cache_removes_detached_and_orphans() {
         .send(AppCommand::RemoveRoot {
             library: lib_id.clone(),
             path: photos_dir.clone(),
-            remove_assets: true,
+            remove_assets: false,
         })
         .expect("remove root");
 

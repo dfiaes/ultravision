@@ -2001,7 +2001,7 @@ impl ServiceActor {
         &mut self,
         library: LibraryId,
         path: &Path,
-        _remove_assets: bool,
+        remove_assets: bool,
     ) -> Result<(), UvError> {
         {
             let Some(cat) = self.catalog.as_ref() else {
@@ -2021,15 +2021,51 @@ impl ServiceActor {
         }
 
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut removed_thumbs = Vec::new();
         if let Some(cat) = self.catalog.as_mut() {
             cat.roots.retain(|r| r != path && r != &canon);
-            move_assets_to_detached(&mut cat.assets, &mut cat.detached_assets, |a| {
-                a.path.starts_with(path) || a.path.starts_with(&canon)
-            });
+            let under_root = |asset: &CatalogAsset| {
+                asset.path.starts_with(path) || asset.path.starts_with(&canon)
+            };
+            if remove_assets {
+                let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut cat.assets)
+                    .into_iter()
+                    .partition(|asset| under_root(asset));
+                cat.assets = kept;
+                cat.detached_assets.retain(|asset| !under_root(asset));
+                for asset in &removed {
+                    removed_thumbs.extend(asset.thumb_256_path.iter().cloned());
+                    removed_thumbs.extend(asset.thumb_1024_path.iter().cloned());
+                }
+            } else {
+                move_assets_to_detached(&mut cat.assets, &mut cat.detached_assets, under_root);
+            }
             cluster_faces_in_catalog(cat);
             find_duplicates_and_best_shots(cat);
             for asset in &mut cat.assets {
                 rebuild_text_blob(asset, &cat.tags, &cat.people);
+            }
+            let referenced_thumbs: HashSet<&str> = cat
+                .assets
+                .iter()
+                .chain(cat.detached_assets.iter())
+                .flat_map(|asset| {
+                    [
+                        asset.thumb_256_path.as_deref(),
+                        asset.thumb_1024_path.as_deref(),
+                    ]
+                })
+                .flatten()
+                .collect();
+            removed_thumbs.retain(|rel| !referenced_thumbs.contains(rel.as_str()));
+        }
+        if let Some(cache_dir) = self
+            .active_library_dir
+            .as_ref()
+            .map(|dir| dir.join("cache"))
+        {
+            for rel in removed_thumbs {
+                let _ = fs::remove_file(cache_dir.join(rel));
             }
         }
         self.recompute_unused_cache_bytes();
