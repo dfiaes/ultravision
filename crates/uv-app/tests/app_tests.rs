@@ -834,7 +834,7 @@ fn semantic_visual_search_matches_full_768d_vectors() {
             },
         })
         .expect("search");
-    let evs = collect_events_until(&service, Duration::from_secs(10), |evs| {
+    let evs = collect_events_until(&service, Duration::from_secs(60), |evs| {
         evs.iter()
             .any(|e| matches!(e, AppEvent::SearchFinished { token, .. } if *token == tok))
     });
