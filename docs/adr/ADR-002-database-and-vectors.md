@@ -34,3 +34,19 @@
 ## Nota de Evolução Consolidada (2026-11-14)
 
 - O pipeline vetorial e lexical foi validado com **SigLIP 2** (768d), **Florence-2** VLM, **Silero VAD + Parakeet TDT ASR**, **PP-OCRv3/Latin** (`thumb_1024`, CTC calibrado em 0.35), clusterização facial multi-protótipo tolerante a poses (**SCRFD 10G + ArcFace R100 512d**) e **BGE-Reranker-v2-m3 Q8** sempre ativo em CUDA nos modos `Fast` (Top-20) e `Deep` (Top-60). Todos os 3 testes de integração de persistência em `uv-db` e 6 testes de vetores em `uv-index` passaram com 100% de sucesso (integrando a suíte de 89 testes do workspace).
+
+## Nota de Evolução (2026-11-15) — F2.10
+
+- As duas filas do `DbWriterActor` passaram de `flume::unbounded` para `flume::bounded`
+  (`WriterConfig::interactive_queue_capacity`, padrão 256; `WriterConfig::bulk_queue_capacity`,
+  padrão 1024). `write_interactive`, `write_bulk` e `enqueue_bulk` bloqueiam o produtor quando a
+  fila enche (backpressure); `DbHandle::try_enqueue_bulk` não bloqueia e devolve
+  `UvError::Database("writer bulk queue full")`; `DbHandle::writer_queue_stats` expõe
+  `interactive_queued`/`bulk_queued`/capacidades para diagnóstico. A prioridade interativa é
+  preservada: a fila interativa é drenada antes de cada micro-lote e o micro-lote commita cedo
+  assim que há comando interativo pendente.
+- Cobertura em `crates/uv-db/tests/concurrency_tests.rs`: dois leitores `?mode=ro` durante escrita
+  em micro-lotes (WAL, contagens monotônicas, sem `database is locked`), espera de `busy_timeout`
+  entre escritores concorrentes, backpressure da fila limitada, snapshot com transação aberta
+  (crash no meio da escrita) recuperando o último estado commitado, e restauração de backup após
+  corrupção de header com `db_check` verde.

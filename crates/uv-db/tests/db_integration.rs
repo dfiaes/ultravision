@@ -872,6 +872,13 @@ fn db_writer_actor_prioritizes_interactive_over_bulk_and_allows_ro_reads() {
     let tmp = TempDbDir::new("actor");
     let handle = DbWriterActor::spawn(tmp.db_path(), WriterConfig::default()).unwrap();
 
+    // F2.10: both queues are bounded, with the documented default capacities.
+    let stats = handle.writer_queue_stats();
+    assert_eq!(stats.interactive_capacity, 256);
+    assert_eq!(stats.bulk_capacity, 1024);
+    assert_eq!(stats.interactive_queued, 0);
+    assert_eq!(stats.bulk_queued, 0);
+
     handle
         .write_interactive(|conn| {
             seed_volume(conn, "vol-actor");
@@ -916,5 +923,18 @@ fn db_writer_actor_prioritizes_interactive_over_bulk_and_allows_ro_reads() {
     );
     drop(ro);
 
+    // F2.10: a non-blocking enqueue works while the bounded queue has room, and `shutdown` drains
+    // whatever is still queued.
+    handle
+        .try_enqueue_bulk(move |conn| AssetRepo::set_rating(conn, target_id, 3, 1_700_000_011_000))
+        .unwrap();
+    assert!(handle.writer_queue_stats().bulk_queued <= 1);
+
     handle.shutdown().unwrap();
+    let stats = handle.writer_queue_stats();
+    assert_eq!(stats.bulk_queued, 0, "shutdown must drain the bulk queue");
+    assert_eq!(
+        stats.interactive_queued, 0,
+        "shutdown must drain the interactive queue"
+    );
 }

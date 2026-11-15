@@ -5,7 +5,7 @@ pub mod conn;
 pub mod error;
 pub mod repos;
 
-pub use actor::{DbHandle, DbWriterActor, WriterConfig};
+pub use actor::{DbHandle, DbWriterActor, WriterConfig, WriterQueueStats};
 pub use conn::{
     DbCheckReport, apply_ro_pragmas, apply_rw_pragmas, db_check, open_in_memory, open_ro, open_rw,
     run_migrations,
