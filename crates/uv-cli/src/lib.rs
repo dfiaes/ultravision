@@ -3,13 +3,14 @@
 pub mod cli;
 pub mod commands;
 pub mod fixtures;
+pub mod import_json;
 pub mod metrics;
 pub mod report;
 
 pub use cli::{
     BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
     CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
-    IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
+    ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,
@@ -20,6 +21,10 @@ pub use commands::{
 pub use fixtures::{
     LabeledQuery, PTBR_THEMES, default_100_labeled_queries, ensure_photos_fixture,
     ensure_queries_and_golden, expected_rel_path, load_labeled_queries, resolve_library_paths,
+};
+pub use import_json::{
+    IMPORT_VOLUME_ID, ImportJsonOut, LEGACY_REASON, load_catalog, resolve_catalog_path,
+    resolve_db_path, run_import_json,
 };
 pub use metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
 pub use report::{

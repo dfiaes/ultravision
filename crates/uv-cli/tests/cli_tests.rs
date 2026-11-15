@@ -1,15 +1,18 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
+use uv_app::service::{CatalogAsset, FaceSnippet, LibraryCatalog, StageProvenance, StageStatus};
 use uv_cli::{
     BenchIngestArgs, BenchSearchArgs, BenchThumbsArgs, CliSearchMode, DbCheckArgs, DuplicatesArgs,
-    EvalArgs, IndexArgs, LabeledQuery, PeopleArgs, SearchArgs, SetupArgs,
+    EvalArgs, ImportJsonArgs, IndexArgs, LabeledQuery, PeopleArgs, SearchArgs, SetupArgs,
     default_100_labeled_queries, ensure_photos_fixture, expected_rel_path, run_bench_ingest,
-    run_bench_search, run_bench_thumbs, run_db_check, run_duplicates, run_eval, run_index,
-    run_people, run_search, run_setup,
+    run_bench_search, run_bench_thumbs, run_db_check, run_duplicates, run_eval, run_import_json,
+    run_index, run_people, run_search, run_setup,
 };
+use uv_core::{AssetKind, LibraryId};
 
 struct TempDirGuard(PathBuf);
 
@@ -359,4 +362,405 @@ fn cli_setup_duplicates_and_people_work_end_to_end() {
     assert!(out_ppl.status.success(), "uv-cli people binary failed");
     let parsed_ppl: Value = serde_json::from_slice(&out_ppl.stdout).unwrap();
     assert!(parsed_ppl["total_people"].as_u64().unwrap() >= 1);
+}
+
+fn catalog_asset(rel_path: &str) -> CatalogAsset {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    CatalogAsset {
+        path: PathBuf::from("E:\\Fotos").join(rel_path),
+        rel_path: rel_path.to_owned(),
+        file_name,
+        kind: AssetKind::Photo,
+        file_size_bytes: 2_048,
+        modified_at_ms: 1_700_000_000_000,
+        width: Some(3_000),
+        height: Some(2_000),
+        captured_at_ms: Some(1_690_000_000_000),
+        gps_lat: Some(-27.5954),
+        gps_lon: Some(-48.5480),
+        camera_make: Some("Sony".to_owned()),
+        camera_model: Some("A7IV".to_owned()),
+        content_hash: "ab".repeat(16),
+        phash: Some(0x1234_5678_9abc_def0_u64 as i64),
+        dominant_color: Some("#1E88E5".to_owned()),
+        aspect_ratio: Some(1.5),
+        ..CatalogAsset::default()
+    }
+}
+
+fn scalar_count(conn: &rusqlite::Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn import_json_preserves_user_data_and_quarantines_legacy_ai() {
+    let tmp = TempDirGuard::new("import-json");
+    let lib_dir = tmp.path().join("legacy-library");
+    fs::create_dir_all(&lib_dir).unwrap();
+
+    // Asset 1: verified user metadata plus a Done stage with provenance for caption/tags/faces.
+    let mut verified = catalog_asset("2024/praia.jpg");
+    verified.id = 1;
+    verified.ai_caption = Some("um cachorro na praia ao pôr do sol".to_owned());
+    verified.ai_tags = vec!["praia".to_owned(), "sol".to_owned()];
+    verified.tags = vec![10, 11];
+    verified.rating = 4;
+    verified.favorite = true;
+    verified.thumb_256_path = Some("thumbs/aa/praia_256.jpg".to_owned());
+    verified.thumb_1024_path = Some("thumbs/aa/praia_1024.jpg".to_owned());
+    verified.stages.caption = StageProvenance {
+        status: StageStatus::Done,
+        model_id: Some("vlm.florence2".to_owned()),
+        mode: Some("real".to_owned()),
+        ..StageProvenance::default()
+    };
+    verified.stages.tags = StageProvenance {
+        status: StageStatus::Done,
+        model_id: Some("siglip2".to_owned()),
+        ..StageProvenance::default()
+    };
+    verified.stages.faces = StageProvenance {
+        status: StageStatus::Done,
+        model_id: Some("face.scrfd".to_owned()),
+        ..StageProvenance::default()
+    };
+    verified.face_entries = vec![FaceSnippet {
+        face_id: 501,
+        person_id: Some(7),
+        bbox: [0.1, 0.2, 0.4, 0.5],
+        confidence: 0.97,
+        embedding: vec![0.25; 512],
+        locked_person: true,
+    }];
+
+    // Asset 2: legacy AI artifacts without provenance (stages default to Pending).
+    let mut legacy = catalog_asset("old/legado.jpg");
+    legacy.id = 2;
+    legacy.ai_caption = Some("legenda legada inconfiavel".to_owned());
+    legacy.ai_tags = vec!["antigo".to_owned()];
+    legacy.content_hash = String::new();
+    legacy.face_entries = vec![FaceSnippet {
+        face_id: 502,
+        person_id: Some(7),
+        bbox: [0.5, 0.5, 0.7, 0.7],
+        confidence: 0.8,
+        embedding: Vec::new(),
+        locked_person: false,
+    }];
+
+    let mut tags = HashMap::new();
+    tags.insert(10, "família".to_owned());
+    tags.insert(11, "viagem".to_owned());
+    let mut people = HashMap::new();
+    people.insert(7, "Maria".to_owned());
+
+    let catalog = LibraryCatalog {
+        library_id: LibraryId::new("lib-1"),
+        name: "Importada".to_owned(),
+        roots: vec![PathBuf::from("E:\\Fotos")],
+        paused: true,
+        next_asset_id: 3,
+        next_tag_id: 100,
+        next_person_id: 8,
+        next_face_id: 600,
+        assets: vec![verified, legacy],
+        detached_assets: Vec::new(),
+        tags,
+        people,
+        smart_folders: Vec::new(),
+    };
+    fs::write(
+        lib_dir.join("library.json"),
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Dry run reports the work but never creates the destination database.
+    let dry_db = tmp.path().join("dry-run").join("library.db");
+    let dry = run_import_json(&ImportJsonArgs {
+        json: lib_dir.clone(),
+        db: dry_db.clone(),
+        dry_run: true,
+        json_output: true,
+    })
+    .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.assets_read, 2);
+    assert_eq!(dry.assets_imported, 2);
+    assert_eq!(dry.stages_legacy, 3);
+    assert!(!dry_db.exists(), "dry-run must not create library.db");
+
+    // 2. First real import.
+    let db_path = tmp.path().join("library.db");
+    let first = run_import_json(&ImportJsonArgs {
+        json: lib_dir.clone(),
+        db: db_path.clone(),
+        dry_run: false,
+        json_output: true,
+    })
+    .unwrap();
+    assert_eq!(first.assets_read, 2);
+    assert_eq!(first.assets_imported, 2);
+    assert_eq!(first.assets_skipped, 0);
+    assert_eq!(first.tags_manual, 2);
+    assert_eq!(first.tags_ai, 2);
+    assert_eq!(first.tags_legacy_skipped, 1);
+    assert_eq!(first.people, 1);
+    assert_eq!(first.faces_imported, 2);
+    assert_eq!(first.faces_skipped, 0);
+    assert_eq!(first.face_embeddings, 1);
+    assert_eq!(first.derivatives, 2);
+    assert_eq!(first.stages_recorded, 14);
+    assert_eq!(first.stages_legacy, 3);
+    assert!(first.errors.is_empty(), "errors={:?}", first.errors);
+    assert!(db_path.is_file());
+
+    // 3. Verify the imported metadata, provenance and quarantine.
+    let conn = uv_db::open_rw(&db_path).unwrap();
+
+    let volume = uv_db::VolumeRepo::get(&conn, "vol-import")
+        .unwrap()
+        .expect("volume vol-import");
+    assert_eq!(volume.label, "Fotos");
+    assert!(
+        volume
+            .mount_path
+            .as_deref()
+            .is_some_and(|mount| mount.ends_with("Fotos"))
+    );
+
+    let verified_record = uv_db::AssetRepo::get_by_path(&conn, "vol-import", "2024/praia.jpg")
+        .unwrap()
+        .expect("imported verified asset");
+    assert_eq!(verified_record.rating, 4);
+    assert!(verified_record.favorite);
+    assert_eq!(verified_record.status, uv_db::AssetStatus::Ready);
+    assert_eq!(
+        verified_record.content_hash.as_deref(),
+        Some([0xAB_u8; 16].as_slice())
+    );
+    assert_eq!(verified_record.width, Some(3_000));
+    assert_eq!(verified_record.height, Some(2_000));
+    assert_eq!(
+        verified_record.phash,
+        Some(0x1234_5678_9abc_def0_u64 as i64)
+    );
+    assert_eq!(verified_record.dominant_color.as_deref(), Some("#1E88E5"));
+    assert_eq!(verified_record.mtime_ns, 1_700_000_000_000_000_000);
+
+    let legacy_record = uv_db::AssetRepo::get_by_path(&conn, "vol-import", "old/legado.jpg")
+        .unwrap()
+        .expect("imported legacy asset");
+
+    // Caption of the verified asset is searchable through asset_fts.
+    let caption: Option<String> = conn
+        .query_row(
+            "SELECT ai_caption FROM assets WHERE id = ?1",
+            [verified_record.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        caption.as_deref(),
+        Some("um cachorro na praia ao pôr do sol")
+    );
+    let hits = uv_db::SearchRepo::search_asset_fts(&conn, "cachorro", 10).unwrap();
+    assert!(hits.iter().any(|hit| hit.asset_id == verified_record.id));
+
+    // Legacy caption is quarantined: absent from assets.ai_caption and from asset_fts.
+    let legacy_caption: Option<String> = conn
+        .query_row(
+            "SELECT ai_caption FROM assets WHERE id = ?1",
+            [legacy_record.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_caption, None);
+    assert!(
+        uv_db::SearchRepo::search_asset_fts(&conn, "inconfiavel", 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Manual tags keep source=manual; AI tags keep source=ai and the stage model id.
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.name, at.source, at.model_id
+             FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+             WHERE at.asset_id = ?1 ORDER BY t.name",
+        )
+        .unwrap();
+    let tag_rows: Vec<(String, String, Option<String>)> = stmt
+        .query_map([verified_record.id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        tag_rows,
+        vec![
+            ("família".to_owned(), "manual".to_owned(), None),
+            (
+                "praia".to_owned(),
+                "ai".to_owned(),
+                Some("siglip2".to_owned())
+            ),
+            (
+                "sol".to_owned(),
+                "ai".to_owned(),
+                Some("siglip2".to_owned())
+            ),
+            ("viagem".to_owned(), "manual".to_owned(), None),
+        ]
+    );
+    // Legacy AI tags are not linked at all.
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM tags WHERE name = 'antigo'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+
+    // Stage provenance: Done stays real, legacy artifact is quarantined.
+    let caption_stage = uv_db::StageStatusRepo::get(&conn, verified_record.id, "caption")
+        .unwrap()
+        .expect("caption stage");
+    assert_eq!(caption_stage.status, "done");
+    assert_eq!(caption_stage.model_id.as_deref(), Some("vlm.florence2"));
+    let tags_stage = uv_db::StageStatusRepo::get(&conn, verified_record.id, "tags")
+        .unwrap()
+        .expect("tags stage");
+    assert_eq!(tags_stage.status, "done");
+    assert_eq!(tags_stage.model_id.as_deref(), Some("siglip2"));
+    let legacy_caption_stage = uv_db::StageStatusRepo::get(&conn, legacy_record.id, "caption")
+        .unwrap()
+        .expect("legacy caption stage");
+    assert_eq!(legacy_caption_stage.status, "legacy_unverified");
+    assert_eq!(legacy_caption_stage.model_id, None);
+    let legacy_faces_stage = uv_db::StageStatusRepo::get(&conn, legacy_record.id, "faces")
+        .unwrap()
+        .expect("legacy faces stage");
+    assert_eq!(legacy_faces_stage.status, "legacy_unverified");
+
+    // People and faces preserve identity, bbox, confidence, embedding and locked assignment.
+    let people = uv_db::PersonFaceRepo::list_people(&conn).unwrap();
+    assert_eq!(people.len(), 1);
+    let maria = &people[0];
+    assert_eq!(maria.name, "Maria");
+    let verified_faces =
+        uv_db::PersonFaceRepo::list_faces_for_asset(&conn, verified_record.id).unwrap();
+    assert_eq!(verified_faces.len(), 1);
+    assert_eq!(verified_faces[0].person_id, Some(maria.id));
+    assert!((verified_faces[0].x1 - 0.1).abs() < 1e-6);
+    assert!((verified_faces[0].y2 - 0.5).abs() < 1e-6);
+    assert!((verified_faces[0].det_confidence.expect("confidence") - 0.97).abs() < 1e-6);
+    let locked: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM face_feedback
+             WHERE face_id = ?1 AND person_id = ?2 AND action = 'assign'",
+            rusqlite::params![verified_faces[0].id, maria.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(locked, 1);
+    let face_vectors: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM vec_map
+             WHERE asset_id = ?1 AND space = 'face' AND dim = 512",
+            [verified_record.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(face_vectors, 1);
+    let legacy_faces =
+        uv_db::PersonFaceRepo::list_faces_for_asset(&conn, legacy_record.id).unwrap();
+    assert_eq!(legacy_faces.len(), 1);
+    assert_eq!(legacy_faces[0].person_id, Some(maria.id));
+
+    // Thumbnails are imported as derivatives with a NULL timestamp.
+    let derivatives = uv_db::DerivativeRepo::list_for_asset(&conn, verified_record.id).unwrap();
+    assert_eq!(derivatives.len(), 2);
+    assert!(
+        derivatives
+            .iter()
+            .any(|d| d.kind == uv_db::DerivativeKind::Thumb256
+                && d.rel_path.ends_with("praia_256.jpg")
+                && d.ts_ms.is_none())
+    );
+    assert!(
+        derivatives
+            .iter()
+            .any(|d| d.kind == uv_db::DerivativeKind::Thumb1024
+                && d.rel_path.ends_with("praia_1024.jpg")
+                && d.ts_ms.is_none())
+    );
+
+    let check = uv_db::db_check(&conn).unwrap();
+    assert!(check.integrity_ok);
+    assert!(check.foreign_keys_ok);
+    assert_eq!(check.schema_version, 3);
+
+    // 4. Second import is idempotent (no duplicated rows) and reports the skipped faces.
+    let second = run_import_json(&ImportJsonArgs {
+        json: lib_dir.clone(),
+        db: db_path.clone(),
+        dry_run: false,
+        json_output: true,
+    })
+    .unwrap();
+    assert_eq!(second.assets_read, 2);
+    assert_eq!(second.assets_imported, 2);
+    assert_eq!(second.assets_skipped, 0);
+    assert_eq!(second.tags_manual, 2);
+    assert_eq!(second.tags_ai, 2);
+    assert_eq!(second.tags_legacy_skipped, 1);
+    assert_eq!(second.people, 1);
+    assert_eq!(second.faces_imported, 0);
+    assert_eq!(second.faces_skipped, 2);
+    assert_eq!(second.face_embeddings, 0);
+    assert_eq!(second.derivatives, 2);
+    assert_eq!(second.stages_recorded, 14);
+    assert_eq!(second.stages_legacy, 3);
+    assert!(second.errors.is_empty(), "errors={:?}", second.errors);
+
+    assert_eq!(scalar_count(&conn, "assets"), 2);
+    assert_eq!(scalar_count(&conn, "asset_tags"), 4);
+    assert_eq!(scalar_count(&conn, "faces"), 2);
+    assert_eq!(scalar_count(&conn, "people"), 1);
+    assert_eq!(scalar_count(&conn, "derivatives"), 2);
+    assert_eq!(scalar_count(&conn, "asset_stage_status"), 14);
+    assert_eq!(scalar_count(&conn, "vec_map"), 1);
+    assert_eq!(scalar_count(&conn, "face_feedback"), 1);
+
+    // 5. The binary exposes `import-json` with the documented flags.
+    let bin = env!("CARGO_BIN_EXE_uv-cli");
+    let bin_db = tmp.path().join("bin-library").join("library.db");
+    let output = Command::new(bin)
+        .args(["import-json", "--json"])
+        .arg(&lib_dir)
+        .arg("--db")
+        .arg(&bin_db)
+        .arg("--json-output")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "uv-cli import-json failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["dry_run"], Value::Bool(false));
+    assert_eq!(parsed["assets_imported"].as_u64(), Some(2));
+    assert_eq!(parsed["stages_legacy"].as_u64(), Some(3));
+    assert!(bin_db.is_file());
 }

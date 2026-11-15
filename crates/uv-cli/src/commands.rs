@@ -32,6 +32,7 @@ use crate::cli::{
 use crate::fixtures::{
     ensure_photos_fixture, ensure_queries_and_golden, load_labeled_queries, resolve_library_paths,
 };
+use crate::import_json::{ImportJsonOut, run_import_json};
 use crate::metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
 use crate::report::{
     BuildEnvInfo, M0BenchmarkSuiteReport, render_eval_markdown, render_suite_markdown,
@@ -476,6 +477,43 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                 }
             }
         }
+        Command::ImportJson(args) => {
+            let out = run_import_json(&args)?;
+            print_import_json(&out, args.json_output)?;
+            if !out.errors.is_empty() {
+                return Err(UvError::InvalidInput(format!(
+                    "import-json terminou com {} erro(s)",
+                    out.errors.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_import_json(out: &ImportJsonOut, json_output: bool) -> Result<(), UvError> {
+    if json_output {
+        return print_json_pretty(out);
+    }
+    println!(
+        "import-json{}: {} lidos, {} importados, {} ignorados | tags manual={} ia={} (legado ignorado={}) | pessoas={} | rostos={} (ignorados={}, embeddings={}) | derivadas={} | estágios={} (legado={})",
+        if out.dry_run { " (dry-run)" } else { "" },
+        out.assets_read,
+        out.assets_imported,
+        out.assets_skipped,
+        out.tags_manual,
+        out.tags_ai,
+        out.tags_legacy_skipped,
+        out.people,
+        out.faces_imported,
+        out.faces_skipped,
+        out.face_embeddings,
+        out.derivatives,
+        out.stages_recorded,
+        out.stages_legacy,
+    );
+    for error in &out.errors {
+        eprintln!("  erro: {error}");
     }
     Ok(())
 }

@@ -36,6 +36,9 @@ pub enum Command {
     Duplicates(DuplicatesArgs),
     /// List detected people and face/asset counts in an UltraVision library.
     People(PeopleArgs),
+    /// Import a legacy `library.json` catalog into `library.db` (F2.3, D14).
+    #[command(alias = "migrate-json")]
+    ImportJson(ImportJsonArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -252,4 +255,21 @@ pub struct PeopleArgs {
     pub cluster: bool,
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments for `library.json` -> `library.db` migration.
+#[derive(Debug, Args)]
+pub struct ImportJsonArgs {
+    /// Legacy `library.json` file or the library directory that contains it.
+    #[arg(long, value_name = "PATH")]
+    pub json: PathBuf,
+    /// Destination `library.db` file (a directory is resolved to `<dir>/library.db`).
+    #[arg(long, value_name = "PATH")]
+    pub db: PathBuf,
+    /// Read the catalog and report counts without writing to the destination database.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Print the import report as JSON.
+    #[arg(long)]
+    pub json_output: bool,
 }
