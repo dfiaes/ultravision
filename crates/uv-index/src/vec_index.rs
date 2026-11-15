@@ -35,9 +35,16 @@ use uv_db::{SearchRepo, SqliteResultExt, now_unix_ms, open_in_memory, open_rw};
 /// # Stored layouts (F2.15)
 ///
 /// The row scan infers each `vec_<space>.embedding` dtype from its byte length (`i8`, `f16`
-/// or `f32` at the query's logical dimension) and compares every layout in `f32`, so the
+/// or `f32`) at the row's own `vec_map.dim` and compares every layout in `f32`, so the
 /// app-written `f32[768]` rows are reachable without the matrix. A row whose length matches
 /// no known layout is skipped, never reported as an error.
+///
+/// # Matryoshka in the fallback (F2.19)
+///
+/// Candidate rows are selected with `vec_map.dim >= query.dim` and truncated to the first
+/// `query.dim` components before the cosine, exactly like [`crate::matrix`]'s `scan_top_k`.
+/// A `256d` `i8` query (`embed_query`) therefore scores the app's `f32[768]` rows without
+/// waiting for the `fp16` matrix to be resident. Rows with `dim < query.dim` are ignored.
 pub struct SqliteVecIndex {
     conn: Arc<Mutex<Connection>>,
     matrices: Mutex<MatrixCache>,
@@ -448,20 +455,31 @@ impl SqliteVecIndex {
         // written by the app (`vec_visual.embedding` is `f32[768]`). Comparing every stored
         // layout against `i8` used to drop the `f32` rows entirely, so the fallback returned
         // no candidates. Both sides are now decoded to `f32` by size.
+        //
+        // Rows are decoded at their **own** `vec_map.dim`, then truncated to the query's
+        // `q.dim` (Matryoshka), mirroring `scan_top_k`/`VectorMatrix::cosine_with`: a `256d`
+        // query scores the first `256` components of a `768d` row. Rows smaller than the
+        // query were already excluded by `load_filtered_candidates`.
         let q_f32 = decode_query_f32(q)?;
-        // `Some` only when the query itself is `i8[dim]`: i8-vs-i8 rows then keep the integer
-        // dot product (mathematically identical cosine, no per-row `f32` conversion).
+        // `Some` only when the query itself is `i8[dim]`: i8-vs-i8 rows of the same dimension
+        // then keep the integer dot product (mathematically identical cosine, no per-row `f32`
+        // conversion).
         let q_i8 = (q.vector.len() == q.dim).then(|| bytes_to_i8_vec(q.vector));
 
         let mut stage1: Vec<Neighbor> = candidates
             .iter()
-            .filter_map(|(rowid, blob)| {
-                let cos = if let Some(q_i8) = &q_i8
+            .filter_map(|(rowid, row_dim, blob)| {
+                if *row_dim < q.dim {
+                    return None;
+                }
+                let cos = if *row_dim == q.dim
+                    && let Some(q_i8) = &q_i8
                     && blob.len() == q.dim
                 {
                     cosine_similarity_i8(q_i8, &bytes_to_i8_vec(blob))
                 } else {
-                    let cand_f32 = decode_vector_blob(blob, q.dim)?;
+                    let mut cand_f32 = decode_vector_blob(blob, *row_dim)?;
+                    cand_f32.truncate(q.dim);
                     cosine_similarity_f32(&q_f32, &cand_f32).ok()?
                 };
                 Some(Neighbor {
@@ -482,17 +500,25 @@ impl SqliteVecIndex {
         if q.space != Space::Face && !stage1.is_empty() {
             let full_blobs = load_full_blobs_for_candidates(&guard, q.space, &stage1)?;
             if !full_blobs.is_empty() {
+                // Comparison window: the caller's full query when there is one (`768d`), else
+                // the search query's own `q.dim`. The `fp16[768]` candidate is truncated to that
+                // window and re-normalized — the same Matryoshka truncation `scan_top_k` does on
+                // a resident matrix. With `dim == q.dim` this is the previous full-vector cosine.
+                let query_dim = match full_query_f32 {
+                    Some(full_q) if !full_q.is_empty() => full_q.len(),
+                    _ => q.dim,
+                };
                 let query_f32_unit: Vec<f32> = match full_query_f32 {
                     Some(full_q) if !full_q.is_empty() => {
-                        truncate_and_l2_normalize(full_q, full_q.len())?
+                        truncate_and_l2_normalize(full_q, query_dim)?
                     }
-                    _ => truncate_and_l2_normalize(&q_f32, q_f32.len())?,
+                    _ => truncate_and_l2_normalize(&q_f32, query_dim)?,
                 };
 
                 for neighbor in &mut stage1 {
                     if let Some(blob_f16) = full_blobs.get(&neighbor.vec_rowid) {
                         let cand_full = decode_f16_bytes(blob_f16);
-                        let compare_dim = query_f32_unit.len().min(cand_full.len());
+                        let compare_dim = query_dim.min(cand_full.len());
                         if compare_dim > 0
                             && let Ok(cand_unit) =
                                 truncate_and_l2_normalize(&cand_full, compare_dim)
@@ -731,10 +757,17 @@ fn validate_knn_query(q: &KnnQuery<'_>) -> Result<(), UvError> {
     Ok(())
 }
 
+/// Loads the `(vec_rowid, row_dim, embedding)` candidates of `q`'s space/model that the SQL
+/// fallback must score.
+///
+/// The dimension predicate is `m.dim >= q.dim`, not equality: Matryoshka lets a `256d` query
+/// score a `768d` row on its first components, and the app writes `vec_visual.embedding` as
+/// `f32[768]` while `embed_query` produces `i8[256]`. Rows smaller than the query are excluded
+/// here; rows larger are truncated by the caller ([`SqliteVecIndex::knn_with_full_query`]).
 fn load_filtered_candidates(
     conn: &Connection,
     q: &KnnQuery<'_>,
-) -> Result<Vec<(i64, Vec<u8>)>, UvError> {
+) -> Result<Vec<(i64, usize, Vec<u8>)>, UvError> {
     let table = vec_table(q.space);
     let mut args: Vec<Value> = vec![
         Value::Text(q.space.as_str().to_owned()),
@@ -745,7 +778,7 @@ fn load_filtered_candidates(
     let mut clauses = vec![
         "m.space = ?1".to_owned(),
         "m.model_id = ?2".to_owned(),
-        "m.dim = ?3".to_owned(),
+        "m.dim >= ?3".to_owned(),
     ];
 
     let needs_asset_join = q.filter.is_some();
@@ -761,7 +794,7 @@ fn load_filtered_candidates(
 
     let sql = format!(
         "
-        SELECT m.vec_rowid, v.embedding
+        SELECT m.vec_rowid, m.dim, v.embedding
         FROM vec_map m
         JOIN {table} v ON v.rowid = m.vec_rowid
         {join_assets}
@@ -773,7 +806,12 @@ fn load_filtered_candidates(
     let mut stmt = conn.prepare(&sql).map_db()?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(args), |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            let dim: i64 = r.get(1)?;
+            Ok((
+                r.get(0)?,
+                usize::try_from(dim.max(0)).unwrap_or(usize::MAX),
+                r.get(2)?,
+            ))
         })
         .map_db()?
         .collect::<Result<Vec<_>, _>>()

@@ -1257,6 +1257,296 @@ fn fallback_decode_keeps_matrix_fast_path_and_cache_untouched() {
     assert_eq!(index.matrix_bytes(Space::Visual).unwrap(), bytes);
 }
 
+/// `f32[768]` row with `e0 = a`, `e1 = b` and `e300 = tail`: the shape the app stores.
+fn matryoshka_row(a: f32, b: f32, tail: f32) -> Vec<f32> {
+    let mut v = vec![0.0_f32; EMBEDDING_FULL_DIM];
+    v[0] = a;
+    v[1] = b;
+    v[300] = tail;
+    v
+}
+
+/// The app writes `vec_visual.embedding` as `f32[768]` while `embed_query` produces `i8[256]`.
+/// The SQL fallback must select those rows (`m.dim >= q.dim`), decode them at their own
+/// dimension, truncate to `q.dim` and score the re-normalized cosine — the same Matryoshka
+/// result the resident `fp16` matrix produces.
+#[test]
+fn fallback_applies_matryoshka_to_a_256d_query_over_768d_rows() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    index
+        .with_conn(|c| {
+            // Signal in 256..768 must be invisible to a 256d query: only `e0`/`e1` matter.
+            for (rel, values) in [
+                ("mat-a.jpg", matryoshka_row(1.0, 0.0, 0.0)),
+                ("mat-b.jpg", matryoshka_row(0.6, 0.8, 1.0)),
+                ("mat-c.jpg", matryoshka_row(0.3, 0.953_939_2, -1.0)),
+            ] {
+                let asset = seed_asset(c, "v1", rel, AssetKind::Photo, 100, 0, false);
+                seed_stored_vector(
+                    c,
+                    Space::Visual,
+                    model_ids::EMBED_GEMMA2_VISION,
+                    asset,
+                    f32_bytes(&values),
+                    EMBEDDING_FULL_DIM,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // 768d query text embedding, truncated/quantized exactly like `embed_query` does.
+    let query_768 = matryoshka_row(1.0, 0.0, 1.0);
+    let (query_256_i8, _) = truncate_l2_normalize_and_quantize_i8(&query_768, EMBEDDING_SEARCH_DIM);
+    let query = i8_slice_to_bytes(&query_256_i8);
+    assert_eq!(query.len(), EMBEDDING_SEARCH_DIM);
+
+    let q = KnnQuery {
+        space: Space::Visual,
+        model: model_ids::EMBED_GEMMA2_VISION,
+        vector: &query,
+        dim: EMBEDDING_SEARCH_DIM,
+        k: 3,
+        filter: None,
+    };
+
+    // Nothing resident: the SQL fallback answers, and it must not materialize a matrix.
+    let from_rows = index.knn(&q).unwrap();
+    assert_eq!(
+        from_rows.len(),
+        3,
+        "768d rows must be reachable from a 256d query"
+    );
+    assert_eq!(
+        from_rows.iter().map(|n| n.vec_rowid).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "cosine over the first 256 components: 1.0 > 0.6 > 0.3"
+    );
+    let row_sims: Vec<f32> = from_rows.iter().map(|n| 1.0 - n.distance).collect();
+    assert!((row_sims[0] - 1.0).abs() < 1e-3);
+    assert!((row_sims[1] - 0.6).abs() < 1e-3);
+    assert!((row_sims[2] - 0.3).abs() < 1e-3);
+    assert_eq!(index.matrix_cache_stats().unwrap().loads, 0);
+    assert_eq!(index.matrix_bytes(Space::Visual).unwrap(), 0);
+
+    // Same query against the resident `fp16[768]` matrix: same order, same cosines.
+    let matrix = index.load_matrix(Space::Visual).unwrap();
+    assert_eq!(matrix.dim, EMBEDDING_FULL_DIM);
+    assert_eq!(matrix.rows(), 3);
+    let from_matrix = index.knn(&q).unwrap();
+    assert_eq!(
+        from_matrix.iter().map(|n| n.vec_rowid).collect::<Vec<_>>(),
+        from_rows.iter().map(|n| n.vec_rowid).collect::<Vec<_>>(),
+        "fallback and matrix must agree on the Matryoshka order"
+    );
+    for (matrix_hit, row_hit) in from_matrix.iter().zip(&from_rows) {
+        let matrix_sim = 1.0 - matrix_hit.distance;
+        let row_sim = 1.0 - row_hit.distance;
+        assert!(
+            (matrix_sim - row_sim).abs() < 1e-3,
+            "matrix {matrix_sim} vs fallback {row_sim} (fp16 rounding only)"
+        );
+    }
+}
+
+/// A row smaller than the query cannot be Matryoshka-truncated and must be ignored; a row
+/// larger than the query is truncated to `q.dim` and stays reachable.
+#[test]
+fn fallback_ignores_rows_shorter_than_the_query() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let (short_rowid, wide_rowid, full_rowid) = index
+        .with_conn(|c| {
+            let a_short = seed_asset(c, "v1", "short.jpg", AssetKind::Photo, 100, 0, false);
+            let a_wide = seed_asset(c, "v1", "wide.jpg", AssetKind::Photo, 200, 0, false);
+            let a_full = seed_asset(c, "v1", "full.jpg", AssetKind::Photo, 300, 0, false);
+
+            let mut short = vec![0.0_f32; 128];
+            short[0] = 1.0;
+            let short_rowid = seed_stored_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a_short,
+                f32_bytes(&short),
+                128,
+            );
+
+            let mut wide = vec![0.0_f32; 512];
+            wide[0] = 1.0;
+            let wide_rowid = seed_stored_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a_wide,
+                f32_bytes(&wide),
+                512,
+            );
+
+            let full_rowid = seed_stored_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a_full,
+                f32_bytes(&matryoshka_row(0.6, 0.8, 0.0)),
+                EMBEDDING_FULL_DIM,
+            );
+            Ok((short_rowid, wide_rowid, full_rowid))
+        })
+        .unwrap();
+
+    let (query_256_i8, _) =
+        truncate_l2_normalize_and_quantize_i8(&matryoshka_row(1.0, 0.0, 0.0), EMBEDDING_SEARCH_DIM);
+    let query = i8_slice_to_bytes(&query_256_i8);
+
+    let hits = index
+        .knn(&KnnQuery {
+            space: Space::Visual,
+            model: model_ids::EMBED_GEMMA2_VISION,
+            vector: &query,
+            dim: EMBEDDING_SEARCH_DIM,
+            k: 5,
+            filter: None,
+        })
+        .unwrap();
+
+    assert_eq!(
+        hits.iter().map(|n| n.vec_rowid).collect::<Vec<_>>(),
+        vec![wide_rowid, full_rowid],
+        "the 128d row is smaller than the query and must be skipped"
+    );
+    assert!(
+        hits.iter().all(|n| n.vec_rowid != short_rowid),
+        "dim < q.dim must never be scored"
+    );
+    let sims: Vec<f32> = hits.iter().map(|n| 1.0 - n.distance).collect();
+    assert!((sims[0] - 1.0).abs() < 1e-3, "512d row truncated to 256d");
+    assert!((sims[1] - 0.6).abs() < 1e-3);
+}
+
+/// `m.dim >= q.dim` must not break the `AssetFilter` pushdown of the SQL fallback.
+#[test]
+fn fallback_matryoshka_keeps_asset_filter_pushdown() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    index
+        .with_conn(|c| {
+            let video = seed_asset(c, "v1", "clip.mp4", AssetKind::Video, 100, 5, true);
+            let photo = seed_asset(c, "v1", "still.jpg", AssetKind::Photo, 200, 5, true);
+            for (asset, values) in [
+                (video, matryoshka_row(1.0, 0.0, 0.0)),
+                (photo, matryoshka_row(1.0, 0.0, 0.0)),
+            ] {
+                seed_stored_vector(
+                    c,
+                    Space::Visual,
+                    model_ids::EMBED_GEMMA2_VISION,
+                    asset,
+                    f32_bytes(&values),
+                    EMBEDDING_FULL_DIM,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let (query_256_i8, _) =
+        truncate_l2_normalize_and_quantize_i8(&matryoshka_row(1.0, 0.0, 0.0), EMBEDDING_SEARCH_DIM);
+    let query = i8_slice_to_bytes(&query_256_i8);
+
+    let filter = AssetFilter {
+        kinds: Some(vec![AssetKind::Video]),
+        min_rating: Some(4),
+        favorite_only: true,
+        ..Default::default()
+    };
+
+    let hits = index
+        .knn(&KnnQuery {
+            space: Space::Visual,
+            model: model_ids::EMBED_GEMMA2_VISION,
+            vector: &query,
+            dim: EMBEDDING_SEARCH_DIM,
+            k: 5,
+            filter: Some(&filter),
+        })
+        .unwrap();
+
+    assert_eq!(hits.len(), 1, "only the video row passes the filter");
+    assert_eq!(hits[0].vec_rowid, 1);
+    assert!(hits[0].distance < 1e-3, "identical 256d prefix");
+}
+
+/// A resident matrix answers first; the Matryoshka row scan only runs without one.
+#[test]
+fn matryoshka_fallback_only_runs_without_a_resident_matrix() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    index
+        .with_conn(|c| {
+            for (rel, values) in [
+                ("p1.jpg", matryoshka_row(1.0, 0.0, 0.0)),
+                ("p2.jpg", matryoshka_row(0.6, 0.8, 0.0)),
+            ] {
+                let asset = seed_asset(c, "v1", rel, AssetKind::Photo, 100, 0, false);
+                seed_stored_vector(
+                    c,
+                    Space::Visual,
+                    model_ids::EMBED_GEMMA2_VISION,
+                    asset,
+                    f32_bytes(&values),
+                    EMBEDDING_FULL_DIM,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let (query_256_i8, _) =
+        truncate_l2_normalize_and_quantize_i8(&matryoshka_row(1.0, 0.0, 0.0), EMBEDDING_SEARCH_DIM);
+    let query = i8_slice_to_bytes(&query_256_i8);
+    let q = KnnQuery {
+        space: Space::Visual,
+        model: model_ids::EMBED_GEMMA2_VISION,
+        vector: &query,
+        dim: EMBEDDING_SEARCH_DIM,
+        k: 2,
+        filter: None,
+    };
+
+    let from_rows = index.knn(&q).unwrap();
+    assert_eq!(from_rows.len(), 2);
+    let stats = index.matrix_cache_stats().unwrap();
+    assert_eq!(stats.loads, 0, "no matrix was materialized");
+    assert_eq!(stats.hits, 0);
+
+    let matrix = index.load_matrix(Space::Visual).unwrap();
+    assert_eq!(matrix.dim, EMBEDDING_FULL_DIM);
+    let from_matrix = index.knn(&q).unwrap();
+    assert_eq!(
+        from_matrix.iter().map(|n| n.vec_rowid).collect::<Vec<_>>(),
+        from_rows.iter().map(|n| n.vec_rowid).collect::<Vec<_>>()
+    );
+    let stats = index.matrix_cache_stats().unwrap();
+    assert_eq!(stats.loads, 1);
+    assert_eq!(stats.hits, 1, "the resident matrix served the second query");
+
+    // A filtered query never uses the matrix (pushdown stays in SQL), even when resident.
+    let filter = AssetFilter {
+        kinds: Some(vec![AssetKind::Photo]),
+        ..Default::default()
+    };
+    let filtered = index
+        .knn(&KnnQuery {
+            filter: Some(&filter),
+            ..q
+        })
+        .unwrap();
+    assert_eq!(filtered.len(), 2);
+    assert_eq!(
+        index.matrix_cache_stats().unwrap().hits,
+        1,
+        "filtered queries must keep falling back to the row scan"
+    );
+}
+
 /// A row whose blob length matches no known layout is skipped, never a panic or an error.
 #[test]
 fn fallback_skips_rows_with_incompatible_blob_len() {
