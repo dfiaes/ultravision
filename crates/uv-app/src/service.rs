@@ -2514,6 +2514,29 @@ impl ServiceActor {
                     rel_path: None,
                 });
 
+                let normalize_path =
+                    |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                let mut active_by_path: HashMap<PathBuf, usize> =
+                    HashMap::with_capacity(known_active.len());
+                let mut active_by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+                for (index, asset) in known_active.iter().enumerate() {
+                    active_by_path.insert(normalize_path(&asset.path), index);
+                    active_by_size
+                        .entry(asset.file_size_bytes)
+                        .or_default()
+                        .push(index);
+                }
+                let mut detached_by_path: HashMap<PathBuf, usize> =
+                    HashMap::with_capacity(known_detached.len());
+                let mut detached_by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+                for (index, asset) in known_detached.iter().enumerate() {
+                    detached_by_path.insert(normalize_path(&asset.path), index);
+                    detached_by_size
+                        .entry(asset.file_size_bytes)
+                        .or_default()
+                        .push(index);
+                }
+
                 for (idx, file) in all_files.into_iter().enumerate() {
                     if cancel.is_cancelled() {
                         let _ = extra_tx.send(ServiceExtraCmd::ScanStopped {
@@ -2524,45 +2547,36 @@ impl ServiceActor {
                     }
                     let done = (idx + 1) as u64;
 
-                    let file_canon = file
-                        .abs_path
-                        .canonicalize()
-                        .unwrap_or_else(|_| file.abs_path.clone());
-                    let active_match = known_active.iter().find(|a| {
-                        a.path == file.abs_path
-                            || a.path.canonicalize().unwrap_or_else(|_| a.path.clone())
-                                == file_canon
-                    });
+                    let file_canon = normalize_path(&file.abs_path);
+                    let active_match = active_by_path
+                        .get(&file_canon)
+                        .or_else(|| active_by_path.get(&file.abs_path))
+                        .map(|&index| &known_active[index]);
                     let detached_match = if active_match.is_none() {
-                        known_detached.iter().find(|d| {
-                            d.path == file.abs_path
-                                || d.path.canonicalize().unwrap_or_else(|_| d.path.clone())
-                                    == file_canon
-                        })
+                        detached_by_path
+                            .get(&file_canon)
+                            .or_else(|| detached_by_path.get(&file.abs_path))
+                            .map(|&index| &known_detached[index])
                     } else {
                         None
                     };
 
                     let fallback_match = if active_match.is_none() && detached_match.is_none() {
                         let file_size = file.size_bytes as u64;
-                        let cand = known_active
-                            .iter()
-                            .find(|a| a.file_size_bytes == file_size)
-                            .or_else(|| {
-                                known_detached
-                                    .iter()
-                                    .find(|d| d.file_size_bytes == file_size)
-                            });
-                        if let Some(c) = cand {
-                            if let Ok(ch) = content_hash(&file.abs_path) {
-                                if hex_encode(&ch) == c.content_hash {
-                                    Some(c)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
+                        let mut candidates: Vec<&CatalogAsset> = Vec::new();
+                        if let Some(indices) = active_by_size.get(&file_size) {
+                            candidates.extend(indices.iter().map(|&index| &known_active[index]));
+                        }
+                        if let Some(indices) = detached_by_size.get(&file_size) {
+                            candidates.extend(indices.iter().map(|&index| &known_detached[index]));
+                        }
+                        if candidates.is_empty() {
+                            None
+                        } else if let Ok(hash) = content_hash(&file.abs_path) {
+                            let hash_hex = hex_encode(&hash);
+                            candidates
+                                .into_iter()
+                                .find(|asset| asset.content_hash == hash_hex)
                         } else {
                             None
                         }

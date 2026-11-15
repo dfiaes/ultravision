@@ -576,6 +576,97 @@ fn test_is_asset_fully_indexed_logic() {
 }
 
 #[test]
+fn scan_detects_renamed_file_by_content_hash_and_keeps_one_asset() {
+    let ws = TempWorkspace::new("rename_match");
+    let lib_dir = ws.path.join("lib");
+    let photos_dir = ws.path.join("photos");
+    fs::create_dir_all(&photos_dir).expect("mkdir photos");
+    let original = photos_dir.join("original.png");
+    write_sample_png(&original, 12, 34, 56);
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::CreateLibrary {
+            path: lib_dir,
+            name: "Rename".into(),
+        })
+        .expect("create");
+    let open_evs = collect_events_until(&service, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| matches!(e, AppEvent::LibraryOpened { .. }))
+    });
+    let lib_id = open_evs
+        .iter()
+        .find_map(|e| match e {
+            AppEvent::LibraryOpened { library, .. } => Some(library.clone()),
+            _ => None,
+        })
+        .expect("library opened");
+
+    service
+        .send(AppCommand::AddRoot {
+            library: lib_id.clone(),
+            path: photos_dir.clone(),
+        })
+        .expect("add root");
+    let _ = collect_events_until(&service, Duration::from_secs(5), |evs| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                AppEvent::ScanProgress {
+                    done: 1,
+                    total: 1,
+                    ..
+                }
+            )
+        })
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let snap = service.snapshot();
+    assert_eq!(snap.assets.len(), 1);
+    let original_id = snap.assets[0].id;
+
+    let renamed = photos_dir.join("renamed.png");
+    fs::rename(&original, &renamed).expect("rename");
+    service
+        .send(AppCommand::UpdateLibraryIndex {
+            library: lib_id,
+            root: None,
+        })
+        .expect("update index");
+    let _ = collect_events_until(&service, Duration::from_secs(5), |evs| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                AppEvent::ScanProgress {
+                    done: 1,
+                    total: 1,
+                    ..
+                }
+            )
+        })
+    });
+    std::thread::sleep(Duration::from_millis(150));
+
+    let snap = service.snapshot();
+    assert_eq!(snap.assets.len(), 1, "rename must not duplicate the asset");
+    assert_eq!(
+        snap.assets[0].id, original_id,
+        "asset identity must be preserved"
+    );
+    assert_eq!(
+        snap.assets[0]
+            .path
+            .canonicalize()
+            .expect("canonical asset path"),
+        renamed.canonicalize().expect("canonical renamed path")
+    );
+}
+
+#[test]
 fn test_nondestructive_remove_root_and_restore() {
     let ws = TempWorkspace::new("nondestruct_root");
     let lib_dir = ws.path.join("lib");
