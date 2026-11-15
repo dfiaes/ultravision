@@ -21,21 +21,21 @@
 | F0.15 | README e gate-m0 refletem o estado real | H | pendente | — | — | — |
 | F0.16 | Proveniência e quarentena do legado | S | feito | 4cf57c9 | proveniência carimbada; blob e busca visual excluem legado; `xtask ci` verde | Legado marcado no load; selo na UI; D11/D12 registradas em `f05bfae` |
 | F0.17 | CI remoto mínimo ou `ci-local` + hook | H | feito | 825e41b | `cargo xtask ci-local` ok; hook validado | Sem remote/`gh`: D7 adiado para F6.11; ADR `docs/adr/0002` |
-| F0.18 | Linha de base reproduzível | S | pendente | — | — | — |
+| F0.18 | Linha de base reproduzível | S | feito | 3e6e7f5 | `uv-cli bench app` real+10k; hardware e JSON/MD em `docs/benchmarks`; `xtask ci` verde | Quadro/scan medidos por proxy; F1.15/F4.1 refinam |
 | F0.19 | Testes de falha de persistência | S | feito | 8077bc8 | 7 testes de persistência ok | JSON truncado, `.tmp` órfão, backup, falha de escrita/rename; concorrência serializada pelo ator |
 
 ## Aceite
 
-- [ ] `cargo xtask ci` verde.
-- [ ] `cargo fmt --check` limpo.
-- [ ] `cargo clippy -D warnings` limpo.
-- [ ] Duas instâncias não abrem a mesma biblioteca.
-- [ ] Troca de biblioteca durante scan não mistura catálogos.
-- [ ] `remove_root` apaga/desanexa conforme opção; ejeção com falha não desanexa.
-- [ ] Nenhuma etapa falha fica `Done`.
-- [ ] Nenhum artefato sintético é gravado em produção.
-- [ ] Falha de persistência aparece e backup restaura.
-- [ ] Todo artefato de IA tem proveniência; legado marcado.
-- [ ] CI remoto verde ou `ci-local` + hook.
-- [ ] Linha de base registrada em `metricas.md`.
-- [ ] Testes para F0.2, F0.3, F0.4, F0.5, F0.6, F0.16 e F0.19.
+- [x] `cargo xtask ci` verde.
+- [x] `cargo fmt --check` limpo.
+- [x] `cargo clippy -D warnings` limpo.
+- [x] Duas instâncias não abrem a mesma biblioteca.
+- [x] Troca de biblioteca durante scan não mistura catálogos.
+- [x] `remove_root` apaga/desanexa conforme opção; ejeção com falha não desanexa.
+- [x] Nenhuma etapa falha fica `Done`.
+- [x] Nenhum artefato sintético é gravado em produção.
+- [x] Falha de persistência aparece e backup restaura.
+- [x] Todo artefato de IA tem proveniência; legado marcado.
+- [x] CI remoto verde ou `ci-local` + hook.
+- [x] Linha de base registrada em `metricas.md`.
+- [x] Testes para F0.2, F0.3, F0.4, F0.5, F0.6, F0.16 e F0.19.

@@ -8,7 +8,7 @@
 
 | Fase | Objetivo | Estado | Tarefas | Concluídas |
 |---|---|---|---|---|
-| F0 | Integridade de dados e gate confiável | em andamento | 19 | 17 |
+| F0 | Integridade de dados e gate confiável | concluída | 19 | 19 |
 | F1 | Responsividade sobre JSON | pendente | 15 | 0 |
 | F2 | SQLite como armazenamento único | pendente | 11 | 0 |
 | F3 | Qualidade de busca, tags e conteúdo sem censura | pendente | 10 | 0 |
@@ -62,10 +62,18 @@ Gate local verde desde `facfe50` (`cargo xtask ci`).
 
 Próximas tarefas recomendadas, em ordem:
 
-1. `F0.18` — linha de base reproduzível
-2. Fase 1 — responsividade
+**Fase 0 concluída em 2026-11-14** (gate local verde, baseline registrada).
 
-Feitas: `F0.11` (`d52cace`), `F0.14` (`c788fcc`), `F0.12` (`9158496`), `F0.13` (`facfe50`), `F0.17` (`825e41b`), `F0.1` (`4578c81`), `F0.4`+`F0.10` (`39f73cd`), `F0.7`+`F0.19` (`8077bc8`), `F0.8` (`8d3fe0d`), `F0.9` (`f542553`), `F0.2` (`3d1c1da`), `F0.3` (`5565ba7`), `F0.5` (`fe0f89b`), `F0.6` (`968e0b1`), `F0.16` (`4cf57c9`).
+Foco atual: **Fase 1 — responsividade**.
+
+1. `F1.1` — modularizar `service.rs`/`ui.rs`
+2. `F1.14` + `F1.8` — nome de arquivo fora do blob e parser de filtros
+3. `F1.5` + `F1.6` — busca em thread própria, debounce e relevância
+4. `F1.2` + `F1.3` + `F1.4` — resumo, snapshot `Arc` e cache de IDs
+5. `F1.7` — filtros unificados
+6. `F1.9`–`F1.15` — miniaturas, visualizador, player, persistência, scan e benchmark
+
+Feitas: `F0.11` (`d52cace`), `F0.14` (`c788fcc`), `F0.12` (`9158496`), `F0.13` (`facfe50`), `F0.17` (`825e41b`), `F0.1` (`4578c81`), `F0.4`+`F0.10` (`39f73cd`), `F0.7`+`F0.19` (`8077bc8`), `F0.8` (`8d3fe0d`), `F0.9` (`f542553`), `F0.2` (`3d1c1da`), `F0.3` (`5565ba7`), `F0.5` (`fe0f89b`), `F0.6` (`968e0b1`), `F0.16` (`4cf57c9`), `F0.18` (`3e6e7f5`).
 
 Depois: `F0.1`, `F0.4`, `F0.10`, `F0.7`, `F0.19`, `F0.8`, `F0.9`, `F0.2`, `F0.3`, `F0.5`, `F0.6`, `F0.16`, `F0.18`.
 
