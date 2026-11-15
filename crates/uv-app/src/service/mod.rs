@@ -31,11 +31,12 @@ use uv_media::{
     content_hash, hamming_distance_i64, phash_file,
 };
 use uv_ml::{
-    ArcFaceEncoder, BgeReranker, EmbeddingGemma2Embedder, LoadedOrtFlavor, ModelLoadPolicy,
-    ModelManagerConfig, ModelManifest, NvidiaHardwareProbe, OrtModelManager, ParakeetTranscriber,
-    PpOcrRecognizer, ScrfdFaceDetector, SileroVadDetector, UncensoredCaptioner,
-    detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned, inspect_cuda_runtime,
-    is_ort_env_initialized, loaded_ort_flavor,
+    ArcFaceEncoder, BgeReranker, CaptionSource, EmbeddingGemma2Embedder, LoadedOrtFlavor,
+    ModelLoadPolicy, ModelManagerConfig, ModelManifest, NvidiaHardwareProbe, OrtModelManager,
+    ParakeetTranscriber, PpOcrRecognizer, ScrfdFaceDetector, SileroVadDetector,
+    UncensoredCaptioner, VisualCaptionOutput, detect_nvidia_cuda_hardware,
+    ensure_cuda_runtime_provisioned, inspect_cuda_runtime, is_ort_env_initialized,
+    loaded_ort_flavor,
 };
 use uv_platform::{NotifyFileWatcher, WindowsShellIntegration, WindowsVolumeProvider};
 use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, tokenize_ptbr};
@@ -3391,6 +3392,25 @@ impl ServiceActor {
         }
     }
 
+    /// Returns the real caption text produced by the VLM (F3.5).
+    ///
+    /// `caption_pt` is only filled by a real PT translator, which the manifest does not ship;
+    /// the Florence-2 decoder produces EN text. Never synthesizes a caption from tags.
+    fn real_caption_text(out: &VisualCaptionOutput) -> Option<String> {
+        if out.caption_source == CaptionSource::None {
+            return None;
+        }
+        let pt = out.caption_pt.trim();
+        if !pt.is_empty() {
+            return Some(pt.to_owned());
+        }
+        let en = out.caption_en.trim();
+        if !en.is_empty() {
+            return Some(en.to_owned());
+        }
+        None
+    }
+
     fn ingest_single_file_with_tools(
         toolbox: &IngestToolbox,
         compute_embeddings: bool,
@@ -3521,9 +3541,9 @@ impl ServiceActor {
                         faces_done = faces_ok;
 
                         if let Ok(cap_out) = toolbox.captioner.caption_image(&rgba_input) {
-                            ai_caption = Some(cap_out.caption_pt);
+                            ai_caption = Self::real_caption_text(&cap_out);
                             ai_tags = cap_out.tags_pt;
-                            caption_done = true;
+                            caption_done = ai_caption.is_some();
                         }
                     }
                 }
@@ -3691,9 +3711,9 @@ impl ServiceActor {
                         ocr_done = ocr_ok;
                         faces_done = faces_ok;
                         if let Ok(cap_out) = toolbox.captioner.caption_image(&rgba_input) {
-                            ai_caption = Some(cap_out.caption_pt);
+                            ai_caption = Self::real_caption_text(&cap_out);
                             ai_tags = cap_out.tags_pt;
-                            caption_done = true;
+                            caption_done = ai_caption.is_some();
                         }
                     }
 
@@ -3747,7 +3767,7 @@ impl ServiceActor {
                                 if sc_idx <= 3
                                     && let Ok(cap) = toolbox.captioner.caption_image(&sc_rgba_in)
                                 {
-                                    sc.caption = Some(cap.caption_pt);
+                                    sc.caption = Self::real_caption_text(&cap);
                                 }
                             }
                         }
@@ -6274,6 +6294,30 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[test]
+    fn real_caption_text_prefers_real_output_and_never_synthesizes() {
+        let mut out = VisualCaptionOutput::default();
+        assert_eq!(ServiceActor::real_caption_text(&out), None);
+
+        out.caption_source = CaptionSource::Florence;
+        out.caption_en = "  a dog on the beach  ".to_owned();
+        assert_eq!(
+            ServiceActor::real_caption_text(&out).as_deref(),
+            Some("a dog on the beach")
+        );
+
+        out.caption_pt = "um cachorro na praia".to_owned();
+        assert_eq!(
+            ServiceActor::real_caption_text(&out).as_deref(),
+            Some("um cachorro na praia")
+        );
+
+        // A source that produced no text must never fall back to tags.
+        out.caption_en.clear();
+        out.caption_pt.clear();
+        assert_eq!(ServiceActor::real_caption_text(&out), None);
+    }
 
     #[test]
     fn production_requires_strict_manifest_while_tests_may_fallback() {

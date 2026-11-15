@@ -61,7 +61,7 @@ fn load_vlm_tokenizer(model_path: &Path) -> Option<&'static Tokenizer> {
 }
 
 /// Rich multimodal caption and uncensored semantic tagging output.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VisualCaptionOutput {
     /// PT-BR caption. Only filled by a **real** translation model: the manifest has no PT
     /// translator, so this stays empty and the EN caption is the one stored (F3.5). It is never
