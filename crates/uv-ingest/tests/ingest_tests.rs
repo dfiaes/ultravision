@@ -1817,25 +1817,52 @@ fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Writes a 32x32 still: seed-dependent background plus a warm, face-like center.
+/// Still size used by the video fixtures.
 ///
-/// The center is skin-toned enough for the deterministic face fallback
-/// (`has_warm_center_region`), and the seeded background keeps each still's pHash distinct.
+/// Deliberately a realistic video size: d3d11va silently returns an uninitialized surface for very
+/// small streams such as 32x32, which would make every decoded keyframe look identical and hide
+/// real decoder regressions. The decoder-level fallback for that case is covered by
+/// `uv-media`'s `small_stream_hardware_garbage_falls_back_to_software`.
+const STILL_WIDTH: u32 = 320;
+const STILL_HEIGHT: u32 = 240;
+
+/// Writes a realistic-size still: seed-dependent background plus a warm, face-like center.
+///
+/// The center is skin-toned and symmetric enough for the deterministic face fallback, and the
+/// seeded background keeps each still's pHash distinct.
 fn write_portrait_png(path: &Path, seed: u32) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("mkdir parent");
     }
-    let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(32, 32);
+    let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(STILL_WIDTH, STILL_HEIGHT);
+    // Coarse, seed-dependent blocks: the low frequencies that pHash actually compares differ
+    // strongly between stills, unlike a per-pixel noise pattern.
+    let cell = 40 + (seed % 3) * 20;
+    let ox = (seed * 37) % 80;
+    let oy = (seed * 61) % 60;
     for (x, y, px) in img.enumerate_pixels_mut() {
-        let r = ((seed.wrapping_mul(53) + x * 9 + y * 3) & 0xff) as u8;
-        let g = ((seed.wrapping_mul(97) + y * 13 + x * 5) & 0xff) as u8;
-        let b = (((seed ^ (x * 31) ^ (y * 17)) + 41) & 0xff) as u8;
-        *px = Rgba([r, g, b, 255]);
+        let tone = (((x + ox) / cell) + ((y + oy) / cell) + seed) % 3;
+        let bg = match tone {
+            0 => [20, 30, 60],
+            1 => [230, 120, 40],
+            _ => [60, 180, 120],
+        };
+        *px = Rgba([bg[0], bg[1], bg[2], 255]);
     }
-    for y in 9..23u32 {
-        for x in 9..23u32 {
-            let eye = (y == 13 && (x == 13 || x == 18)) || (y == 19 && (12..=19).contains(&x));
-            let px = if eye {
+    let cx = STILL_WIDTH / 2;
+    let cy = STILL_HEIGHT / 2;
+    for y in (cy - 70)..(cy + 70) {
+        for x in (cx - 55)..(cx + 55) {
+            let dx = i64::from(x) - i64::from(cx);
+            let dy = i64::from(y) - i64::from(cy);
+            // Rounded head so the detector sees a face-like blob, plus eyes and a mouth.
+            let in_head = (dx * dx * 4900 + dy * dy * 3025) <= 3025 * 4900;
+            if !in_head {
+                continue;
+            }
+            let is_eye = dy == -22 && ((dx + 24).abs() <= 7 || (dx - 24).abs() <= 7);
+            let is_mouth = dy == 32 && dx.abs() <= 22;
+            let px = if is_eye || is_mouth {
                 [40, 28, 24, 255]
             } else {
                 [212, 152, 116, 255]
@@ -2004,9 +2031,6 @@ fn short_video_keyframes_cover_scenes_with_ocr_and_faces() {
             path
         })
         .collect();
-    let Some(_video) = write_synthetic_video(&root, "short.mp4", &stills, 1_200, 10) else {
-        return; // no ffmpeg: hermetic skip
-    };
     let hashes: Vec<u64> = stills.iter().map(|path| png_phash(path)).collect();
     for i in 0..hashes.len() {
         for j in (i + 1)..hashes.len() {
@@ -2016,6 +2040,9 @@ fn short_video_keyframes_cover_scenes_with_ocr_and_faces() {
             );
         }
     }
+    let Some(_video) = write_synthetic_video(&root, "short.mp4", &stills, 1_200, 10) else {
+        return; // no ffmpeg: hermetic skip
+    };
 
     let (orch, db, _vec_index) = orchestrator_without_models(&temp, IngestProfile::Full);
     let stats = orch
@@ -2109,9 +2136,6 @@ fn long_video_keyframes_scale_proportionally_within_the_ceiling() {
             path
         })
         .collect();
-    let Some(_video) = write_synthetic_video(&root, "long.mp4", &stills, 4_800, 10) else {
-        return; // no ffmpeg: hermetic skip
-    };
     let hashes: Vec<u64> = stills.iter().map(|path| png_phash(path)).collect();
     for i in 0..hashes.len() {
         for j in (i + 1)..hashes.len() {
@@ -2121,6 +2145,9 @@ fn long_video_keyframes_scale_proportionally_within_the_ceiling() {
             );
         }
     }
+    let Some(_video) = write_synthetic_video(&root, "long.mp4", &stills, 4_800, 10) else {
+        return; // no ffmpeg: hermetic skip
+    };
 
     let (orch, db, _vec_index) = orchestrator_without_models(&temp, IngestProfile::M0Default);
     let stats = orch

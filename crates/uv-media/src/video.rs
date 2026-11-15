@@ -142,6 +142,10 @@ pub struct FfmpegVideoSession {
     format: PixelFormat,
     prefer_hwaccel: bool,
     hwaccel_failed: bool,
+    /// Whether the currently open pipe was spawned with `-hwaccel`.
+    pipe_uses_hwaccel: bool,
+    /// Whether hardware decode has been cross-checked against software decode in this session.
+    hwaccel_verified: bool,
     stride: usize,
     frame_buf: Vec<u8>,
     seek_ms: TsMs,
@@ -196,6 +200,8 @@ impl FfmpegVideoSession {
             format,
             prefer_hwaccel,
             hwaccel_failed: false,
+            pipe_uses_hwaccel: false,
+            hwaccel_verified: false,
             stride,
             frame_buf: vec![0u8; frame_bytes],
             seek_ms: 0,
@@ -226,9 +232,92 @@ impl FfmpegVideoSession {
             child,
             stdout: BufReader::with_capacity(self.frame_buf.len().max(64 * 1024), stdout),
         });
+        self.pipe_uses_hwaccel = use_hwaccel;
         self.current_ts_ms = self.seek_ms;
         self.frames_in_pipe = 0;
         Ok(())
+    }
+
+    /// Reads exactly one frame from the open pipe into `frame_buf`.
+    ///
+    /// Returns `Ok(false)` at end of stream.
+    fn read_frame_from_pipe(&mut self) -> Result<bool, UvError> {
+        let Self {
+            pipe, frame_buf, ..
+        } = self;
+        let pipe = pipe
+            .as_mut()
+            .ok_or_else(|| UvError::Media("video decode pipe missing".to_owned()))?;
+        read_exact_or_eof(&mut pipe.stdout, frame_buf)
+    }
+
+    /// Decodes one frame at the current position with the requested backend, scaled down to a
+    /// bounded size. Used only to validate that hardware decode is not silently returning garbage.
+    fn decode_probe_frame(&self, use_hwaccel: bool) -> Result<Option<Vec<u8>>, UvError> {
+        let mut args: Vec<String> = vec!["-v".to_owned(), "error".to_owned()];
+        if use_hwaccel {
+            args.push("-hwaccel".to_owned());
+            args.push("d3d11va".to_owned());
+        }
+        if self.seek_ms > 0 {
+            args.push("-ss".to_owned());
+            args.push(format!("{:.3}", self.seek_ms as f64 / 1000.0));
+        }
+        args.push("-i".to_owned());
+        args.push(self.media_path.to_string_lossy().into_owned());
+        for arg in [
+            "-an",
+            "-sn",
+            "-vf",
+            "scale=160:-2",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ] {
+            args.push(arg.to_owned());
+        }
+
+        let output = Command::new(&self.ffmpeg_path)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(output.stdout))
+    }
+
+    /// Cross-checks the hardware decoder against the software decoder at the current position.
+    ///
+    /// d3d11va can fail to decode a stream (observed for very small frame sizes) and hand back an
+    /// uninitialized surface while FFmpeg still exits with status 0. Every seek then returned that
+    /// same surface, so all keyframes of such a clip looked identical. Returns `false` when the two
+    /// backends disagree enough to distrust hardware decode for this session.
+    fn hardware_decode_matches_software(&self) -> Result<bool, UvError> {
+        let (Some(hw), Some(sw)) = (
+            self.decode_probe_frame(true)?,
+            self.decode_probe_frame(false)?,
+        ) else {
+            // Cannot verify: keep hardware decode instead of paying software cost on a hunch.
+            return Ok(true);
+        };
+        let Some(diff) = mean_abs_rgb_diff(&hw, &sw) else {
+            return Ok(true);
+        };
+        if diff <= HW_DECODE_PROBE_MAX_MEAN_DIFF {
+            return Ok(true);
+        }
+        tracing::debug!(
+            path = %self.media_path.display(),
+            mean_abs_diff = diff,
+            "d3d11va disagrees with the software decoder; disabling hardware decode for this session"
+        );
+        Ok(false)
     }
 }
 
@@ -254,14 +343,7 @@ impl VideoSession for FfmpegVideoSession {
             self.spawn_pipe()?;
         }
 
-        let got_frame = {
-            let pipe = self.pipe.as_mut().ok_or_else(|| {
-                UvError::Media("video decode pipe missing after spawn".to_owned())
-            })?;
-            read_exact_or_eof(&mut pipe.stdout, &mut self.frame_buf)?
-        };
-
-        if !got_frame {
+        if !self.read_frame_from_pipe()? {
             // If hardware decode failed before emitting any frame, retry once in software mode.
             let should_retry_sw =
                 if self.frames_in_pipe == 0 && self.prefer_hwaccel && !self.hwaccel_failed {
@@ -282,15 +364,25 @@ impl VideoSession for FfmpegVideoSession {
                 );
                 self.hwaccel_failed = true;
                 self.spawn_pipe()?;
-                let pipe = self.pipe.as_mut().ok_or_else(|| {
-                    UvError::Media("video decode pipe missing on software retry".to_owned())
-                })?;
-                if !read_exact_or_eof(&mut pipe.stdout, &mut self.frame_buf)? {
+                if !self.read_frame_from_pipe()? {
                     self.pipe = None;
                     return Ok(None);
                 }
             } else {
                 return Ok(None);
+            }
+        } else if self.pipe_uses_hwaccel && !self.hwaccel_verified {
+            // Validate hardware decode once per session: some stream sizes make d3d11va return an
+            // uninitialized surface while FFmpeg exits 0, so every seek would yield the same
+            // garbage frame. Cross-check against the software decoder and switch if they disagree.
+            self.hwaccel_verified = true;
+            if !self.hardware_decode_matches_software()? {
+                self.hwaccel_failed = true;
+                self.spawn_pipe()?;
+                if !self.read_frame_from_pipe()? {
+                    self.pipe = None;
+                    return Ok(None);
+                }
             }
         }
 
@@ -643,4 +735,54 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, Uv
         read_so_far += n;
     }
     Ok(true)
+}
+
+/// Maximum mean absolute RGB difference (0..=255) tolerated between a hardware and a software
+/// decode of the same frame before hardware decode is distrusted for the session.
+///
+/// A correct d3d11va decode matched the software decode exactly in measurements (0.0 after
+/// scaling), while an uninitialized surface differed by tens of levels (71–94).
+const HW_DECODE_PROBE_MAX_MEAN_DIFF: f64 = 12.0;
+
+/// Mean absolute per-channel difference between two RGBA buffers, ignoring alpha.
+///
+/// Returns `None` when the buffers cannot be compared (different lengths or not RGBA).
+fn mean_abs_rgb_diff(a: &[u8], b: &[u8]) -> Option<f64> {
+    if a.is_empty() || a.len() != b.len() || !a.len().is_multiple_of(4) {
+        return None;
+    }
+    let sum: u64 = a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .map(|(x, y)| {
+            u64::from(x[0].abs_diff(y[0]))
+                + u64::from(x[1].abs_diff(y[1]))
+                + u64::from(x[2].abs_diff(y[2]))
+        })
+        .sum();
+    Some(sum as f64 / (a.len() / 4 * 3) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HW_DECODE_PROBE_MAX_MEAN_DIFF, mean_abs_rgb_diff};
+
+    #[test]
+    fn mean_abs_rgb_diff_separates_garbage_from_real_frames() {
+        let black = [0u8, 0, 0, 255].repeat(64);
+        assert_eq!(mean_abs_rgb_diff(&black, &black), Some(0.0));
+
+        // d3d11va hands back RGB(0, 133, 0) when it cannot decode the stream.
+        let green = [0u8, 133, 0, 255].repeat(64);
+        let diff = mean_abs_rgb_diff(&black, &green).expect("comparable");
+        assert!(
+            diff > HW_DECODE_PROBE_MAX_MEAN_DIFF,
+            "uninitialized hardware surfaces must exceed the tolerance, got {diff}"
+        );
+
+        assert_eq!(mean_abs_rgb_diff(&black, &[0u8; 4]), None);
+        assert_eq!(mean_abs_rgb_diff(&[], &[]), None);
+    }
 }

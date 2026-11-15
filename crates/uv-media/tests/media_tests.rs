@@ -860,3 +860,67 @@ fn test_ffmpeg_sidecar_end_to_end_when_installed() {
     assert_eq!(audio.sample_rate_hz, DEFAULT_AUDIO_SAMPLE_RATE_HZ);
     assert!(audio.samples.len() >= 7000);
 }
+
+fn generate_small_test_mp4(out_path: &Path) -> bool {
+    let dec = FfmpegVideoDecoder::new();
+    let Some(ffmpeg) = dec.ffmpeg_path() else {
+        return false;
+    };
+    let status = Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=32x32:rate=10:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "10",
+            "-g",
+            "1",
+            "-keyint_min",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(out_path)
+        .status();
+    matches!(status, Ok(s) if s.success() && out_path.is_file())
+}
+
+/// F3.13: d3d11va cannot decode very small streams and hands back an uninitialized surface while
+/// FFmpeg exits 0. Every seek then returned that same surface, so all video keyframes of such a
+/// clip looked identical. The decoder cross-checks hardware against software decode and must fall
+/// back to software, returning the real, distinct frames.
+#[test]
+fn small_stream_hardware_garbage_falls_back_to_software() {
+    if !has_ffmpeg_and_ffprobe() {
+        return;
+    }
+    let dir = TempDir::new("small_stream");
+    let mp4_path = dir.file("small_clip.mp4");
+    if !generate_small_test_mp4(&mp4_path) {
+        return;
+    }
+
+    let mut session = FfmpegVideoDecoder::new().open(&mp4_path).unwrap();
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    for ts in [100_i64, 700, 1_300, 1_900] {
+        session.seek(ts).unwrap();
+        let frame = session.next_frame().unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (32, 32));
+        frames.push(frame.data.to_vec());
+    }
+    for (idx, frame) in frames.iter().enumerate().skip(1) {
+        assert_ne!(
+            *frame, frames[0],
+            "seek #{idx} returned the same frame as the first seek: hardware decode output was \
+             accepted without validating it"
+        );
+    }
+}
