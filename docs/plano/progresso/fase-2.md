@@ -15,12 +15,13 @@
 | F2.9 | Exportar/importar biblioteca e backup do banco; verificação de integridade | H | feito | c285518 | `db backup`/`restore` + `export-json`; round-trip e backup corrompido; `xtask ci` verde | Restore exige schema igual; cenas/OCR/transcrição fora do export (F2.14) |
 | F2.10 | Testes de concorrência/corrupção: WAL, dois leitores + escritor, `busy_timeout`, fila com backpressure, crash no meio da escrita, `integrity_check` e restauração | S | feito | f4fa84d | filas bounded; 5 testes; tempos estáveis; `xtask ci` verde | `write_bulk` responde antes do COMMIT (F2.17) |
 | F2.11 | Modo sombra: gravar no DB e comparar contagens/consultas com o JSON; cortar o JSON só após N execuções com divergência zero | S | cancelado | — | — | Cancelada por D23: corte imediato após importação |
-| F2.12 | `DbWriterActor` + gravação incremental: não sincronizar o catálogo inteiro a cada persist; fila interativa/bulk, `busy_timeout` e testes | S | pendente | — | — | — |
+| F2.12 | `DbWriterActor` + gravação incremental: não sincronizar o catálogo inteiro a cada persist; fila interativa/bulk, `busy_timeout` e testes | S | feito | 954bd49 | writer único; `save_assets` 1 asset ≈1,0 ms vs save 50 ≈33 ms; 3 testes; `xtask ci` verde | JSON completo ainda reescrito por edição (F2.18); poda só no save estrutural |
 | F2.13 | Persistir `preview_unavailable` e `locked_person`; corrigir o mapeamento de `bbox` (largura/altura vs x2/y2) no importador/store; migração 0004 e testes | S | feito | 6c99111 | migração v4; round-trip preserva flags e bbox; `xtask ci` verde | DBs antigos precisam de reimportação para corrigir geometria |
 | F2.14 | Round-trip de cenas, OCR e transcrições no DB e no importador (repos de listagem) | S | pendente | — | — | — |
 | F2.15 | Corrigir o fallback SQL de vetores: `vec_visual` grava f32[768] mas o stage-1 compara `blob.len() == i8 dim`; decodificar por tamanho e cobrir com teste | S | pendente | — | — | — |
 | F2.16 | Gravar `asset_stage_status` no `IngestOrchestrator` (status/modelo/provider/modo por etapa) e recarregar vetores com proveniência `done`; teste de round-trip do scan DB | S | feito | 8283a74 | estágios `running/done/skipped/failed`; vetor recarregado; 4 testes; `xtask ci` verde | `tags` via `embed_text`; tagger VLM pendente (F3.3) |
 | F2.17 | Garantir “reply ⇒ durável” no `DbWriterActor`: responder ao produtor só depois do `COMMIT` do micro-lote (ou reenviar erro de commit); teste com falha de commit | S | pendente | — | — | — |
+| F2.18 | Não reescrever `library.json` inteiro a cada edição no modo DB: marcar dirty e exportar pelo debounce existente (F1.12), mantendo o DB imediato | S | pendente | — | — | — |
 
 ## Aceite (50k sintéticos, hardware D9)
 

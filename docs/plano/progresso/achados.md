@@ -17,3 +17,4 @@
 | A10 | 2026-11-15 | `IngestOrchestrator` não grava `asset_stage_status`; após reload do scan DB os estágios ficam `Pending` e o vetor não volta ao catálogo em memória | `uv-ingest` não usa `StageStatusRepo` | Proveniência ausente viola a regra “nada como real sem evidência” | Resolvido em `F2.16` |
 | A11 | 2026-11-15 | Scan DB não recalcula duplicatas/best-shot; watcher ainda dispara varredura completa e `force_reprocess` segue no caminho legado | `uv-app` scan DB | UI sem grupos atualizados no modo DB | `F4.5`/`F5.12` |
 | A12 | 2026-11-15 | `write_bulk` responde ao produtor antes do `COMMIT` do micro-lote; falha de commit não chega ao chamador | `DbWriterActor` | Contrato “resposta = durável” não vale para bulk | `F2.17` |
+| A13 | 2026-11-15 | `persist_assets` exporta `library.json` inteiro a cada edição; em 50k o backup vira o custo dominante do clique | `uv-app` persist_assets | Gravação de uma mídia pode passar de 5 ms | `F2.18` |
