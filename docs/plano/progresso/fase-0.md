@@ -6,7 +6,7 @@
 |---|---|---|---|---|---|---|
 | F0.1 | Instância única no `main`; segunda instância foca ou encerra | H | feito | 4578c81 | guard no `main`; teste de bloqueio ok; `xtask ci` verde | Avisa e encerra; foco automático da janela existente fica para a Fase 5 |
 | F0.2 | Troca de biblioteca cancela scan, gera nova geração e limpa UI | S | feito | 3d1c1da | teste de troca durante scan ok; `xtask ci` verde | Eventos usam `library_dir` (O3); UI limpa seleção/busca/modal/texturas |
-| F0.3 | `remove_root` honra `remove_assets`; ejeção checa exit code | S | pendente | — | — | — |
+| F0.3 | `remove_root` honra `remove_assets`; ejeção checa exit code | S | feito | 5565ba7 | remoção destrutiva e não destrutiva testadas; `xtask ci` verde | Miniaturas compartilhadas preservadas; ejeção só desanexa em sucesso |
 | F0.4 | Cortar legenda por caractere, não byte | H | feito | 39f73cd | teste com acentos/emoji ok | Preview por `chars()`; os `[..16]` restantes são bytes de hash ASCII |
 | F0.5 | Status por etapa; `is_asset_fully_indexed` verifica artefato | S | pendente | — | — | — |
 | F0.6 | Produção usa `StrictManifest`; proibido sintético | S | pendente | — | — | — |
