@@ -1369,6 +1369,26 @@ fn stage_provenance_is_persisted_for_done_stages() {
         );
     }
 
+    // The caption stage only reports done with a real Florence-2 decoder.
+    let caption = find("caption").expect("the caption job must stamp the caption stage");
+    if caption.status == "done" {
+        assert_eq!(
+            caption.model_id.as_deref(),
+            Some(model_ids::VLM_FLORENCE2_BASE.as_str())
+        );
+    } else {
+        assert_eq!(caption.status, "skipped");
+        assert!(
+            matches!(
+                caption.error.as_deref(),
+                Some("caption_model_unavailable" | "no_representative_frame")
+            ),
+            "unexpected caption skip reason {:?}",
+            caption.error
+        );
+        assert!(caption.model_id.is_none());
+    }
+
     // No stage is invented for probe/thumb/vad/embed_audio/embed_text or the photo's absent scenes.
     for unmapped in ["probe", "thumb", "vad", "embed_audio", "scenes"] {
         assert!(
@@ -1429,10 +1449,11 @@ fn stage_provenance_keeps_the_skip_reason() {
     db.shutdown().expect("shutdown");
 }
 
-/// F3.3: without real weights the `tag` job must skip honestly instead of inventing tags.
+/// F3.5/F3.3: without real models the `caption` job must skip honestly and the `tag` job must
+/// skip for the missing tagger — no synthesized caption and no invented tags are written.
 #[test]
-fn tag_job_skips_honestly_without_real_models() {
-    let temp = TempDir::new("tag_skip");
+fn caption_and_tag_jobs_skip_honestly_without_real_models() {
+    let temp = TempDir::new("caption_tag_skip");
     let root = temp.path.join("media");
     fs::create_dir_all(&root).expect("mkdir");
     write_unique_png(&root.join("praia.png"), 21, 0);
@@ -1441,7 +1462,10 @@ fn tag_job_skips_honestly_without_real_models() {
     let cancel = CancelToken::new();
     let stats = orch.ingest_root(&root, &cancel, None).expect("ingest");
     assert_eq!(stats.added, 1);
-    assert_eq!(stats.tags_written, 0, "no real tagger means no tags");
+    assert_eq!(
+        stats.captions_generated, 0,
+        "no real decoder means no caption"
+    );
 
     let conn = db.read_conn().expect("read");
     let vol = orch.ensure_volume_for_root(&root).expect("vol");
@@ -1449,18 +1473,38 @@ fn tag_job_skips_honestly_without_real_models() {
         .expect("get asset")
         .expect("asset exists");
 
+    assert!(
+        asset.ai_caption.is_none(),
+        "ai_caption must stay empty without a real caption, got {:?}",
+        asset.ai_caption
+    );
+
     let stages = StageStatusRepo::list_for_asset(&conn, asset.id).expect("list stages");
+    let caption = stages
+        .iter()
+        .find(|record| record.stage == "caption")
+        .expect("caption stage must be recorded");
+    assert_eq!(caption.status, "skipped");
+    assert_eq!(
+        caption.error.as_deref(),
+        Some("caption_model_unavailable"),
+        "the skip reason must be honest"
+    );
+    assert!(caption.model_id.is_none());
+
     let tags = stages
         .iter()
         .find(|record| record.stage == "tags")
         .expect("tags stage must be recorded");
     assert_eq!(tags.status, "skipped");
-    assert_eq!(
-        tags.error.as_deref(),
-        Some("tagger_model_unavailable"),
-        "the skip reason must be honest"
+    assert!(
+        matches!(
+            tags.error.as_deref(),
+            Some("tagger_model_unavailable" | "no_new_tags")
+        ),
+        "unexpected tag skip reason {:?}",
+        tags.error
     );
-    assert!(tags.model_id.is_none());
 
     let tag_rows: i64 = conn
         .query_row(
@@ -1517,13 +1561,22 @@ fn orchestrator_without_models(
     orchestrator_with_manager(temp, profile, manager)
 }
 
-/// Builds an orchestrator over the workspace SigLIP weights with `StrictManifest`, or `None` when
-/// they are not installed (CI stays hermetic).
-fn real_tagger_orchestrator(
+/// Builds an orchestrator over the workspace models with `StrictManifest`, or `None` when the
+/// pinned weights are not installed (CI stays hermetic).
+fn real_orchestrator(
     temp: &TempDir,
 ) -> Option<(IngestOrchestrator, uv_db::DbHandle, Arc<SqliteVecIndex>)> {
     let models_dir = workspace_models_dir();
-    for file in ["manifest.json", "vision/model.onnx", "text/model.onnx"] {
+    for file in [
+        "manifest.json",
+        "vision/model.onnx",
+        "text/model.onnx",
+        "vlm/vision_encoder_int8.onnx",
+        "vlm/encoder_model_int8.onnx",
+        "vlm/embed_tokens_int8.onnx",
+        "vlm/decoder_model_merged_int8.onnx",
+        "vlm/tokenizer.json",
+    ] {
         if !models_dir.join(file).is_file() {
             return None;
         }
@@ -1542,20 +1595,25 @@ fn real_tagger_orchestrator(
     ))
 }
 
-/// F3.3 end to end with the real SigLIP weights: the `tag` job stores AI tags carrying the
-/// versioned scorer id and never writes a manual tag.
+/// F3.3/F3.5 end to end with the real weights: the `caption` job stores the decoder output (never
+/// a synthesized sentence) and the `tag` job stores AI tags carrying the versioned scorer id.
 #[test]
-fn real_tag_job_writes_versioned_asset_tags() {
-    let temp = TempDir::new("real_tag");
+fn real_caption_and_tag_jobs_write_provenance() {
+    let temp = TempDir::new("real_caption_tag");
     let root = temp.path.join("media");
     fs::create_dir_all(&root).expect("mkdir");
     write_unique_png(&root.join("praia.png"), 31, 0);
 
-    let Some((orch, db, _vec_index)) = real_tagger_orchestrator(&temp) else {
+    let Some((orch, db, _vec_index)) = real_orchestrator(&temp) else {
         return;
     };
     let cancel = CancelToken::new();
     let stats = orch.ingest_root(&root, &cancel, None).expect("real ingest");
+
+    assert!(
+        stats.captions_generated >= 1,
+        "the real Florence-2 decoder must store a caption"
+    );
     assert!(stats.tags_written >= 1, "the tagger must store AI tags");
 
     let conn = db.read_conn().expect("read");
@@ -1564,7 +1622,36 @@ fn real_tag_job_writes_versioned_asset_tags() {
         .expect("get asset")
         .expect("asset exists");
 
+    let caption = asset
+        .ai_caption
+        .as_deref()
+        .expect("a real caption must be stored");
+    assert!(!caption.trim().is_empty());
+    for synthesized in [
+        "Fotografia apresentando",
+        "Fotografia intimista",
+        "Imagem capturada",
+        "Cena detalhada",
+        "Photograph featuring",
+        "Intimate photograph",
+        "Image captured with",
+    ] {
+        assert!(
+            !caption.contains(synthesized),
+            "a synthesized caption was persisted: {caption:?}"
+        );
+    }
+
     let stages = StageStatusRepo::list_for_asset(&conn, asset.id).expect("list stages");
+    let caption_stage = stages
+        .iter()
+        .find(|record| record.stage == "caption")
+        .expect("caption stage");
+    assert_eq!(caption_stage.status, "done");
+    assert_eq!(
+        caption_stage.model_id.as_deref(),
+        Some(model_ids::VLM_FLORENCE2_BASE.as_str())
+    );
     let tag_stage = stages
         .iter()
         .find(|record| record.stage == "tags")

@@ -13,14 +13,14 @@ use uv_core::{
     truncate_and_l2_normalize,
 };
 use uv_ml::{
-    ARCFACE_DIM, ArcFaceEncoder, BgeReranker, DEFAULT_IDLE_TIMEOUT, DEFAULT_LOGIT_BIAS,
-    DEFAULT_LOGIT_SCALE, DEFAULT_TAG_SCORE_THRESHOLD, DEFAULT_VRAM_BUDGET_BYTES,
-    EmbeddingGemma2Embedder, ExecutionProviderKind, ExecutionProviderPreference, LoadedOrtFlavor,
-    ManifestError, ManifestFile, ManifestModel, ModelCalibration, ModelLoadPolicy,
-    ModelManagerConfig, ModelManifest, ModelVariant, OrtModelManager, ParakeetTranscriber,
-    PpOcrRecognizer, ProvisionAction, ProvisionOptions, SIGLIP2_CALIBRATION_VERSION,
-    ScrfdFaceDetector, SiglipVariant, SileroVadDetector, TagEvidence, TagScore,
-    UncensoredCaptioner, VLM_FREE_TAG_WEIGHT, caption_confidence, compute_file_digests,
+    ARCFACE_DIM, ArcFaceEncoder, BgeReranker, CaptionSource, DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_LOGIT_BIAS, DEFAULT_LOGIT_SCALE, DEFAULT_TAG_SCORE_THRESHOLD,
+    DEFAULT_VRAM_BUDGET_BYTES, EmbeddingGemma2Embedder, ExecutionProviderKind,
+    ExecutionProviderPreference, LoadedOrtFlavor, ManifestError, ManifestFile, ManifestModel,
+    ModelCalibration, ModelLoadPolicy, ModelManagerConfig, ModelManifest, ModelVariant,
+    OrtModelManager, ParakeetTranscriber, PpOcrRecognizer, ProvisionAction, ProvisionOptions,
+    SIGLIP2_CALIBRATION_VERSION, ScrfdFaceDetector, SiglipVariant, SileroVadDetector, TagEvidence,
+    TagScore, UncensoredCaptioner, VLM_FREE_TAG_WEIGHT, caption_confidence, compute_file_digests,
     detect_nvidia_cuda_hardware, download_file_resumable, ensure_models_provisioned,
     extract_matching_dlls_from_zip, format_gemma2_prompt, inspect_cuda_runtime, loaded_ort_flavor,
     normalize_tag_key,
@@ -78,8 +78,8 @@ fn dummy_rgba(width: u32, height: u32, r: u8, g: u8, b: u8) -> RgbaImage {
 
 /// Captioner backed by the deterministic offline backend (no manifest, no weights on disk).
 ///
-/// Keeps the F3.3 tagger contract tests hermetic: they exercise tag fusion, dedup and the
-/// open-vocabulary path without requiring a GPU or model files.
+/// Keeps the F3.3/F3.5 contract tests hermetic: they exercise the tag fusion, dedup and the
+/// "no caption without a real decoder" path without requiring a GPU or model files.
 fn deterministic_captioner() -> UncensoredCaptioner {
     let config = ModelManagerConfig {
         load_policy: ModelLoadPolicy::DeterministicFallback,
@@ -1544,6 +1544,13 @@ fn hybrid_cuda_zip_extractor_and_runtime_inspection_work() {
 }
 
 fn real_workspace_models_manager() -> (Arc<OrtModelManager>, PathBuf) {
+    real_workspace_models_manager_with(ExecutionProviderPreference::Auto)
+}
+
+/// Same as [`real_workspace_models_manager`] but with an explicit provider preference.
+fn real_workspace_models_manager_with(
+    ep_preference: ExecutionProviderPreference,
+) -> (Arc<OrtModelManager>, PathBuf) {
     let manifest_path = workspace_manifest_path();
     let models_dir = manifest_path.parent().unwrap().to_path_buf();
     unsafe {
@@ -1554,7 +1561,7 @@ fn real_workspace_models_manager() -> (Arc<OrtModelManager>, PathBuf) {
         models_dir: Some(models_dir.clone()),
         manifest: Some(manifest),
         load_policy: ModelLoadPolicy::DeterministicFallback,
-        ep_preference: ExecutionProviderPreference::Auto,
+        ep_preference,
         ..Default::default()
     };
     (Arc::new(OrtModelManager::new(cfg)), models_dir)
@@ -1620,14 +1627,46 @@ fn real_uncensored_vlm_and_tagger_cuda() {
         .caption_image(&test_img)
         .expect("uncensored captioning");
 
+    // F3.5: a caption is only what the decoder produced. A sentence assembled from tags is
+    // forbidden, and PT-BR stays empty because no real translator is provisioned.
+    for synthesized in [
+        "Fotografia apresentando",
+        "Fotografia intimista",
+        "Imagem capturada",
+        "Cena detalhada",
+        "Imagem com ",
+        "Photograph featuring",
+        "Intimate photograph",
+        "Image captured with",
+    ] {
+        assert!(
+            !output.caption_en.contains(synthesized) && !output.caption_pt.contains(synthesized),
+            "caption must not be synthesized from tags, found {synthesized:?} in {:?}",
+            output.caption_en
+        );
+    }
     assert!(
-        !output.caption_pt.is_empty(),
-        "PT caption must not be empty"
+        output.caption_pt.is_empty(),
+        "no PT translator is provisioned: PT must stay empty instead of inventing a translation"
     );
-    assert!(
-        !output.caption_en.is_empty(),
-        "EN caption must not be empty"
-    );
+    match output.caption_source {
+        CaptionSource::Florence => {
+            assert!(
+                !output.caption_en.trim().is_empty(),
+                "a florence caption must carry the decoded text"
+            );
+            assert_eq!(
+                output.caption_model_id,
+                model_ids::VLM_FLORENCE2_BASE.as_str(),
+                "the caption must name the real VLM provenance"
+            );
+        }
+        CaptionSource::None => {
+            assert!(output.caption_en.is_empty());
+            assert!(output.caption_model_id.is_empty());
+        }
+    }
+
     assert_eq!(output.tags_pt.len(), output.tags_en.len());
     assert_eq!(output.tag_scores.len(), output.tags_pt.len());
     assert!(
@@ -1638,6 +1677,7 @@ fn real_uncensored_vlm_and_tagger_cuda() {
         "tag scores must be ordered by descending calibrated score"
     );
     for tag in &output.tag_scores {
+        assert_eq!(tag.evidence, TagEvidence::Siglip);
         assert!(
             tag.score >= DEFAULT_TAG_SCORE_THRESHOLD && tag.score < 1.0,
             "tag '{}' score {} must be inside the calibrated range",
@@ -1666,6 +1706,165 @@ fn real_uncensored_vlm_and_tagger_cuda() {
         matches!(variant, "fp16" | "int8" | "deterministic"),
         "model_id {} must report a real weight variant",
         output.model_id
+    );
+}
+
+/// F3.5: with the pinned Florence-2 files installed the decoder must produce a real caption that
+/// is not tag glue.
+#[test]
+fn real_florence2_caption_is_decoder_output_not_tag_glue() {
+    // The Florence-2 decoder runs on CPU here on purpose: the suite runs several heavy real-model
+    // tests in parallel and a GPU session for this extra 3 GiB model can fail to allocate under
+    // that load. The pinned int8 weights are the same ones the app uses.
+    let (manager, models_dir) =
+        real_workspace_models_manager_with(ExecutionProviderPreference::Cpu);
+    for file in [
+        "vlm/vision_encoder_int8.onnx",
+        "vlm/encoder_model_int8.onnx",
+        "vlm/embed_tokens_int8.onnx",
+        "vlm/decoder_model_merged_int8.onnx",
+        "vlm/tokenizer.json",
+    ] {
+        if !models_dir.join(file).is_file() {
+            return;
+        }
+    }
+
+    let embedder = Arc::new(EmbeddingGemma2Embedder::new(manager.clone()));
+    let captioner = UncensoredCaptioner::new(manager, embedder);
+    let image = dummy_rgba(320, 240, 40, 200, 90);
+
+    // Other heavy-model tests may be holding the 6 GiB budget in parallel; retry a few times so
+    // the assertion below is about the decoder, not about transient VRAM pressure.
+    let mut decoded = None;
+    for attempt in 0..4 {
+        let started = Instant::now();
+        let output = captioner.caption_image(&image).expect("caption");
+        let elapsed = started.elapsed();
+        if output.caption_source == CaptionSource::Florence {
+            eprintln!(
+                "Florence-2 caption ({:?}): {:?}",
+                elapsed, output.caption_en
+            );
+            decoded = Some(output);
+            break;
+        }
+        eprintln!(
+            "Florence-2 attempt {} unavailable after {:?}; retrying",
+            attempt + 1,
+            elapsed
+        );
+        thread::sleep(Duration::from_secs(2));
+    }
+    let output = decoded.expect("the pinned Florence-2 decoder must produce a caption");
+
+    assert_eq!(output.caption_source, CaptionSource::Florence);
+    assert!(!output.caption_en.trim().is_empty());
+    assert!(output.caption_pt.is_empty());
+    assert_eq!(
+        output.caption_model_id,
+        model_ids::VLM_FLORENCE2_BASE.as_str()
+    );
+
+    // Not a template over the tag list: the old synthesis glued the tags with commas.
+    if !output.tags_pt.is_empty() {
+        let glued = output.tags_pt.join(", ");
+        assert_ne!(output.caption_en, glued);
+        assert!(!output.caption_en.contains(&glued));
+    }
+    assert!(!output.caption_en.contains("Fotografia apresentando"));
+}
+
+/// F3.3: the hybrid tagger works without any fixed vocabulary and without any model weights.
+#[test]
+fn hybrid_tagger_dedups_folds_and_keeps_out_of_vocabulary_tags() {
+    let captioner = deterministic_captioner();
+    let image = dummy_rgba(64, 64, 120, 60, 200);
+
+    let free = vec![
+        "Pôr do sol".to_owned(),
+        "sunset".to_owned(),
+        "Surfando".to_owned(),
+        "gostosa".to_owned(),
+    ];
+    let tags = captioner
+        .tag_image_hybrid(&image, &free)
+        .expect("hybrid tags");
+
+    // "Pôr do sol", "sunset" and the seeded "pôr do sol" collapse into one canonical entry.
+    let sunset: Vec<&TagScore> = tags
+        .iter()
+        .filter(|tag| normalize_tag_key(&tag.tag_pt) == "por do sol")
+        .collect();
+    assert_eq!(sunset.len(), 1, "sunset variants must dedup: {tags:?}");
+    assert_eq!(sunset[0].tag_pt, "pôr do sol");
+    assert_eq!(sunset[0].tag_en, "sunset");
+    assert_eq!(sunset[0].score, VLM_FREE_TAG_WEIGHT);
+    assert!(matches!(
+        sunset[0].evidence,
+        TagEvidence::Vlm | TagEvidence::VlmSiglip
+    ));
+
+    // Slang outside the seed vocabulary is scored and kept, with the original spelling.
+    let surf = tags
+        .iter()
+        .find(|tag| tag.tag_pt == "Surfando")
+        .expect("out-of-vocabulary tag must be kept");
+    assert_eq!(surf.evidence, TagEvidence::Vlm);
+    assert_eq!(surf.score, VLM_FREE_TAG_WEIGHT);
+    assert!(surf.tag_en.is_empty());
+
+    // Adult terms are not censored.
+    assert!(
+        tags.iter().any(|tag| tag.tag_pt == "gostosa"),
+        "adult slang must not be filtered"
+    );
+
+    // Every entry is unique by normalized key and ordered by fused score.
+    let mut keys: Vec<String> = tags
+        .iter()
+        .map(|tag| normalize_tag_key(&tag.tag_pt))
+        .collect();
+    let unique = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), unique, "no duplicate normalized keys");
+    assert!(tags.windows(2).all(|pair| pair[0].score >= pair[1].score));
+}
+
+/// F3.3: the hybrid tagger caps the result at the configured top-k.
+#[test]
+fn hybrid_tagger_respects_the_top_k_limit() {
+    let captioner = deterministic_captioner().with_hybrid_top_k(3);
+    let image = dummy_rgba(48, 48, 10, 220, 40);
+    let free = vec![
+        "praia".to_owned(),
+        "surfando".to_owned(),
+        "pôr do sol".to_owned(),
+        "gostosa".to_owned(),
+        "beach".to_owned(),
+    ];
+    let tags = captioner
+        .tag_image_hybrid(&image, &free)
+        .expect("hybrid tags");
+    assert_eq!(tags.len(), 3, "top-k must cap the hybrid output");
+    assert!(tags.iter().all(|tag| tag.score == VLM_FREE_TAG_WEIGHT));
+}
+
+/// F3.5: without the VLM the captioner reports `none` and never fabricates a caption.
+#[test]
+fn caption_without_models_returns_none_and_no_synthesized_text() {
+    let captioner = deterministic_captioner();
+    let image = dummy_rgba(96, 96, 200, 100, 50);
+    let output = captioner.caption_image(&image).expect("caption");
+
+    assert_eq!(output.caption_source, CaptionSource::None);
+    assert!(output.caption_en.is_empty(), "{:?}", output.caption_en);
+    assert!(output.caption_pt.is_empty());
+    assert!(output.caption_model_id.is_empty());
+    assert!(
+        output.caption_source.as_str() == "none" && !output.caption_source.is_real(),
+        "the caption source must say there is no real caption"
     );
 }
 
@@ -1825,80 +2024,4 @@ fn real_bge_reranker_cuda_batching() {
     assert_eq!(scores.len(), 3);
     assert!(scores[0] > scores[1]);
     assert!(scores[0] > scores[2]);
-}
-
-/// F3.3: the hybrid tagger works without any fixed vocabulary and without any model weights.
-#[test]
-fn hybrid_tagger_dedups_folds_and_keeps_out_of_vocabulary_tags() {
-    let captioner = deterministic_captioner();
-    let image = dummy_rgba(64, 64, 120, 60, 200);
-
-    let free = vec![
-        "Pôr do sol".to_owned(),
-        "sunset".to_owned(),
-        "Surfando".to_owned(),
-        "gostosa".to_owned(),
-    ];
-    let tags = captioner
-        .tag_image_hybrid(&image, &free)
-        .expect("hybrid tags");
-
-    // "Pôr do sol", "sunset" and the seeded "pôr do sol" collapse into one canonical entry.
-    let sunset: Vec<&TagScore> = tags
-        .iter()
-        .filter(|tag| normalize_tag_key(&tag.tag_pt) == "por do sol")
-        .collect();
-    assert_eq!(sunset.len(), 1, "sunset variants must dedup: {tags:?}");
-    assert_eq!(sunset[0].tag_pt, "pôr do sol");
-    assert_eq!(sunset[0].tag_en, "sunset");
-    assert_eq!(sunset[0].score, VLM_FREE_TAG_WEIGHT);
-    assert!(matches!(
-        sunset[0].evidence,
-        TagEvidence::Vlm | TagEvidence::VlmSiglip
-    ));
-
-    // Slang outside the seed vocabulary is scored and kept, with the original spelling.
-    let surf = tags
-        .iter()
-        .find(|tag| tag.tag_pt == "Surfando")
-        .expect("out-of-vocabulary tag must be kept");
-    assert_eq!(surf.evidence, TagEvidence::Vlm);
-    assert_eq!(surf.score, VLM_FREE_TAG_WEIGHT);
-    assert!(surf.tag_en.is_empty());
-
-    // Adult terms are not censored.
-    assert!(
-        tags.iter().any(|tag| tag.tag_pt == "gostosa"),
-        "adult slang must not be filtered"
-    );
-
-    // Every entry is unique by normalized key and ordered by fused score.
-    let mut keys: Vec<String> = tags
-        .iter()
-        .map(|tag| normalize_tag_key(&tag.tag_pt))
-        .collect();
-    let unique = keys.len();
-    keys.sort();
-    keys.dedup();
-    assert_eq!(keys.len(), unique, "no duplicate normalized keys");
-    assert!(tags.windows(2).all(|pair| pair[0].score >= pair[1].score));
-}
-
-/// F3.3: the hybrid tagger caps the result at the configured top-k.
-#[test]
-fn hybrid_tagger_respects_the_top_k_limit() {
-    let captioner = deterministic_captioner().with_hybrid_top_k(3);
-    let image = dummy_rgba(48, 48, 10, 220, 40);
-    let free = vec![
-        "praia".to_owned(),
-        "surfando".to_owned(),
-        "pôr do sol".to_owned(),
-        "gostosa".to_owned(),
-        "beach".to_owned(),
-    ];
-    let tags = captioner
-        .tag_image_hybrid(&image, &free)
-        .expect("hybrid tags");
-    assert_eq!(tags.len(), 3, "top-k must cap the hybrid output");
-    assert!(tags.iter().all(|tag| tag.score == VLM_FREE_TAG_WEIGHT));
 }

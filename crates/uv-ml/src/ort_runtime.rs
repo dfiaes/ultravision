@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ort::environment::Environment;
 use ort::ep;
 use ort::session::Session;
+use ort::session::SessionInputValue;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
 use serde::{Deserialize, Serialize};
@@ -481,6 +482,16 @@ fn collect_dylib_candidates(
     out
 }
 
+/// Florence-2 base decoder geometry declared by `models/vlm/config.json`
+/// (`text_config.decoder_layers = 6`, `decoder_attention_heads = 12`, `d_model = 768`).
+pub const FLORENCE2_DECODER_LAYERS: usize = 6;
+/// Number of Florence-2 decoder attention heads.
+pub const FLORENCE2_ATTENTION_HEADS: usize = 12;
+/// Per-head dimension of the Florence-2 decoder (`768 / 12`).
+pub const FLORENCE2_HEAD_DIM: usize = 64;
+/// Florence-2 decoder hidden size (`text_config.d_model`).
+pub const FLORENCE2_HIDDEN: usize = 768;
+
 /// Thread-safe wrapper around an ONNX Runtime [`Session`] hiding all `ort` types from callers.
 #[derive(Clone, Debug)]
 pub struct OrtSessionHandle {
@@ -743,6 +754,122 @@ impl OrtSessionHandle {
             out_shape.last().copied().unwrap_or(0).max(0) as usize
         };
         Ok((out_shape.to_vec(), out_slice.to_vec(), out_len))
+    }
+
+    /// Runs the Florence-2 `encoder_model` over merged image + prompt embeddings.
+    ///
+    /// The Florence-2 encoder consumes the vision encoder output concatenated with the task
+    /// prompt embeddings (image tokens first, exactly like `Florence2ForConditionalGeneration`),
+    /// so the sequence length is `num_image_tokens + prompt_tokens`.
+    pub fn run_florence2_encoder(
+        &self,
+        inputs_embeds: &[f32],
+        sequence_len: usize,
+        attention_mask: &[i64],
+    ) -> Result<(Vec<i64>, Vec<f32>), UvError> {
+        let t_embeds =
+            TensorRef::from_array_view(([1usize, sequence_len, FLORENCE2_HIDDEN], inputs_embeds))
+                .map_err(|e| {
+                UvError::Inference(format!("Florence-2 encoder inputs_embeds error: {e}"))
+            })?;
+        let t_mask = TensorRef::from_array_view(([1usize, sequence_len], attention_mask))
+            .map_err(|e| UvError::Inference(format!("Florence-2 encoder mask error: {e}")))?;
+
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| UvError::Inference("ONNX session mutex poisoned".to_owned()))?;
+        let outputs = session
+            .run(ort::inputs![
+                "attention_mask" => t_mask,
+                "inputs_embeds" => t_embeds,
+            ])
+            .map_err(|e| UvError::Inference(format!("Florence-2 encoder failed: {e}")))?;
+        let (shape, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| UvError::Inference(format!("Florence-2 encoder output error: {e}")))?;
+        Ok((shape.to_vec(), data.to_vec()))
+    }
+
+    /// Runs one Florence-2 `decoder_model_merged` step **without** the KV-cache branch and
+    /// returns the `logits` tensor `[1, decoder_sequence_len, vocab]`.
+    ///
+    /// The merged decoder requires every `past_key_values.*` input even when the cache branch is
+    /// off; they are passed as zero-length tensors and `use_cache_branch = false`, which selects
+    /// the branch that recomputes cross-attention from `encoder_hidden_states`.
+    pub fn run_florence2_decoder(
+        &self,
+        encoder_hidden_states: &[f32],
+        encoder_sequence_len: usize,
+        decoder_inputs_embeds: &[f32],
+        decoder_sequence_len: usize,
+    ) -> Result<(Vec<i64>, Vec<f32>), UvError> {
+        let empty_past: [f32; 0] = [];
+        let use_cache = [false];
+        let encoder_mask = vec![1_i64; encoder_sequence_len];
+
+        let t_encoder = TensorRef::from_array_view((
+            [1usize, encoder_sequence_len, FLORENCE2_HIDDEN],
+            encoder_hidden_states,
+        ))
+        .map_err(|e| {
+            UvError::Inference(format!(
+                "Florence-2 decoder encoder_hidden_states error: {e}"
+            ))
+        })?;
+        let t_embeds = TensorRef::from_array_view((
+            [1usize, decoder_sequence_len, FLORENCE2_HIDDEN],
+            decoder_inputs_embeds,
+        ))
+        .map_err(|e| UvError::Inference(format!("Florence-2 decoder inputs_embeds error: {e}")))?;
+        let t_mask =
+            TensorRef::from_array_view(([1usize, encoder_sequence_len], encoder_mask.as_slice()))
+                .map_err(|e| {
+                UvError::Inference(format!("Florence-2 decoder encoder mask error: {e}"))
+            })?;
+        let t_use_cache = TensorRef::from_array_view(([1usize], &use_cache[..]))
+            .map_err(|e| UvError::Inference(format!("Florence-2 decoder use_cache error: {e}")))?;
+
+        let mut feeds: Vec<(String, SessionInputValue)> =
+            Vec::with_capacity(4 + 4 * FLORENCE2_DECODER_LAYERS);
+        feeds.push(("encoder_attention_mask".to_owned(), t_mask.into()));
+        feeds.push(("encoder_hidden_states".to_owned(), t_encoder.into()));
+        feeds.push(("inputs_embeds".to_owned(), t_embeds.into()));
+        for layer in 0..FLORENCE2_DECODER_LAYERS {
+            for kind in [
+                "decoder.key",
+                "decoder.value",
+                "encoder.key",
+                "encoder.value",
+            ] {
+                let past = TensorRef::from_array_view((
+                    [
+                        1usize,
+                        FLORENCE2_ATTENTION_HEADS,
+                        0usize,
+                        FLORENCE2_HEAD_DIM,
+                    ],
+                    &empty_past[..],
+                ))
+                .map_err(|e| {
+                    UvError::Inference(format!("Florence-2 decoder past_key_values error: {e}"))
+                })?;
+                feeds.push((format!("past_key_values.{layer}.{kind}"), past.into()));
+            }
+        }
+        feeds.push(("use_cache_branch".to_owned(), t_use_cache.into()));
+
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| UvError::Inference("ONNX session mutex poisoned".to_owned()))?;
+        let outputs = session
+            .run(feeds)
+            .map_err(|e| UvError::Inference(format!("Florence-2 decoder failed: {e}")))?;
+        let (shape, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| UvError::Inference(format!("Florence-2 decoder output error: {e}")))?;
+        Ok((shape.to_vec(), data.to_vec()))
     }
 
     /// Runs one greedy decoding step of Parakeet TDT `decoder_joint-model.int8.onnx` and updates

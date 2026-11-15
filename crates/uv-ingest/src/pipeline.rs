@@ -103,6 +103,8 @@ pub struct IngestStats {
     pub ocr_frames_skipped_phash: usize,
     pub transcript_segments_written: usize,
     pub faces_detected: usize,
+    /// Real Florence-2 captions stored in `assets.ai_caption` (F3.5).
+    pub captions_generated: usize,
     /// AI tag links inserted or refreshed by the hybrid tagger (F3.3).
     pub tags_written: usize,
     /// One `"{rel_path}: {error}"` entry per failed job attempt (F2.8).

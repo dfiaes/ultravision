@@ -28,7 +28,7 @@ use uv_media::{
     quick_hash,
 };
 use uv_ml::{
-    ArcFaceEncoder, EmbeddingGemma2Embedder, ParakeetTranscriber, PpOcrRecognizer,
+    ArcFaceEncoder, CaptionSource, EmbeddingGemma2Embedder, ParakeetTranscriber, PpOcrRecognizer,
     ScrfdFaceDetector, SileroVadDetector, TagScore, UncensoredCaptioner,
 };
 use uv_platform::WindowsVolumeProvider;
@@ -56,6 +56,7 @@ const STAGE_OFFSET_FACE: i32 = 7;
 const STAGE_OFFSET_EMBED_VISUAL: i32 = 8;
 const STAGE_OFFSET_EMBED_AUDIO: i32 = 9;
 const STAGE_OFFSET_EMBED_TEXT: i32 = 10;
+const STAGE_OFFSET_CAPTION: i32 = 11;
 const STAGE_OFFSET_TAG: i32 = 12;
 
 /// Stage keys persisted in `asset_stage_status`, matching the app's `STAGE_KEYS` (`db_store.rs`).
@@ -65,6 +66,7 @@ const STAGE_SCENES: &str = "scenes";
 const STAGE_FACES: &str = "faces";
 const STAGE_OCR: &str = "ocr";
 const STAGE_ASR: &str = "asr";
+const STAGE_CAPTION: &str = "caption";
 const STAGE_TAGS: &str = "tags";
 
 /// Scene/keyframe detector identifier, matching the `scenes.detector` column.
@@ -914,6 +916,7 @@ impl IngestOrchestrator {
             job_kinds::EMBED_VISUAL => self.run_embed_visual_stage(asset, abs_path, stats),
             job_kinds::EMBED_AUDIO => self.run_embed_audio_stage(asset, abs_path, stats),
             job_kinds::EMBED_TEXT => self.run_embed_text_stage(asset, stats),
+            job_kinds::CAPTION => self.run_caption_stage(asset, abs_path, stats),
             job_kinds::TAG => self.run_tag_stage(asset, abs_path, stats),
             other => Ok(JobOutcome::Skipped(format!("unknown_job_kind:{other}"))),
         }
@@ -957,6 +960,7 @@ impl IngestOrchestrator {
             job_kinds::OCR => self.ocr.model_id().to_string(),
             job_kinds::ASR => self.transcriber.model_id().to_string(),
             job_kinds::SCENE_DETECT | job_kinds::KEYFRAMES => SCENE_DETECTOR_MODEL.to_owned(),
+            job_kinds::CAPTION => self.caption_model_id(),
             job_kinds::TAG => self.tagger_model_id(),
             _ => String::new(),
         };
@@ -978,6 +982,7 @@ impl IngestOrchestrator {
             job_kinds::FACES => Some(ModelRole::Face),
             job_kinds::OCR => Some(ModelRole::Ocr),
             job_kinds::ASR => Some(ModelRole::Asr),
+            job_kinds::CAPTION => Some(ModelRole::Vlm),
             job_kinds::TAG => Some(ModelRole::EmbedVision),
             _ => None,
         };
@@ -1981,6 +1986,11 @@ impl IngestOrchestrator {
         Ok(JobOutcome::Done)
     }
 
+    /// Provenance identifier of the real captioner (`vlm.florence2-base@1.0@int8`).
+    fn caption_model_id(&self) -> String {
+        model_ids::VLM_FLORENCE2_BASE.to_string()
+    }
+
     /// Provenance identifier of the SigLIP 2 scorer, including its calibration version and the
     /// weight variant actually loaded (F3.2/F3.3).
     fn tagger_model_id(&self) -> String {
@@ -1988,7 +1998,7 @@ impl IngestOrchestrator {
             .scorer_model_id(&self.captioner.calibration())
     }
 
-    /// Loads the image the tag stage runs on.
+    /// Loads the image a caption/tag stage runs on.
     ///
     /// Photos use the original; videos use their representative frame — the first stored keyframe,
     /// falling back to the poster derivative (`thumb_1024` at `ts = 0`) when no keyframe exists.
@@ -2000,7 +2010,7 @@ impl IngestOrchestrator {
         match asset.kind {
             AssetKind::Photo => {
                 let img = image::open(abs_path)
-                    .map_err(|e| UvError::Media(format!("open image for tagging: {e}")))?;
+                    .map_err(|e| UvError::Media(format!("open image for captioning: {e}")))?;
                 Ok(Some(dynamic_to_rgba(&img)))
             }
             AssetKind::Video => {
@@ -2017,7 +2027,7 @@ impl IngestOrchestrator {
                         continue;
                     }
                     let img = image::open(&full_path).map_err(|e| {
-                        UvError::Media(format!("open representative frame for tagging: {e}"))
+                        UvError::Media(format!("open representative frame for captioning: {e}"))
                     })?;
                     return Ok(Some(dynamic_to_rgba(&img)));
                 }
@@ -2041,12 +2051,76 @@ impl IngestOrchestrator {
                 if !full_path.exists() {
                     return Ok(None);
                 }
-                let img = image::open(&full_path)
-                    .map_err(|e| UvError::Media(format!("open video poster for tagging: {e}")))?;
+                let img = image::open(&full_path).map_err(|e| {
+                    UvError::Media(format!("open video poster for captioning: {e}"))
+                })?;
                 Ok(Some(dynamic_to_rgba(&img)))
             }
             AssetKind::Audio | AssetKind::Other => Ok(None),
         }
+    }
+
+    /// Runs the real Florence-2 caption for the photo / representative video frame (F3.5).
+    ///
+    /// `ai_caption` is written **only** when the decoder produced text (`caption_source =
+    /// florence`). Without a real caption the job is `skipped("caption_model_unavailable")` and
+    /// nothing is stored: a sentence built from tags is never persisted.
+    fn run_caption_stage(
+        &self,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        let Some(image) = self.load_representative_image(asset, abs_path)? else {
+            return Ok(JobOutcome::Skipped("no_representative_frame".to_owned()));
+        };
+
+        let output = self.captioner.caption_image(&image)?;
+        if output.caption_source != CaptionSource::Florence {
+            return Ok(JobOutcome::Skipped("caption_model_unavailable".to_owned()));
+        }
+        // PT-BR only exists with a real translator; otherwise the real EN caption is stored.
+        let caption = if output.caption_pt.trim().is_empty() {
+            output.caption_en.trim().to_owned()
+        } else {
+            output.caption_pt.trim().to_owned()
+        };
+        if caption.is_empty() {
+            return Ok(JobOutcome::Skipped("caption_model_unavailable".to_owned()));
+        }
+
+        let asset_id = asset.id;
+        let tag_model_id = output.model_id.clone();
+        // Only a real SigLIP weight variant carries calibrated evidence. The deterministic offline
+        // fallback is a hash stub, so its "tags" are never persisted (F0.6/F3.3) — the same rule
+        // the tag job applies when it skips with `tagger_model_unavailable`.
+        let tags: Vec<(String, f64)> = if tag_model_id.ends_with("@deterministic") {
+            Vec::new()
+        } else {
+            output
+                .tag_scores
+                .iter()
+                .map(|tag| (tag.tag_pt.clone(), f64::from(tag.score)))
+                .collect()
+        };
+        let now_ms = now_unix_ms();
+        self.db.write_bulk(move |conn| {
+            AssetRepo::set_ai_caption(conn, asset_id, Some(&caption))?;
+            for (name, confidence) in &tags {
+                let tag_id = TagAlbumRepo::create_tag(conn, name, "auto", None, now_ms)?;
+                TagAlbumRepo::tag_asset_ai(
+                    conn,
+                    asset_id,
+                    tag_id,
+                    Some(*confidence),
+                    &tag_model_id,
+                    now_ms,
+                )?;
+            }
+            Ok(())
+        })?;
+        stats.captions_generated += 1;
+        Ok(JobOutcome::Done)
     }
 
     /// Runs the hybrid open-vocabulary tagger over the photo / representative video frame (F3.3).
@@ -2217,6 +2291,7 @@ impl IngestOrchestrator {
                 (job_kinds::FACES, STAGE_OFFSET_FACE),
                 (job_kinds::OCR, STAGE_OFFSET_OCR),
                 (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+                (job_kinds::CAPTION, STAGE_OFFSET_CAPTION),
                 (job_kinds::TAG, STAGE_OFFSET_TAG),
             ],
             AssetKind::Photo => &[
@@ -2239,6 +2314,7 @@ impl IngestOrchestrator {
                 (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
                 (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
                 (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+                (job_kinds::CAPTION, STAGE_OFFSET_CAPTION),
                 (job_kinds::TAG, STAGE_OFFSET_TAG),
             ],
             AssetKind::Video => &[
@@ -2268,14 +2344,16 @@ impl IngestOrchestrator {
         let chash_owned = content_hash.to_vec();
         let vol_owned = volume_id.to_owned();
         let model_tag = self.config.model_version_tag.clone();
+        let caption_model = self.caption_model_id();
         let tag_model = self.tagger_model_id();
         let max_attempts = self.config.max_attempts;
         let jobs: Vec<NewJob> = stages
             .iter()
             .map(|(stage_kind, offset)| {
-                // F3.3: the tag job carries the real scorer/calibration version in the input key,
-                // so a model bump re-enqueues it instead of reusing a stale result.
+                // F3.3/F3.5: caption and tag jobs carry the real model/calibration version in the
+                // input key, so a model bump re-enqueues them instead of reusing a stale result.
                 let stage_model = match *stage_kind {
+                    job_kinds::CAPTION => caption_model.as_str(),
                     job_kinds::TAG => tag_model.as_str(),
                     _ => model_tag.as_str(),
                 };
@@ -2586,6 +2664,7 @@ fn stage_for_job_kind(kind: &str) -> Option<&'static str> {
         job_kinds::FACES => Some(STAGE_FACES),
         job_kinds::OCR => Some(STAGE_OCR),
         job_kinds::ASR => Some(STAGE_ASR),
+        job_kinds::CAPTION => Some(STAGE_CAPTION),
         job_kinds::TAG => Some(STAGE_TAGS),
         _ => None,
     }
@@ -2824,7 +2903,8 @@ mod tests {
     }
 
     #[test]
-    fn stage_mapping_uses_the_tags_key() {
+    fn stage_mapping_uses_caption_and_tags_keys() {
+        assert_eq!(stage_for_job_kind(job_kinds::CAPTION), Some("caption"));
         assert_eq!(stage_for_job_kind(job_kinds::TAG), Some("tags"));
         // The text embedding feeds search; it must not claim the AI tag stage anymore.
         assert_eq!(stage_for_job_kind(job_kinds::EMBED_TEXT), None);

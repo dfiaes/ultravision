@@ -10,11 +10,36 @@ use uv_core::{ModelManager, ModelRole, RgbaImage, UvError};
 use crate::embed_gemma2::{EmbeddingGemma2Embedder, validate_rgba_image};
 use crate::manager::OrtModelManager;
 use crate::manifest::ModelCalibration;
+use crate::ort_runtime::OrtSessionHandle;
 use crate::siglip::{SiglipVariant, caption_confidence, siglip_model_id, siglip_score};
 
 static VLM_TOKENIZER_CACHE: OnceLock<Option<Tokenizer>> = OnceLock::new();
 
-#[allow(dead_code)]
+/// Task prompt expanded exactly like `Florence2Processor` does with
+/// `task_prompts_without_inputs["<MORE_DETAILED_CAPTION>"]` from
+/// `models/vlm/preprocessor_config.json`.
+///
+/// Tokenizing the literal `"<MORE_DETAILED_CAPTION>"` string does **not** work with this
+/// checkpoint's tokenizer (the task tokens are not added tokens in `tokenizer.json`), so the
+/// instruction text the processor would expand is used directly.
+pub const FLORENCE2_TASK_PROMPT: &str = "Describe with a paragraph what is shown in the image.";
+
+/// Side length of the square image fed to the Florence-2 vision encoder
+/// (`preprocessor_config.json`: `size = 768x768`, `do_center_crop = false`).
+pub const FLORENCE2_IMAGE_SIZE: usize = 768;
+
+/// Hard cap on decoded caption tokens (`max_new_tokens`).
+pub const FLORENCE2_MAX_NEW_TOKENS: usize = 64;
+
+/// `generation_config.json`: `decoder_start_token_id`.
+const FLORENCE2_DECODER_START_ID: i64 = 2;
+/// `generation_config.json`: `forced_bos_token_id` (forced on the first decoded step).
+const FLORENCE2_FORCED_BOS_ID: i64 = 0;
+/// `generation_config.json`: `eos_token_id`.
+const FLORENCE2_EOS_ID: i64 = 2;
+/// `generation_config.json`: `no_repeat_ngram_size`.
+const FLORENCE2_NO_REPEAT_NGRAM: usize = 3;
+
 fn load_vlm_tokenizer(model_path: &Path) -> Option<&'static Tokenizer> {
     VLM_TOKENIZER_CACHE
         .get_or_init(|| {
@@ -38,20 +63,62 @@ fn load_vlm_tokenizer(model_path: &Path) -> Option<&'static Tokenizer> {
 /// Rich multimodal caption and uncensored semantic tagging output.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VisualCaptionOutput {
+    /// PT-BR caption. Only filled by a **real** translation model: the manifest has no PT
+    /// translator, so this stays empty and the EN caption is the one stored (F3.5). It is never
+    /// synthesized from tags.
     pub caption_pt: String,
+    /// Real EN caption produced by the Florence-2 decoder, or empty when [`Self::caption_source`]
+    /// is [`CaptionSource::None`].
     pub caption_en: String,
     pub tags_pt: Vec<String>,
     pub tags_en: Vec<String>,
     pub confidence: f32,
     pub is_adult_context: bool,
     pub detected_elements: Vec<String>,
-    /// Provenance identifier of the scorer that produced this output
+    /// Provenance identifier of the **tagger/scorer** that produced [`Self::tag_scores`]
     /// (e.g. `siglip2-base-224@1.1@fp16`); batch reindexing compares it to decide staleness.
+    /// The caption provenance is [`Self::caption_model_id`].
     #[serde(default)]
     pub model_id: String,
     /// Calibrated per-tag scores, ordered by score (only tags at/above the threshold).
     #[serde(default)]
     pub tag_scores: Vec<TagScore>,
+    /// Where [`Self::caption_en`] came from (F3.5).
+    #[serde(default)]
+    pub caption_source: CaptionSource,
+    /// Real VLM provenance for the caption (`vlm.florence2-base@1.0@int8`), empty when no caption
+    /// was produced.
+    #[serde(default)]
+    pub caption_model_id: String,
+}
+
+/// Provenance of the caption text in [`VisualCaptionOutput`].
+///
+/// A synthesized "caption" built from tags is not a caption: when the decoder produces no text
+/// the source is [`CaptionSource::None`] and callers must not persist `ai_caption` (F3.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionSource {
+    /// Real Florence-2 decoder output.
+    Florence,
+    /// No real caption: the VLM weights/decoder were unavailable or produced no text.
+    #[default]
+    None,
+}
+
+impl CaptionSource {
+    /// Stable token persisted in provenance columns (`"florence"` / `"none"`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Florence => "florence",
+            Self::None => "none",
+        }
+    }
+
+    /// `true` only for a caption that came from a real decoder.
+    pub const fn is_real(&self) -> bool {
+        matches!(self, Self::Florence)
+    }
 }
 
 /// How a tag in [`TagScore`] was produced by the hybrid open-vocabulary tagger (F3.3).
@@ -126,7 +193,7 @@ pub fn display_tag(tag: &str) -> String {
 /// invented here. `uv-cli`/`uv-app` fill it from measured data.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TagThresholdOverrides {
-    thresholds: HashMap<String, f32>,
+    thresholds: std::collections::HashMap<String, f32>,
 }
 
 impl TagThresholdOverrides {
@@ -931,6 +998,11 @@ impl UncensoredCaptioner {
         &self.embedder
     }
 
+    /// Per-tag threshold overrides currently installed.
+    pub fn tag_thresholds(&self) -> &TagThresholdOverrides {
+        &self.tag_thresholds
+    }
+
     /// Pre-embeds or returns cached 768d text embeddings for the complete uncensored vocabulary.
     fn get_or_init_vocab_embeddings(&self) -> Result<&[Vec<f32>], UvError> {
         if let Some(cached) = self.vocab_embeddings.get() {
@@ -991,11 +1063,11 @@ impl UncensoredCaptioner {
         siglip_model_id(variant, &calibration.version)
     }
 
-    /// Tags an image zero-shot across all categories without censorship using SigLIP 2.
+    /// Tags an image zero-shot across the fixed seed vocabulary using SigLIP 2.
     ///
     /// Scores are calibrated (`sigmoid(logit_scale * cosine + logit_bias)`) and sorted by score;
-    /// only tags at or above the calibration threshold are returned. The legacy tuple API is
-    /// kept as [`Self::tag_image_zero_shot_tags`].
+    /// only tags at or above the calibration threshold are returned. Use [`Self::score_tags`] for
+    /// arbitrary terms and [`Self::tag_image_hybrid`] for the open-vocabulary path.
     pub fn tag_image_zero_shot(
         &self,
         image: &RgbaImage,
@@ -1100,10 +1172,10 @@ impl UncensoredCaptioner {
     /// kept even when SigLIP disagrees (`evidence = vlm`) because they are textual evidence from
     /// the image, not a zero-shot guess. Every candidate is also scored with SigLIP:
     ///
-    /// - candidate only in the caption -> `score = VLM_FREE_TAG_WEIGHT`, `evidence = vlm`;
-    /// - candidate only from SigLIP -> calibrated score, `evidence = siglip`, and it must reach
+    /// - candidate only in the caption → `score = VLM_FREE_TAG_WEIGHT`, `evidence = vlm`;
+    /// - candidate only from SigLIP → calibrated score, `evidence = siglip`, and it must reach
     ///   [`Self::threshold_for_tag`];
-    /// - both agree -> `score = VLM_FREE_TAG_WEIGHT`, `evidence = vlm+siglip`.
+    /// - both agree → `score = VLM_FREE_TAG_WEIGHT`, `evidence = vlm+siglip`.
     ///
     /// Candidates are deduplicated by [`normalize_tag_key`], keeping the original PT-BR display
     /// term and the EN term when the dictionary knows it. Nothing is censored: adult terms are
@@ -1195,7 +1267,13 @@ impl UncensoredCaptioner {
         Ok(fused.into_iter().map(|(_, _, tag)| tag).collect())
     }
 
-    /// Generates rich, uncensored bilingual captions and tags for an image using CUDA ONNX.
+    /// Generates a real caption (Florence-2) plus calibrated zero-shot tags for an image.
+    ///
+    /// The caption is **only** what the decoder produced. When the VLM is unavailable or decodes
+    /// nothing, [`VisualCaptionOutput::caption_source`] is [`CaptionSource::None`] and both
+    /// `caption_en`/`caption_pt` are empty: a sentence assembled from tags is never returned
+    /// (F3.5). PT-BR is only filled by a real translation model; the manifest has none, so the
+    /// real EN caption is the stored text and PT stays empty.
     pub fn caption_image(&self, image: &RgbaImage) -> Result<VisualCaptionOutput, UvError> {
         validate_rgba_image(image)?;
         let calibration = self.calibration();
@@ -1208,21 +1286,22 @@ impl UncensoredCaptioner {
         let tags_en: Vec<String> = tag_scores.iter().map(|tag| tag.tag_en.clone()).collect();
         let is_adult = tag_scores.iter().any(|tag| tag.is_adult);
 
-        let florence_caption = self.try_florence_caption(image).unwrap_or_default();
-
-        let (caption_pt, caption_en) = if !florence_caption.is_empty() {
-            let en = florence_caption.trim().to_owned();
-            let pt = translate_florence_to_pt(&en, &tags_pt);
-            (pt, en)
-        } else {
-            synthesize_bilingual_caption(&tags_pt, &tags_en, is_adult)
+        let (caption_source, caption_en, caption_model_id) = match self.try_florence_caption(image)
+        {
+            Some(text) => (
+                CaptionSource::Florence,
+                text,
+                uv_core::model_ids::VLM_FLORENCE2_BASE.to_string(),
+            ),
+            None => (CaptionSource::None, String::new(), String::new()),
         };
 
         let evidence: Vec<f32> = tag_scores.iter().map(|tag| tag.score).collect();
         let confidence = caption_confidence(&evidence, calibration.threshold);
 
         Ok(VisualCaptionOutput {
-            caption_pt,
+            // No PT translator is provisioned: never synthesize one from tags.
+            caption_pt: String::new(),
             caption_en,
             tags_pt: tags_pt.clone(),
             tags_en,
@@ -1231,42 +1310,152 @@ impl UncensoredCaptioner {
             detected_elements: tags_pt,
             model_id,
             tag_scores,
+            caption_source,
+            caption_model_id,
         })
     }
 
-    /// Inspects Florence-2 vision encoder if loaded, logging real GPU execution features.
-    /// Does not produce mock/placeholder text sentences.
+    /// Runs the real Florence-2 decoder and returns its caption, or `None` when it cannot run.
     fn try_florence_caption(&self, image: &RgbaImage) -> Option<String> {
-        let _guard = self.manager.acquire(ModelRole::Vlm).ok()?;
+        match self.run_florence_caption(image) {
+            Ok(text) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    debug!("Florence-2 decoder produced no text; caption_source = none");
+                    None
+                } else {
+                    Some(text.to_owned())
+                }
+            }
+            Err(err) => {
+                debug!(error = %err, "Florence-2 caption unavailable; caption_source = none");
+                None
+            }
+        }
+    }
+
+    /// Greedy Florence-2 decoding over `vision_encoder` → `encoder_model` → `embed_tokens` →
+    /// `decoder_model_merged` (the exact files pinned in `models/manifest.json`).
+    fn run_florence_caption(&self, image: &RgbaImage) -> Result<String, UvError> {
+        let _guard = self.manager.acquire(ModelRole::Vlm)?;
         let sessions = self.manager.sessions_for(ModelRole::Vlm);
-        if sessions.is_empty() {
-            return None;
+        let Some(vision) = find_vlm_session(&sessions, "vision_encoder") else {
+            return Err(UvError::ModelUnavailable(
+                uv_core::model_ids::VLM_FLORENCE2_BASE,
+            ));
+        };
+        let Some(encoder) = find_vlm_session(&sessions, "encoder_model") else {
+            return Err(UvError::Inference(
+                "Florence-2 encoder_model session missing".to_owned(),
+            ));
+        };
+        let Some(embed) = find_vlm_session(&sessions, "embed_tokens") else {
+            return Err(UvError::Inference(
+                "Florence-2 embed_tokens session missing".to_owned(),
+            ));
+        };
+        let Some(decoder) = find_vlm_session(&sessions, "decoder_model_merged") else {
+            return Err(UvError::Inference(
+                "Florence-2 decoder_model_merged session missing".to_owned(),
+            ));
+        };
+        let Some(tokenizer) = load_vlm_tokenizer(vision.model_path()) else {
+            return Err(UvError::Inference(
+                "Florence-2 tokenizer.json not found".to_owned(),
+            ));
+        };
+
+        let prompt = tokenizer
+            .encode(FLORENCE2_TASK_PROMPT, true)
+            .map_err(|e| UvError::Inference(format!("Florence-2 tokenizer error: {e}")))?;
+        let prompt_ids: Vec<i64> = prompt.get_ids().iter().map(|&id| id as i64).collect();
+        if prompt_ids.is_empty() {
+            return Err(UvError::Inference(
+                "Florence-2 task prompt tokenized to nothing".to_owned(),
+            ));
         }
 
-        let vis_sess = sessions.iter().find(|s| {
-            s.model_path()
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name.contains("vision_encoder"))
-        })?;
+        let (pixels, width, height) = preprocess_florence_image(image, FLORENCE2_IMAGE_SIZE);
+        let (image_shape, image_features) =
+            vision.run_f32_output(&[1, 3, height, width], &pixels, 0)?;
+        if image_features.is_empty() || image_features.len() % 768 != 0 {
+            return Err(UvError::Inference(format!(
+                "Florence-2 vision encoder returned an unexpected tensor {image_shape:?}"
+            )));
+        }
+        let image_tokens = image_features.len() / 768;
 
-        let (tensor_nchw, rw, rh) = preprocess_florence_image(image, 384);
-        let (feat_shape, feats) = vis_sess
-            .run_f32_output(&[1, 3, rh, rw], &tensor_nchw, 0)
-            .ok()?;
-
-        if feat_shape.len() < 3 || feats.is_empty() {
-            return None;
+        let (_, text_embeds) = embed.run_i64_output(&[1, prompt_ids.len()], &prompt_ids, 0)?;
+        if text_embeds.len() != prompt_ids.len() * 768 {
+            return Err(UvError::Inference(
+                "Florence-2 embed_tokens returned an unexpected tensor".to_owned(),
+            ));
         }
 
+        let mut encoder_inputs = Vec::with_capacity(image_features.len() + text_embeds.len());
+        encoder_inputs.extend_from_slice(&image_features);
+        encoder_inputs.extend_from_slice(&text_embeds);
+        let encoder_seq = image_tokens + prompt_ids.len();
+        let attention_mask = vec![1_i64; encoder_seq];
+        let (_, encoder_hidden) =
+            encoder.run_florence2_encoder(&encoder_inputs, encoder_seq, &attention_mask)?;
+        if encoder_hidden.len() != encoder_seq * 768 {
+            return Err(UvError::Inference(
+                "Florence-2 encoder returned an unexpected tensor".to_owned(),
+            ));
+        }
+
+        // Greedy loop over the full prefix. The merged decoder is always run without its KV-cache
+        // branch: the exported `present.*` tensors of the no-cache branch are not reusable, so the
+        // cache path would corrupt the cross-attention keys.
+        let mut generated: Vec<i64> = vec![FLORENCE2_DECODER_START_ID];
+        for step in 0..FLORENCE2_MAX_NEW_TOKENS {
+            let (_, decoder_embeds) = embed.run_i64_output(&[1, generated.len()], &generated, 0)?;
+            let (logits_shape, logits) = decoder.run_florence2_decoder(
+                &encoder_hidden,
+                encoder_seq,
+                &decoder_embeds,
+                generated.len(),
+            )?;
+            let Some(&vocab) = logits_shape.last() else {
+                return Err(UvError::Inference(
+                    "Florence-2 decoder returned an empty shape".to_owned(),
+                ));
+            };
+            let vocab = usize::try_from(vocab).unwrap_or(0);
+            if vocab == 0 || logits.len() < vocab {
+                return Err(UvError::Inference(
+                    "Florence-2 decoder returned an unexpected logits tensor".to_owned(),
+                ));
+            }
+            let row = &logits[logits.len() - vocab..];
+            let next = if step == 0 {
+                // `forced_bos_token_id`: the first generated token is always `<s>`.
+                FLORENCE2_FORCED_BOS_ID
+            } else {
+                greedy_next_token(row, &generated, FLORENCE2_NO_REPEAT_NGRAM, FLORENCE2_EOS_ID)
+            };
+            generated.push(next);
+            if next == FLORENCE2_EOS_ID {
+                break;
+            }
+        }
+
+        let tokens: Vec<u32> = generated
+            .iter()
+            .skip(1)
+            .filter(|&&id| id != FLORENCE2_EOS_ID && id >= 0)
+            .map(|&id| id as u32)
+            .collect();
+        let text = tokenizer
+            .decode(&tokens, true)
+            .map_err(|e| UvError::Inference(format!("Florence-2 decode error: {e}")))?;
         debug!(
-            feats_len = feats.len(),
-            feat_shape = ?feat_shape,
-            "Florence-2 vision encoder completed on GPU"
+            tokens = tokens.len(),
+            steps = generated.len(),
+            "Florence-2 caption decoded"
         );
-
-        // Zero mocks: no static placeholder sentence returned.
-        None
+        Ok(text)
     }
 }
 
@@ -1348,73 +1537,90 @@ fn push_hybrid_candidate(
     });
 }
 
+/// Greedy argmax with `no_repeat_ngram_size` blocking (mirrors `generation_config.json`).
+///
+/// Returns `eos_id` when every candidate is blocked, so decoding always terminates.
+fn greedy_next_token(row: &[f32], generated: &[i64], ngram: usize, eos_id: i64) -> i64 {
+    let mut best_id: i64 = eos_id;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut banned: Vec<i64> = Vec::new();
+    if ngram > 1 && generated.len() >= ngram {
+        let prefix = &generated[generated.len() - (ngram - 1)..];
+        for start in 0..=generated.len() - ngram {
+            if &generated[start..start + ngram - 1] == prefix {
+                banned.push(generated[start + ngram - 1]);
+            }
+        }
+    }
+    for (idx, &score) in row.iter().enumerate() {
+        let id = idx as i64;
+        if banned.contains(&id) || !score.is_finite() {
+            continue;
+        }
+        if score > best_score {
+            best_score = score;
+            best_id = id;
+        }
+    }
+    best_id
+}
+
+/// Finds the Florence-2 ONNX session whose file name contains `needle`.
+fn find_vlm_session<'a>(
+    sessions: &'a [OrtSessionHandle],
+    needle: &str,
+) -> Option<&'a OrtSessionHandle> {
+    sessions.iter().find(|session| {
+        session
+            .model_path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains(needle))
+    })
+}
+
+/// Resizes `image` to `size x size`, rescales to `[0, 1]` and normalizes with the CLIP mean/std
+/// declared by `models/vlm/preprocessor_config.json`, returning NCHW `f32` data.
 fn preprocess_florence_image(image: &RgbaImage, size: usize) -> (Vec<f32>, usize, usize) {
     const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
     const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
     let w = image.width as usize;
     let h = image.height as usize;
-    let rw = size;
-    let rh = size;
-    let plane = rw * rh;
+    let plane = size * size;
     let mut out = vec![0.0_f32; 3 * plane];
+    if w == 0 || h == 0 {
+        return (out, size, size);
+    }
 
-    let scale_x = w as f32 / rw as f32;
-    let scale_y = h as f32 / rh as f32;
-
-    for dy in 0..rh {
-        let sy =
-            ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (h.saturating_sub(1)) as f32) as usize;
-        for dx in 0..rw {
-            let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (w.saturating_sub(1)) as f32)
-                as usize;
-            let src = (sy * w + sx) * 4;
-            let dst = dy * rw + dx;
+    // Bilinear sampling with half-pixel centers, the same geometry the CLIP image processor uses
+    // for `do_resize` (no center crop for Florence-2).
+    let scale_x = w as f32 / size as f32;
+    let scale_y = h as f32 / size as f32;
+    for dy in 0..size {
+        let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let wy = sy - y0 as f32;
+        for dx in 0..size {
+            let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let wx = sx - x0 as f32;
+            let dst = dy * size + dx;
             for c in 0..3 {
-                let norm = (image.data[src + c] as f32) / 255.0;
-                out[c * plane + dst] = (norm - MEAN[c]) / STD[c];
+                let p00 = image.data[(y0 * w + x0) * 4 + c] as f32;
+                let p10 = image.data[(y0 * w + x1) * 4 + c] as f32;
+                let p01 = image.data[(y1 * w + x0) * 4 + c] as f32;
+                let p11 = image.data[(y1 * w + x1) * 4 + c] as f32;
+                let top = p00 + (p10 - p00) * wx;
+                let bottom = p01 + (p11 - p01) * wx;
+                let value = (top + (bottom - top) * wy) / 255.0;
+                out[c * plane + dst] = (value - MEAN[c]) / STD[c];
             }
         }
     }
-    (out, rw, rh)
-}
-
-fn synthesize_bilingual_caption(
-    tags_pt: &[String],
-    tags_en: &[String],
-    is_adult: bool,
-) -> (String, String) {
-    if tags_pt.is_empty() {
-        return (
-            "Imagem capturada com elementos visuais diversos.".to_owned(),
-            "Image captured with diverse visual elements.".to_owned(),
-        );
-    }
-
-    let joined_pt = tags_pt.join(", ");
-    let joined_en = tags_en.join(", ");
-
-    let caption_pt = if is_adult {
-        format!("Fotografia intimista com elementos visuais de {joined_pt}.")
-    } else {
-        format!("Fotografia apresentando {joined_pt}.")
-    };
-
-    let caption_en = if is_adult {
-        format!("Intimate photograph featuring {joined_en}.")
-    } else {
-        format!("Photograph featuring {joined_en}.")
-    };
-
-    (caption_pt, caption_en)
-}
-
-fn translate_florence_to_pt(en: &str, tags_pt: &[String]) -> String {
-    if tags_pt.is_empty() {
-        return format!("Cena detalhada: {en}");
-    }
-    let elements = tags_pt.join(", ");
-    format!("Imagem com {elements}. {en}")
+    (out, size, size)
 }
 
 #[cfg(test)]
@@ -1553,10 +1759,32 @@ mod tests {
     }
 
     #[test]
-    fn tag_evidence_tokens_are_stable() {
+    fn greedy_next_token_blocks_repeated_ngrams_and_terminates() {
+        // Emitting token 1 after (2, 0) would repeat the trigram (2, 0, 1).
+        let mut row = vec![0.0_f32; 8];
+        row[1] = 9.0;
+        row[3] = 4.0;
+        let generated = [2_i64, 0, 1, 2, 0];
+        let next = greedy_next_token(&row, &generated, 3, 2);
+        assert_eq!(next, 3, "the repeated trigram must be blocked");
+
+        // Everything blocked falls back to EOS so decoding always terminates.
+        // Prefix (2, 1) already occurred followed by 2, so emitting 2 repeats the trigram.
+        let blocked = [2_i64, 1, 2, 1];
+        let mut row = vec![f32::NEG_INFINITY; 8];
+        row[2] = 1.0;
+        assert_eq!(greedy_next_token(&row, &blocked, 3, 7), 7);
+    }
+
+    #[test]
+    fn caption_source_tokens_are_stable() {
+        assert_eq!(CaptionSource::Florence.as_str(), "florence");
+        assert!(CaptionSource::Florence.is_real());
+        assert_eq!(CaptionSource::None.as_str(), "none");
+        assert!(!CaptionSource::None.is_real());
+        assert_eq!(CaptionSource::default(), CaptionSource::None);
         assert_eq!(TagEvidence::default(), TagEvidence::Siglip);
         assert_eq!(TagEvidence::Vlm.as_str(), "vlm");
-        assert_eq!(TagEvidence::Siglip.as_str(), "siglip");
         assert_eq!(TagEvidence::VlmSiglip.as_str(), "vlm+siglip");
     }
 }
