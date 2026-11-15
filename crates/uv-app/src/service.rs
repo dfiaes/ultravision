@@ -1351,14 +1351,14 @@ impl ServiceActor {
                     } else {
                         cat.smart_folders.push(folder);
                     }
-                    let _ = self.persist_catalog();
+                    self.persist_catalog_or_report();
                     self.sync_snapshot();
                 }
             }
             ServiceExtraCmd::RemoveSmartFolder(id) => {
                 if let Some(cat) = self.catalog.as_mut() {
                     cat.smart_folders.retain(|f| f.id != id);
-                    let _ = self.persist_catalog();
+                    self.persist_catalog_or_report();
                     self.sync_snapshot();
                 }
             }
@@ -1412,7 +1412,7 @@ impl ServiceActor {
                             a.thumb_256_path = None;
                             a.thumb_1024_path = None;
                         }
-                        let _ = self.persist_catalog();
+                        self.persist_catalog_or_report();
                     }
                     self.sync_snapshot();
                 }
@@ -1424,7 +1424,7 @@ impl ServiceActor {
                     for asset in &mut cat.assets {
                         rebuild_text_blob(asset, &cat.tags, &cat.people);
                     }
-                    let _ = self.persist_catalog();
+                    self.persist_catalog_or_report();
                     self.sync_snapshot();
                 }
             }
@@ -1553,7 +1553,7 @@ impl ServiceActor {
                 }
                 if self.ingested_since_persist >= 10 {
                     self.ingested_since_persist = 0;
-                    let _ = self.persist_catalog();
+                    self.persist_catalog_or_report();
                 }
                 self.sync_snapshot();
                 if let Some(aid) = added_id {
@@ -1599,7 +1599,7 @@ impl ServiceActor {
                 }
                 if self.ingested_since_persist >= 10 {
                     self.ingested_since_persist = 0;
-                    let _ = self.persist_catalog();
+                    self.persist_catalog_or_report();
                 }
                 self.sync_snapshot();
                 self.emit(AppEvent::AssetUpdated { asset: asset_id });
@@ -1629,7 +1629,7 @@ impl ServiceActor {
                 self.active_scan_cancel = None;
                 self.scan_worker = None;
                 self.ingested_since_persist = 0;
-                let _ = self.persist_catalog();
+                self.persist_catalog_or_report();
                 self.recompute_unused_cache_bytes();
                 self.sync_snapshot();
             }
@@ -1648,7 +1648,7 @@ impl ServiceActor {
                     }
                 }
                 let _ = self.shell.set_tray(uv_core::TrayState::Idle);
-                let _ = self.persist_catalog();
+                self.persist_catalog_or_report();
                 self.recompute_unused_cache_bytes();
                 self.sync_snapshot();
 
@@ -1803,15 +1803,8 @@ impl ServiceActor {
         fs::create_dir_all(&lib_dir)?;
         fs::create_dir_all(lib_dir.join("cache"))?;
 
-        let json_path = lib_dir.join("library.json");
-        let mut catalog = if json_path.is_file() {
-            let raw = fs::read_to_string(&json_path)?;
-            serde_json::from_str::<LibraryCatalog>(&raw).map_err(|e| {
-                UvError::InvalidInput(format!(
-                    "corrupt library catalog {}: {e}",
-                    json_path.display()
-                ))
-            })?
+        let mut catalog = if let Some(catalog) = read_catalog_with_recovery(&lib_dir)? {
+            catalog
         } else {
             LibraryCatalog {
                 library_id: LibraryId::new("lib-1"),
@@ -3846,7 +3839,7 @@ impl ServiceActor {
             for asset in &mut cat.assets {
                 rebuild_text_blob(asset, &cat.tags, &cat.people);
             }
-            let _ = self.persist_catalog();
+            self.persist_catalog_or_report();
             self.recompute_unused_cache_bytes();
             self.sync_snapshot();
         }
@@ -3922,13 +3915,114 @@ impl ServiceActor {
         let (Some(dir), Some(cat)) = (&self.active_library_dir, &self.catalog) else {
             return Ok(());
         };
-        let json_path = dir.join("library.json");
-        let tmp_path = dir.join("library.json.tmp");
-        let serialized = serde_json::to_string_pretty(cat)
-            .map_err(|e| UvError::Platform(format!("serialize catalog: {e}")))?;
-        fs::write(&tmp_path, serialized)?;
-        fs::rename(tmp_path, json_path)?;
-        Ok(())
+        let mut last_error = None;
+        for attempt in 0_u64..3 {
+            match write_catalog_atomic(dir, cat) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_error = Some(err);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| UvError::Platform("persist catalog failed".to_owned())))
+    }
+
+    fn persist_catalog_or_report(&mut self) {
+        if let Err(err) = self.persist_catalog() {
+            tracing::error!(error = %err, "failed to persist library catalog");
+            self.emit(AppEvent::Error {
+                message: format!("Falha ao salvar a biblioteca: {err}"),
+            });
+        }
+    }
+}
+
+const CATALOG_BACKUP_COUNT: usize = 3;
+
+fn catalog_json_path(dir: &Path) -> PathBuf {
+    dir.join("library.json")
+}
+
+fn catalog_tmp_path(dir: &Path) -> PathBuf {
+    dir.join("library.json.tmp")
+}
+
+fn catalog_backup_path(dir: &Path, index: usize) -> PathBuf {
+    dir.join(format!("library.json.bak{index}"))
+}
+
+fn write_catalog_atomic(dir: &Path, catalog: &LibraryCatalog) -> Result<(), UvError> {
+    write_catalog_atomic_with_backup(dir, catalog, true)
+}
+
+fn write_catalog_atomic_with_backup(
+    dir: &Path,
+    catalog: &LibraryCatalog,
+    rotate_backups: bool,
+) -> Result<(), UvError> {
+    use std::io::Write;
+
+    let json_path = catalog_json_path(dir);
+    let tmp_path = catalog_tmp_path(dir);
+    let serialized = serde_json::to_string_pretty(catalog)
+        .map_err(|e| UvError::Platform(format!("serialize catalog: {e}")))?;
+
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+    }
+
+    if rotate_backups {
+        let _ = fs::remove_file(catalog_backup_path(dir, CATALOG_BACKUP_COUNT));
+        for index in (1..CATALOG_BACKUP_COUNT).rev() {
+            let from = catalog_backup_path(dir, index);
+            if from.is_file() {
+                let _ = fs::rename(&from, catalog_backup_path(dir, index + 1));
+            }
+        }
+        if json_path.is_file() {
+            let _ = fs::rename(&json_path, catalog_backup_path(dir, 1));
+        }
+    }
+
+    fs::rename(&tmp_path, &json_path)?;
+    Ok(())
+}
+
+fn read_catalog_with_recovery(dir: &Path) -> Result<Option<LibraryCatalog>, UvError> {
+    let mut candidates = vec![catalog_json_path(dir), catalog_tmp_path(dir)];
+    candidates.extend((1..=CATALOG_BACKUP_COUNT).map(|index| catalog_backup_path(dir, index)));
+
+    let mut last_error: Option<(PathBuf, String)> = None;
+    for (index, path) in candidates.iter().enumerate() {
+        if !path.is_file() {
+            continue;
+        }
+        match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<LibraryCatalog>(&raw) {
+                Ok(catalog) => {
+                    if index > 0 {
+                        tracing::warn!(path = %path.display(), "recovered library catalog from fallback");
+                        write_catalog_atomic_with_backup(dir, &catalog, false)?;
+                    }
+                    return Ok(Some(catalog));
+                }
+                Err(err) => last_error = Some((path.clone(), err.to_string())),
+            },
+            Err(err) => last_error = Some((path.clone(), err.to_string())),
+        }
+    }
+
+    match last_error {
+        Some((path, error)) => Err(UvError::InvalidInput(format!(
+            "corrupt library catalog {}: {error}",
+            path.display()
+        ))),
+        None => Ok(None),
     }
 }
 
@@ -4859,4 +4953,133 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("uv-persist-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn test_catalog(name: &str) -> LibraryCatalog {
+        LibraryCatalog {
+            library_id: LibraryId::new("lib-test"),
+            name: name.to_owned(),
+            roots: Vec::new(),
+            paused: false,
+            next_asset_id: 1,
+            next_tag_id: 1,
+            next_person_id: 1,
+            next_face_id: 1,
+            assets: Vec::new(),
+            detached_assets: Vec::new(),
+            tags: HashMap::new(),
+            people: HashMap::new(),
+            smart_folders: Vec::new(),
+        }
+    }
+
+    fn backup_name(dir: &Path, index: usize) -> String {
+        serde_json::from_str::<LibraryCatalog>(
+            &fs::read_to_string(catalog_backup_path(dir, index)).expect("read backup"),
+        )
+        .expect("parse backup")
+        .name
+    }
+
+    #[test]
+    fn atomic_write_rotates_three_backups() {
+        let dir = temp_dir("rotate");
+        let names = ["one", "two", "three", "four"];
+        for (index, name) in names.iter().enumerate() {
+            write_catalog_atomic(&dir, &test_catalog(name)).expect("write");
+            assert_eq!(
+                read_catalog_with_recovery(&dir)
+                    .expect("read")
+                    .expect("catalog")
+                    .name,
+                *name
+            );
+            if index >= 1 {
+                assert_eq!(backup_name(&dir, 1), names[index - 1]);
+            }
+        }
+        assert_eq!(backup_name(&dir, 2), "two");
+        assert_eq!(backup_name(&dir, 3), "one");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_main_recovers_from_backup() {
+        let dir = temp_dir("truncated");
+        write_catalog_atomic(&dir, &test_catalog("first")).expect("first");
+        write_catalog_atomic(&dir, &test_catalog("second")).expect("second");
+        fs::write(catalog_json_path(&dir), "{\"assets\": [").expect("corrupt main");
+
+        let recovered = read_catalog_with_recovery(&dir)
+            .expect("recover")
+            .expect("catalog");
+        assert_eq!(recovered.name, "first");
+        let main = fs::read_to_string(catalog_json_path(&dir)).expect("read restored main");
+        assert!(serde_json::from_str::<LibraryCatalog>(&main).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_main_without_backup_reports_error() {
+        let dir = temp_dir("no-backup");
+        fs::write(catalog_json_path(&dir), "{\"assets\": [").expect("corrupt main");
+        assert!(read_catalog_with_recovery(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_tmp_is_recovered_and_promoted() {
+        let dir = temp_dir("orphan-tmp");
+        let json = serde_json::to_string_pretty(&test_catalog("tmp-only")).expect("serialize");
+        fs::write(catalog_tmp_path(&dir), json).expect("write tmp");
+
+        let recovered = read_catalog_with_recovery(&dir)
+            .expect("recover")
+            .expect("catalog");
+        assert_eq!(recovered.name, "tmp-only");
+        assert!(catalog_json_path(&dir).is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_restores_missing_main_from_backup() {
+        let dir = temp_dir("missing-main");
+        write_catalog_atomic(&dir, &test_catalog("backup")).expect("write");
+        fs::rename(catalog_json_path(&dir), catalog_backup_path(&dir, 1))
+            .expect("move main to backup");
+
+        let recovered = read_catalog_with_recovery(&dir)
+            .expect("recover")
+            .expect("catalog");
+        assert_eq!(recovered.name, "backup");
+        assert!(catalog_json_path(&dir).is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_failure_is_reported() {
+        let dir = temp_dir("write-fail");
+        fs::create_dir(catalog_tmp_path(&dir)).expect("block tmp path");
+        assert!(write_catalog_atomic(&dir, &test_catalog("fail")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_failure_is_reported() {
+        let dir = temp_dir("rename-fail");
+        fs::create_dir(catalog_json_path(&dir)).expect("block main path");
+        assert!(write_catalog_atomic(&dir, &test_catalog("fail")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
