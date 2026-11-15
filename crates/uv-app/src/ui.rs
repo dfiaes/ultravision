@@ -535,6 +535,7 @@ pub struct UltraVisionGui {
     section: SidebarSection,
     search_query: String,
     last_dispatched_query: String,
+    search_pending_since: Option<Instant>,
     search_mode: SearchMode,
     color_filter: ColorFilter,
     min_rating_filter: i32,
@@ -605,6 +606,7 @@ impl UltraVisionGui {
             section: SidebarSection::Library,
             search_query: String::new(),
             last_dispatched_query: String::new(),
+            search_pending_since: None,
             search_mode: SearchMode::Fast,
             color_filter: ColorFilter::All,
             min_rating_filter: 0,
@@ -762,6 +764,7 @@ impl UltraVisionGui {
     }
 
     fn trigger_search(&mut self) {
+        self.search_pending_since = None;
         self.last_dispatched_query = self.search_query.clone();
         let trimmed = self.search_query.trim();
         if trimmed.is_empty() && self.active_smart_folder.is_none() {
@@ -1204,9 +1207,10 @@ impl UltraVisionGui {
                         resp.request_focus();
                         self.focus_search_requested = false;
                     }
-                    if resp.changed()
-                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
+                    if resp.changed() {
+                        self.search_pending_since = Some(Instant::now());
+                    }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         self.trigger_search();
                     }
 
@@ -4657,6 +4661,20 @@ impl eframe::App for UltraVisionGui {
         self.drain_service_events();
         self.thumb_pool.drain(ctx);
         self.handle_shortcuts_and_drops(ctx);
+
+        if let Some(since) = self.search_pending_since {
+            let elapsed = since.elapsed();
+            if elapsed >= Duration::from_millis(250) {
+                self.search_pending_since = None;
+                if self.search_query != self.last_dispatched_query
+                    || self.active_smart_folder.is_some()
+                {
+                    self.trigger_search();
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250) - elapsed);
+            }
+        }
 
         self.render_top_header(ctx);
         self.render_left_sidebar(ctx);

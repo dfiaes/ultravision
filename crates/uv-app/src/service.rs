@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1349,6 +1350,12 @@ impl IngestToolbox {
     }
 }
 
+struct SearchTokensCache {
+    revision: u64,
+    tokens: Arc<Vec<Vec<String>>>,
+    avgdl: f32,
+}
+
 struct ServiceActor {
     config: AppServiceConfig,
     event_tx: Sender<AppEvent>,
@@ -1362,6 +1369,8 @@ struct ServiceActor {
     catalog: Option<LibraryCatalog>,
     search_orchestrator: Option<SearchOrchestrator>,
     active_searches: Arc<Mutex<HashMap<SearchToken, CancelToken>>>,
+    catalog_revision: AtomicU64,
+    search_tokens_cache: Option<SearchTokensCache>,
     active_scan_cancel: Option<CancelToken>,
     scan_worker: Option<JoinHandle<()>>,
     scan_generation: u64,
@@ -1420,6 +1429,8 @@ impl ServiceActor {
             catalog: None,
             search_orchestrator: None,
             active_searches: Arc::new(Mutex::new(HashMap::new())),
+            catalog_revision: AtomicU64::new(0),
+            search_tokens_cache: None,
             active_scan_cancel: None,
             scan_worker: None,
             scan_generation: 0,
@@ -2008,6 +2019,7 @@ impl ServiceActor {
     }
 
     fn sync_snapshot(&self) {
+        self.catalog_revision.fetch_add(1, Ordering::Relaxed);
         let mut snap = self
             .snapshot
             .write()
@@ -3427,21 +3439,34 @@ impl ServiceActor {
         let mut ocr_hits = 0usize;
         let mut face_hits = 0usize;
 
-        // --- BM25 + IDF setup over the catalog ---
+        // --- BM25 + IDF setup over the catalog (tokenization cached by revision) ---
         let total_assets = cat.assets.len();
-        let mut asset_tokens_list: Vec<Vec<String>> = Vec::with_capacity(total_assets);
-        let mut total_doc_len = 0usize;
-
-        for asset in &cat.assets {
-            let tokens = Self::tokenize_search_words(&asset.text_blob);
-            total_doc_len += tokens.len();
-            asset_tokens_list.push(tokens);
-        }
-
-        let avgdl = if total_assets > 0 {
-            (total_doc_len as f32 / total_assets as f32).max(1.0)
-        } else {
-            1.0
+        let revision = self.catalog_revision.load(Ordering::Relaxed);
+        let (asset_tokens_list, avgdl) = match &self.search_tokens_cache {
+            Some(cache) if cache.revision == revision && cache.tokens.len() == total_assets => {
+                (Arc::clone(&cache.tokens), cache.avgdl)
+            }
+            _ => {
+                let mut tokens_list: Vec<Vec<String>> = Vec::with_capacity(total_assets);
+                let mut total_doc_len = 0usize;
+                for asset in &cat.assets {
+                    let tokens = Self::tokenize_search_words(&asset.text_blob);
+                    total_doc_len += tokens.len();
+                    tokens_list.push(tokens);
+                }
+                let avgdl = if total_assets > 0 {
+                    (total_doc_len as f32 / total_assets as f32).max(1.0)
+                } else {
+                    1.0
+                };
+                let tokens = Arc::new(tokens_list);
+                self.search_tokens_cache = Some(SearchTokensCache {
+                    revision,
+                    tokens: Arc::clone(&tokens),
+                    avgdl,
+                });
+                (tokens, avgdl)
+            }
         };
 
         // Compute IDF for each query token
