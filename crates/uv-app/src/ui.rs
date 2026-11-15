@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -307,20 +308,25 @@ struct ThumbRequestMsg {
     key: String,
     path: PathBuf,
     crop_bbox: Option<[f32; 4]>,
+    generation: u64,
 }
 
 struct DecodedThumbMsg {
     key: String,
-    image: ColorImage,
+    image: Option<ColorImage>,
+    generation: u64,
 }
 
 struct ThumbDecodePool {
     req_tx: Sender<ThumbRequestMsg>,
     resp_rx: Receiver<DecodedThumbMsg>,
     in_flight: HashSet<String>,
-    textures: HashMap<String, TextureHandle>,
+    textures: HashMap<String, (TextureHandle, usize)>,
     lru_order: VecDeque<String>,
-    max_textures: usize,
+    max_bytes: usize,
+    used_bytes: usize,
+    failed: HashMap<String, Instant>,
+    generation: u64,
 }
 
 fn crop_face_color_image(rgba: &image::RgbaImage, bbox: [f32; 4]) -> ColorImage {
@@ -344,36 +350,46 @@ fn crop_face_color_image(rgba: &image::RgbaImage, bbox: [f32; 4]) -> ColorImage 
 
 impl ThumbDecodePool {
     fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.in_flight.clear();
         self.textures.clear();
         self.lru_order.clear();
+        self.used_bytes = 0;
+        self.failed.clear();
     }
 
-    fn new(ctx: egui::Context, max_textures: usize) -> Self {
+    fn new(ctx: egui::Context, max_bytes: usize) -> Self {
         let (req_tx, req_rx) = flume::unbounded::<ThumbRequestMsg>();
         let (resp_tx, resp_rx) = flume::unbounded::<DecodedThumbMsg>();
+        let req_rx = Arc::new(req_rx);
 
-        std::thread::Builder::new()
-            .name("uv-thumb-loader".into())
-            .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
-                    if let Ok(img) = image::open(&req.path) {
-                        let rgba = img.to_rgba8();
-                        let color_img = if let Some(bbox) = req.crop_bbox {
-                            crop_face_color_image(&rgba, bbox)
-                        } else {
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
-                        };
+        for worker in 0..3 {
+            let req_rx = Arc::clone(&req_rx);
+            let resp_tx = resp_tx.clone();
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name(format!("uv-thumb-loader-{worker}"))
+                .spawn(move || {
+                    while let Ok(req) = req_rx.recv() {
+                        let decoded = image::open(&req.path).ok().map(|img| {
+                            let rgba = img.to_rgba8();
+                            if let Some(bbox) = req.crop_bbox {
+                                crop_face_color_image(&rgba, bbox)
+                            } else {
+                                let size = [rgba.width() as usize, rgba.height() as usize];
+                                ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+                            }
+                        });
                         let _ = resp_tx.send(DecodedThumbMsg {
                             key: req.key,
-                            image: color_img,
+                            image: decoded,
+                            generation: req.generation,
                         });
                         ctx.request_repaint();
                     }
-                }
-            })
-            .ok();
+                })
+                .ok();
+        }
 
         Self {
             req_tx,
@@ -381,32 +397,48 @@ impl ThumbDecodePool {
             in_flight: HashSet::new(),
             textures: HashMap::new(),
             lru_order: VecDeque::new(),
-            max_textures: max_textures.max(64),
+            max_bytes: max_bytes.max(32 * 1024 * 1024),
+            used_bytes: 0,
+            failed: HashMap::new(),
+            generation: 0,
         }
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.resp_rx.try_recv() {
             self.in_flight.remove(&msg.key);
-            let handle = ctx.load_texture(&msg.key, msg.image, egui::TextureOptions::LINEAR);
-            self.insert(msg.key, handle);
-        }
-    }
-
-    fn insert(&mut self, key: String, handle: TextureHandle) {
-        if self.textures.contains_key(&key) {
-            self.lru_order.retain(|k| k != &key);
-        } else {
-            while self.textures.len() >= self.max_textures {
-                if let Some(oldest) = self.lru_order.pop_front() {
-                    self.textures.remove(&oldest);
-                } else {
-                    break;
+            if msg.generation != self.generation {
+                continue;
+            }
+            match msg.image {
+                Some(image) => {
+                    let bytes = image.size[0] * image.size[1] * 4;
+                    let handle = ctx.load_texture(&msg.key, image, egui::TextureOptions::LINEAR);
+                    self.insert(msg.key, handle, bytes);
+                }
+                None => {
+                    self.failed.insert(msg.key, Instant::now());
                 }
             }
         }
+    }
+
+    fn insert(&mut self, key: String, handle: TextureHandle, bytes: usize) {
+        if let Some((_, old_bytes)) = self.textures.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+            self.lru_order.retain(|existing| existing != &key);
+        }
+        while self.used_bytes + bytes > self.max_bytes {
+            let Some(oldest) = self.lru_order.pop_front() else {
+                break;
+            };
+            if let Some((_, old_bytes)) = self.textures.remove(&oldest) {
+                self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.used_bytes += bytes;
         self.lru_order.push_back(key.clone());
-        self.textures.insert(key, handle);
+        self.textures.insert(key, (handle, bytes));
     }
 
     fn get_or_request(&mut self, key: &str, path: &Path) -> Option<egui::TextureId> {
@@ -428,8 +460,19 @@ impl ThumbDecodePool {
         path: &Path,
         crop_bbox: Option<[f32; 4]>,
     ) -> Option<egui::TextureId> {
-        if let Some(handle) = self.textures.get(key) {
-            return Some(handle.id());
+        if let Some((handle, _)) = self.textures.get(key) {
+            let id = handle.id();
+            if let Some(position) = self.lru_order.iter().position(|existing| existing == key)
+                && let Some(existing) = self.lru_order.remove(position)
+            {
+                self.lru_order.push_back(existing);
+            }
+            return Some(id);
+        }
+        if let Some(failed_at) = self.failed.get(key)
+            && failed_at.elapsed() < Duration::from_secs(60)
+        {
+            return None;
         }
         if !self.in_flight.contains(key) && path.is_file() {
             self.in_flight.insert(key.to_string());
@@ -437,6 +480,7 @@ impl ThumbDecodePool {
                 key: key.to_string(),
                 path: path.to_path_buf(),
                 crop_bbox,
+                generation: self.generation,
             });
         }
         None
@@ -602,7 +646,7 @@ impl UltraVisionGui {
         Self {
             service,
             snapshot,
-            thumb_pool: ThumbDecodePool::new(ctx, 800),
+            thumb_pool: ThumbDecodePool::new(ctx, 256 * 1024 * 1024),
             section: SidebarSection::Library,
             search_query: String::new(),
             last_dispatched_query: String::new(),
