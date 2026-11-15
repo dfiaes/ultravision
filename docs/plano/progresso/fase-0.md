@@ -12,7 +12,7 @@
 | F0.6 | Produção usa `StrictManifest`; proibido sintético | S | pendente | — | — | — |
 | F0.7 | Persistência atômica, fsync, backup e erro visível | S | feito | 8077bc8 | `xtask ci` verde; retry 3x; `AppEvent::Error` na UI | Backup rotativo de 3; recuperação de `.tmp`/backup; `let _ =` removido |
 | F0.8 | Log rotativo, panic hook e “Abrir logs” | S | feito | 8d3fe0d | log diário criado; contexto GPU/provider; `xtask ci` verde | 14 arquivos; panic hook com backtrace; botão em Configurações |
-| F0.9 | HEIC/HEIF/AVIF via FFmpeg ou AVIF; sem preview se falhar | S | pendente | — | — | — |
+| F0.9 | HEIC/HEIF/AVIF via FFmpeg ou AVIF; sem preview se falhar | S | feito | f542553 | 2 testes `uv-media`; `step2` ok; `xtask ci` verde | Fallback FFmpeg; `preview_unavailable` evita retry; aviso na grade/inspetor |
 | F0.10 | Confirmação com escopo em ações destrutivas | H | feito | 39f73cd | modal com escopo/contagem; testes ok; `xtask ci` verde | Commit compartilhado com F0.4 por sobreposição em `ui.rs` |
 | F0.11 | `cargo fmt` no workspace | H | feito | d52cace | `fmt --check` ok; `cargo check --workspace --all-targets` ok | 19 arquivos `.rs`; diff só de formatação |
 | F0.12 | Corrigir 12 erros de clippy; investigar ocr/vad | S | feito | 9158496 | `clippy --workspace -D warnings` ok; 2 testes unitários novos; `check`/`fmt` ok | Escopo estendido ao workspace (~30 erros extras em uv-app/uv-cli); ocr/vad cobertos por testes |
