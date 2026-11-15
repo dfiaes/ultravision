@@ -12,7 +12,7 @@
 | F1.6 | Relevância padrão com consulta ativa | H | feito | f0d7e81 | `xtask ci` verde | Alterna para relevância e restaura a ordem anterior ao limpar |
 | F1.7 | Unificar filtros num só predicado | S | pendente | — | — | — |
 | F1.8 | Corrigir parser de filtros | S | feito | 830b362 | testes de prefixos; `xtask ci` verde | Ano/tag/deep/ocr/vertical exigem prefixo; pessoa implícita reforça e permanece |
-| F1.9 | Pool de miniaturas por bytes/LRU/workers | S | pendente | — | — | — |
+| F1.9 | Pool de miniaturas por bytes/LRU/workers | S | feito | dd9984e | 256 MB; 3 workers; TTL 60 s; `xtask ci` verde | Prioridade explícita ao visível fica para F5 |
 | F1.10 | Visualizador com thumb_1024 e decode em worker | S | pendente | — | — | — |
 | F1.11 | Player reutiliza textura; aviso sem FFmpeg | H | pendente | — | — | — |
 | F1.12 | JSON compacto, 30 s e fim do scan | H | feito | 2978785 | JSON compacto; persist a cada 30 s; `xtask ci` verde | I/O durante scan reduzido |

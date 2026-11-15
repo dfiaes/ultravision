@@ -9,7 +9,7 @@
 | Fase | Objetivo | Estado | Tarefas | Concluídas |
 |---|---|---|---|---|
 | F0 | Integridade de dados e gate confiável | concluída | 19 | 19 |
-| F1 | Responsividade sobre JSON | em andamento | 15 | 5 |
+| F1 | Responsividade sobre JSON | em andamento | 15 | 6 |
 | F2 | SQLite como armazenamento único | pendente | 11 | 0 |
 | F3 | Qualidade de busca, tags e conteúdo sem censura | pendente | 10 | 0 |
 | F4 | Throughput de indexação | pendente | 8 | 0 |
