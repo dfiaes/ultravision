@@ -29,7 +29,15 @@ pub enum Command {
         action: BenchCommand,
     },
     /// Evaluate retrieval quality (Recall@10, MRR, nDCG@10) over labeled queries.
-    Eval(EvalArgs),
+    ///
+    /// Without a subcommand it runs the legacy `golden.jsonl` evaluation. With
+    /// `build`, `freeze` or `run` it manages a real, frozen evaluation set (F3.1).
+    Eval {
+        #[command(subcommand)]
+        action: Option<EvalCommand>,
+        #[command(flatten)]
+        args: EvalArgs,
+    },
     /// Provision and verify AI models, library DB/cache, FFmpeg, and system OCR.
     Setup(SetupArgs),
     /// List exact and near-duplicate media groups in an UltraVision library.
@@ -262,6 +270,94 @@ pub struct EvalArgs {
     pub mode: CliSearchMode,
     #[arg(long)]
     pub json: bool,
+}
+
+/// Subcommands that manage a real, frozen evaluation set (F3.1).
+#[derive(Debug, Subcommand)]
+pub enum EvalCommand {
+    /// Build a neutral, deterministic evaluation set from a library.
+    Build(EvalBuildArgs),
+    /// Freeze the set: hash `media/**` + label files and write `frozen.json`.
+    Freeze(EvalFreezeArgs),
+    /// Run a frozen split through the search orchestrator and write a baseline.
+    Run(EvalRunArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EvalBuildArgs {
+    /// Library directory (or `library.db`) to sample media from.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Media root used when the library was indexed. Needed when `library.db` only
+    /// records drive volumes (the app records catalog roots in `settings`).
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+    /// Destination directory of the evaluation set.
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// Number of media files to select (deterministically, stratified by kind and year).
+    #[arg(long, default_value_t = 200)]
+    pub count: usize,
+    /// Maximum number of positive query suggestions derived from real captions/tags.
+    #[arg(long, default_value_t = 50)]
+    pub queries: usize,
+    /// Seed of the deterministic selection and query suggestions.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Overwrite an existing set directory.
+    #[arg(long)]
+    pub force: bool,
+    /// Print the build report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct EvalFreezeArgs {
+    /// Evaluation set directory produced by `eval build`.
+    #[arg(long, value_name = "DIR")]
+    pub set: PathBuf,
+    /// Refreeze even when the content hash changed.
+    #[arg(long)]
+    pub force: bool,
+    /// Promote `queries.draft.jsonl` and its AI prelabels to `queries.jsonl`/`labels.jsonl`
+    /// when those files are absent or empty (human review in the app is still pending).
+    #[arg(long)]
+    pub accept_prelabels: bool,
+    /// Print the freeze report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct EvalRunArgs {
+    /// Frozen evaluation set directory.
+    #[arg(long, value_name = "DIR")]
+    pub set: PathBuf,
+    /// Split to evaluate.
+    #[arg(long, value_enum, default_value_t = EvalSplit::Dev)]
+    pub split: EvalSplit,
+    #[arg(long, value_enum, default_value_t = CliSearchMode::Fast)]
+    pub mode: CliSearchMode,
+    /// Print the baseline as JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum EvalSplit {
+    #[default]
+    Dev,
+    Test,
+}
+
+impl EvalSplit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Test => "test",
+        }
+    }
 }
 
 #[derive(Debug, Args)]

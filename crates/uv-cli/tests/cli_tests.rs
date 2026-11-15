@@ -480,6 +480,7 @@ fn import_json_preserves_user_data_and_quarantines_legacy_ai() {
         tags,
         people,
         smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
     };
     fs::write(
         lib_dir.join("library.json"),
@@ -880,6 +881,7 @@ fn import_json_round_trips_scenes_ocr_and_transcript() {
         tags: HashMap::new(),
         people: HashMap::new(),
         smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
     };
     fs::write(
         lib_dir.join("library.json"),
@@ -1061,6 +1063,7 @@ fn write_export_fixture_catalog(lib_dir: &Path) {
         tags,
         people,
         smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
     };
     fs::write(
         lib_dir.join("library.json"),

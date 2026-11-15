@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod commands;
+pub mod eval_set;
 pub mod fixtures;
 pub mod import_json;
 pub mod library_ops;
@@ -11,14 +12,19 @@ pub mod report;
 pub use cli::{
     BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
     CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbRestoreArgs,
-    DuplicatesArgs, EvalArgs, ExportJsonArgs, ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs,
-    SetupArgs,
+    DuplicatesArgs, EvalArgs, EvalBuildArgs, EvalCommand, EvalFreezeArgs, EvalRunArgs, EvalSplit,
+    ExportJsonArgs, ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,
     PeopleOut, SearchMomentOut, SearchOut, SetupOut, run_bench_ingest, run_bench_search,
     run_bench_suite, run_bench_thumbs, run_cli, run_db_check, run_duplicates, run_eval, run_index,
     run_people, run_search, run_setup,
+};
+pub use eval_set::{
+    EvalBaseline, EvalBuildOut, EvalFreezeOut, EvalLabel, EvalManifest, EvalManifestEntry,
+    EvalQuery, EvalQueryDraft, EvalSetQueryResult, EvalSetSummary, FrozenFile, FrozenSet,
+    run_eval_build, run_eval_freeze, run_eval_set, score_graded_ranking,
 };
 pub use fixtures::{
     LabeledQuery, PTBR_THEMES, default_100_labeled_queries, ensure_photos_fixture,

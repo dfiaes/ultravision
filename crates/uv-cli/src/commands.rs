@@ -27,8 +27,9 @@ use uv_search::SearchOrchestrator;
 use crate::cli::{
     BenchAppArgs, BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs,
     Cli, CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
-    IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
+    EvalCommand, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
+use crate::eval_set::{run_eval_build, run_eval_freeze, run_eval_set};
 use crate::fixtures::{
     ensure_photos_fixture, ensure_queries_and_golden, load_labeled_queries, resolve_library_paths,
 };
@@ -435,26 +436,102 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                 }
             }
         },
-        Command::Eval(args) => {
-            let out = run_eval(&args)?;
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out)
-                        .map_err(|e| UvError::InvalidInput(e.to_string()))?
-                );
-            } else {
-                println!(
-                    "eval ({} queries): Recall@10={:.4} MRR={:.4} nDCG@10={:.4} (p50={:.2}ms p95={:.2}ms)",
-                    out.summary.queries_evaluated,
-                    out.summary.recall_at_10,
-                    out.summary.mrr,
-                    out.summary.ndcg_at_10,
-                    out.summary.latency.p50_ms,
-                    out.summary.latency.p95_ms
-                );
+        Command::Eval { action, args } => match action {
+            Some(EvalCommand::Build(build_args)) => {
+                let out = run_eval_build(&build_args)?;
+                if build_args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    println!(
+                        "eval build: {} mídias, {} consultas ({} negativas) em {} [seed={}]",
+                        out.media, out.queries, out.negative_queries, out.set, out.seed
+                    );
+                    println!(
+                        "  revise {} e {} (F3.12) e rode `uv-cli eval freeze --set {}`",
+                        out.draft_queries, out.labels, out.set
+                    );
+                }
             }
-        }
+            Some(EvalCommand::Freeze(freeze_args)) => {
+                let out = run_eval_freeze(&freeze_args)?;
+                if freeze_args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    println!(
+                        "eval freeze: {} ({} mídias, {} consultas: {} dev / {} test, {} rótulos)",
+                        out.set_sha256,
+                        out.media_count,
+                        out.query_count,
+                        out.dev_queries,
+                        out.test_queries,
+                        out.label_count
+                    );
+                    println!(
+                        "  {} {}",
+                        if out.already_frozen {
+                            "já congelado (conteúdo idêntico):"
+                        } else {
+                            "congelado em"
+                        },
+                        out.frozen_path
+                    );
+                }
+            }
+            Some(EvalCommand::Run(run_args)) => {
+                let out = run_eval_set(&run_args)?;
+                if run_args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    println!(
+                        "eval run [{}] ({} consultas: {} positivas, {} negativas) Recall@10={:.4} MRR={:.4} nDCG@10={:.4} (p50={:.2}ms p95={:.2}ms) frozen={}",
+                        out.split,
+                        out.summary.queries_evaluated,
+                        out.summary.positive_queries,
+                        out.summary.negative_queries,
+                        out.summary.recall_at_10,
+                        out.summary.mrr,
+                        out.summary.ndcg_at_10,
+                        out.summary.latency.p50_ms,
+                        out.summary.latency.p95_ms,
+                        out.frozen
+                    );
+                    for result in &out.per_query {
+                        println!(
+                            "  {:<5} {:<4} R@10={:.3} MRR={:.3} nDCG@10={:.3} rel={} julgadas={} {:.2}ms  {:?}",
+                            result.id,
+                            if result.negative { "neg" } else { "pos" },
+                            result.recall_at_10,
+                            result.mrr,
+                            result.ndcg_at_10,
+                            result.relevant,
+                            result.judged,
+                            result.took_ms,
+                            result.query
+                        );
+                    }
+                }
+            }
+            None => {
+                let out = run_eval(&args)?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out)
+                            .map_err(|e| UvError::InvalidInput(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "eval ({} queries): Recall@10={:.4} MRR={:.4} nDCG@10={:.4} (p50={:.2}ms p95={:.2}ms)",
+                        out.summary.queries_evaluated,
+                        out.summary.recall_at_10,
+                        out.summary.mrr,
+                        out.summary.ndcg_at_10,
+                        out.summary.latency.p50_ms,
+                        out.summary.latency.p95_ms
+                    );
+                }
+            }
+        },
         Command::Setup(args) => {
             let out = run_setup(&args)?;
             if args.json {
@@ -1272,7 +1349,7 @@ pub fn run_bench_suite(args: &BenchSuiteArgs) -> Result<M0BenchmarkSuiteReport, 
     Ok(report)
 }
 
-fn ingest_directory_into_library(
+pub(crate) fn ingest_directory_into_library(
     db_path: &Path,
     cache_dir: &Path,
     root: &Path,
@@ -1339,7 +1416,9 @@ fn ensure_benchmark_library(
     Ok((db_path, cache_dir))
 }
 
-fn load_asset_rel_map(index: &SqliteVecIndex) -> Result<HashMap<AssetId, String>, UvError> {
+pub(crate) fn load_asset_rel_map(
+    index: &SqliteVecIndex,
+) -> Result<HashMap<AssetId, String>, UvError> {
     index.with_conn(|conn| {
         let mut stmt = conn
             .prepare("SELECT id, rel_path FROM assets")
@@ -1591,6 +1670,7 @@ fn prepare_bench_library(
         tags: HashMap::new(),
         people: HashMap::new(),
         smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
     };
     fs::write(
         dir.join("library.json"),

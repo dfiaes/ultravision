@@ -1,0 +1,1887 @@
+//! Real, frozen evaluation sets (F3.1): `build`, `freeze` and `run`.
+//!
+//! The set is derived exclusively from the user's library: media is copied under
+//! neutral names (`m0001.jpg`), query suggestions come from captions/tags that
+//! already exist in the database (never invented), and AI prelabels are marked
+//! `source = "ai_prelabel"` for the human review queue in the app (F3.12).
+//!
+//! `freeze` hashes `media/**` plus `queries.jsonl`/`labels.jsonl`; `run` ingests a
+//! throwaway copy of the set and records a baseline without touching the original
+//! library.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uv_core::{
+    AssetFilter, CancelToken, Reranker, SearchMode, SearchRequest, SearchToken, UvError, model_ids,
+};
+use uv_index::SqliteVecIndex;
+use uv_ingest::IngestProfile;
+use uv_ml::{BgeReranker, EmbeddingGemma2Embedder};
+use uv_search::SearchOrchestrator;
+
+use crate::cli::{CliSearchMode, EvalBuildArgs, EvalFreezeArgs, EvalRunArgs};
+use crate::commands::{ingest_directory_into_library, load_asset_rel_map};
+use crate::fixtures::resolve_library_paths;
+use crate::import_json::load_catalog;
+use crate::metrics::LatencySummary;
+use crate::report::write_json_pretty;
+
+const EVAL_SET_VERSION: u32 = 1;
+const SPLIT_TEST_MODULO: u64 = 5;
+
+/// `manifest.json`: provenance and metadata of every media file in the set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalManifest {
+    pub version: u32,
+    pub created_at_ms: i64,
+    pub seed: u64,
+    pub source_library: String,
+    pub count: usize,
+    pub entries: Vec<EvalManifestEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalManifestEntry {
+    /// Neutral file name inside `media/` (never contains query terms).
+    pub neutral: String,
+    /// Original path relative to the source volume (provenance only).
+    pub rel_path: String,
+    pub kind: String,
+    pub captured_at: Option<i64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<i64>,
+    pub sha256: String,
+}
+
+/// One line of `queries.draft.jsonl`: suggestion plus AI prelabels for review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalQueryDraft {
+    pub id: String,
+    pub query: String,
+    pub lang: String,
+    pub split: String,
+    #[serde(default)]
+    pub negative: bool,
+    /// `ai_prelabel` (real caption/tag evidence) or `negative_slot`.
+    #[serde(default)]
+    pub source: String,
+    /// Neutral media -> grade (0..=3) prefilled only from real caption/tag evidence.
+    #[serde(default)]
+    pub relevance: BTreeMap<String, u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_from: Vec<String>,
+}
+
+/// One line of `queries.jsonl`: the reviewed query list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalQuery {
+    pub id: String,
+    pub query: String,
+    #[serde(default = "default_lang")]
+    pub lang: String,
+    #[serde(default = "default_split")]
+    pub split: String,
+    #[serde(default)]
+    pub negative: bool,
+}
+
+/// One line of `labels.jsonl`: graded relevance (0..=3) of a media for a query.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalLabel {
+    pub query_id: String,
+    pub media: String,
+    pub grade: u8,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenFile {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// `frozen.json`: content hash of the whole set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenSet {
+    pub version: u32,
+    pub frozen_at_ms: i64,
+    pub set_sha256: String,
+    pub manifest_sha256: String,
+    pub media_count: usize,
+    pub query_count: usize,
+    pub label_count: usize,
+    pub files: Vec<FrozenFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalBuildOut {
+    pub set: String,
+    pub manifest: String,
+    pub media: usize,
+    pub queries: usize,
+    pub negative_queries: usize,
+    pub draft_queries: String,
+    pub labels: String,
+    pub labels_draft: String,
+    pub readme: String,
+    pub skipped_missing: usize,
+    pub seed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalFreezeOut {
+    pub set: String,
+    pub frozen_path: String,
+    pub set_sha256: String,
+    pub media_count: usize,
+    pub query_count: usize,
+    pub label_count: usize,
+    pub dev_queries: usize,
+    pub test_queries: usize,
+    pub already_frozen: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EvalSetSummary {
+    pub queries_evaluated: usize,
+    pub positive_queries: usize,
+    pub negative_queries: usize,
+    /// Negative queries that returned at least one moment in the top 10.
+    pub negative_with_hits: usize,
+    pub recall_at_10: f64,
+    pub mrr: f64,
+    pub ndcg_at_10: f64,
+    pub judged_media: usize,
+    pub latency: LatencySummary,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EvalSetQueryResult {
+    pub id: String,
+    pub query: String,
+    pub lang: String,
+    pub split: String,
+    pub negative: bool,
+    pub recall_at_10: f64,
+    pub mrr: f64,
+    pub ndcg_at_10: f64,
+    pub took_ms: f64,
+    pub judged: usize,
+    pub relevant: usize,
+    pub returned_top10: Vec<String>,
+}
+
+/// `baseline-<split>.json`: the recorded line of results for one split.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvalBaseline {
+    pub version: u32,
+    pub set: String,
+    pub split: String,
+    pub frozen: bool,
+    pub set_sha256: Option<String>,
+    pub created_at_ms: i64,
+    pub library_db: String,
+    pub mode: String,
+    pub model_ids: BTreeMap<String, String>,
+    pub summary: EvalSetSummary,
+    pub per_query: Vec<EvalSetQueryResult>,
+}
+
+fn default_lang() -> String {
+    "und".to_owned()
+}
+
+fn default_split() -> String {
+    "dev".to_owned()
+}
+
+fn invalid(msg: impl Into<String>) -> UvError {
+    UvError::InvalidInput(msg.into())
+}
+
+/// A media candidate read from the library database (or legacy JSON catalog).
+#[derive(Clone, Debug)]
+struct SourceAsset {
+    id: i64,
+    rel_path: String,
+    abs_path: PathBuf,
+    kind: String,
+    captured_at: Option<i64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    duration_ms: Option<i64>,
+    caption: Option<String>,
+    tags: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct QueryCandidate {
+    text: String,
+    norm: String,
+    source: &'static str,
+    media: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SplitQuota {
+    kind_rank: u8,
+    year: i32,
+    size: usize,
+    quota: usize,
+}
+
+/// Builds a neutral, deterministic evaluation set from a library.
+pub fn run_eval_build(args: &EvalBuildArgs) -> Result<EvalBuildOut, UvError> {
+    let (source, skipped_missing) = load_library_source(&args.library, args.root.as_deref())?;
+    if source.is_empty() {
+        return Err(invalid(format!(
+            "nenhuma mídia pronta encontrada em {}",
+            args.library.display()
+        )));
+    }
+    let count = args.count.max(1);
+    let selected = select_stratified(&source, count, args.seed);
+    if selected.is_empty() {
+        return Err(invalid("seleção determinística não retornou mídia"));
+    }
+    if skipped_missing > 0 {
+        eprintln!(
+            "[uv-cli eval build] aviso: {skipped_missing} mídia(s) do banco não foram encontradas no disco e ficaram fora do conjunto"
+        );
+    }
+    if selected.len() < count {
+        eprintln!(
+            "[uv-cli eval build] aviso: pedido de {count} mídias, biblioteca só tem {} disponível(is)",
+            selected.len()
+        );
+    }
+
+    let manifest_path = args.out.join("manifest.json");
+    if manifest_path.exists() && !args.force {
+        return Err(invalid(format!(
+            "conjunto já existe em {} (use --force para sobrescrever)",
+            args.out.display()
+        )));
+    }
+    let media_dir = args.out.join("media");
+    if media_dir.exists() {
+        fs::remove_dir_all(&media_dir)?;
+    }
+    fs::create_dir_all(&media_dir)?;
+    // A rebuilt set must not inherit a stale freeze, review or baseline.
+    for stale in ["queries.jsonl", "frozen.json"] {
+        let _ = fs::remove_file(args.out.join(stale));
+    }
+    let run_dir = args.out.join(".eval");
+    if run_dir.exists() {
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+    if let Ok(entries) = fs::read_dir(&args.out) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("baseline-") && name.ends_with(".json") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(selected.len());
+    let mut neutral_by_id: HashMap<i64, String> = HashMap::new();
+    for (index, asset) in selected.iter().enumerate() {
+        let ext = Path::new(&asset.rel_path)
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "bin".to_owned());
+        let neutral = format!("m{:04}.{ext}", index + 1);
+        let destination = media_dir.join(&neutral);
+        fs::copy(&asset.abs_path, &destination)?;
+        let sha256 = sha256_file(&destination)?;
+        neutral_by_id.insert(asset.id, neutral.clone());
+        entries.push(EvalManifestEntry {
+            neutral,
+            rel_path: asset.rel_path.clone(),
+            kind: asset.kind.clone(),
+            captured_at: asset.captured_at,
+            width: asset.width,
+            height: asset.height,
+            duration_ms: asset.duration_ms,
+            sha256,
+        });
+    }
+
+    let selected_with_neutral: Vec<(&SourceAsset, String)> = selected
+        .iter()
+        .filter_map(|asset| {
+            neutral_by_id
+                .get(&asset.id)
+                .map(|neutral| (asset, neutral.clone()))
+        })
+        .collect();
+    let drafts = suggest_queries(&selected_with_neutral, args.queries, args.seed);
+
+    let manifest = EvalManifest {
+        version: EVAL_SET_VERSION,
+        created_at_ms: uv_db::now_unix_ms(),
+        seed: args.seed,
+        source_library: args.library.display().to_string(),
+        count: entries.len(),
+        entries,
+    };
+    write_json_pretty(&manifest_path, &manifest)?;
+
+    let draft_queries = args.out.join("queries.draft.jsonl");
+    write_jsonl(&draft_queries, &drafts)?;
+
+    let labels_draft: Vec<EvalLabel> = drafts
+        .iter()
+        .filter(|draft| !draft.negative)
+        .flat_map(|draft| {
+            draft.relevance.iter().map(move |(media, grade)| EvalLabel {
+                query_id: draft.id.clone(),
+                media: media.clone(),
+                grade: *grade,
+                source: "ai_prelabel".to_owned(),
+            })
+        })
+        .collect();
+    let labels_draft_path = args.out.join("labels.draft.jsonl");
+    write_jsonl(&labels_draft_path, &labels_draft)?;
+
+    let labels_path = args.out.join("labels.jsonl");
+    fs::write(&labels_path, b"")?;
+
+    let readme_path = args.out.join("README.md");
+    fs::write(
+        &readme_path,
+        render_set_readme(&manifest, drafts.len(), &drafts),
+    )?;
+
+    Ok(EvalBuildOut {
+        set: args.out.display().to_string(),
+        manifest: manifest_path.display().to_string(),
+        media: manifest.entries.len(),
+        queries: drafts.len(),
+        negative_queries: drafts.iter().filter(|draft| draft.negative).count(),
+        draft_queries: draft_queries.display().to_string(),
+        labels: labels_path.display().to_string(),
+        labels_draft: labels_draft_path.display().to_string(),
+        readme: readme_path.display().to_string(),
+        skipped_missing,
+        seed: args.seed,
+    })
+}
+
+/// Freezes a set: validates the reviewed labels and hashes the whole content.
+pub fn run_eval_freeze(args: &EvalFreezeArgs) -> Result<EvalFreezeOut, UvError> {
+    let set = &args.set;
+    let manifest = load_manifest(set)?;
+    if args.accept_prelabels {
+        promote_prelabels(set)?;
+    }
+    let queries = load_queries(&set.join("queries.jsonl"))?;
+    let labels = load_labels(&set.join("labels.jsonl"))?;
+    validate_set(&manifest, &queries, &labels)?;
+    if !labels.iter().any(|label| label.grade == 0) {
+        eprintln!(
+            "[uv-cli eval freeze] aviso: nenhuma relevância 0 em labels.jsonl; marque mídias não relevantes para não inflar o Recall"
+        );
+    }
+
+    let files = compute_set_files(set)?;
+    let set_sha256 = hash_file_list(&files);
+    let frozen_path = set.join("frozen.json");
+    let mut already_frozen = false;
+    let frozen_at_ms = if frozen_path.is_file() {
+        let previous = load_frozen(set)?;
+        if previous.set_sha256 == set_sha256 {
+            already_frozen = true;
+            previous.frozen_at_ms
+        } else if !args.force {
+            return Err(invalid(format!(
+                "conjunto mudou desde o freeze ({} -> {}); use --force para refreezar",
+                previous.set_sha256, set_sha256
+            )));
+        } else {
+            uv_db::now_unix_ms()
+        }
+    } else {
+        uv_db::now_unix_ms()
+    };
+
+    let frozen = FrozenSet {
+        version: EVAL_SET_VERSION,
+        frozen_at_ms,
+        set_sha256: set_sha256.clone(),
+        manifest_sha256: sha256_file(&set.join("manifest.json"))?,
+        media_count: manifest.entries.len(),
+        query_count: queries.len(),
+        label_count: labels.len(),
+        files,
+    };
+    write_json_pretty(&frozen_path, &frozen)?;
+
+    Ok(EvalFreezeOut {
+        set: set.display().to_string(),
+        frozen_path: frozen_path.display().to_string(),
+        set_sha256,
+        media_count: frozen.media_count,
+        query_count: frozen.query_count,
+        label_count: frozen.label_count,
+        dev_queries: queries.iter().filter(|query| query.split == "dev").count(),
+        test_queries: queries.iter().filter(|query| query.split == "test").count(),
+        already_frozen,
+    })
+}
+
+/// Runs one split of a frozen set and writes `baseline-<split>.json`.
+pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
+    let set = &args.set;
+    let manifest = load_manifest(set)?;
+    let queries = load_queries(&set.join("queries.jsonl"))?;
+    let labels = load_labels(&set.join("labels.jsonl"))?;
+    if labels.is_empty() {
+        return Err(invalid(
+            "labels.jsonl está vazio: eval run não inventa métricas; rotule as consultas (0–3) e rode eval freeze",
+        ));
+    }
+    validate_set(&manifest, &queries, &labels)?;
+
+    let split = args.split.as_str();
+    let split_queries: Vec<&EvalQuery> = queries
+        .iter()
+        .filter(|query| query.split == split)
+        .collect();
+    if split_queries.is_empty() {
+        return Err(invalid(format!("nenhuma consulta no split '{split}'")));
+    }
+    if !split_queries.iter().any(|query| !query.negative) {
+        return Err(invalid(format!(
+            "split '{split}' não tem consulta positiva: nada para medir"
+        )));
+    }
+
+    let (frozen, set_sha256) = verify_frozen_if_present(set)?;
+    let media_dir = set.join("media");
+    if !media_dir.is_dir() {
+        return Err(invalid(format!(
+            "media/ ausente em {}: rode eval build",
+            set.display()
+        )));
+    }
+
+    // Throwaway library, rebuilt on every run so the baseline never reuses stale vectors.
+    let run_root = set.join(".eval").join(split);
+    if run_root.exists() {
+        fs::remove_dir_all(&run_root)?;
+    }
+    fs::create_dir_all(&run_root)?;
+    let db_path = run_root.join("library.db");
+    let cache_dir = run_root.join("cache");
+    ingest_directory_into_library(&db_path, &cache_dir, &media_dir, IngestProfile::M0Default)?;
+
+    let index = Arc::new(SqliteVecIndex::open(&db_path)?);
+    let rel_map = load_asset_rel_map(&index)?;
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let reranker = match args.mode {
+        CliSearchMode::Deep => Some(Arc::new(BgeReranker::default()) as Arc<dyn Reranker>),
+        CliSearchMode::Fast => None,
+    };
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), embedder, reranker);
+    let mode = match args.mode {
+        CliSearchMode::Fast => SearchMode::Fast,
+        CliSearchMode::Deep => SearchMode::Deep,
+    };
+
+    let mut grades_by_query: HashMap<&str, HashMap<String, u8>> = HashMap::new();
+    for label in &labels {
+        grades_by_query
+            .entry(label.query_id.as_str())
+            .or_default()
+            .insert(label.media.clone(), label.grade);
+    }
+
+    let cancel = CancelToken::new();
+    let mut per_query = Vec::with_capacity(split_queries.len());
+    let mut latencies = Vec::with_capacity(split_queries.len());
+    let mut sum_recall = 0.0;
+    let mut sum_mrr = 0.0;
+    let mut sum_ndcg = 0.0;
+    let mut positive_queries = 0usize;
+    let mut negative_queries = 0usize;
+    let mut negative_with_hits = 0usize;
+    let mut judged_media = 0usize;
+
+    for (position, query) in split_queries.iter().enumerate() {
+        let grades = grades_by_query
+            .get(query.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let started = Instant::now();
+        let out = orchestrator.search(
+            &SearchRequest {
+                query: query.query.clone(),
+                mode,
+                filters: AssetFilter::default(),
+                limit: 20,
+                group_into_moments: true,
+            },
+            SearchToken((position + 1) as u64),
+            &cancel,
+            &mut |_| {},
+        )?;
+        let took_ms = started.elapsed().as_secs_f64() * 1000.0;
+        latencies.push(took_ms);
+
+        let mut ranked = Vec::new();
+        let mut seen = HashSet::new();
+        for moment in &out.moments {
+            if let Some(rel_path) = rel_map.get(&moment.asset)
+                && seen.insert(rel_path.clone())
+            {
+                ranked.push(rel_path.clone());
+            }
+        }
+
+        let judged = grades.len();
+        judged_media += judged;
+        if query.negative {
+            negative_queries += 1;
+            let top10 = &ranked[..ranked.len().min(10)];
+            if !top10.is_empty() {
+                negative_with_hits += 1;
+            }
+            per_query.push(EvalSetQueryResult {
+                id: query.id.clone(),
+                query: query.query.clone(),
+                lang: query.lang.clone(),
+                split: query.split.clone(),
+                negative: true,
+                recall_at_10: 0.0,
+                mrr: 0.0,
+                ndcg_at_10: 0.0,
+                took_ms,
+                judged,
+                relevant: 0,
+                returned_top10: top10.to_vec(),
+            });
+            continue;
+        }
+
+        let relevant = grades.values().filter(|grade| **grade >= 1).count();
+        let (recall_at_10, mrr, ndcg_at_10) = score_graded_ranking(&ranked, &grades);
+        positive_queries += 1;
+        sum_recall += recall_at_10;
+        sum_mrr += mrr;
+        sum_ndcg += ndcg_at_10;
+        per_query.push(EvalSetQueryResult {
+            id: query.id.clone(),
+            query: query.query.clone(),
+            lang: query.lang.clone(),
+            split: query.split.clone(),
+            negative: false,
+            recall_at_10,
+            mrr,
+            ndcg_at_10,
+            took_ms,
+            judged,
+            relevant,
+            returned_top10: ranked.iter().take(10).cloned().collect(),
+        });
+    }
+
+    let denominator = positive_queries.max(1) as f64;
+    let summary = EvalSetSummary {
+        queries_evaluated: split_queries.len(),
+        positive_queries,
+        negative_queries,
+        negative_with_hits,
+        recall_at_10: sum_recall / denominator,
+        mrr: sum_mrr / denominator,
+        ndcg_at_10: sum_ndcg / denominator,
+        judged_media,
+        latency: LatencySummary::from_samples(&latencies),
+    };
+
+    let baseline = EvalBaseline {
+        version: EVAL_SET_VERSION,
+        set: set.display().to_string(),
+        split: split.to_owned(),
+        frozen,
+        set_sha256,
+        created_at_ms: uv_db::now_unix_ms(),
+        library_db: db_path.display().to_string(),
+        mode: match args.mode {
+            CliSearchMode::Fast => "fast".to_owned(),
+            CliSearchMode::Deep => "deep".to_owned(),
+        },
+        model_ids: collect_model_ids(&index, args.mode),
+        summary,
+        per_query,
+    };
+    write_json_pretty(&set.join(format!("baseline-{split}.json")), &baseline)?;
+    Ok(baseline)
+}
+
+/// Graded relevance metrics: Recall@10, MRR and nDCG@10 (`grade` 0..=3).
+pub fn score_graded_ranking(ranked: &[String], grades: &HashMap<String, u8>) -> (f64, f64, f64) {
+    let relevant: HashSet<&str> = grades
+        .iter()
+        .filter(|(_, grade)| **grade >= 1)
+        .map(|(media, _)| media.as_str())
+        .collect();
+    if relevant.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let mut deduped: Vec<&str> = Vec::new();
+    let mut seen = HashSet::new();
+    for media in ranked {
+        if seen.insert(media.as_str()) {
+            deduped.push(media.as_str());
+        }
+    }
+
+    let mut mrr = 0.0;
+    for (index, media) in deduped.iter().enumerate() {
+        if relevant.contains(media) {
+            mrr = 1.0 / ((index + 1) as f64);
+            break;
+        }
+    }
+
+    let top10 = &deduped[..deduped.len().min(10)];
+    let hits = top10
+        .iter()
+        .filter(|media| relevant.contains(**media))
+        .count();
+    let recall_at_10 = hits as f64 / relevant.len().min(10) as f64;
+
+    let mut dcg = 0.0;
+    for (index, media) in top10.iter().enumerate() {
+        let grade = grades.get(*media).copied().unwrap_or(0);
+        if grade >= 1 {
+            dcg += gain(grade) / ((index as f64) + 2.0).log2();
+        }
+    }
+    let mut ideal_grades: Vec<u8> = relevant
+        .iter()
+        .map(|media| grades.get(*media).copied().unwrap_or(1))
+        .collect();
+    ideal_grades.sort_unstable_by(|left, right| right.cmp(left));
+    let mut idcg = 0.0;
+    for (index, grade) in ideal_grades.iter().take(10).enumerate() {
+        idcg += gain(*grade) / ((index as f64) + 2.0).log2();
+    }
+    let ndcg_at_10 = if idcg > 0.0 { dcg / idcg } else { 0.0 };
+
+    (recall_at_10, mrr, ndcg_at_10)
+}
+
+fn gain(grade: u8) -> f64 {
+    (2_f64.powi(i32::from(grade)) - 1.0).max(0.0)
+}
+
+fn load_library_source(
+    library: &Path,
+    explicit_root: Option<&Path>,
+) -> Result<(Vec<SourceAsset>, usize), UvError> {
+    let (db_path, _) = resolve_library_paths(library);
+    if db_path.is_file() {
+        return load_db_source(&db_path, library, explicit_root);
+    }
+    let catalog_path = if library.is_dir() {
+        library.join("library.json")
+    } else {
+        library.to_path_buf()
+    };
+    if catalog_path.is_file() {
+        return load_json_source(&catalog_path, library);
+    }
+    Err(invalid(format!(
+        "biblioteca não encontrada: {} (esperado library.db ou library.json)",
+        library.display()
+    )))
+}
+
+/// Roots that may contain the indexed media: explicit `--root`, catalog meta roots,
+/// `root:<path>` volume ids, drive mount points, and the library directory itself.
+fn library_roots(
+    conn: &rusqlite::Connection,
+    library: &Path,
+    explicit: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |root: PathBuf| {
+        if !root.as_os_str().is_empty() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    };
+    if let Some(root) = explicit {
+        push(root.to_path_buf());
+    }
+    let meta = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'uv.catalog.meta'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok();
+    if let Some(raw) = meta
+        && let Ok(meta) = serde_json::from_str::<CatalogMetaRoots>(&raw)
+    {
+        for root in meta.roots {
+            push(root);
+        }
+    }
+    let volumes = conn
+        .prepare("SELECT id, mount_path FROM volumes")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default();
+    for (id, mount_path) in volumes {
+        if let Some(root) = id.strip_prefix("root:") {
+            push(PathBuf::from(root));
+        }
+        if let Some(mount_path) = mount_path {
+            push(PathBuf::from(mount_path));
+        }
+    }
+    push(library.to_path_buf());
+    roots
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CatalogMetaRoots {
+    #[serde(default)]
+    roots: Vec<PathBuf>,
+}
+
+fn load_db_source(
+    db_path: &Path,
+    library: &Path,
+    explicit_root: Option<&Path>,
+) -> Result<(Vec<SourceAsset>, usize), UvError> {
+    let conn = uv_db::open_rw(db_path)?;
+    let roots = library_roots(&conn, library, explicit_root);
+    let mut tags_by_asset: HashMap<i64, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT at.asset_id, t.name
+                 FROM asset_tags at
+                 JOIN tags t ON t.id = at.tag_id
+                 ORDER BY at.asset_id, t.name",
+            )
+            .map_err(|error| UvError::Database(error.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| UvError::Database(error.to_string()))?;
+        for row in rows {
+            let (asset_id, name) = row.map_err(|error| UvError::Database(error.to_string()))?;
+            tags_by_asset.entry(asset_id).or_default().push(name);
+        }
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.rel_path, a.kind, a.captured_at, a.width, a.height,
+                    a.duration_ms, a.ai_caption, a.volume_id, COALESCE(v.mount_path, '')
+             FROM assets a
+             JOIN volumes v ON v.id = a.volume_id
+             WHERE a.status = 'ready'
+             ORDER BY a.id",
+        )
+        .map_err(|error| UvError::Database(error.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })
+        .map_err(|error| UvError::Database(error.to_string()))?;
+
+    let mut assets = Vec::new();
+    let mut skipped_missing = 0usize;
+    for row in rows {
+        let (
+            id,
+            rel_path,
+            kind,
+            captured_at,
+            width,
+            height,
+            duration_ms,
+            caption,
+            volume_id,
+            mount_path,
+        ) = row.map_err(|error| UvError::Database(error.to_string()))?;
+        let abs_path = media_candidates(&roots, &volume_id, &mount_path, &rel_path)
+            .into_iter()
+            .find(|candidate| candidate.is_file());
+        let Some(abs_path) = abs_path else {
+            skipped_missing += 1;
+            continue;
+        };
+        assets.push(SourceAsset {
+            id,
+            rel_path,
+            abs_path,
+            kind,
+            captured_at,
+            width: width.and_then(|value| u32::try_from(value).ok()),
+            height: height.and_then(|value| u32::try_from(value).ok()),
+            duration_ms,
+            caption,
+            tags: tags_by_asset.remove(&id).unwrap_or_default(),
+        });
+    }
+    Ok((assets, skipped_missing))
+}
+
+fn media_candidates(
+    roots: &[PathBuf],
+    volume_id: &str,
+    mount_path: &str,
+    rel_path: &str,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = roots.iter().map(|root| root.join(rel_path)).collect();
+    if let Some(root) = volume_id.strip_prefix("root:") {
+        candidates.push(PathBuf::from(root).join(rel_path));
+    }
+    if !mount_path.is_empty() {
+        candidates.push(PathBuf::from(mount_path).join(rel_path));
+    }
+    candidates
+}
+
+fn load_json_source(
+    catalog_path: &Path,
+    library: &Path,
+) -> Result<(Vec<SourceAsset>, usize), UvError> {
+    let catalog = load_catalog(catalog_path)?;
+    let base = if library.is_dir() {
+        library.to_path_buf()
+    } else {
+        catalog_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    };
+    let mut assets = Vec::new();
+    let mut skipped_missing = 0usize;
+    for asset in &catalog.assets {
+        let abs_path = if asset.path.is_file() {
+            asset.path.clone()
+        } else {
+            let fallback = base.join(&asset.rel_path);
+            if fallback.is_file() {
+                fallback
+            } else {
+                skipped_missing += 1;
+                continue;
+            }
+        };
+        let mut tags = asset.ai_tags.clone();
+        for tag_id in &asset.tags {
+            if let Some(name) = catalog.tags.get(tag_id)
+                && !tags.contains(name)
+            {
+                tags.push(name.clone());
+            }
+        }
+        assets.push(SourceAsset {
+            id: asset.id,
+            rel_path: asset.rel_path.clone(),
+            abs_path,
+            kind: format!("{:?}", asset.kind).to_ascii_lowercase(),
+            captured_at: asset.captured_at_ms,
+            width: asset.width,
+            height: asset.height,
+            duration_ms: asset.duration_ms,
+            caption: asset.ai_caption.clone(),
+            tags,
+        });
+    }
+    Ok((assets, skipped_missing))
+}
+
+/// Deterministic stratified sample: quota per `(kind, year)`, ranked by hash(id, seed).
+fn select_stratified(assets: &[SourceAsset], count: usize, seed: u64) -> Vec<SourceAsset> {
+    let mut groups: BTreeMap<(u8, i32), Vec<(u64, &SourceAsset)>> = BTreeMap::new();
+    for asset in assets {
+        let key = (kind_rank(&asset.kind), year_from_ms(asset.captured_at));
+        groups
+            .entry(key)
+            .or_default()
+            .push((stable_score(seed, asset.id, &asset.rel_path), asset));
+    }
+    let total = assets.len();
+    let take = count.min(total);
+    if take == total {
+        let mut all: Vec<(u8, i32, u64, &SourceAsset)> = groups
+            .into_iter()
+            .flat_map(|((kind_rank, year), items)| {
+                items
+                    .into_iter()
+                    .map(move |(score, asset)| (kind_rank, year, score, asset))
+            })
+            .collect();
+        all.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then(left.1.cmp(&right.1))
+                .then(left.2.cmp(&right.2))
+                .then(left.3.rel_path.cmp(&right.3.rel_path))
+        });
+        return all
+            .into_iter()
+            .map(|(_, _, _, asset)| asset.clone())
+            .collect();
+    }
+
+    let mut quotas: Vec<SplitQuota> = groups
+        .iter()
+        .map(|((kind_rank, year), items)| {
+            let exact = take as f64 * items.len() as f64 / total as f64;
+            SplitQuota {
+                kind_rank: *kind_rank,
+                year: *year,
+                size: items.len(),
+                quota: exact.floor() as usize,
+            }
+        })
+        .collect();
+    let assigned: usize = quotas.iter().map(|quota| quota.quota).sum();
+    let mut remainder: Vec<(f64, u8, i32)> = groups
+        .iter()
+        .map(|((kind_rank, year), items)| {
+            let exact = take as f64 * items.len() as f64 / total as f64;
+            (exact - exact.floor(), *kind_rank, *year)
+        })
+        .collect();
+    remainder.sort_by(|left, right| {
+        right
+            .0
+            .total_cmp(&left.0)
+            .then(left.1.cmp(&right.1))
+            .then(left.2.cmp(&right.2))
+    });
+    for (_, kind_rank, year) in remainder.into_iter().take(take.saturating_sub(assigned)) {
+        if let Some(quota) = quotas
+            .iter_mut()
+            .find(|quota| quota.kind_rank == kind_rank && quota.year == year)
+            && quota.quota < quota.size
+        {
+            quota.quota += 1;
+        }
+    }
+
+    let mut selected = Vec::with_capacity(take);
+    for quota in &quotas {
+        let key = (quota.kind_rank, quota.year);
+        let Some(items) = groups.get_mut(&key) else {
+            continue;
+        };
+        items.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then(left.1.rel_path.cmp(&right.1.rel_path))
+        });
+        for (_, asset) in items.iter().take(quota.quota) {
+            selected.push((*asset).clone());
+        }
+    }
+    selected
+}
+
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "photo" => 0,
+        "video" => 1,
+        "audio" => 2,
+        _ => 3,
+    }
+}
+
+fn year_from_ms(timestamp_ms: Option<i64>) -> i32 {
+    let Some(ms) = timestamp_ms else {
+        return 0;
+    };
+    civil_year(ms.div_euclid(86_400_000))
+}
+
+/// Civil year from days since the Unix epoch (Howard Hinnant's algorithm).
+fn civil_year(days: i64) -> i32 {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    year as i32
+}
+
+fn stable_score(seed: u64, id: i64, rel_path: &str) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&seed.to_le_bytes());
+    hasher.update(&id.to_le_bytes());
+    hasher.update(rel_path.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest.as_bytes()[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+fn stable_hash_text(seed: u64, text: &str) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&seed.to_le_bytes());
+    hasher.update(text.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest.as_bytes()[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+/// Derives up to `limit` real query suggestions from captions/tags of the selected media.
+fn suggest_queries(
+    assets: &[(&SourceAsset, String)],
+    limit: usize,
+    seed: u64,
+) -> Vec<EvalQueryDraft> {
+    let mut candidates: BTreeMap<String, QueryCandidate> = BTreeMap::new();
+    for (asset, neutral) in assets {
+        for tag in &asset.tags {
+            let norm = normalize(tag);
+            if !is_usable_phrase(&norm) {
+                continue;
+            }
+            let candidate = candidates
+                .entry(norm.clone())
+                .or_insert_with(|| QueryCandidate {
+                    text: tag.trim().to_owned(),
+                    norm,
+                    source: "tag",
+                    media: BTreeSet::new(),
+                });
+            if candidate.source == "caption" {
+                candidate.source = "tag";
+                candidate.text = tag.trim().to_owned();
+            }
+            candidate.media.insert(neutral.clone());
+        }
+        if let Some(caption) = &asset.caption {
+            for (text, norm) in caption_phrases(caption) {
+                let candidate = candidates
+                    .entry(norm.clone())
+                    .or_insert_with(|| QueryCandidate {
+                        text,
+                        norm,
+                        source: "caption",
+                        media: BTreeSet::new(),
+                    });
+                candidate.media.insert(neutral.clone());
+            }
+        }
+    }
+
+    let mut ranked: Vec<QueryCandidate> = candidates
+        .into_values()
+        .filter(|candidate| !candidate.media.is_empty())
+        .collect();
+    ranked.sort_by(|left, right| {
+        right
+            .media
+            .len()
+            .cmp(&left.media.len())
+            .then(source_rank(left.source).cmp(&source_rank(right.source)))
+            .then(word_count(&right.norm).cmp(&word_count(&left.norm)))
+            .then(left.norm.cmp(&right.norm))
+    });
+
+    let mut drafts = Vec::new();
+    for candidate in ranked {
+        if drafts.len() >= limit {
+            break;
+        }
+        let relevance = grade_candidate(assets, &candidate);
+        if relevance.is_empty() {
+            continue;
+        }
+        let id = format!("q{:03}", drafts.len() + 1);
+        let suggested_from = relevance.keys().take(10).cloned().collect();
+        let split = if stable_hash_text(seed, &candidate.norm).is_multiple_of(SPLIT_TEST_MODULO) {
+            "test"
+        } else {
+            "dev"
+        };
+        drafts.push(EvalQueryDraft {
+            id,
+            query: candidate.text.clone(),
+            lang: detect_lang(&candidate.text).to_owned(),
+            split: split.to_owned(),
+            negative: false,
+            source: "ai_prelabel".to_owned(),
+            relevance,
+            suggested_from,
+        });
+    }
+
+    balance_splits(&mut drafts);
+    for (next_id, (query, lang, split)) in (drafts.len() + 1..).zip([
+        ("zebra em Marte", "pt-BR", "dev"),
+        ("zebra on Mars", "en", "test"),
+    ]) {
+        drafts.push(EvalQueryDraft {
+            id: format!("q{next_id:03}"),
+            query: query.to_owned(),
+            lang: lang.to_owned(),
+            split: split.to_owned(),
+            negative: true,
+            source: "negative_slot".to_owned(),
+            relevance: BTreeMap::new(),
+            suggested_from: Vec::new(),
+        });
+    }
+    drafts
+}
+fn source_rank(source: &str) -> u8 {
+    if source == "tag" { 0 } else { 1 }
+}
+
+fn word_count(norm: &str) -> usize {
+    norm.split(' ').filter(|word| !word.is_empty()).count()
+}
+
+fn grade_candidate(
+    assets: &[(&SourceAsset, String)],
+    candidate: &QueryCandidate,
+) -> BTreeMap<String, u8> {
+    let mut relevance = BTreeMap::new();
+    for (asset, neutral) in assets {
+        if asset
+            .tags
+            .iter()
+            .any(|tag| normalize(tag) == candidate.norm)
+        {
+            relevance.insert(neutral.clone(), 3);
+            continue;
+        }
+        if let Some(caption) = &asset.caption
+            && contains_phrase(&normalize(caption), &candidate.norm)
+        {
+            relevance.insert(neutral.clone(), 2);
+        }
+    }
+    relevance
+}
+
+fn contains_phrase(haystack: &str, needle: &str) -> bool {
+    let haystack: Vec<&str> = haystack
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let needle: Vec<&str> = needle.split(' ').filter(|word| !word.is_empty()).collect();
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn balance_splits(drafts: &mut [EvalQueryDraft]) {
+    if drafts.len() < 2 {
+        return;
+    }
+    if !drafts.iter().any(|draft| draft.split == "test")
+        && let Some(last) = drafts.last_mut()
+    {
+        last.split = "test".to_owned();
+    }
+    if !drafts.iter().any(|draft| draft.split == "dev")
+        && let Some(first) = drafts.first_mut()
+    {
+        first.split = "dev".to_owned();
+    }
+}
+
+/// Caption n-grams (2..=3 words) that start and end with a content word.
+fn caption_phrases(caption: &str) -> Vec<(String, String)> {
+    let tokens: Vec<&str> = caption
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for size in 2..=3 {
+        if tokens.len() < size {
+            continue;
+        }
+        for window in tokens.windows(size) {
+            let norm: Vec<String> = window.iter().map(|token| normalize(token)).collect();
+            if norm.iter().any(|token| token.is_empty()) {
+                continue;
+            }
+            let joined = norm.join(" ");
+            if !is_usable_phrase(&joined) {
+                continue;
+            }
+            if is_stopword(&norm[0]) || is_stopword(&norm[norm.len() - 1]) {
+                continue;
+            }
+            out.push((window.join(" "), joined));
+        }
+    }
+    out
+}
+
+fn is_usable_phrase(norm: &str) -> bool {
+    let tokens: Vec<&str> = norm.split(' ').filter(|token| !token.is_empty()).collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens.iter().all(|token| is_stopword(token)) {
+        return false;
+    }
+    if tokens
+        .iter()
+        .all(|token| token.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return false;
+    }
+    tokens.iter().all(|token| token.chars().count() >= 2)
+}
+
+fn normalize(text: &str) -> String {
+    uv_ml::tokenize_normalized(text).join(" ")
+}
+
+fn detect_lang(text: &str) -> &'static str {
+    if text
+        .to_lowercase()
+        .chars()
+        .any(|character| "áàâãéêíóôõúç".contains(character))
+    {
+        return "pt-BR";
+    }
+    let tokens = uv_ml::tokenize_normalized(text);
+    let pt_hits = tokens.iter().filter(|token| is_pt_stopword(token)).count();
+    let en_hits = tokens.iter().filter(|token| is_en_stopword(token)).count();
+    if pt_hits > en_hits {
+        "pt-BR"
+    } else if en_hits > pt_hits {
+        "en"
+    } else {
+        "und"
+    }
+}
+
+fn is_stopword(token: &str) -> bool {
+    is_pt_stopword(token) || is_en_stopword(token)
+}
+
+fn is_pt_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "a" | "o"
+            | "as"
+            | "os"
+            | "e"
+            | "de"
+            | "da"
+            | "do"
+            | "das"
+            | "dos"
+            | "em"
+            | "na"
+            | "no"
+            | "nas"
+            | "nos"
+            | "um"
+            | "uma"
+            | "uns"
+            | "umas"
+            | "com"
+            | "para"
+            | "pra"
+            | "por"
+            | "que"
+            | "se"
+            | "ao"
+            | "aos"
+            | "sobre"
+            | "entre"
+            | "sem"
+            | "foto"
+            | "imagem"
+    )
+}
+
+fn is_en_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "a" | "an"
+            | "the"
+            | "of"
+            | "on"
+            | "in"
+            | "at"
+            | "to"
+            | "and"
+            | "or"
+            | "with"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "by"
+            | "for"
+            | "from"
+            | "as"
+            | "it"
+            | "its"
+            | "his"
+            | "her"
+            | "their"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "image"
+            | "photo"
+            | "picture"
+    )
+}
+
+fn validate_set(
+    manifest: &EvalManifest,
+    queries: &[EvalQuery],
+    labels: &[EvalLabel],
+) -> Result<(), UvError> {
+    if queries.is_empty() {
+        return Err(invalid(
+            "queries.jsonl está vazio: revise queries.draft.jsonl e salve as consultas aprovadas",
+        ));
+    }
+    let media: HashSet<&str> = manifest
+        .entries
+        .iter()
+        .map(|entry| entry.neutral.as_str())
+        .collect();
+    if media.len() != manifest.entries.len() {
+        return Err(invalid("manifest.json tem nomes neutros duplicados"));
+    }
+    let query_by_id: HashMap<&str, &EvalQuery> = queries
+        .iter()
+        .map(|query| (query.id.as_str(), query))
+        .collect();
+    if query_by_id.len() != queries.len() {
+        return Err(invalid("queries.jsonl tem ids duplicados"));
+    }
+    for query in queries {
+        if query.split != "dev" && query.split != "test" {
+            return Err(invalid(format!(
+                "consulta {} tem split inválido ({:?}): use dev ou test",
+                query.id, query.split
+            )));
+        }
+    }
+
+    let mut grades: HashMap<&str, Vec<u8>> = HashMap::new();
+    let mut seen_labels: HashSet<(&str, &str)> = HashSet::new();
+    for label in labels {
+        let Some(query) = query_by_id.get(label.query_id.as_str()) else {
+            return Err(invalid(format!(
+                "labels.jsonl referencia consulta desconhecida: {}",
+                label.query_id
+            )));
+        };
+        if !media.contains(label.media.as_str()) {
+            return Err(invalid(format!(
+                "labels.jsonl referencia mídia fora do manifest: {}",
+                label.media
+            )));
+        }
+        if !seen_labels.insert((label.query_id.as_str(), label.media.as_str())) {
+            return Err(invalid(format!(
+                "labels.jsonl repete {} para a consulta {}",
+                label.media, label.query_id
+            )));
+        }
+        if label.grade > 3 {
+            return Err(invalid(format!(
+                "relevância inválida ({}) para {} em {}: use 0..=3",
+                label.grade, label.media, label.query_id
+            )));
+        }
+        if query.negative && label.grade > 0 {
+            return Err(invalid(format!(
+                "consulta negativa {} não pode ter mídia relevante ({})",
+                query.id, label.media
+            )));
+        }
+        grades
+            .entry(label.query_id.as_str())
+            .or_default()
+            .push(label.grade);
+    }
+
+    let mut missing = Vec::new();
+    for query in queries {
+        if query.negative {
+            continue;
+        }
+        let has_relevant = grades
+            .get(query.id.as_str())
+            .is_some_and(|values| values.iter().any(|grade| *grade >= 1));
+        if !has_relevant {
+            missing.push(query.id.as_str());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(invalid(format!(
+            "consultas sem mídia relevante rotulada: {}; eval run/freeze não inventa métricas",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn promote_prelabels(set: &Path) -> Result<(), UvError> {
+    let queries_path = set.join("queries.jsonl");
+    let labels_path = set.join("labels.jsonl");
+    let queries_missing = !queries_path.is_file() || fs::metadata(&queries_path)?.len() == 0;
+    let labels_missing = !labels_path.is_file() || fs::metadata(&labels_path)?.len() == 0;
+    if !queries_missing && !labels_missing {
+        return Ok(());
+    }
+    let drafts: Vec<EvalQueryDraft> = read_jsonl(&set.join("queries.draft.jsonl"))?;
+    if drafts.is_empty() {
+        return Err(invalid(
+            "queries.draft.jsonl está vazio: rode eval build antes de --accept-prelabels",
+        ));
+    }
+    if queries_missing {
+        let queries: Vec<EvalQuery> = drafts
+            .iter()
+            .map(|draft| EvalQuery {
+                id: draft.id.clone(),
+                query: draft.query.clone(),
+                lang: draft.lang.clone(),
+                split: draft.split.clone(),
+                negative: draft.negative,
+            })
+            .collect();
+        write_jsonl(&queries_path, &queries)?;
+    }
+    if labels_missing {
+        let labels: Vec<EvalLabel> = drafts
+            .iter()
+            .filter(|draft| !draft.negative)
+            .flat_map(|draft| {
+                draft.relevance.iter().map(move |(media, grade)| EvalLabel {
+                    query_id: draft.id.clone(),
+                    media: media.clone(),
+                    grade: *grade,
+                    source: "ai_prelabel".to_owned(),
+                })
+            })
+            .collect();
+        if labels.is_empty() {
+            return Err(invalid(
+                "pré-rótulos vazios: sem caption/tag real para rotular; revise no app (F3.12)",
+            ));
+        }
+        write_jsonl(&labels_path, &labels)?;
+    }
+    eprintln!(
+        "[uv-cli eval freeze] aviso: pré-rótulos de IA promovidos; revisão humana (F3.12) pendente"
+    );
+    Ok(())
+}
+
+fn compute_set_files(set: &Path) -> Result<Vec<FrozenFile>, UvError> {
+    let media_dir = set.join("media");
+    let media = collect_files(&media_dir)?;
+    if media.is_empty() {
+        return Err(invalid(format!(
+            "media/ vazio em {}: rode eval build",
+            set.display()
+        )));
+    }
+    let mut files = Vec::with_capacity(media.len() + 2);
+    for path in media {
+        files.push(frozen_file(set, &path)?);
+    }
+    for name in ["queries.jsonl", "labels.jsonl"] {
+        let path = set.join(name);
+        if !path.is_file() {
+            return Err(invalid(format!("{name} ausente em {}", set.display())));
+        }
+        files.push(frozen_file(set, &path)?);
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+
+fn frozen_file(set: &Path, path: &Path) -> Result<FrozenFile, UvError> {
+    Ok(FrozenFile {
+        path: rel_slash(path, set),
+        sha256: sha256_file(path)?,
+        bytes: fs::metadata(path)?.len(),
+    })
+}
+
+fn hash_file_list(files: &[FrozenFile]) -> String {
+    let mut hasher = Sha256::new();
+    for file in files {
+        hasher.update(file.path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(file.sha256.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn verify_frozen_if_present(set: &Path) -> Result<(bool, Option<String>), UvError> {
+    let frozen_path = set.join("frozen.json");
+    if !frozen_path.is_file() {
+        eprintln!(
+            "[uv-cli eval run] aviso: conjunto sem frozen.json; rode eval freeze para congelar"
+        );
+        return Ok((false, None));
+    }
+    let frozen = load_frozen(set)?;
+    let current = hash_file_list(&compute_set_files(set)?);
+    if current != frozen.set_sha256 {
+        return Err(invalid(format!(
+            "conjunto modificado após o freeze ({} != {}); refaça eval freeze --force",
+            current, frozen.set_sha256
+        )));
+    }
+    Ok((true, Some(frozen.set_sha256)))
+}
+
+fn load_manifest(set: &Path) -> Result<EvalManifest, UvError> {
+    let path = set.join("manifest.json");
+    if !path.is_file() {
+        return Err(invalid(format!(
+            "manifest.json ausente em {}: rode eval build",
+            set.display()
+        )));
+    }
+    let raw = fs::read_to_string(&path)?;
+    serde_json::from_str(&raw).map_err(|error| invalid(format!("manifest.json inválido: {error}")))
+}
+
+fn load_queries(path: &Path) -> Result<Vec<EvalQuery>, UvError> {
+    if !path.is_file() {
+        return Err(invalid(format!(
+            "queries.jsonl ausente em {}: revise queries.draft.jsonl e salve as consultas aprovadas",
+            path.parent().unwrap_or_else(|| Path::new(".")).display()
+        )));
+    }
+    read_jsonl(path)
+}
+
+fn load_labels(path: &Path) -> Result<Vec<EvalLabel>, UvError> {
+    if !path.is_file() {
+        return Err(invalid(
+            "labels.jsonl ausente: rotule as consultas (0–3) antes de rodar",
+        ));
+    }
+    read_jsonl(path)
+}
+
+fn load_frozen(set: &Path) -> Result<FrozenSet, UvError> {
+    let raw = fs::read_to_string(set.join("frozen.json"))?;
+    serde_json::from_str(&raw).map_err(|error| invalid(format!("frozen.json inválido: {error}")))
+}
+
+fn collect_model_ids(index: &SqliteVecIndex, mode: CliSearchMode) -> BTreeMap<String, String> {
+    let mut models = BTreeMap::new();
+    models.insert(
+        "embed_text".to_owned(),
+        model_ids::EMBED_GEMMA2_TEXT.to_string(),
+    );
+    models.insert(
+        "embed_vision".to_owned(),
+        model_ids::EMBED_GEMMA2_VISION.to_string(),
+    );
+    if matches!(mode, CliSearchMode::Deep) {
+        models.insert("rerank".to_owned(), model_ids::RERANK_BGE_V2_M3.to_string());
+    }
+    let recorded = index.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT stage, model_id
+                 FROM asset_stage_status
+                 WHERE status = 'done' AND model_id IS NOT NULL AND model_id <> ''
+                 GROUP BY stage
+                 ORDER BY stage",
+            )
+            .map_err(|error| UvError::Database(error.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| UvError::Database(error.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|error| UvError::Database(error.to_string()))?);
+        }
+        Ok(out)
+    });
+    if let Ok(recorded) = recorded {
+        for (stage, model_id) in recorded {
+            models.insert(format!("stage.{stage}"), model_id);
+        }
+    }
+    models
+}
+
+fn collect_files(root: &Path) -> Result<Vec<PathBuf>, UvError> {
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return Ok(out);
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<fs::DirEntry> = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                out.push(entry.path());
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn rel_slash(path: &Path, base: &Path) -> String {
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn sha256_file(path: &Path) -> Result<String, UvError> {
+    let mut hasher = Sha256::new();
+    let mut file = File::open(path)?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, UvError> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item: T = serde_json::from_str(trimmed).map_err(|error| {
+            invalid(format!(
+                "JSONL inválido na linha {} de {}: {error}",
+                index + 1,
+                path.display()
+            ))
+        })?;
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn write_jsonl<T: Serialize>(path: &Path, items: &[T]) -> Result<(), UvError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    for item in items {
+        serde_json::to_writer(&mut writer, item)
+            .map_err(|error| invalid(format!("erro ao serializar JSONL: {error}")))?;
+        writeln!(writer)?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn render_set_readme(
+    manifest: &EvalManifest,
+    query_count: usize,
+    drafts: &[EvalQueryDraft],
+) -> String {
+    let dev = drafts.iter().filter(|draft| draft.split == "dev").count();
+    let test = drafts.iter().filter(|draft| draft.split == "test").count();
+    let negatives = drafts.iter().filter(|draft| draft.negative).count();
+    format!(
+        r#"# Conjunto de avaliação UltraVision (F3.1)
+
+Gerado por `uv-cli eval build` a partir de `{source}` com seed `{seed}`.
+
+- mídia: **{media}** arquivos em `media/` com nomes neutros (`m0001.<ext>`);
+  `manifest.json` guarda o `rel_path` original, dimensões, duração e SHA-256;
+- consultas sugeridas: **{queries}** ({negatives} negativas) em `queries.draft.jsonl`,
+  derivadas de captions/tags reais (nunca inventadas), split dev={dev} / test={test};
+- relevância graduada: **0–3** por mídia; `labels.draft.jsonl` traz o pré-rótulo de IA
+  (`source: "ai_prelabel"`) e `labels.jsonl` começa vazio.
+
+## Fluxo
+
+1. **build** — `uv-cli eval build --library <biblioteca> --out <conjunto> --count 200 --queries 50 --seed 42`
+   copia a mídia, sorteia de forma determinística (hash do id + seed, estratificado por
+   tipo e ano) e escreve `manifest.json`, `queries.draft.jsonl`, `labels.draft.jsonl`,
+   `labels.jsonl` vazio e este README. Nada de mídia sintética entra no conjunto real.
+2. **revisão (F3.12)** — no app, revisar as consultas e a relevância 0–3 de cada mídia.
+   Ajustar termos (adultos, gírias PT-BR, inglês) e consultas negativas. Salvar a lista
+   aprovada em `queries.jsonl` e os rótulos finais em `labels.jsonl`
+   (`{{"query_id","media","grade","source"}}`). Sem revisão, é possível promover os
+   pré-rótulos com `eval freeze --accept-prelabels` (os rótulos ficam com
+   `source: "ai_prelabel"`).
+3. **freeze** — `uv-cli eval freeze --set <conjunto>` exige `queries.jsonl`/`labels.jsonl`
+   completos, calcula SHA-256 de `media/**` + arquivos de rótulo e grava `frozen.json`.
+   Refreeze com hash diferente é recusado (use `--force` de forma consciente).
+4. **run** — `uv-cli eval run --set <conjunto> --split dev|test [--json]` monta um banco
+   temporário em `.eval/<split>/` (a biblioteca original não é tocada), roda o
+   `SearchOrchestrator` para cada consulta e grava `baseline-<split>.json` com
+   Recall@10, MRR, nDCG@10 (relevância graduada), latência e `model_ids`.
+5. **baseline** — o JSON registrado é a referência de F3.1: nada entra sem ganho medido
+   nele. Consultas negativas não entram na média (não têm mídia relevante); elas contam
+   em `negative_queries`/`negative_with_hits`.
+
+## Regras
+
+- nomes neutros não contêm termos das consultas; o índice de busca só vê `media/**`;
+- `manifest.json` existe para proveniência e **não** deve ser indexado;
+- `labels.jsonl` com relevância 0 explícita é recomendado: sem ela o Recall é inflado
+  (o `eval freeze` avisa quando não há nenhuma);
+- `eval run` nunca inventa métricas: sem rótulos ele falha com mensagem clara.
+"#,
+        source = manifest.source_library,
+        seed = manifest.seed,
+        media = manifest.entries.len(),
+        queries = query_count,
+        negatives = negatives,
+        dev = dev,
+        test = test,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graded_metrics_reward_higher_grades() {
+        let grades: HashMap<String, u8> = [
+            ("a.jpg".to_owned(), 3),
+            ("b.jpg".to_owned(), 1),
+            ("c.jpg".to_owned(), 0),
+        ]
+        .into_iter()
+        .collect();
+        let ranked = vec!["c.jpg".to_owned(), "a.jpg".to_owned(), "b.jpg".to_owned()];
+        let (recall, mrr, ndcg) = score_graded_ranking(&ranked, &grades);
+        assert!((recall - 1.0).abs() < 1e-9);
+        assert!((mrr - 0.5).abs() < 1e-9);
+        assert!(ndcg > 0.0 && ndcg <= 1.0);
+        assert!(score_graded_ranking(&[], &grades).0 == 0.0);
+    }
+
+    #[test]
+    fn stratified_selection_is_deterministic_and_respects_count() {
+        let assets: Vec<SourceAsset> = (0..10)
+            .map(|index| SourceAsset {
+                id: index,
+                rel_path: format!("p{index}.jpg"),
+                abs_path: PathBuf::from(format!("p{index}.jpg")),
+                kind: if index % 3 == 0 { "video" } else { "photo" }.to_owned(),
+                captured_at: Some((1_600_000_000_000_i64) + index * 86_400_000),
+                width: Some(10),
+                height: Some(10),
+                duration_ms: None,
+                caption: None,
+                tags: Vec::new(),
+            })
+            .collect();
+        let first = select_stratified(&assets, 4, 42);
+        let second = select_stratified(&assets, 4, 42);
+        let other = select_stratified(&assets, 4, 7);
+        assert_eq!(first.len(), 4);
+        let paths = |items: &[SourceAsset]| {
+            items
+                .iter()
+                .map(|asset| asset.rel_path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&first), paths(&second));
+        assert_ne!(paths(&first), paths(&other));
+        assert!(first.iter().any(|asset| asset.kind == "video"));
+    }
+
+    #[test]
+    fn caption_phrases_keep_real_contiguous_words() {
+        let phrases = caption_phrases("a dog running on the beach");
+        let texts: Vec<&str> = phrases.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(texts.contains(&"dog running"));
+        assert!(!texts.contains(&"running on the"));
+        assert!(!texts.contains(&"a dog"));
+        assert!(contains_phrase("dog running beach", "dog running"));
+        assert!(!contains_phrase("dog running beach", "running dog"));
+    }
+
+    #[test]
+    fn language_detection_keeps_ptbr_and_english() {
+        assert_eq!(detect_lang("pôr do sol na praia"), "pt-BR");
+        assert_eq!(detect_lang("dog on the beach"), "en");
+        assert_eq!(detect_lang("praia"), "und");
+    }
+}
