@@ -23,7 +23,7 @@
 | F2.17 | Garantir “reply ⇒ durável” no `DbWriterActor`: responder ao produtor só depois do `COMMIT` do micro-lote (ou reenviar erro de commit); teste com falha de commit | S | feito | 3aef383 | `Reply` adiado pós-COMMIT; 2 testes; `xtask ci` verde | Produtor sequencial de bulk deixa de coalescer |
 | F2.18 | Não reescrever `library.json` inteiro a cada edição no modo DB: marcar dirty e exportar pelo debounce existente (F1.12), mantendo o DB imediato | S | feito | fce3639 | debounce 5 s + flush no shutdown; 2 testes; `xtask ci` verde | Tick de 5 s sem teste dedicado (coberto por flush) |
 | F2.19 | Matryoshka no fallback SQL: aceitar `m.dim >= q.dim`, truncar/renormalizar a linha e cobrir 768d×256d com teste comparando com a matriz | S | feito | 269b723 | 4 testes; fallback vs matriz Δcos < 1e-3; `xtask ci` verde | Fallback não deduplica por asset no stage-1 |
-| F2.20 | Preservar bbox/confiança/idioma do OCR e idioma da transcrição no round-trip; evitar que `save_assets` sobrescreva evidência real com defaults | S | pendente | — | — | — |
+| F2.20 | Preservar bbox/confiança/idioma do OCR e idioma da transcrição no round-trip; evitar que `save_assets` sobrescreva evidência real com defaults | S | feito | f185302 | bbox/confiança/lang no snippet; round-trip e `save_assets` testados | `model_id` por bloco de OCR e `transcript_words`/`scene_id` pendentes |
 
 ## Aceite (50k sintéticos, hardware D9)
 
