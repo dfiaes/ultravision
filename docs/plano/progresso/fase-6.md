@@ -14,7 +14,7 @@
 | F6.8 | Índice ANN, somente depois de medir a força bruta em 50k | pendente | — |
 | F6.9 | `LICENSE`, `CONTRIBUTING`, `SECURITY` e política de privacidade | pendente | — |
 | F6.10 | Crash reporting e telemetria opt-in, desligados por padrão | pendente | — |
-| F6.11 | CI remoto (se D7 impedir em F0.17) | pendente | Condicional |
+| F6.11 | CI remoto (adiado de F0.17; sem remote/`gh`) | pendente | Condicional; ver ADR 0002 |
 
 ## Aceite
 

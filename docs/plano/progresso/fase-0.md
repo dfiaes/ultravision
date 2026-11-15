@@ -20,7 +20,7 @@
 | F0.14 | Fixar toolchain | H | feito | c788fcc | `rustc 1.100.0`; override ativo; `fmt`/`check` ok | Toolchain exato instalado |
 | F0.15 | README e gate-m0 refletem o estado real | H | pendente | — | — | — |
 | F0.16 | Proveniência e quarentena do legado | S | pendente | — | — | — |
-| F0.17 | CI remoto mínimo ou `ci-local` + hook | H | pendente | — | — | — |
+| F0.17 | CI remoto mínimo ou `ci-local` + hook | H | feito | 825e41b | `cargo xtask ci-local` ok; hook validado | Sem remote/`gh`: D7 adiado para F6.11; ADR `docs/adr/0002` |
 | F0.18 | Linha de base reproduzível | S | pendente | — | — | — |
 | F0.19 | Testes de falha de persistência | S | pendente | — | — | — |
 

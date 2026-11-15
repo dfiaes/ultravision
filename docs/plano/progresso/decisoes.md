@@ -6,6 +6,7 @@
 | # | Data | Decisão | Motivo | Impacto |
 |---|---|---|---|---|
 | O1 | 2026-11-14 | Estender `F0.12` de `uv-ml` para o workspace inteiro | Erros em `uv-app`/`uv-cli` só apareceram depois que `uv-ml` compilou; o aceite da fase exige clippy limpo | Correções mecânicas em 4 crates; nenhuma renuneração |
+| O2 | 2026-11-14 | D7: adiar o CI remoto para `F6.11` e entregar `xtask ci-local` + hook de pré-push | Repositório sem remote Git, sem `gh` e sem `.github/workflows` | Gate local herméticos; CI remoto não bloqueia a Fase 0 |
 
 ## Pendentes
 
@@ -17,7 +18,6 @@
 | D4 | Regra de `cfg` | Mover para `uv-platform`; exceção estreita para DLL do ORT | F0.13 |
 | D5 | HEIC/AVIF | FFmpeg sidecar; se ausente, sem preview | F0.9 |
 | D6 | Windows-only | Sim, por enquanto | F0.13, F6 |
-| D7 | CI remoto | GitHub Actions Windows com testes herméticos | F0.17 |
 | D8 | Distribuição/licença dos modelos | Download sob demanda + hash; bundle offline opcional | F3.2, F3.5 |
 | D9 | Hardware de referência | Windows 11, 16 GB, RTX 3060 6 GB, NVMe | Fases 1–4 |
 | D10 | Conteúdo adulto | Score local, filtro opcional desligado por padrão | F3.8 |
