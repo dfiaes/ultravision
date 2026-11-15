@@ -16,7 +16,7 @@
 | F1.10 | Visualizador com thumb_1024 e decode em worker | S | pendente | — | — | — |
 | F1.11 | Player reutiliza textura; aviso sem FFmpeg | H | pendente | — | — | — |
 | F1.12 | JSON compacto, 30 s e fim do scan | H | feito | 2978785 | JSON compacto; persist a cada 30 s; `xtask ci` verde | I/O durante scan reduzido |
-| F1.13 | Scan por HashMap e mtime/tamanho antes de hash | S | pendente | — | — | — |
+| F1.13 | Scan por HashMap e mtime/tamanho antes de hash | S | feito | add5c72 | teste de renomeação por hash; `xtask ci` verde | Índices de caminho/tamanho por scan; hash só com candidato de mesmo tamanho |
 | F1.14 | Remover filename/path do blob semântico | H | feito | ef86d93 | teste de nomes renomeados; `xtask ci` verde | Bônus lexical de filename separado, peso 0,4 |
 | F1.15 | Benchmark de regressão | S | pendente | — | — | — |
 
