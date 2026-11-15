@@ -723,8 +723,22 @@ fn search_pause_resume_and_remove_root_behavior() {
             remove_assets: true,
         })
         .expect("remove root");
-    std::thread::sleep(Duration::from_millis(120));
-    let snap = service.snapshot();
+    // The service applies RemoveRoot asynchronously; poll instead of sleeping a fixed 120 ms so
+    // the assertion is not sensitive to machine load.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let snap = loop {
+        let snap = service.snapshot();
+        if snap.roots.is_empty() && snap.assets.is_empty() {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "RemoveRoot did not apply: roots={}, assets={}",
+            snap.roots.len(),
+            snap.assets.len()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(snap.roots.is_empty());
     assert!(snap.assets.is_empty());
 
