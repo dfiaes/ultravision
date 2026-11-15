@@ -2,6 +2,7 @@
 
 pub mod duplicates;
 pub mod f16;
+pub mod matrix;
 pub mod personalizer;
 pub mod rrf;
 pub mod vec_index;
@@ -12,6 +13,7 @@ pub use duplicates::{
 };
 
 pub use f16::{decode_f16_bytes, encode_f16_slice, f16_to_f32, f32_to_f16};
+pub use matrix::{DEFAULT_MATRIX_BUDGET_BYTES, MatrixCacheStats, MatrixEntryStats, VectorMatrix};
 pub use personalizer::{CandidateFeatures, FeedbackKind, LinearPersonalizer, PersonalizerWeights};
 pub use rrf::{
     AssetMetadataHint, ChannelBreakdown, ChannelHit, FusedCandidate, RrfChannel, RrfConfig,

@@ -6,11 +6,11 @@ use uv_core::{
 };
 use uv_db::{
     AssetRepo, AssetStatus, CapturedSrc, NewAsset, NewOcrBlock, NewTranscriptSegment,
-    PersonFaceRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
+    NewVectorEntry, PersonFaceRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
 };
 use uv_index::{
     AssetMetadataHint, CandidateFeatures, ChannelHit, FeedbackKind, LinearPersonalizer, RrfChannel,
-    RrfConfig, SqliteVecIndex, f16_to_f32, f32_to_f16, fuse_rrf,
+    RrfConfig, SqliteVecIndex, encode_f16_slice, f16_to_f32, f32_to_f16, fuse_rrf,
 };
 
 fn seed_asset(
@@ -99,6 +99,50 @@ fn normalized(mut v: Vec<f32>) -> Vec<f32> {
         *x /= n;
     }
     v
+}
+
+/// Quantized stage-1 payload (`i8[dim]`) matching `values`.
+fn i8_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .map(|v| (v * 127.0).round().clamp(-127.0, 127.0) as i8 as u8)
+        .collect()
+}
+
+/// Inserts a vector the way the service does: `i8[dim]` search blob plus an `fp16` full blob.
+fn seed_vector(
+    conn: &rusqlite::Connection,
+    space: Space,
+    model: ModelId,
+    asset: AssetId,
+    values: &[f32],
+) -> i64 {
+    uv_db::SearchRepo::insert_vector(
+        conn,
+        &NewVectorEntry {
+            space,
+            embedding: i8_bytes(values),
+            ref_kind: if space == Space::Face {
+                RefKind::Face
+            } else {
+                RefKind::Photo
+            },
+            ref_id: Some(asset),
+            asset_id: asset,
+            scene_id: None,
+            frame_id: None,
+            ts_ms: None,
+            model_id: model.as_str().to_owned(),
+            dim: i32::try_from(values.len()).unwrap(),
+            created_at: 1000,
+            full_blob_f16: if space == Space::Face {
+                None
+            } else {
+                Some(encode_f16_slice(values))
+            },
+        },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -692,4 +736,289 @@ fn linear_personalizer_learns_from_feedback_and_reranks() {
     ]);
     assert_eq!(ranked[0].0, "asset_2");
     assert!(ranked[0].1 > ranked[1].1);
+}
+
+#[test]
+fn matrix_loads_contiguous_f16_rows_and_knn_orders_by_cosine() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let (a1, a2, a3) = index
+        .with_conn(|c| {
+            let a1 = seed_asset(c, "v1", "m1.jpg", AssetKind::Photo, 100, 0, false);
+            let a2 = seed_asset(c, "v1", "m2.jpg", AssetKind::Photo, 200, 0, false);
+            let a3 = seed_asset(c, "v1", "m3.jpg", AssetKind::Photo, 300, 0, false);
+            seed_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a1,
+                &[1.0, 0.0, 0.0, 0.0],
+            );
+            seed_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a2,
+                &[0.6, 0.8, 0.0, 0.0],
+            );
+            seed_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a3,
+                &[-1.0, 0.0, 0.0, 0.0],
+            );
+            Ok((a1, a2, a3))
+        })
+        .unwrap();
+
+    let matrix = index.load_matrix(Space::Visual).unwrap();
+    assert_eq!(matrix.space, Space::Visual);
+    assert_eq!(matrix.dim, 4);
+    assert_eq!(matrix.rows(), 3);
+    assert_eq!(matrix.asset_ids, vec![a1, a2, a3]);
+    assert_eq!(matrix.row_ids.len(), 3);
+    assert_eq!(matrix.model_id, model_ids::EMBED_GEMMA2_VISION.as_str());
+    assert_eq!(matrix.data.len(), 12, "rows * dim fp16 elements");
+    assert_eq!(matrix.row_norms.len(), 3);
+    assert_eq!(matrix.skipped_rows, 0);
+    assert!((matrix.row_f32(0)[0] - 1.0).abs() < 1e-3);
+
+    let hits = index
+        .knn_matrix(Space::Visual, &[1.0, 0.0, 0.0, 0.0], 3)
+        .unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].0, a1);
+    assert!((hits[0].1 - 1.0).abs() < 1e-2);
+    assert_eq!(hits[1].0, a2);
+    assert!((hits[1].1 - 0.6).abs() < 1e-2);
+    assert_eq!(hits[2].0, a3);
+    assert!(hits[2].1 < -0.9);
+
+    // The second access is a cache hit, not another SQLite load.
+    let again = index.load_matrix(Space::Visual).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&matrix, &again));
+    let stats = index.matrix_cache_stats().unwrap();
+    assert_eq!(stats.loads, 1);
+    assert_eq!(stats.hits, 2, "knn_matrix + second load_matrix");
+    assert_eq!(stats.entries.len(), 1);
+    assert_eq!(stats.entries[0].space, "visual");
+    assert_eq!(stats.entries[0].rows, 3);
+    assert_eq!(stats.entries[0].dim, 4);
+    assert_eq!(
+        index.matrix_bytes(Space::Visual).unwrap(),
+        matrix.byte_size()
+    );
+    assert_eq!(index.matrix_bytes(Space::Audio).unwrap(), 0);
+    assert_eq!(stats.resident_bytes, matrix.byte_size());
+
+    // Matryoshka: a 2d query is scored on the first two components of the 4d rows.
+    let truncated = index.knn_matrix(Space::Visual, &[1.0, 0.0], 2).unwrap();
+    assert_eq!(truncated[0].0, a1);
+    assert_eq!(truncated[1].0, a2);
+
+    // Unknown spaces load as an empty matrix instead of failing.
+    let empty = index.load_matrix(Space::Audio).unwrap();
+    assert_eq!(empty.rows(), 0);
+    assert_eq!(empty.dim, 0);
+    assert!(
+        index
+            .knn_matrix(Space::Audio, &[1.0, 0.0], 5)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn knn_falls_back_to_row_scan_and_uses_resident_matrix() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let (a1, a2) = index
+        .with_conn(|c| {
+            let a1 = seed_asset(c, "v1", "m1.jpg", AssetKind::Photo, 100, 0, false);
+            let a2 = seed_asset(c, "v1", "m2.jpg", AssetKind::Photo, 200, 0, false);
+            seed_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a1,
+                &[1.0, 0.0, 0.0, 0.0],
+            );
+            seed_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a2,
+                &[0.0, 1.0, 0.0, 0.0],
+            );
+            Ok((a1, a2))
+        })
+        .unwrap();
+
+    let query = i8_bytes(&[1.0, 0.0, 0.0, 0.0]);
+    let q = KnnQuery {
+        space: Space::Visual,
+        model: model_ids::EMBED_GEMMA2_VISION,
+        vector: &query,
+        dim: 4,
+        k: 2,
+        filter: None,
+    };
+
+    // Nothing is resident yet: the SQL row scan answers and no matrix is loaded.
+    let before = index.knn(&q).unwrap();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].vec_rowid, 1);
+    assert!(before[0].distance < before[1].distance);
+    assert_eq!(index.matrix_cache_stats().unwrap().loads, 0);
+
+    // Once the matrix is resident, knn scores it in memory (one cache hit).
+    let matrix = index.load_matrix(Space::Visual).unwrap();
+    assert_eq!(matrix.asset_ids, vec![a1, a2]);
+    let after = index.knn(&q).unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].vec_rowid, matrix.row_ids[0]);
+    assert!((after[0].distance - before[0].distance).abs() < 1e-2);
+    assert_eq!(index.matrix_cache_stats().unwrap().hits, 1);
+
+    // A query for another model must not use this matrix (single-model isolation).
+    let foreign = index
+        .knn(&KnnQuery {
+            model: ModelId::new("embed.foreign@9.9@fp16"),
+            ..q
+        })
+        .unwrap();
+    assert!(foreign.is_empty());
+    assert_eq!(
+        index.matrix_cache_stats().unwrap().hits,
+        1,
+        "foreign model must fall back to SQL"
+    );
+
+    // Writes invalidate the cached matrix so stale vectors are never served.
+    index.delete_asset(a2).unwrap();
+    assert!(!index.is_matrix_cached(Space::Visual).unwrap());
+    assert_eq!(index.matrix_bytes(Space::Visual).unwrap(), 0);
+}
+
+#[test]
+fn matrix_cache_respects_budget_and_evicts_lru() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    index
+        .with_conn(|c| {
+            let a1 = seed_asset(c, "v1", "m1.jpg", AssetKind::Photo, 100, 0, false);
+            let a2 = seed_asset(c, "v1", "m2.jpg", AssetKind::Photo, 200, 0, false);
+            seed_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a1,
+                &[1.0, 0.0, 0.0, 0.0],
+            );
+            seed_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a2,
+                &[0.0, 1.0, 0.0, 0.0],
+            );
+            seed_vector(
+                c,
+                Space::Text,
+                model_ids::EMBED_GEMMA2_TEXT,
+                a1,
+                &[0.0, 0.0, 1.0, 0.0],
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let visual = index.load_matrix(Space::Visual).unwrap();
+    let text = index.load_matrix(Space::Text).unwrap();
+    let visual_bytes = index.matrix_bytes(Space::Visual).unwrap();
+    let text_bytes = index.matrix_bytes(Space::Text).unwrap();
+    assert_eq!(visual_bytes, visual.byte_size());
+    assert_eq!(text_bytes, text.byte_size());
+    assert_eq!(
+        index.matrix_cache_stats().unwrap().resident_bytes,
+        visual_bytes + text_bytes
+    );
+
+    // Shrinking the budget to a single matrix keeps the most recently used one (`text`).
+    index
+        .set_matrix_budget(visual_bytes.max(text_bytes))
+        .unwrap();
+    let stats = index.matrix_cache_stats().unwrap();
+    assert_eq!(stats.evictions, 1);
+    assert!(!index.is_matrix_cached(Space::Visual).unwrap());
+    assert!(index.is_matrix_cached(Space::Text).unwrap());
+    assert_eq!(stats.resident_bytes, text_bytes);
+
+    // Loading `visual` again evicts the then-LRU `text`.
+    let reloaded = index.load_matrix(Space::Visual).unwrap();
+    assert_eq!(reloaded.rows(), 2);
+    let stats = index.matrix_cache_stats().unwrap();
+    assert_eq!(stats.evictions, 2);
+    assert!(!index.is_matrix_cached(Space::Text).unwrap());
+
+    // A matrix larger than the whole budget is still usable, but never cached.
+    index.set_matrix_budget(1).unwrap();
+    assert_eq!(index.matrix_cache_stats().unwrap().resident_bytes, 0);
+    let oversized = index.load_matrix(Space::Visual).unwrap();
+    assert_eq!(oversized.rows(), 2);
+    assert!(!index.is_matrix_cached(Space::Visual).unwrap());
+    let stats = index.matrix_cache_stats().unwrap();
+    assert_eq!(stats.oversized_loads, 1);
+    assert_eq!(stats.resident_bytes, 0);
+    assert_eq!(stats.budget_bytes, 1);
+    assert_eq!(
+        index
+            .knn_matrix(Space::Visual, &[1.0, 0.0, 0.0, 0.0], 1)
+            .unwrap()
+            .len(),
+        1,
+        "oversized matrices still answer the current query"
+    );
+}
+
+#[test]
+fn matrix_decodes_face_f32_rows_without_full_blobs() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let face_asset = index
+        .with_conn(|c| {
+            let asset = seed_asset(c, "v1", "face.jpg", AssetKind::Photo, 100, 0, false);
+            let mut raw = Vec::new();
+            for value in [1.0_f32, 0.0, 0.0] {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+            uv_db::SearchRepo::insert_vector(
+                c,
+                &NewVectorEntry {
+                    space: Space::Face,
+                    embedding: raw,
+                    ref_kind: RefKind::Face,
+                    ref_id: Some(1),
+                    asset_id: asset,
+                    scene_id: None,
+                    frame_id: None,
+                    ts_ms: None,
+                    model_id: model_ids::FACE_ARCFACE_R100.as_str().to_owned(),
+                    dim: 3,
+                    created_at: 1000,
+                    full_blob_f16: None,
+                },
+            )
+            .unwrap();
+            Ok(asset)
+        })
+        .unwrap();
+
+    let matrix = index.load_matrix(Space::Face).unwrap();
+    assert_eq!(matrix.space, Space::Face);
+    assert_eq!(matrix.dim, 3);
+    assert_eq!(matrix.rows(), 1);
+    assert_eq!(matrix.asset_ids, vec![face_asset]);
+    assert_eq!(matrix.model_id, model_ids::FACE_ARCFACE_R100.as_str());
+
+    let hits = index.knn_matrix(Space::Face, &[1.0, 0.0, 0.0], 1).unwrap();
+    assert_eq!(hits[0].0, face_asset);
+    assert!((hits[0].1 - 1.0).abs() < 1e-3);
 }

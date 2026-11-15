@@ -6,6 +6,7 @@ license.workspace = true
 description = "Vector index, RRF fusion, 768d Matryoshka re-ranking, and lightweight linear personalization for UltraVision"
 
 [dependencies]
+half.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 tracing.workspace = true

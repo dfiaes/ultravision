@@ -4968,6 +4968,7 @@ dependencies = [
 name = "uv-index"
 version = "0.1.0"
 dependencies = [
+ "half",
  "rusqlite",
  "serde",
  "tracing",

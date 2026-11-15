@@ -1,5 +1,9 @@
 use crate::f16::{decode_f16_bytes, encode_f16_slice};
-use rusqlite::{Connection, params, types::Value};
+use crate::matrix::{
+    DEFAULT_MATRIX_BUDGET_BYTES, MatrixCache, MatrixCacheStats, VectorMatrix, decode_row_into,
+    scan_top_k,
+};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -14,14 +18,34 @@ use uv_db::{SearchRepo, SqliteResultExt, now_unix_ms, open_in_memory, open_rw};
 /// Enforces single-model isolation (`model_id` filter on every kNN query), `5x` (min 50)
 /// over-fetching with SQL `AssetFilter` pushdown, and automatic Stage-2 Matryoshka refinement
 /// using `vec_full_blobs` (`fp16[768]`) when available.
+///
+/// # Contiguous `fp16` matrices (F2.7)
+///
+/// Besides the row-per-`BLOB` scan, the index can materialize a whole space as a contiguous
+/// `fp16` matrix ([`VectorMatrix`]). Matrices are loaded on demand by
+/// [`SqliteVecIndex::load_matrix`] / [`SqliteVecIndex::knn_matrix`] and cached in a bounded
+/// LRU map (`512 MiB` by default, see [`DEFAULT_MATRIX_BUDGET_BYTES`]); the budget and the
+/// per-space footprint are reported by [`SqliteVecIndex::matrix_cache_stats`].
+///
+/// The kNN methods below automatically use a matrix **already resident** for the same space
+/// and model, and silently fall back to the row scan otherwise (different model, unfiltered
+/// budget miss, or an `AssetFilter`, which the matrix scan does not push down). Writes
+/// (`upsert*`, `delete_asset`, `delete_space`) invalidate the affected matrices.
 pub struct SqliteVecIndex {
     conn: Arc<Mutex<Connection>>,
+    matrices: Mutex<MatrixCache>,
 }
 
 impl SqliteVecIndex {
     pub fn new(conn: Connection) -> Self {
+        Self::with_matrix_budget(conn, DEFAULT_MATRIX_BUDGET_BYTES)
+    }
+
+    /// Builds an index whose resident-matrix cache is capped at `budget_bytes`.
+    pub fn with_matrix_budget(conn: Connection, budget_bytes: usize) -> Self {
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            matrices: Mutex::new(MatrixCache::new(budget_bytes)),
         }
     }
 
@@ -45,6 +69,252 @@ impl SqliteVecIndex {
             .lock()
             .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
         f(&guard)
+    }
+
+    fn matrices(&self) -> Result<std::sync::MutexGuard<'_, MatrixCache>, UvError> {
+        self.matrices
+            .lock()
+            .map_err(|_| UvError::Database("SqliteVecIndex matrix cache mutex poisoned".to_owned()))
+    }
+
+    /// Loads (or reuses) the contiguous `fp16` matrix of `space`.
+    ///
+    /// The matrix contains every vector of the space's **dominant** `(model_id, element_dim)`
+    /// pair — the pair with the most rows in `vec_map`. Element layout per row is taken from
+    /// `vec_full_blobs.embedding_f16` when available (`fp16[768]` for `visual`/`audio`/`text`)
+    /// and otherwise decoded from `vec_<space>.embedding` (`f32` for `face` and imported
+    /// vectors, `i8` for quantized rows, `f16` for legacy `fp16`). Rows that cannot be
+    /// represented at that `dim` are counted in [`VectorMatrix::skipped_rows`] and remain
+    /// reachable through the row-scan fallback.
+    ///
+    /// The read runs in a single read transaction on the shared connection; the connection
+    /// mutex is released before the matrix is built and the cache mutex is only taken for the
+    /// lookup and for the insertion, so a cold load never blocks other readers for long.
+    ///
+    /// A cached matrix is returned without touching SQLite. Budget and eviction follow
+    /// [`crate::matrix`] (LRU, [`DEFAULT_MATRIX_BUDGET_BYTES`] by default).
+    pub fn load_matrix(&self, space: Space) -> Result<Arc<VectorMatrix>, UvError> {
+        if let Some(cached) = self.matrices()?.get(space) {
+            return Ok(cached);
+        }
+
+        let matrix = Arc::new(self.load_matrix_from_db(space)?);
+        self.matrices()?.insert(Arc::clone(&matrix));
+        Ok(matrix)
+    }
+
+    /// kNN over the contiguous `fp16` matrix of `space`: cosine similarity, linear scan,
+    /// top-`k` **asset ids** with their cosine score (higher is better, range `[-1, 1]`).
+    ///
+    /// The query is compared on `min(query.len(), matrix.dim)` components, so a `256d`
+    /// Matryoshka query can be scored against a `768d` matrix. When an asset owns several
+    /// rows (scenes/frames) only its best row is returned. Thresholds are not applied here;
+    /// callers compare the cosine directly.
+    ///
+    /// This is the ANN seam: swapping `scan_top_k` for an approximate index keeps this
+    /// signature, the `(asset_id, score)` result, and the matrix cache untouched.
+    pub fn knn_matrix(
+        &self,
+        space: Space,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<(i64, f32)>, UvError> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        if query.is_empty() {
+            return Err(UvError::InvalidInput(
+                "knn_matrix query must not be empty".to_owned(),
+            ));
+        }
+        let matrix = self.load_matrix(space)?;
+        Ok(scan_top_k(&matrix, query, k)
+            .into_iter()
+            .map(|(row, cos)| (matrix.asset_ids[row], cos))
+            .collect())
+    }
+
+    /// Bytes currently accounted to `space` in the matrix cache (`0` when not resident).
+    pub fn matrix_bytes(&self, space: Space) -> Result<usize, UvError> {
+        Ok(self.matrices()?.bytes_for(space))
+    }
+
+    /// Whether `space` currently has a resident matrix.
+    pub fn is_matrix_cached(&self, space: Space) -> Result<bool, UvError> {
+        Ok(self.matrices()?.contains(space))
+    }
+
+    /// Returns the resident matrix without loading it (counts as a cache hit when present).
+    pub fn cached_matrix(&self, space: Space) -> Result<Option<Arc<VectorMatrix>>, UvError> {
+        Ok(self.matrices()?.get(space))
+    }
+
+    /// Budget, resident bytes, load/hit/eviction counters and per-space entries.
+    pub fn matrix_cache_stats(&self) -> Result<MatrixCacheStats, UvError> {
+        Ok(self.matrices()?.stats())
+    }
+
+    /// Changes the resident-matrix budget (bytes) and evicts immediately if it shrank.
+    pub fn set_matrix_budget(&self, budget_bytes: usize) -> Result<usize, UvError> {
+        let mut cache = self.matrices()?;
+        let previous = cache.budget_bytes();
+        cache.set_budget(budget_bytes);
+        Ok(previous)
+    }
+
+    /// Drops the cached matrix of `space` (next access reloads it from SQLite).
+    pub fn invalidate_matrix(&self, space: Space) -> Result<(), UvError> {
+        self.matrices()?.remove(space);
+        Ok(())
+    }
+
+    /// Drops every cached matrix.
+    pub fn clear_matrix_cache(&self) -> Result<(), UvError> {
+        self.matrices()?.clear();
+        Ok(())
+    }
+
+    /// Reads the dominant `(model_id, dim)` pair of `space` and materializes its rows.
+    fn load_matrix_from_db(&self, space: Space) -> Result<VectorMatrix, UvError> {
+        let table = vec_table(space);
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
+        let tx = guard.unchecked_transaction().map_db()?;
+
+        let target: Option<(String, usize)> = tx
+            .query_row(
+                "
+                SELECT m.model_id, COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) AS elem_dim
+                FROM vec_map m
+                LEFT JOIN vec_full_blobs f
+                  ON f.space = m.space AND f.vec_rowid = m.vec_rowid
+                WHERE m.space = ?1
+                GROUP BY m.model_id, elem_dim
+                ORDER BY COUNT(*) DESC, m.model_id ASC, elem_dim DESC
+                LIMIT 1
+                ",
+                params![space.as_str()],
+                |r| {
+                    let model: String = r.get(0)?;
+                    let dim: i64 = r.get(1)?;
+                    Ok((model, usize::try_from(dim.max(0)).unwrap_or(usize::MAX)))
+                },
+            )
+            .optional()
+            .map_db()?;
+
+        let Some((model_id, dim)) = target else {
+            return Ok(VectorMatrix::empty(space));
+        };
+
+        let rows: Vec<StoredMatrixRow> = {
+            let mut stmt = tx
+                .prepare(&format!(
+                    "
+                    SELECT m.vec_rowid, m.asset_id, m.dim, v.embedding, f.embedding_f16
+                    FROM vec_map m
+                    JOIN {table} v ON v.rowid = m.vec_rowid
+                    LEFT JOIN vec_full_blobs f
+                      ON f.space = m.space AND f.vec_rowid = m.vec_rowid
+                    WHERE m.space = ?1 AND m.model_id = ?2
+                    ORDER BY m.vec_rowid
+                    "
+                ))
+                .map_db()?;
+            stmt.query_map(params![space.as_str(), model_id], |r| {
+                Ok(StoredMatrixRow {
+                    vec_rowid: r.get(0)?,
+                    asset_id: r.get(1)?,
+                    dim: r.get(2)?,
+                    embedding: r.get(3)?,
+                    full_blob: r.get(4)?,
+                })
+            })
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?
+        };
+        drop(tx);
+        drop(guard);
+
+        let mut data = Vec::new();
+        let mut row_ids = Vec::with_capacity(rows.len());
+        let mut asset_ids = Vec::with_capacity(rows.len());
+        let mut skipped_rows = 0_usize;
+        for row in rows {
+            let declared = usize::try_from(row.dim.max(0)).unwrap_or(usize::MAX);
+            let element_dim = row
+                .full_blob
+                .as_ref()
+                .map_or(declared, |blob| blob.len() / 2);
+            if element_dim != dim
+                || !decode_row_into(dim, &row.embedding, row.full_blob.as_deref(), &mut data)
+            {
+                skipped_rows += 1;
+                continue;
+            }
+            row_ids.push(row.vec_rowid);
+            asset_ids.push(row.asset_id);
+        }
+
+        let mut matrix = VectorMatrix::new(space, dim, model_id, data, row_ids, asset_ids)?;
+        matrix.skipped_rows = skipped_rows;
+        Ok(matrix)
+    }
+
+    /// Resident matrix that can answer `q` exactly, if any (never loads on demand).
+    fn matrix_for_query(&self, q: &KnnQuery<'_>) -> Option<Arc<VectorMatrix>> {
+        if q.filter.is_some() || q.dim == 0 {
+            return None;
+        }
+        self.matrices()
+            .ok()?
+            .get_compatible(q.space, q.model.as_str(), q.dim)
+    }
+
+    /// Scores `q` against a resident matrix, mirroring the SQL path's two stages.
+    fn knn_from_matrix(
+        &self,
+        matrix: &VectorMatrix,
+        q: &KnnQuery<'_>,
+        full_query_f32: Option<&[f32]>,
+    ) -> Result<Vec<Neighbor>, UvError> {
+        let query_f32: Vec<f32> = match q.space {
+            Space::Face => bytes_to_f32_vec(q.vector)?,
+            Space::Visual | Space::Audio | Space::Text => bytes_to_i8_vec(q.vector)
+                .iter()
+                .map(|&v| f32::from(v))
+                .collect(),
+        };
+
+        let k_fetch = q.k.saturating_mul(5).max(50);
+        let mut scored = scan_top_k(matrix, &query_f32, k_fetch);
+
+        // Stage 2: the matrix already holds the full-precision (`fp16[768]`) vectors, so the
+        // Matryoshka refinement happens in memory instead of point-looking-up `vec_full_blobs`.
+        if q.space != Space::Face && matrix.dim > q.dim && !scored.is_empty() {
+            let query_unit: Vec<f32> = match full_query_f32 {
+                Some(full) if !full.is_empty() => truncate_and_l2_normalize(full, full.len())?,
+                _ => truncate_and_l2_normalize(&query_f32, query_f32.len())?,
+            };
+            for (row, score) in &mut scored {
+                if let Some(cos) = matrix.cosine_with(*row, &query_unit) {
+                    *score = cos;
+                }
+            }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+
+        scored.truncate(q.k);
+        Ok(scored
+            .into_iter()
+            .map(|(row, cos)| Neighbor {
+                vec_rowid: matrix.row_ids[row],
+                distance: (1.0 - cos).clamp(0.0, 2.0),
+            })
+            .collect())
     }
 
     /// Inserts quantized/search vectors together with optional full-precision `768d` `f32` vectors
@@ -129,6 +399,14 @@ impl SqliteVecIndex {
         }
 
         tx.commit().map_db()?;
+        drop(guard);
+
+        for space in [Space::Visual, Space::Audio, Space::Text, Space::Face] {
+            if items.iter().any(|(item, _)| item.space == space) {
+                self.invalidate_matrix(space)?;
+            }
+        }
+
         Ok(rowids)
     }
 
@@ -143,6 +421,12 @@ impl SqliteVecIndex {
             return Ok(Vec::new());
         }
         validate_knn_query(q)?;
+
+        // Fast path: a resident matrix of the same space/model answers an unfiltered query
+        // without decoding a single `BLOB`. Filters stay on the SQL row scan (pushdown).
+        if let Some(matrix) = self.matrix_for_query(q) {
+            return self.knn_from_matrix(&matrix, q, full_query_f32);
+        }
 
         let guard = self
             .conn
@@ -295,6 +579,8 @@ impl VectorIndex for SqliteVecIndex {
             .map_db()?;
 
         tx.commit().map_db()?;
+        drop(guard);
+        self.clear_matrix_cache()?;
         Ok(())
     }
 
@@ -304,6 +590,8 @@ impl VectorIndex for SqliteVecIndex {
             .lock()
             .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
         SearchRepo::delete_vectors_for_space(&guard, space, model.as_str())?;
+        drop(guard);
+        self.invalidate_matrix(space)?;
         Ok(())
     }
 
@@ -358,6 +646,15 @@ fn vec_table(space: Space) -> &'static str {
         Space::Text => "vec_text",
         Space::Face => "vec_face",
     }
+}
+
+/// One `vec_map` row plus its raw `vec_full_blobs` payload, as read by `load_matrix_from_db`.
+struct StoredMatrixRow {
+    vec_rowid: i64,
+    asset_id: i64,
+    dim: i64,
+    embedding: Vec<u8>,
+    full_blob: Option<Vec<u8>>,
 }
 
 fn validate_vector_item(item: &VectorItem) -> Result<(), UvError> {
