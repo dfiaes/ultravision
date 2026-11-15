@@ -7,7 +7,7 @@
 | F2.1 | Migração `0002`: proveniência/status por etapa, `asset_tags` com `source`/`confidence`/`model_id`, embeddings de rosto, legenda/tags no `asset_fts` | S | feito | ae4bd07 | migração v2; testes `uv-db`/`uv-cli`; `schema_version=2` | Rostos já em `vec_face`; legenda adicionada ao FTS |
 | F2.2 | Repositórios e testes para os campos novos; migração idempotente e reversível | S | feito | bc3e45d | migração v3; `StageStatusRepo`; `model_id` em tags; legenda no FTS; testes | Down migration explícita ainda pendente |
 | F2.3 | Importador `library.json` → `library.db`: dry-run, idempotente, preserva notas/favoritos/tags manuais/pessoas/rostos fixados; IA legada como `legacy_unverified`, fora do FTS/ranking; JSON como backup; relatório de contagens | S | feito | b3e8d80 | teste end-to-end idempotente; `xtask ci` verde | Importador no `uv-cli` |
-| F2.4 | Serviço grava pelo `DbWriterActor`; `LibraryCatalog` em memória deixa de ser fonte de verdade; transações e `busy_timeout` | S | pendente | — | — | — |
+| F2.4 | Serviço grava pelo `DbWriterActor`; `LibraryCatalog` em memória deixa de ser fonte de verdade; transações e `busy_timeout` | S | feito | 3e0a9bf | store DB + `open_library`/`persist_catalog`; `xtask ci` verde | Gravação em transação direta; `DbWriterActor`/incremental em F2.12; cenas/OCR/transcrição em F2.14 |
 | F2.5 | Grade paginada por consulta leve (keyset, não `OFFSET`); detalhes sob demanda no inspetor | S | pendente | — | — | — |
 | F2.6 | Busca do app passa pelo `SearchOrchestrator`; remover a busca BM25/vetorial duplicada; avaliar o caminho do app, não só o CLI | S | pendente | — | — | — |
 | F2.7 | Vetores em matriz contígua f16 por espaço, carregada sob demanda; interface pronta para ANN; orçamento de memória documentado | S | pendente | — | — | — |
@@ -15,6 +15,9 @@
 | F2.9 | Exportar/importar biblioteca e backup do banco; verificação de integridade | H | pendente | — | — | — |
 | F2.10 | Testes de concorrência/corrupção: WAL, dois leitores + escritor, `busy_timeout`, fila com backpressure, crash no meio da escrita, `integrity_check` e restauração | S | pendente | — | — | — |
 | F2.11 | Modo sombra: gravar no DB e comparar contagens/consultas com o JSON; cortar o JSON só após N execuções com divergência zero | S | cancelado | — | — | Cancelada por D23: corte imediato após importação |
+| F2.12 | `DbWriterActor` + gravação incremental: não sincronizar o catálogo inteiro a cada persist; fila interativa/bulk, `busy_timeout` e testes | S | pendente | — | — | — |
+| F2.13 | Persistir `preview_unavailable` e `locked_person`; corrigir o mapeamento de `bbox` (largura/altura vs x2/y2) no importador/store; migração 0004 e testes | S | pendente | — | — | — |
+| F2.14 | Round-trip de cenas, OCR e transcrições no DB e no importador (repos de listagem) | S | pendente | — | — | — |
 
 ## Aceite (50k sintéticos, hardware D9)
 
