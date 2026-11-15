@@ -1072,7 +1072,7 @@ fn real_ocr_manifest_and_aligned_arcface_smoke() {
             Some(&models_dir),
         )
         .expect("load real silero_vad.onnx");
-        let mut state = vec![0.0_f32; 2 * 1 * 128];
+        let mut state = vec![0.0_f32; 2 * 128];
         let silence_576 = [0.0_f32; 576];
         let p_silence = vad_sess
             .run_silero_vad(&silence_576, &mut state)
@@ -1367,11 +1367,13 @@ fn real_workspace_models_manager() -> (Arc<OrtModelManager>, PathBuf) {
         std::env::set_var("ULTRAVISION_MODELS_DIR", &models_dir);
     }
     let manifest = ModelManifest::load(&manifest_path).expect("load workspace manifest");
-    let mut cfg = ModelManagerConfig::default();
-    cfg.models_dir = Some(models_dir.clone());
-    cfg.manifest = Some(manifest);
-    cfg.load_policy = ModelLoadPolicy::DeterministicFallback;
-    cfg.ep_preference = ExecutionProviderPreference::Auto;
+    let cfg = ModelManagerConfig {
+        models_dir: Some(models_dir.clone()),
+        manifest: Some(manifest),
+        load_policy: ModelLoadPolicy::DeterministicFallback,
+        ep_preference: ExecutionProviderPreference::Auto,
+        ..Default::default()
+    };
     (Arc::new(OrtModelManager::new(cfg)), models_dir)
 }
 

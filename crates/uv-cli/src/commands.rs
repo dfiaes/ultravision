@@ -483,21 +483,21 @@ pub fn run_setup(args: &SetupArgs) -> Result<SetupOut, UvError> {
     }
 
     let hw = detect_nvidia_cuda_hardware();
-    if (args.cuda || args.bundle_cuda || (args.auto_cuda && hw.nvidia_gpu_present)) && !args.offline
-    {
-        if let Err(err) = ensure_cuda_runtime_provisioned(
+    if (args.cuda || args.bundle_cuda || (args.auto_cuda && hw.nvidia_gpu_present))
+        && !args.offline
+        && let Err(err) = ensure_cuda_runtime_provisioned(
             Some(&report.models_dir),
             args.bundle_cuda,
             true,
             &|msg| eprintln!("[uv-cli setup] {msg}"),
-        ) {
-            if args.cuda || args.bundle_cuda {
-                return Err(err);
-            }
-            eprintln!(
-                "[uv-cli setup] aviso: falha ao baixar runtime CUDA ({err}); DirectML/CPU ativo como fallback."
-            );
+        )
+    {
+        if args.cuda || args.bundle_cuda {
+            return Err(err);
         }
+        eprintln!(
+            "[uv-cli setup] aviso: falha ao baixar runtime CUDA ({err}); DirectML/CPU ativo como fallback."
+        );
     }
     let cuda_status = inspect_cuda_runtime(Some(&report.models_dir));
 

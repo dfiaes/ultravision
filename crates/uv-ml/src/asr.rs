@@ -158,7 +158,7 @@ impl Transcriber for ParakeetTranscriber {
                 segs
             } else {
                 let mut all_segs = Vec::new();
-                let total_chunks = (pcm_16k.len() + CHUNK_SAMPLES - 1) / CHUNK_SAMPLES;
+                let total_chunks = pcm_16k.len().div_ceil(CHUNK_SAMPLES);
                 for (chunk_idx, chunk) in pcm_16k.chunks(CHUNK_SAMPLES).enumerate() {
                     cancel.check()?;
                     let offset_samples = chunk_idx * CHUNK_SAMPLES;

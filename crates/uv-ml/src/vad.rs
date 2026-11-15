@@ -11,6 +11,9 @@ use crate::ort_runtime::OrtSessionHandle;
 const VAD_TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 const VAD_WINDOW_SAMPLES: usize = 512; // 32 ms at 16 kHz (Silero VAD v5 window)
 const VAD_CONTEXT_SAMPLES: usize = 64; // Required Silero VAD v5 lookback context at 16 kHz
+const VAD_STATE_WIDTH: usize = 128;
+/// Flattened Silero VAD v5 recurrent state, shaped `[2, 1, 128]` (layers x batch x width).
+const VAD_STATE_LEN: usize = 2 * VAD_STATE_WIDTH;
 
 /// Silero VAD v5 (`vad.silero@5.0@fp32`) adapter implementing [`uv_core::VadDetector`].
 ///
@@ -49,7 +52,7 @@ impl SileroVadDetector {
         pcm_16k: &[f32],
     ) -> Result<Vec<f32>, UvError> {
         let mut probs = Vec::new();
-        let mut state = vec![0.0_f32; 2 * 1 * 128];
+        let mut state = vec![0.0_f32; VAD_STATE_LEN];
         let mut context = [0.0_f32; VAD_CONTEXT_SAMPLES];
         for chunk in pcm_16k.chunks(VAD_WINDOW_SAMPLES) {
             let mut input = [0.0_f32; VAD_CONTEXT_SAMPLES + VAD_WINDOW_SAMPLES];
@@ -211,4 +214,16 @@ fn merge_speech_frames(
             confidence: (sum / (cnt.max(1) as f32)).clamp(0.0, 1.0),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VAD_STATE_LEN, VAD_STATE_WIDTH};
+
+    #[test]
+    fn silero_vad_state_matches_declared_shape() {
+        // Silero VAD v5 expects a flattened [2, 1, 128] state tensor.
+        assert_eq!(VAD_STATE_WIDTH, 128);
+        assert_eq!(VAD_STATE_LEN, 256);
+    }
 }

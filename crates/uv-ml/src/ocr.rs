@@ -324,7 +324,7 @@ fn recognize_crop_ctc(
     }
 
     let raw_w = ((REC_H * cw) / ch).clamp(16, 640);
-    let rec_w = ((raw_w + 7) / 8) * 8;
+    let rec_w = raw_w.div_ceil(8) * 8;
     let plane = REC_H * rec_w;
     let mut nchw = vec![0.0_f32; 3 * plane];
     for dy in 0..REC_H {
@@ -336,9 +336,10 @@ fn recognize_crop_ctc(
             let r = sample_rgba_bilinear(image, fx, fy, 0);
             let g = sample_rgba_bilinear(image, fx, fy, 1);
             let b = sample_rgba_bilinear(image, fx, fy, 2);
-            nchw[0 * plane + dst] = ((b / 255.0) - 0.5) / 0.5;
-            nchw[1 * plane + dst] = ((g / 255.0) - 0.5) / 0.5;
-            nchw[2 * plane + dst] = ((r / 255.0) - 0.5) / 0.5;
+            let [b_n, g_n, r_n] = normalize_bgr(r, g, b);
+            nchw[dst] = b_n;
+            nchw[plane + dst] = g_n;
+            nchw[2 * plane + dst] = r_n;
         }
     }
 
@@ -370,7 +371,7 @@ fn recognize_crop_ctc(
         if best_idx != 0 && best_idx != prev_idx {
             // If the model output is already softmax probabilities (each value in [0, 1]),
             // best_val is the class confidence. Otherwise, compute softmax from logits.
-            let prob = if best_val >= 0.0 && best_val <= 1.0 {
+            let prob = if (0.0..=1.0).contains(&best_val) {
                 best_val.clamp(0.0, 1.0)
             } else {
                 let exp_sum: f32 = row.iter().map(|&v| (v - best_val).exp()).sum();
@@ -1197,3 +1198,25 @@ const GLYPH_FONT_5X7: &[(char, [u8; 7])] = &[
         ],
     ),
 ];
+
+/// Normalizes an RGB pixel into the BGR order expected by PaddleOCR, in `[-1.0, 1.0]`.
+fn normalize_bgr(r: f32, g: f32, b: f32) -> [f32; 3] {
+    [
+        ((b / 255.0) - 0.5) / 0.5,
+        ((g / 255.0) - 0.5) / 0.5,
+        ((r / 255.0) - 0.5) / 0.5,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_bgr;
+
+    #[test]
+    fn normalize_bgr_matches_paddleocr_channel_order() {
+        // Channel 0 is B, channel 1 is G, channel 2 is R.
+        assert_eq!(normalize_bgr(255.0, 0.0, 0.0), [-1.0, -1.0, 1.0]);
+        assert_eq!(normalize_bgr(0.0, 255.0, 0.0), [-1.0, 1.0, -1.0]);
+        assert_eq!(normalize_bgr(0.0, 0.0, 255.0), [1.0, -1.0, -1.0]);
+    }
+}

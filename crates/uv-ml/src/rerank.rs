@@ -131,11 +131,7 @@ impl BgeReranker {
             let mut flat_ids = vec![0_i64; b_size * max_len];
             let mut flat_mask = vec![0_i64; b_size * max_len];
 
-            for (i, (ids, mask)) in batch_ids
-                .into_iter()
-                .zip(batch_mask.into_iter())
-                .enumerate()
-            {
+            for (i, (ids, mask)) in batch_ids.into_iter().zip(batch_mask).enumerate() {
                 for (j, (&id, &m)) in ids.iter().zip(mask.iter()).enumerate() {
                     flat_ids[i * max_len + j] = id;
                     flat_mask[i * max_len + j] = m;

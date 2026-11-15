@@ -3516,13 +3516,11 @@ impl UltraVisionGui {
                         .button("🔄 Reiniciar UltraVision em CUDA agora")
                         .on_hover_text("Salva o catálogo e reinicia o aplicativo para carregar a DLL CUDA na memória")
                         .clicked()
-                    {
-                        if let Ok(exe) = std::env::current_exe() {
+                        && let Ok(exe) = std::env::current_exe() {
                             let _ = std::process::Command::new(exe).spawn();
                             let _ = self.service.send(AppCommand::Shutdown);
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                    }
                 }
                 ui.horizontal(|ui| {
                     ui.label("Threads CPU (intra-op):");
@@ -3818,8 +3816,8 @@ impl UltraVisionGui {
         let filtered_ids: Vec<AssetId> = self.filtered_assets().iter().map(|a| a.id).collect();
         let total_count = filtered_ids.len();
         let current_idx = filtered_ids.iter().position(|&id| id == modal.asset_id);
-        let has_prev = current_idx.map_or(false, |idx| idx > 0);
-        let has_next = current_idx.map_or(false, |idx| idx + 1 < total_count);
+        let has_prev = current_idx.is_some_and(|idx| idx > 0);
+        let has_next = current_idx.is_some_and(|idx| idx + 1 < total_count);
 
         let wants_kb = ctx.wants_keyboard_input();
         let f_pressed = !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::F));
@@ -3843,18 +3841,19 @@ impl UltraVisionGui {
                     self.switch_modal_asset(&mut modal, &target);
                 }
             }
-        } else if right_pressed && has_next {
-            if let Some(idx) = current_idx {
-                let next_id = filtered_ids[idx + 1];
-                if let Some(target) = self
-                    .snapshot
-                    .assets
-                    .iter()
-                    .find(|a| a.id == next_id)
-                    .cloned()
-                {
-                    self.switch_modal_asset(&mut modal, &target);
-                }
+        } else if right_pressed
+            && has_next
+            && let Some(idx) = current_idx
+        {
+            let next_id = filtered_ids[idx + 1];
+            if let Some(target) = self
+                .snapshot
+                .assets
+                .iter()
+                .find(|a| a.id == next_id)
+                .cloned()
+            {
+                self.switch_modal_asset(&mut modal, &target);
             }
         }
 
@@ -3869,8 +3868,8 @@ impl UltraVisionGui {
         };
 
         let current_idx = filtered_ids.iter().position(|&id| id == modal.asset_id);
-        let has_prev = current_idx.map_or(false, |idx| idx > 0);
-        let has_next = current_idx.map_or(false, |idx| idx + 1 < total_count);
+        let has_prev = current_idx.is_some_and(|idx| idx > 0);
+        let has_next = current_idx.is_some_and(|idx| idx + 1 < total_count);
 
         let mut keep_open = true;
         let title = format!("Visualizador & Player — {}", asset.file_name);
@@ -3898,19 +3897,21 @@ impl UltraVisionGui {
                 let prev_btn = ui
                     .add_enabled(has_prev, egui::Button::new("◀ Anterior (←)"))
                     .on_hover_text("Arquivo anterior na lista filtrada (atalho: Seta Esquerda)");
-                if prev_btn.clicked() && has_prev {
-                    if let Some(idx) = current_idx {
-                        switch_to_id = Some(filtered_ids[idx - 1]);
-                    }
+                if prev_btn.clicked()
+                    && has_prev
+                    && let Some(idx) = current_idx
+                {
+                    switch_to_id = Some(filtered_ids[idx - 1]);
                 }
 
                 let next_btn = ui
                     .add_enabled(has_next, egui::Button::new("Próximo (→) ▶"))
                     .on_hover_text("Próximo arquivo na lista filtrada (atalho: Seta Direita)");
-                if next_btn.clicked() && has_next {
-                    if let Some(idx) = current_idx {
-                        switch_to_id = Some(filtered_ids[idx + 1]);
-                    }
+                if next_btn.clicked()
+                    && has_next
+                    && let Some(idx) = current_idx
+                {
+                    switch_to_id = Some(filtered_ids[idx + 1]);
                 }
 
                 if let Some(idx) = current_idx {
@@ -4128,31 +4129,25 @@ impl UltraVisionGui {
                 // High-resolution photo viewer (asset.path -> thumb_1024 -> thumb_256)
                 if modal.photo_texture.is_none() {
                     let mut opened_img = None;
-                    if asset.path.is_file() {
-                        if let Ok(img) = image::open(&asset.path) {
-                            opened_img = Some(img);
-                        }
+                    if asset.path.is_file()
+                        && let Ok(img) = image::open(&asset.path)
+                    {
+                        opened_img = Some(img);
                     }
-                    if opened_img.is_none() {
-                        if let Some(p1024) =
+                    if opened_img.is_none()
+                        && let Some(p1024) =
                             self.resolve_thumb_path(asset.thumb_1024_path.as_deref())
-                        {
-                            if p1024.is_file() {
-                                if let Ok(img) = image::open(&p1024) {
-                                    opened_img = Some(img);
-                                }
-                            }
-                        }
+                        && p1024.is_file()
+                        && let Ok(img) = image::open(&p1024)
+                    {
+                        opened_img = Some(img);
                     }
-                    if opened_img.is_none() {
-                        if let Some(p256) = self.resolve_thumb_path(asset.thumb_256_path.as_deref())
-                        {
-                            if p256.is_file() {
-                                if let Ok(img) = image::open(&p256) {
-                                    opened_img = Some(img);
-                                }
-                            }
-                        }
+                    if opened_img.is_none()
+                        && let Some(p256) = self.resolve_thumb_path(asset.thumb_256_path.as_deref())
+                        && p256.is_file()
+                        && let Ok(img) = image::open(&p256)
+                    {
+                        opened_img = Some(img);
                     }
                     if let Some(img) = opened_img {
                         let rgba = img.to_rgba8();
@@ -4255,17 +4250,16 @@ impl UltraVisionGui {
             }
         });
 
-        if let Some(target_id) = switch_to_id {
-            if let Some(target) = self
+        if let Some(target_id) = switch_to_id
+            && let Some(target) = self
                 .snapshot
                 .assets
                 .iter()
                 .find(|a| a.id == target_id)
                 .cloned()
-            {
-                self.switch_modal_asset(&mut modal, &target);
-                ctx.request_repaint();
-            }
+        {
+            self.switch_modal_asset(&mut modal, &target);
+            ctx.request_repaint();
         }
 
         if keep_open {
@@ -4392,7 +4386,7 @@ mod tests {
         assert_eq!(format_unix_timestamp_ms(-1), "Desconhecido");
 
         // 1700000000_000 ms: 14/11/2023 22:13:20
-        let s = format_unix_timestamp_ms(1700000000_000);
+        let s = format_unix_timestamp_ms(1_700_000_000_000);
         assert_eq!(s, "14/11/2023 22:13:20");
     }
 

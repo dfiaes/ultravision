@@ -36,17 +36,12 @@ impl ZoomScale {
 }
 
 /// Media grid display mode (Square Grid, Proportional Aspect Grid, Detailed List).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ViewMode {
+    #[default]
     SquareGrid,
     ProportionalGrid,
     DetailedList,
-}
-
-impl Default for ViewMode {
-    fn default() -> Self {
-        Self::SquareGrid
-    }
 }
 
 impl ViewMode {
@@ -70,8 +65,9 @@ impl ViewMode {
 }
 
 /// Field to sort media assets by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SortBy {
+    #[default]
     CaptureDate,
     ModifiedDate,
     Name,
@@ -79,12 +75,6 @@ pub enum SortBy {
     Duration,
     Rating,
     Relevance,
-}
-
-impl Default for SortBy {
-    fn default() -> Self {
-        Self::CaptureDate
-    }
 }
 
 impl SortBy {
@@ -113,16 +103,11 @@ impl SortBy {
 }
 
 /// Direction of sorting (Ascending / Descending).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SortOrder {
     Asc,
+    #[default]
     Desc,
-}
-
-impl Default for SortOrder {
-    fn default() -> Self {
-        Self::Desc
-    }
 }
 
 impl SortOrder {

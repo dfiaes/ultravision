@@ -729,11 +729,11 @@ fn semantic_visual_search_matches_full_768d_vectors() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut cat_json = String::new();
     while std::time::Instant::now() < deadline {
-        if let Ok(content) = fs::read_to_string(lib_dir.join("library.json")) {
-            if content.contains("visual_vec_f32") {
-                cat_json = content;
-                break;
-            }
+        if let Ok(content) = fs::read_to_string(lib_dir.join("library.json"))
+            && content.contains("visual_vec_f32")
+        {
+            cat_json = content;
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }

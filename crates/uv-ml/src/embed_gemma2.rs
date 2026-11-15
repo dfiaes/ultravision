@@ -419,8 +419,8 @@ impl EmbeddingGemma2Embedder {
                 let take = raw_ids.len().min(SIGLIP_MAX_LEN);
                 let mut ids = Vec::with_capacity(SIGLIP_MAX_LEN);
                 let mut mask = Vec::with_capacity(SIGLIP_MAX_LEN);
-                for i in 0..take {
-                    ids.push(i64::from(raw_ids[i]));
+                for (i, &id) in raw_ids.iter().take(take).enumerate() {
+                    ids.push(i64::from(id));
                     mask.push(i64::from(raw_mask.get(i).copied().unwrap_or(1)));
                 }
                 while ids.len() < SIGLIP_MAX_LEN {
@@ -446,7 +446,7 @@ impl EmbeddingGemma2Embedder {
         let out_idx = out_names
             .iter()
             .position(|n| n == "pooler_output" || n == "text_embeds")
-            .unwrap_or_else(|| if out_names.len() >= 2 { 1 } else { 0 });
+            .unwrap_or(if out_names.len() >= 2 { 1 } else { 0 });
 
         let (shape, raw) = if in_names.len() <= 1 {
             session.run_i64_output(&[1, seq_len], &input_ids, out_idx)?
@@ -473,7 +473,7 @@ impl EmbeddingGemma2Embedder {
         let out_idx = out_names
             .iter()
             .position(|n| n == "pooler_output" || n == "image_embeds")
-            .unwrap_or_else(|| if out_names.len() >= 2 { 1 } else { 0 });
+            .unwrap_or(if out_names.len() >= 2 { 1 } else { 0 });
         let (shape, raw) = session.run_f32_output(
             &[1, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
             &nchw,

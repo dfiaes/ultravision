@@ -441,10 +441,9 @@ pub fn is_asset_fully_indexed(
     if compute_embeddings {
         if (asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video)
             && settings.enable_visual_embeddings
+            && (asset.visual_vec_f32.is_none() || (!asset.vlm_done && asset.ai_caption.is_none()))
         {
-            if asset.visual_vec_f32.is_none() || (!asset.vlm_done && asset.ai_caption.is_none()) {
-                return false;
-            }
+            return false;
         }
         if (asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video)
             && settings.enable_ocr
@@ -1038,6 +1037,15 @@ impl Drop for AppService {
     }
 }
 
+/// Path and classification inputs for a single ingested file.
+#[derive(Clone, Copy)]
+struct IngestFileSpec<'a> {
+    abs_path: &'a Path,
+    rel_path: &'a str,
+    file_name: &'a str,
+    kind: AssetKind,
+}
+
 struct IngestToolbox {
     probe: DefaultMediaProbe,
     manager: Arc<OrtModelManager>,
@@ -1571,23 +1579,23 @@ impl ServiceActor {
                 if generation != self.scan_generation {
                     return;
                 }
-                if let Some(cat_mut) = self.catalog.as_mut() {
-                    if let Some(asset) = cat_mut.assets.iter_mut().find(|a| a.id == asset_id) {
-                        if ai_caption.is_some() {
-                            asset.ai_caption = ai_caption;
-                        }
-                        if !ai_tags.is_empty() {
-                            asset.ai_tags = ai_tags;
-                        }
-                        if !transcript_segments.is_empty() {
-                            asset.transcript_segments = transcript_segments;
-                        }
-                        if !scenes.is_empty() {
-                            asset.scenes = scenes;
-                        }
-                        rebuild_text_blob(asset, &cat_mut.tags, &cat_mut.people);
-                        self.ingested_since_persist += 1;
+                if let Some(cat_mut) = self.catalog.as_mut()
+                    && let Some(asset) = cat_mut.assets.iter_mut().find(|a| a.id == asset_id)
+                {
+                    if ai_caption.is_some() {
+                        asset.ai_caption = ai_caption;
                     }
+                    if !ai_tags.is_empty() {
+                        asset.ai_tags = ai_tags;
+                    }
+                    if !transcript_segments.is_empty() {
+                        asset.transcript_segments = transcript_segments;
+                    }
+                    if !scenes.is_empty() {
+                        asset.scenes = scenes;
+                    }
+                    rebuild_text_blob(asset, &cat_mut.tags, &cat_mut.people);
+                    self.ingested_since_persist += 1;
                 }
                 if self.ingested_since_persist >= 10 {
                     self.ingested_since_persist = 0;
@@ -2229,42 +2237,39 @@ impl ServiceActor {
 
                     let matched_asset = active_match.or(detached_match).or(fallback_match);
 
-                    if !force_reprocess {
-                        if let Some(existing) = matched_asset {
-                            let is_from_detached =
-                                known_detached.iter().any(|d| d.id == existing.id)
-                                    || existing.path != file.abs_path;
+                    if !force_reprocess && let Some(existing) = matched_asset {
+                        let is_from_detached = known_detached.iter().any(|d| d.id == existing.id)
+                            || existing.path != file.abs_path;
 
-                            let mut check_asset = existing.clone();
-                            check_asset.path = file.abs_path.clone();
+                        let mut check_asset = existing.clone();
+                        check_asset.path = file.abs_path.clone();
 
-                            if is_asset_fully_indexed(
-                                &check_asset,
-                                &settings,
-                                compute_embeddings,
-                                &cache_dir,
-                            ) {
-                                if is_from_detached {
-                                    check_asset.rel_path = file.rel_path.clone();
-                                    check_asset.file_name = file.file_name.clone();
-                                    let _ = extra_tx.send(ServiceExtraCmd::ScanAssetIngested {
-                                        generation,
-                                        asset: Box::new(check_asset),
-                                        done,
-                                        total,
-                                        rel_path: file.rel_path,
-                                        replace_existing: true,
-                                    });
-                                } else {
-                                    let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
-                                        generation,
-                                        done,
-                                        total,
-                                        rel_path: Some(file.rel_path),
-                                    });
-                                }
-                                continue;
+                        if is_asset_fully_indexed(
+                            &check_asset,
+                            &settings,
+                            compute_embeddings,
+                            &cache_dir,
+                        ) {
+                            if is_from_detached {
+                                check_asset.rel_path = file.rel_path.clone();
+                                check_asset.file_name = file.file_name.clone();
+                                let _ = extra_tx.send(ServiceExtraCmd::ScanAssetIngested {
+                                    generation,
+                                    asset: Box::new(check_asset),
+                                    done,
+                                    total,
+                                    rel_path: file.rel_path,
+                                    replace_existing: true,
+                                });
+                            } else {
+                                let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
+                                    generation,
+                                    done,
+                                    total,
+                                    rel_path: Some(file.rel_path),
+                                });
                             }
+                            continue;
                         }
                     }
 
@@ -2272,10 +2277,12 @@ impl ServiceActor {
                         &toolbox,
                         compute_embeddings,
                         &settings,
-                        &file.abs_path,
-                        &file.rel_path,
-                        &file.file_name,
-                        file.kind,
+                        IngestFileSpec {
+                            abs_path: &file.abs_path,
+                            rel_path: &file.rel_path,
+                            file_name: &file.file_name,
+                            kind: file.kind,
+                        },
                         &cache_dir,
                     ) {
                         Ok(mut asset) => {
@@ -2339,12 +2346,15 @@ impl ServiceActor {
         toolbox: &IngestToolbox,
         compute_embeddings: bool,
         settings: &RuntimeSettings,
-        abs_path: &Path,
-        rel_path: &str,
-        file_name: &str,
-        kind: AssetKind,
+        file: IngestFileSpec<'_>,
         cache_dir: &Path,
     ) -> Result<CatalogAsset, UvError> {
+        let IngestFileSpec {
+            abs_path,
+            rel_path,
+            file_name,
+            kind,
+        } = file;
         let (file_size_bytes, modified_at_ms) = if let Ok(meta) = fs::metadata(abs_path) {
             let sz = meta.len();
             let mtime = meta
@@ -3347,11 +3357,11 @@ impl ServiceActor {
 
                     if let Some(existing) = final_items.iter_mut().find(|m| m.asset == asset.id) {
                         existing.score += sim * 2.0;
-                        if let Some(ts) = scene_ts {
-                            if existing.start_ms.is_none() {
-                                existing.start_ms = Some(ts);
-                                existing.end_ms = scene_opt.map(|s| s.end_ms);
-                            }
+                        if let Some(ts) = scene_ts
+                            && existing.start_ms.is_none()
+                        {
+                            existing.start_ms = Some(ts);
+                            existing.end_ms = scene_opt.map(|s| s.end_ms);
                         }
                         existing.evidence.push(Evidence::Visual {
                             score: sim,
@@ -3588,21 +3598,21 @@ impl ServiceActor {
         for asset in &mut cat.assets {
             let mut changed = false;
             for f in &mut asset.face_entries {
-                if let Some(pid) = f.person_id {
-                    if source_set.contains(&pid) {
-                        f.person_id = Some(target);
-                        f.locked_person = true;
-                        changed = true;
-                    }
+                if let Some(pid) = f.person_id
+                    && source_set.contains(&pid)
+                {
+                    f.person_id = Some(target);
+                    f.locked_person = true;
+                    changed = true;
                 }
             }
             if changed {
                 let mut pset: Vec<PersonId> = Vec::new();
                 for f in &asset.face_entries {
-                    if let Some(pid) = f.person_id {
-                        if !pset.contains(&pid) {
-                            pset.push(pid);
-                        }
+                    if let Some(pid) = f.person_id
+                        && !pset.contains(&pid)
+                    {
+                        pset.push(pid);
                     }
                 }
                 asset.people = pset;
@@ -3659,10 +3669,10 @@ impl ServiceActor {
                 impacted_asset_id = Some(asset.id);
                 let mut pset = Vec::new();
                 for fe in &asset.face_entries {
-                    if let Some(p) = fe.person_id {
-                        if !pset.contains(&p) {
-                            pset.push(p);
-                        }
+                    if let Some(p) = fe.person_id
+                        && !pset.contains(&p)
+                    {
+                        pset.push(p);
                     }
                 }
                 asset.people = pset;
@@ -3821,20 +3831,20 @@ impl ServiceActor {
                         let canon = r.canonicalize().unwrap_or_else(|_| r.clone());
                         (ev_path.starts_with(r) || ev_path.starts_with(&canon)) && r.is_dir()
                     });
-                    if parent_root_online {
-                        if let Some(pos) = cat.assets.iter().position(|a| a.path == *ev_path) {
-                            let detached = cat.assets.remove(pos);
-                            if let Some(dpos) = cat.detached_assets.iter().position(|d| {
-                                d.path == detached.path
-                                    || (!d.content_hash.is_empty()
-                                        && d.content_hash == detached.content_hash)
-                            }) {
-                                cat.detached_assets[dpos] = detached;
-                            } else {
-                                cat.detached_assets.push(detached);
-                            }
-                            removed_any = true;
+                    if parent_root_online
+                        && let Some(pos) = cat.assets.iter().position(|a| a.path == *ev_path)
+                    {
+                        let detached = cat.assets.remove(pos);
+                        if let Some(dpos) = cat.detached_assets.iter().position(|d| {
+                            d.path == detached.path
+                                || (!d.content_hash.is_empty()
+                                    && d.content_hash == detached.content_hash)
+                        }) {
+                            cat.detached_assets[dpos] = detached;
+                        } else {
+                            cat.detached_assets.push(detached);
                         }
+                        removed_any = true;
                     }
                 }
             }
@@ -3898,12 +3908,12 @@ impl ServiceActor {
                         if p.is_dir() {
                             prune_cache_files(&p, base, used);
                             let _ = fs::remove_dir(&p);
-                        } else if p.is_file() {
-                            if let Ok(rel) = p.strip_prefix(base) {
-                                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                                if !used.contains(&rel_str) {
-                                    let _ = fs::remove_file(&p);
-                                }
+                        } else if p.is_file()
+                            && let Ok(rel) = p.strip_prefix(base)
+                        {
+                            let rel_str = rel.to_string_lossy().replace('\\', "/");
+                            if !used.contains(&rel_str) {
+                                let _ = fs::remove_file(&p);
                             }
                         }
                     }
@@ -4093,19 +4103,20 @@ fn sanitize_legacy_catalog_artifacts(cat: &mut LibraryCatalog) {
     let mut stripped_assets = 0usize;
     for asset in &mut cat.assets {
         infer_legacy_feature_flags(asset);
-        if (asset.file_size_bytes == 0 || asset.modified_at_ms == 0) && asset.path.is_file() {
-            if let Ok(meta) = fs::metadata(&asset.path) {
-                if asset.file_size_bytes == 0 {
-                    asset.file_size_bytes = meta.len();
-                }
-                if asset.modified_at_ms == 0 {
-                    asset.modified_at_ms = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                }
+        if (asset.file_size_bytes == 0 || asset.modified_at_ms == 0)
+            && asset.path.is_file()
+            && let Ok(meta) = fs::metadata(&asset.path)
+        {
+            if asset.file_size_bytes == 0 {
+                asset.file_size_bytes = meta.len();
+            }
+            if asset.modified_at_ms == 0 {
+                asset.modified_at_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
             }
         }
         let before = asset.ocr_blocks.len();
@@ -4150,14 +4161,14 @@ fn calculate_unused_cache_bytes(lib_dir: &Path, active_assets: &[CatalogAsset]) 
                 let p = entry.path();
                 if p.is_dir() {
                     walk_cache_size(&p, base, used, total_unused);
-                } else if p.is_file() {
-                    if let Ok(rel) = p.strip_prefix(base) {
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        if !used.contains(&rel_str) {
-                            if let Ok(meta) = entry.metadata() {
-                                *total_unused = total_unused.saturating_add(meta.len());
-                            }
-                        }
+                } else if p.is_file()
+                    && let Ok(rel) = p.strip_prefix(base)
+                {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !used.contains(&rel_str)
+                        && let Ok(meta) = entry.metadata()
+                    {
+                        *total_unused = total_unused.saturating_add(meta.len());
                     }
                 }
             }
@@ -4435,25 +4446,25 @@ fn compute_person_merge_suggestions(
     let mut suggestions: HashMap<PersonId, Vec<SimilarPersonSuggestion>> = HashMap::new();
     for (i, c1) in centroids.iter().enumerate() {
         for c2 in centroids.iter().skip(i + 1) {
-            if let Ok(sim) = cosine_similarity_f32(&c1.centroid, &c2.centroid) {
-                if sim >= 0.35 && sim < 0.999 {
-                    suggestions
-                        .entry(c1.pid)
-                        .or_default()
-                        .push(SimilarPersonSuggestion {
-                            person_id: c2.pid,
-                            name: c2.name.clone(),
-                            similarity: sim,
-                        });
-                    suggestions
-                        .entry(c2.pid)
-                        .or_default()
-                        .push(SimilarPersonSuggestion {
-                            person_id: c1.pid,
-                            name: c1.name.clone(),
-                            similarity: sim,
-                        });
-                }
+            if let Ok(sim) = cosine_similarity_f32(&c1.centroid, &c2.centroid)
+                && (0.35..0.999).contains(&sim)
+            {
+                suggestions
+                    .entry(c1.pid)
+                    .or_default()
+                    .push(SimilarPersonSuggestion {
+                        person_id: c2.pid,
+                        name: c2.name.clone(),
+                        similarity: sim,
+                    });
+                suggestions
+                    .entry(c2.pid)
+                    .or_default()
+                    .push(SimilarPersonSuggestion {
+                        person_id: c1.pid,
+                        name: c1.name.clone(),
+                        similarity: sim,
+                    });
             }
         }
     }

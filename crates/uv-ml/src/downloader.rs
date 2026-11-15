@@ -555,7 +555,7 @@ pub fn extract_matching_dlls_from_zip(
     let mut pos = 0usize;
     let mut targets = Vec::new();
     for _ in 0..total_entries {
-        if pos + 46 > cd_buf.len() || &cd_buf[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+        if pos + 46 > cd_buf.len() || cd_buf[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
         let compression_method = read_le_u16(&cd_buf[pos + 10..pos + 12]);

@@ -17,6 +17,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// `(shape, data)` pairs returned by multi-output ONNX runs.
+pub type OutputTensors = Vec<(Vec<i64>, Vec<f32>)>;
+
 /// Hardware capability summary for NVIDIA CUDA acceleration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NvidiaHardwareProbe {
@@ -635,7 +638,7 @@ impl OrtSessionHandle {
         &self,
         shape: &[usize],
         data: &[f32],
-    ) -> Result<Vec<(Vec<i64>, Vec<f32>)>, UvError> {
+    ) -> Result<OutputTensors, UvError> {
         let input = TensorRef::from_array_view((shape, data))
             .map_err(|e| UvError::Inference(format!("failed to create f32 input tensor: {e}")))?;
         let mut session = self
