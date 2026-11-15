@@ -118,13 +118,13 @@ fn migrations_are_idempotent_and_db_check_passes_in_wal_mode() {
     let report = db_check(&conn).expect("db_check should pass");
     assert!(report.integrity_ok);
     assert!(report.foreign_keys_ok);
-    assert_eq!(report.schema_version, 3);
+    assert_eq!(report.schema_version, 4);
     assert_eq!(report.journal_mode.to_lowercase(), "wal");
 
     // Re-running migrations must be a safe idempotent no-op.
     let v = run_migrations(&mut conn).expect("idempotent re-migration should succeed");
-    assert_eq!(v, 3);
-    assert_eq!(db_check(&conn).unwrap().schema_version, 3);
+    assert_eq!(v, 4);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
 
     // Read-only connection should read cleanly and reject writes.
     seed_volume(&conn, "vol-main");
@@ -181,7 +181,60 @@ fn migration_v2_adds_stage_status_tag_model_and_caption_fts() {
         )
         .expect("query caption");
     assert!(caption.contains("gato"));
-    assert_eq!(db_check(&conn).unwrap().schema_version, 3);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
+}
+
+#[test]
+fn migration_v4_adds_asset_preview_and_face_lock_flags() {
+    let conn = open_in_memory().expect("open_in_memory");
+    seed_volume(&conn, "vol-v4");
+    let asset = make_new_asset("vol-v4", "clips/v4.mp4", "v4.mp4", AssetKind::Video);
+    let asset_id = AssetRepo::upsert(&conn, &asset).expect("insert asset");
+
+    // Defaults keep legacy rows readable.
+    let record = AssetRepo::get_by_id(&conn, asset_id)
+        .expect("get asset")
+        .expect("asset exists");
+    assert!(!record.preview_unavailable);
+
+    AssetRepo::set_preview_unavailable(&conn, asset_id, true).expect("set preview flag");
+    let record = AssetRepo::get_by_id(&conn, asset_id)
+        .expect("get asset")
+        .expect("asset exists");
+    assert!(record.preview_unavailable);
+
+    let face_id = PersonFaceRepo::insert_face(
+        &conn,
+        &NewFace {
+            asset_id,
+            scene_id: None,
+            frame_id: None,
+            ts_ms: None,
+            x1: 0.1,
+            y1: 0.2,
+            x2: 0.4,
+            y2: 0.6,
+            det_confidence: Some(0.9),
+            quality: None,
+            blur_score: None,
+            pose_yaw: None,
+            pose_pitch: None,
+            embedding_model: model_ids::FACE_ARCFACE_R100.to_string(),
+            person_id: None,
+            cluster_id: None,
+            cluster_conf: None,
+            created_at: 1,
+        },
+    )
+    .expect("insert face");
+    let faces = PersonFaceRepo::list_faces_for_asset(&conn, asset_id).expect("list faces");
+    assert_eq!(faces.len(), 1);
+    assert!(!faces[0].locked_person);
+
+    PersonFaceRepo::set_face_locked(&conn, face_id, true).expect("set face lock");
+    let faces = PersonFaceRepo::list_faces_for_asset(&conn, asset_id).expect("list faces");
+    assert!(faces[0].locked_person);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
 }
 
 #[test]
@@ -240,7 +293,7 @@ fn stage_status_tag_model_and_caption_are_persisted() {
     AssetRepo::set_ai_caption(&conn, asset_id, Some("um gato na praia")).expect("caption");
     let hits = SearchRepo::search_asset_fts(&conn, "gato", 10).expect("fts caption search");
     assert!(hits.iter().any(|hit| hit.asset_id == asset_id));
-    assert_eq!(db_check(&conn).unwrap().schema_version, 3);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
 }
 
 #[test]

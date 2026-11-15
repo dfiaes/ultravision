@@ -162,6 +162,8 @@ pub struct AssetRecord {
     pub indexed_at: Option<i64>,
     /// Verified AI caption (F2.2). Legacy captions are never written here.
     pub ai_caption: Option<String>,
+    /// F0.9 marker: no preview could be rendered for this asset (retry is skipped).
+    pub preview_unavailable: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -175,7 +177,8 @@ const ASSET_SELECT_COLS: &str = "
   captured_at, captured_src, gps_lat, gps_lon, gps_alt,
   camera_make, camera_model, lens, iso, f_number, exposure, focal_len,
   codec_video, codec_audio, fps, bitrate_bps, color_primaries, hdr,
-  rating, favorite, note, status, error, indexed_at, created_at, updated_at, ai_caption
+  rating, favorite, note, status, error, indexed_at, created_at, updated_at, ai_caption,
+  preview_unavailable
 ";
 
 impl AssetRepo {
@@ -541,6 +544,20 @@ impl AssetRepo {
         Self::refresh_fts(conn, asset_id)
     }
 
+    /// Persists the F0.9 "sem preview" marker so it survives a catalog reload (F2.13).
+    pub fn set_preview_unavailable(
+        conn: &Connection,
+        asset_id: AssetId,
+        preview_unavailable: bool,
+    ) -> Result<(), UvError> {
+        conn.execute(
+            "UPDATE assets SET preview_unavailable = ?2, updated_at = ?3 WHERE id = ?1",
+            params![asset_id, i64::from(preview_unavailable), now_unix_ms()],
+        )
+        .map_db()?;
+        Ok(())
+    }
+
     /// Queries assets matching an [`AssetFilter`] ordered by capture time descending.
     pub fn list_filtered(
         conn: &Connection,
@@ -574,7 +591,7 @@ impl AssetRepo {
               a.gps_alt, a.camera_make, a.camera_model, a.lens, a.iso, a.f_number, a.exposure,
               a.focal_len, a.codec_video, a.codec_audio, a.fps, a.bitrate_bps, a.color_primaries,
               a.hdr, a.rating, a.favorite, a.note, a.status, a.error, a.indexed_at, a.created_at,
-              a.updated_at, a.ai_caption
+              a.updated_at, a.ai_caption, a.preview_unavailable
             FROM assets a
             {where_sql}
             ORDER BY COALESCE(a.captured_at, a.created_at) DESC, a.id DESC
@@ -692,6 +709,7 @@ fn row_to_asset(row: &rusqlite::Row<'_>) -> Result<AssetRecord, rusqlite::Error>
     let hdr_i: Option<i64> = row.get(39)?;
     let fav_i: i64 = row.get(41)?;
     let status_s: String = row.get(43)?;
+    let preview_unavailable_i: i64 = row.get(49)?;
 
     Ok(AssetRecord {
         id: row.get(0)?,
@@ -748,6 +766,7 @@ fn row_to_asset(row: &rusqlite::Row<'_>) -> Result<AssetRecord, rusqlite::Error>
         created_at: row.get(46)?,
         updated_at: row.get(47)?,
         ai_caption: row.get(48)?,
+        preview_unavailable: preview_unavailable_i != 0,
     })
 }
 

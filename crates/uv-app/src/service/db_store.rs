@@ -18,16 +18,18 @@
 //!   comes from the stage provenance, never guessed.
 //! - Detached assets live under the `vol-detached` volume with the absolute path in `rel_path`, so
 //!   the absolute `path` survives the round trip even when the asset is outside every root.
-//! - `FaceSnippet.bbox` is stored positionally as the `faces` x1/y1/x2/y2 columns (same mapping the
-//!   F2.3 importer uses), which keeps the round trip lossless.
-//! - `locked_person` is not reconstructed: the `faces` table has no locked flag (F2.3 writes a
-//!   `face_feedback(assign)` row instead) and clustering already skips assigned faces.
+//! - `FaceSnippet.bbox` is `[x1, y1, largura, altura]` (the app/UI convention), while the
+//!   `faces` table stores corners (`x2 = x1 + largura`, `y2 = y1 + altura`). The conversion lives
+//!   here and in the F2.3 importer so both write the same geometry.
+//! - `locked_person` round-trips through `faces.locked_person` (the feedback row is still written
+//!   for compatibility with `face_feedback`-based flows).
+//! - `preview_unavailable` round-trips through `assets.preview_unavailable`, so the F0.9 "sem
+//!   preview" marker survives a restart instead of triggering preview retries.
 //! - The store owns the `asset_tags` links: a save replaces the asset's manual and AI tags and
 //!   removes orphan tags. `CatalogAsset.people` is derived from `face_entries.person_id` on load,
 //!   matching the invariant the service keeps when it clusters faces.
-//! - Session-only fields have no column yet and are reset on load: `preview_unavailable`,
-//!   `xmp_exported`, `duplicate_group`, `best_shot_score` and `is_best_shot`. The F0.9 "sem preview"
-//!   marker needs a migration before it can survive a restart.
+//! - Session-only fields have no column yet and are reset on load: `xmp_exported`,
+//!   `duplicate_group`, `best_shot_score` and `is_best_shot`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -406,6 +408,7 @@ fn sync_asset(
     let (volume_id, rel_path) = db_location(roots, asset, detached);
     let new_asset = new_asset_row(asset, volume_id, rel_path, now_ms);
     let asset_id = AssetRepo::upsert(conn, &new_asset)?;
+    AssetRepo::set_preview_unavailable(conn, asset_id, asset.preview_unavailable)?;
 
     asset_id_map.insert(asset_id, asset.id);
     live_ids.push(asset_id);
@@ -485,16 +488,17 @@ fn build_catalog_asset(
         .map(|face| FaceSnippet {
             face_id: face.id,
             person_id: face.person_id,
-            // Positional mapping: the F2.3 importer stores the same four numbers.
+            // `faces` stores corners; `FaceSnippet` carries `[x1, y1, largura, altura]`.
+            // Legacy rows written before F2.13 may hold inverted corners, so clamp negatives.
             bbox: [
                 face.x1 as f32,
                 face.y1 as f32,
-                face.x2 as f32,
-                face.y2 as f32,
+                (face.x2 - face.x1).max(0.0) as f32,
+                (face.y2 - face.y1).max(0.0) as f32,
             ],
             confidence: face.det_confidence.unwrap_or(0.0) as f32,
             embedding: face_vectors.get(&face.id).cloned().unwrap_or_default(),
-            locked_person: false,
+            locked_person: face.locked_person,
         })
         .collect();
 
@@ -540,7 +544,7 @@ fn build_catalog_asset(
         aspect_ratio: record.aspect_ratio.map(|value| value as f32),
         thumb_256_path: item.thumb_256_path.clone(),
         thumb_1024_path: item.thumb_1024_path.clone(),
-        preview_unavailable: false,
+        preview_unavailable: record.preview_unavailable,
         ai_caption: record.ai_caption.clone(),
         ai_tags: item.ai_tags.clone(),
         rating: record.rating,
@@ -798,6 +802,11 @@ fn sync_faces(
             .person_id
             .and_then(|person| people_map.get(&person).copied());
         let model_id = model_ids::FACE_ARCFACE_R100.to_string();
+        // `FaceSnippet.bbox` is `[x1, y1, largura, altura]`; `faces` stores corners.
+        let x1 = f64::from(face.bbox[0]);
+        let y1 = f64::from(face.bbox[1]);
+        let x2 = x1 + f64::from(face.bbox[2]);
+        let y2 = y1 + f64::from(face.bbox[3]);
         let face_id = PersonFaceRepo::insert_face(
             conn,
             &NewFace {
@@ -805,10 +814,10 @@ fn sync_faces(
                 scene_id: None,
                 frame_id: None,
                 ts_ms: None,
-                x1: f64::from(face.bbox[0]),
-                y1: f64::from(face.bbox[1]),
-                x2: f64::from(face.bbox[2]),
-                y2: f64::from(face.bbox[3]),
+                x1,
+                y1,
+                x2,
+                y2,
                 det_confidence: Some(f64::from(face.confidence)),
                 quality: None,
                 blur_score: None,
@@ -821,6 +830,7 @@ fn sync_faces(
                 created_at: now_ms,
             },
         )?;
+        PersonFaceRepo::set_face_locked(conn, face_id, face.locked_person)?;
 
         if face.locked_person
             && let Some(person_id) = person_id

@@ -68,6 +68,8 @@ pub struct FaceRecord {
     pub person_id: Option<PersonId>,
     pub cluster_id: Option<i64>,
     pub cluster_conf: Option<f64>,
+    /// The user pinned this face to `person_id` (merged/verified identity).
+    pub locked_person: bool,
     pub created_at: i64,
 }
 
@@ -218,6 +220,20 @@ impl PersonFaceRepo {
         })
     }
 
+    /// Sets the `locked_person` flag: the user pinned this face to its person (F2.13).
+    pub fn set_face_locked(
+        conn: &Connection,
+        face_id: FaceId,
+        locked: bool,
+    ) -> Result<(), UvError> {
+        conn.execute(
+            "UPDATE faces SET locked_person = ?2 WHERE id = ?1",
+            params![face_id, i64::from(locked)],
+        )
+        .map_db()?;
+        Ok(())
+    }
+
     pub fn reject_face(
         conn: &Connection,
         face_id: FaceId,
@@ -283,7 +299,7 @@ impl PersonFaceRepo {
                 SELECT
                   id, asset_id, scene_id, frame_id, ts_ms, x1, y1, x2, y2,
                   det_confidence, quality, blur_score, pose_yaw, pose_pitch,
-                  embedding_model, person_id, cluster_id, cluster_conf, created_at
+                  embedding_model, person_id, cluster_id, cluster_conf, created_at, locked_person
                 FROM faces WHERE asset_id = ?1 ORDER BY id
                 ",
             )
@@ -306,7 +322,7 @@ impl PersonFaceRepo {
                 SELECT
                   id, asset_id, scene_id, frame_id, ts_ms, x1, y1, x2, y2,
                   det_confidence, quality, blur_score, pose_yaw, pose_pitch,
-                  embedding_model, person_id, cluster_id, cluster_conf, created_at
+                  embedding_model, person_id, cluster_id, cluster_conf, created_at, locked_person
                 FROM faces WHERE scene_id = ?1 ORDER BY id
                 ",
             )
@@ -398,6 +414,7 @@ fn row_to_person(row: &rusqlite::Row<'_>) -> Result<PersonRecord, rusqlite::Erro
 }
 
 fn row_to_face(row: &rusqlite::Row<'_>) -> Result<FaceRecord, rusqlite::Error> {
+    let locked_person_i: i64 = row.get(19)?;
     Ok(FaceRecord {
         id: row.get(0)?,
         asset_id: row.get(1)?,
@@ -417,6 +434,7 @@ fn row_to_face(row: &rusqlite::Row<'_>) -> Result<FaceRecord, rusqlite::Error> {
         person_id: row.get(15)?,
         cluster_id: row.get(16)?,
         cluster_conf: row.get(17)?,
+        locked_person: locked_person_i != 0,
         created_at: row.get(18)?,
     })
 }

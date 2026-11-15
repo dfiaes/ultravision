@@ -59,7 +59,7 @@ fn cli_subcommands_end_to_end() {
     .unwrap();
     assert!(db_out.integrity_ok);
     assert!(db_out.foreign_keys_ok);
-    assert_eq!(db_out.schema_version, 3);
+    assert_eq!(db_out.schema_version, 4);
     assert_eq!(db_out.journal_mode.to_lowercase(), "wal");
 
     // 3. Index with --limit 10 (only first 10 files = theme 0 "cachorro na praia")
@@ -433,6 +433,7 @@ fn import_json_preserves_user_data_and_quarantines_legacy_ai() {
     verified.face_entries = vec![FaceSnippet {
         face_id: 501,
         person_id: Some(7),
+        // `[x1, y1, largura, altura]`: the importer must store the corners (0.1, 0.2, 0.5, 0.7).
         bbox: [0.1, 0.2, 0.4, 0.5],
         confidence: 0.97,
         embedding: vec![0.25; 512],
@@ -448,7 +449,8 @@ fn import_json_preserves_user_data_and_quarantines_legacy_ai() {
     legacy.face_entries = vec![FaceSnippet {
         face_id: 502,
         person_id: Some(7),
-        bbox: [0.5, 0.5, 0.7, 0.7],
+        // `[x1, y1, largura, altura]`: corners (0.5, 0.5, 0.7, 0.7).
+        bbox: [0.5, 0.5, 0.2, 0.2],
         confidence: 0.8,
         embedding: Vec::new(),
         locked_person: false,
@@ -661,8 +663,12 @@ fn import_json_preserves_user_data_and_quarantines_legacy_ai() {
         uv_db::PersonFaceRepo::list_faces_for_asset(&conn, verified_record.id).unwrap();
     assert_eq!(verified_faces.len(), 1);
     assert_eq!(verified_faces[0].person_id, Some(maria.id));
+    // bbox `[0.1, 0.2, 0.4, 0.5]` (x1, y1, largura, altura) -> corners `0.1, 0.2, 0.5, 0.7`.
     assert!((verified_faces[0].x1 - 0.1).abs() < 1e-6);
-    assert!((verified_faces[0].y2 - 0.5).abs() < 1e-6);
+    assert!((verified_faces[0].y1 - 0.2).abs() < 1e-6);
+    assert!((verified_faces[0].x2 - 0.5).abs() < 1e-6);
+    assert!((verified_faces[0].y2 - 0.7).abs() < 1e-6);
+    assert!(verified_faces[0].locked_person);
     assert!((verified_faces[0].det_confidence.expect("confidence") - 0.97).abs() < 1e-6);
     let locked: i64 = conn
         .query_row(
@@ -708,7 +714,7 @@ fn import_json_preserves_user_data_and_quarantines_legacy_ai() {
     let check = uv_db::db_check(&conn).unwrap();
     assert!(check.integrity_ok);
     assert!(check.foreign_keys_ok);
-    assert_eq!(check.schema_version, 3);
+    assert_eq!(check.schema_version, 4);
 
     // 4. Second import is idempotent (no duplicated rows) and reports the skipped faces.
     let second = run_import_json(&ImportJsonArgs {

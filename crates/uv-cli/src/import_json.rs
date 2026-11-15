@@ -12,8 +12,10 @@
 //! - OCR blocks, transcript segments and scene keyframes are not imported: the
 //!   minimal F2.3 scope covers user metadata plus captions/tags/faces/derivatives.
 //!   Their stage status is still recorded so the app knows they need reindexing.
-//! - `locked_person` maps to a `face_feedback(action = 'assign')` row, because the
-//!   `faces` table has no dedicated locked flag.
+//! - `locked_person` is stored both as `faces.locked_person` and as a
+//!   `face_feedback(action = 'assign')` row, so the flag survives either read path.
+//! - `FaceSnippet.bbox` is `[x1, y1, largura, altura]`; the importer converts it to the
+//!   `faces` corner columns (`x2 = x1 + largura`, `y2 = y1 + altura`).
 //! - Face embeddings are stored in `vec_face` with the legacy ArcFace model id and
 //!   the `faces` stage marked `legacy_unverified`, so a later reindex can replace them.
 //! - Person ids are remapped because `PersonFaceRepo::create_person` is name-keyed;
@@ -454,12 +456,12 @@ fn import_faces(
 
     let mut imported_bboxes = existing_face_bboxes(conn, asset_id)?;
     for face in &asset.face_entries {
-        let key = bbox_key(
-            f64::from(face.bbox[0]),
-            f64::from(face.bbox[1]),
-            f64::from(face.bbox[2]),
-            f64::from(face.bbox[3]),
-        );
+        // `FaceSnippet.bbox` is `[x1, y1, largura, altura]`; `faces` stores corners.
+        let x1 = f64::from(face.bbox[0]);
+        let y1 = f64::from(face.bbox[1]);
+        let x2 = x1 + f64::from(face.bbox[2]);
+        let y2 = y1 + f64::from(face.bbox[3]);
+        let key = bbox_key(x1, y1, x2, y2);
         if !imported_bboxes.insert(key) {
             out.faces_skipped += 1;
             continue;
@@ -481,10 +483,10 @@ fn import_faces(
             scene_id: None,
             frame_id: None,
             ts_ms: None,
-            x1: f64::from(face.bbox[0]),
-            y1: f64::from(face.bbox[1]),
-            x2: f64::from(face.bbox[2]),
-            y2: f64::from(face.bbox[3]),
+            x1,
+            y1,
+            x2,
+            y2,
             det_confidence: Some(f64::from(face.confidence)),
             quality: None,
             blur_score: None,
@@ -497,11 +499,12 @@ fn import_faces(
             created_at: now_ms,
         };
         let face_id: FaceId = PersonFaceRepo::insert_face(conn, &new_face)?;
+        PersonFaceRepo::set_face_locked(conn, face_id, face.locked_person)?;
 
         if face.locked_person
             && let Some(person_id) = person_id
         {
-            // `faces` has no locked flag; a manual assignment row is the closest faithful mapping.
+            // Keep the feedback row as well: clustering and audit tooling read it.
             PersonFaceRepo::assign_face(conn, face_id, person_id, now_ms)?;
         }
 

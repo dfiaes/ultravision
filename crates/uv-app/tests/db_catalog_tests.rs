@@ -85,7 +85,7 @@ fn sample_catalog(root: &Path) -> LibraryCatalog {
         aspect_ratio: Some(4.0 / 3.0),
         thumb_256_path: Some("thumbs/aa/256.jpg".to_owned()),
         thumb_1024_path: Some("thumbs/aa/1024.jpg".to_owned()),
-        preview_unavailable: false,
+        preview_unavailable: true,
         ai_caption: Some("uma praia ao pôr do sol".to_owned()),
         ai_tags: vec!["oceano".to_owned(), "pôr do sol".to_owned()],
         rating: 4,
@@ -256,6 +256,10 @@ fn catalog_round_trips_through_library_db() {
     let manual_tag_name = loaded.tags.get(&photo.tags[0]).expect("manual tag name");
     assert_eq!(manual_tag_name, "viagem");
     assert_eq!(photo.ai_tags, vec!["oceano", "pôr do sol"]);
+    assert!(
+        photo.preview_unavailable,
+        "the F0.9 'sem preview' marker must survive the round trip"
+    );
 
     // People and faces.
     assert_eq!(loaded.people.len(), 1);
@@ -268,6 +272,46 @@ fn catalog_round_trips_through_library_db() {
     assert_eq!(face.bbox, [0.10, 0.20, 0.30, 0.40]);
     assert_eq!(face.embedding, vec![0.10, 0.20, 0.30]);
     assert!((face.confidence - 0.97).abs() < 1e-6);
+    assert!(
+        face.locked_person,
+        "the pinned identity must survive the round trip"
+    );
+
+    // The DB row keeps corners, not the `[x1, y1, largura, altura]` pair the app uses.
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db for verification");
+        let (x1, y1, x2, y2): (f64, f64, f64, f64) = conn
+            .query_row(
+                "SELECT f.x1, f.y1, f.x2, f.y2
+                 FROM faces f JOIN assets a ON a.id = f.asset_id
+                 WHERE a.rel_path = 'praia.jpg'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read face bbox");
+        assert!((x1 - 0.1).abs() < 1e-6);
+        assert!((y1 - 0.2).abs() < 1e-6);
+        assert!(
+            (x2 - 0.4).abs() < 1e-6,
+            "x2 must be x1 + largura (0.1 + 0.3)"
+        );
+        assert!(
+            (y2 - 0.6).abs() < 1e-6,
+            "y2 must be y1 + altura (0.2 + 0.4)"
+        );
+        let locked: i64 = conn
+            .query_row(
+                "SELECT f.locked_person
+                 FROM faces f JOIN assets a ON a.id = f.asset_id
+                 WHERE a.rel_path = 'praia.jpg'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read locked_person");
+        assert_eq!(locked, 1);
+        let report = uv_db::db_check(&conn).expect("db_check");
+        assert_eq!(report.schema_version, 4);
+    }
 
     // Stage provenance and artifacts.
     assert_eq!(photo.stages.visual_embedding.status, StageStatus::Done);
