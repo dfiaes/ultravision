@@ -2,10 +2,11 @@
   "schema": 1,
   "models": [
     {
-      "id": "embed.embeddinggemma2.text@1.0@fp16",
+      "id": "siglip2-base-224.text@1.1@int8",
       "role": "embed",
       "name": "SigLIP 2 Base 224 (text, multilingual PT-BR/EN)",
-      "version": "1.0.0",
+      "version": "1.1.0",
+      "family": "siglip2-base-224",
       "dim": 768,
       "search_dim": 256,
       "dtype": "int8",
@@ -30,17 +31,37 @@
           "blake3": "8a31cc8f07b9c073ae104d8c79302f5e325cd4e73df81cde2f7e07d05bf1bdab",
           "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/tokenizer.json"
         }
+      ],
+      "variants": [
+        {
+          "dtype": "fp16",
+          "files": [
+            {
+              "path": "text/text_model_fp16.onnx",
+              "bytes": 564862230,
+              "sha256": "711da56ada0a4aa11c7dd3320df741081a3cae4f0ae1b5e5c6d5b294738d0eb0",
+              "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/text_model_fp16.onnx"
+            }
+          ]
+        }
       ]
     },
     {
-      "id": "embed.embeddinggemma2.vision@1.0@fp16",
+      "id": "siglip2-base-224.vision@1.1@int8",
       "role": "embed",
       "name": "SigLIP 2 Base 224 (vision)",
-      "version": "1.0.0",
+      "version": "1.1.0",
+      "family": "siglip2-base-224",
       "dim": 768,
       "search_dim": 256,
       "dtype": "int8",
       "license": "Apache-2.0",
+      "calibration": {
+        "version": "1.1",
+        "logit_scale": 100.0,
+        "logit_bias": -10.0,
+        "threshold": 0.5
+      },
       "input": {
         "normalize": "siglip",
         "size": 224
@@ -52,6 +73,19 @@
           "sha256": "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70",
           "blake3": "85bfb080c82005a4423e3ddfac21ebd9e615499fca70fed7cb553eb296832ba2",
           "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/vision_model_int8.onnx"
+        }
+      ],
+      "variants": [
+        {
+          "dtype": "fp16",
+          "files": [
+            {
+              "path": "vision/vision_model_fp16.onnx",
+              "bytes": 186039516,
+              "sha256": "a1959f7bd3993a607e48839f6d01e25b876fe76afda301b028b78eef68aabd95",
+              "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/vision_model_fp16.onnx"
+            }
+          ]
         }
       ]
     },

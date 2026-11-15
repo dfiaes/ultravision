@@ -13,15 +13,18 @@ use uv_core::{
     truncate_and_l2_normalize,
 };
 use uv_ml::{
-    ARCFACE_DIM, ArcFaceEncoder, BgeReranker, DEFAULT_IDLE_TIMEOUT, DEFAULT_VRAM_BUDGET_BYTES,
+    ARCFACE_DIM, ArcFaceEncoder, BgeReranker, DEFAULT_IDLE_TIMEOUT, DEFAULT_LOGIT_BIAS,
+    DEFAULT_LOGIT_SCALE, DEFAULT_TAG_SCORE_THRESHOLD, DEFAULT_VRAM_BUDGET_BYTES,
     EmbeddingGemma2Embedder, ExecutionProviderKind, ExecutionProviderPreference, LoadedOrtFlavor,
-    ManifestError, ManifestFile, ManifestModel, ModelLoadPolicy, ModelManagerConfig, ModelManifest,
-    OrtModelManager, ParakeetTranscriber, PpOcrRecognizer, ProvisionAction, ProvisionOptions,
-    ScrfdFaceDetector, SileroVadDetector, UncensoredCaptioner, compute_file_digests,
-    detect_nvidia_cuda_hardware, download_file_resumable, ensure_models_provisioned,
-    extract_matching_dlls_from_zip, format_gemma2_prompt, inspect_cuda_runtime, loaded_ort_flavor,
+    ManifestError, ManifestFile, ManifestModel, ModelCalibration, ModelLoadPolicy,
+    ModelManagerConfig, ModelManifest, ModelVariant, OrtModelManager, ParakeetTranscriber,
+    PpOcrRecognizer, ProvisionAction, ProvisionOptions, SIGLIP2_CALIBRATION_VERSION,
+    ScrfdFaceDetector, SiglipVariant, SileroVadDetector, UncensoredCaptioner, caption_confidence,
+    compute_file_digests, detect_nvidia_cuda_hardware, download_file_resumable,
+    ensure_models_provisioned, extract_matching_dlls_from_zip, format_gemma2_prompt,
+    inspect_cuda_runtime, loaded_ort_flavor,
     ort_runtime::{ep_fallback_chain, inspect_cuda_runtime_in_dir},
-    render_ascii_text_rgba,
+    render_ascii_text_rgba, siglip_model_id, siglip_score,
 };
 
 struct TempTestDir {
@@ -81,24 +84,33 @@ fn parses_workspace_manifest_and_validates_entries() {
     assert!(manifest.models.len() >= 8);
 
     let text = manifest
-        .find(model_ids::EMBED_GEMMA2_TEXT.as_str())
-        .expect("EmbeddingGemma 2 text entry must exist");
+        .find(uv_ml::siglip::model_ids::SIGLIP2_BASE_TEXT.as_str())
+        .expect("SigLIP 2 text entry must exist");
     assert_eq!(text.dim, Some(EMBEDDING_FULL_DIM));
     assert_eq!(text.search_dim, Some(EMBEDDING_SEARCH_DIM));
     let prefixes = text.prefixes.as_ref().expect("prefixes required");
     assert_eq!(prefixes.query, "");
     assert_eq!(prefixes.document, "");
+    assert_eq!(text.version, "1.1.0");
+    assert_eq!(text.family.as_deref(), Some("siglip2-base-224"));
 
     assert!(
         manifest
             .find(model_ids::VLM_FLORENCE2_BASE.as_str())
             .is_some()
     );
-    assert!(
-        manifest
-            .find(model_ids::EMBED_GEMMA2_VISION.as_str())
-            .is_some()
-    );
+    let vision = manifest
+        .find(uv_ml::siglip::model_ids::SIGLIP2_BASE_VISION.as_str())
+        .expect("SigLIP 2 vision entry must exist");
+    assert_eq!(vision.version, "1.1.0");
+    let calibration = vision
+        .calibration
+        .as_ref()
+        .expect("SigLIP 2 vision calibration block");
+    assert_eq!(calibration.version, SIGLIP2_CALIBRATION_VERSION);
+    assert_eq!(calibration.logit_scale, DEFAULT_LOGIT_SCALE);
+    assert_eq!(calibration.logit_bias, DEFAULT_LOGIT_BIAS);
+    assert_eq!(calibration.threshold, DEFAULT_TAG_SCORE_THRESHOLD);
     assert!(manifest.find(model_ids::VAD_SILERO_V5.as_str()).is_some());
     assert!(manifest.find(model_ids::ASR_PARAKEET_V3.as_str()).is_some());
     assert!(
@@ -160,6 +172,7 @@ fn manifest_strictly_verifies_sha256_and_blake3_and_refuses_mismatch() {
             role: "vad".to_owned(),
             name: "Silero VAD v5".to_owned(),
             version: "5.0.0".to_owned(),
+            family: None,
             dim: None,
             search_dim: None,
             dtype: Some("fp32".to_owned()),
@@ -175,6 +188,8 @@ fn manifest_strictly_verifies_sha256_and_blake3_and_refuses_mismatch() {
                 blake3: Some(digests.blake3.clone()),
                 url: None,
             }],
+            variants: Vec::new(),
+            calibration: None,
         }],
     };
     manifest.validate().unwrap();
@@ -211,6 +226,159 @@ fn manifest_strictly_verifies_sha256_and_blake3_and_refuses_mismatch() {
         load_res.is_err(),
         "OrtModelManager must refuse to load model with divergent checksum"
     );
+}
+
+fn siglip_variant_manifest(
+    int8: &uv_ml::FileDigests,
+    fp16_sha: &str,
+    fp16_bytes: u64,
+) -> ModelManifest {
+    ModelManifest {
+        schema: 1,
+        models: vec![ManifestModel {
+            id: uv_ml::siglip::model_ids::SIGLIP2_BASE_VISION
+                .as_str()
+                .to_owned(),
+            role: "embed".to_owned(),
+            name: "SigLIP 2 Base 224 (vision)".to_owned(),
+            version: "1.1.0".to_owned(),
+            family: Some("siglip2-base-224".to_owned()),
+            dim: Some(EMBEDDING_FULL_DIM),
+            search_dim: Some(EMBEDDING_SEARCH_DIM),
+            dtype: Some("int8".to_owned()),
+            license: "Apache-2.0".to_owned(),
+            max_tokens: None,
+            prefixes: None,
+            input: None,
+            languages: None,
+            files: vec![ManifestFile {
+                path: "vision/model.onnx".to_owned(),
+                bytes: int8.bytes,
+                sha256: int8.sha256.clone(),
+                blake3: Some(int8.blake3.clone()),
+                url: None,
+            }],
+            variants: vec![ModelVariant {
+                dtype: "fp16".to_owned(),
+                files: vec![ManifestFile {
+                    path: "vision/vision_model_fp16.onnx".to_owned(),
+                    bytes: fp16_bytes,
+                    sha256: fp16_sha.to_owned(),
+                    blake3: None,
+                    url: None,
+                }],
+            }],
+            calibration: Some(ModelCalibration::default()),
+        }],
+    }
+}
+
+#[test]
+fn manifest_prefers_fp16_variant_only_when_installed_and_never_hides_corruption() {
+    let temp = TempTestDir::new("siglip-variant");
+    let models_dir = temp.path();
+    fs::create_dir_all(models_dir.join("vision")).unwrap();
+    let int8_path = models_dir.join("vision/model.onnx");
+    let fp16_path = models_dir.join("vision/vision_model_fp16.onnx");
+    fs::write(&int8_path, b"int8-weights-payload").unwrap();
+    let int8 = compute_file_digests(&int8_path).unwrap();
+    let model_id = uv_ml::siglip::model_ids::SIGLIP2_BASE_VISION.as_str();
+
+    // fp16 not installed -> baseline int8 even when fp16 is preferred.
+    let manifest = siglip_variant_manifest(&int8, "TODO", 0);
+    manifest.validate().unwrap();
+    let verified = manifest
+        .verify_model_preferring(model_id, models_dir, &["fp16"])
+        .expect("baseline must verify when fp16 is absent");
+    assert_eq!(verified.dtype, "int8");
+    assert_eq!(
+        verified.primary_onnx().unwrap().rel_path,
+        "vision/model.onnx"
+    );
+
+    // fp16 installed with a pinned checksum -> fp16 is selected.
+    fs::write(&fp16_path, b"fp16-weights-payload").unwrap();
+    let fp16 = compute_file_digests(&fp16_path).unwrap();
+    let manifest = siglip_variant_manifest(&int8, &fp16.sha256, fp16.bytes);
+    manifest.validate().unwrap();
+    let verified = manifest
+        .verify_model_preferring(model_id, models_dir, &["fp16"])
+        .expect("installed fp16 variant must verify");
+    assert_eq!(verified.dtype, "fp16");
+    assert_eq!(
+        verified.primary_onnx().unwrap().rel_path,
+        "vision/vision_model_fp16.onnx"
+    );
+
+    // CPU providers ask for no variant -> int8 baseline even with fp16 installed.
+    let verified = manifest
+        .verify_model_preferring(model_id, models_dir, &[])
+        .expect("baseline must verify");
+    assert_eq!(verified.dtype, "int8");
+
+    // Corrupted fp16 must fail loudly instead of silently downgrading to int8.
+    fs::write(&fp16_path, b"tampered-fp16-payload").unwrap();
+    let err = manifest
+        .verify_model_preferring(model_id, models_dir, &["fp16"])
+        .expect_err("corrupted fp16 must be refused");
+    assert!(
+        err.is_integrity_failure(),
+        "expected integrity failure: {err}"
+    );
+}
+
+#[test]
+fn workspace_manifest_declares_pinned_fp16_siglip_variant_and_calibration() {
+    let manifest = ModelManifest::load(&workspace_manifest_path()).unwrap();
+    let vision = manifest
+        .find(uv_ml::siglip::model_ids::SIGLIP2_BASE_VISION.as_str())
+        .expect("SigLIP 2 vision entry");
+
+    let fp16 = vision
+        .variants
+        .iter()
+        .find(|variant| variant.dtype == "fp16")
+        .expect("fp16 variant declared in the manifest");
+    assert_eq!(fp16.files.len(), 1);
+    let file = &fp16.files[0];
+    assert!(
+        uv_ml::is_valid_digest_hex(&file.sha256),
+        "fp16 checksum must be pinned, got {}",
+        file.sha256
+    );
+    assert_eq!(file.bytes, 186_039_516);
+    assert!(
+        file.url
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with("onnx/vision_model_fp16.onnx")
+    );
+
+    // The provenance id used by the tagger carries family, calibration and variant.
+    assert_eq!(
+        siglip_model_id(SiglipVariant::Fp16, SIGLIP2_CALIBRATION_VERSION),
+        "siglip2-base-224@1.1@fp16"
+    );
+    assert_eq!(
+        siglip_model_id(SiglipVariant::Int8, SIGLIP2_CALIBRATION_VERSION),
+        "siglip2-base-224@1.1@int8"
+    );
+    assert!(siglip_model_id(SiglipVariant::Fp16, "1.1").contains('@'));
+}
+
+#[test]
+fn calibrated_tag_scores_and_confidence_are_evidence_based() {
+    // A raw cosine of 0.05 (the old cut) is no longer accepted by the calibrated threshold.
+    let old_cut = siglip_score(0.05, DEFAULT_LOGIT_SCALE, DEFAULT_LOGIT_BIAS);
+    assert!(old_cut < DEFAULT_TAG_SCORE_THRESHOLD);
+    // Scores stay bounded and ordered.
+    assert!(siglip_score(0.0, DEFAULT_LOGIT_SCALE, DEFAULT_LOGIT_BIAS) < old_cut);
+    assert!(siglip_score(0.3, DEFAULT_LOGIT_SCALE, DEFAULT_LOGIT_BIAS) > old_cut);
+
+    assert_eq!(caption_confidence(&[], DEFAULT_TAG_SCORE_THRESHOLD), 0.0);
+    let evidence = caption_confidence(&[0.7, 0.8, 0.9], DEFAULT_TAG_SCORE_THRESHOLD);
+    assert!(evidence > 0.0 && evidence < 1.0);
+    assert!((evidence - 0.92).abs() > 1e-6);
 }
 
 #[test]
@@ -1423,7 +1591,12 @@ fn real_siglip2_visual_text_alignment_ptbr_and_en() {
 
 #[test]
 fn real_uncensored_vlm_and_tagger_cuda() {
-    let (manager, _models_dir) = real_workspace_models_manager();
+    let (manager, models_dir) = real_workspace_models_manager();
+    if !models_dir.join("vision/model.onnx").is_file()
+        || !models_dir.join("text/model.onnx").is_file()
+    {
+        return;
+    }
     let embedder = Arc::new(EmbeddingGemma2Embedder::new(manager.clone()));
     let captioner = UncensoredCaptioner::new(manager.clone(), embedder);
 
@@ -1440,9 +1613,45 @@ fn real_uncensored_vlm_and_tagger_cuda() {
         !output.caption_en.is_empty(),
         "EN caption must not be empty"
     );
-    assert!(!output.tags_pt.is_empty(), "PT tags must be produced");
-    assert!(!output.tags_en.is_empty(), "EN tags must be produced");
-    assert!(output.confidence > 0.0, "confidence must be positive");
+    assert_eq!(output.tags_pt.len(), output.tags_en.len());
+    assert_eq!(output.tag_scores.len(), output.tags_pt.len());
+    assert!(
+        output
+            .tag_scores
+            .windows(2)
+            .all(|pair| pair[0].score >= pair[1].score),
+        "tag scores must be ordered by descending calibrated score"
+    );
+    for tag in &output.tag_scores {
+        assert!(
+            tag.score >= DEFAULT_TAG_SCORE_THRESHOLD && tag.score < 1.0,
+            "tag '{}' score {} must be inside the calibrated range",
+            tag.tag_pt,
+            tag.score
+        );
+    }
+
+    // Confidence is derived from evidence, never the old hard-coded 0.92.
+    assert!((0.0..1.0).contains(&output.confidence));
+    assert!((output.confidence - 0.92).abs() > 1e-6);
+    if output.tags_pt.is_empty() {
+        assert_eq!(output.confidence, 0.0);
+    } else {
+        assert!(output.confidence > 0.0);
+    }
+
+    // Provenance carries the bumped family/calibration and the real loaded weight variant.
+    assert!(
+        output.model_id.starts_with("siglip2-base-224@1.1@"),
+        "unexpected provenance id {}",
+        output.model_id
+    );
+    let variant = output.model_id.rsplit('@').next().unwrap_or_default();
+    assert!(
+        matches!(variant, "fp16" | "int8" | "deterministic"),
+        "model_id {} must report a real weight variant",
+        output.model_id
+    );
 }
 
 #[test]

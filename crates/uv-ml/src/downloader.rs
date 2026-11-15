@@ -129,7 +129,7 @@ pub struct ProvisionedFileStatus {
 }
 
 /// Summary produced by [`ensure_models_provisioned`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProvisionReport {
     pub models_dir: PathBuf,
     pub manifest_path: PathBuf,
@@ -180,6 +180,10 @@ pub fn ensure_models_provisioned(
     let mut already_verified_count = 0usize;
 
     for model in &source_manifest.models {
+        // TODO(F3.2): optional `model.variants` (e.g. SigLIP 2 fp16 weights) are declared in the
+        // manifest but are not downloaded by this provisioning pass. They are only selected when
+        // already installed, so the offline int8 baseline keeps working; wire an explicit opt-in
+        // variant download before shipping the fp16 installer profile.
         let mut updated_files = Vec::with_capacity(model.files.len());
         for file in &model.files {
             let dest_path = resolve_safe_dest(&target_dir, &model.id, &file.path)?;
@@ -885,6 +889,7 @@ fn resolve_safe_dest(
             role: "check".to_owned(),
             name: "check".to_owned(),
             version: "1".to_owned(),
+            family: None,
             dim: None,
             search_dim: None,
             dtype: None,
@@ -900,6 +905,8 @@ fn resolve_safe_dest(
                 blake3: None,
                 url: None,
             }],
+            variants: Vec::new(),
+            calibration: None,
         }],
     };
     manifest_check.validate().map_err(UvError::from)?;

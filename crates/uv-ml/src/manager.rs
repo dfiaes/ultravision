@@ -111,6 +111,8 @@ struct LoadedSlot {
     last_used_unix_ms: i64,
     lru_seq: u64,
     backend: ExecutionProviderKind,
+    /// Dtype of the weights actually loaded (`fp16`, `int8`, ...), if any.
+    dtype: Option<String>,
     sessions: Vec<OrtSessionHandle>,
 }
 
@@ -342,6 +344,24 @@ impl OrtModelManager {
             .and_then(|s| s.slots.get(&role).map(|slot| slot.backend))
     }
 
+    /// Returns the dtype of the weights actually loaded for `role` (`fp16`, `int8`, ...).
+    ///
+    /// `None` means the role is not loaded (or ran through the deterministic offline backend),
+    /// which lets provenance report the real mode instead of the requested one.
+    pub fn loaded_dtype(&self, role: ModelRole) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.slots.get(&role).and_then(|slot| slot.dtype.clone()))
+    }
+
+    /// Returns `true` when the configured execution provider can execute fp16 weights.
+    ///
+    /// `Auto`/`Cuda`/`DirectML` are GPU-capable providers; `Cpu` stays on the int8 baseline.
+    fn prefers_fp16(&self) -> bool {
+        !matches!(self.config.ep_preference, ExecutionProviderPreference::Cpu)
+    }
+
     /// Returns detailed diagnostics including LRU evictions, idle unloads, CPU fallbacks, and
     /// maximum concurrent heavy GPU jobs observed.
     pub fn diagnostics(&self) -> ManagerDiagnostics {
@@ -458,7 +478,7 @@ impl OrtModelManager {
         }
 
         // Verify manifest checksums and load ONNX sessions outside the manager mutex.
-        let (backend, sessions, used_cpu_fallback) = self.prepare_backend(role)?;
+        let (backend, sessions, used_cpu_fallback, dtype) = self.prepare_backend(role)?;
 
         // Re-check VRAM budget and commit the loaded slot.
         let mut state = self
@@ -484,6 +504,7 @@ impl OrtModelManager {
         state.evict_lru_for(needed_bytes, self.config.vram_budget_bytes)?;
         state.next_seq += 1;
         let seq = state.next_seq;
+        let dtype_label = dtype.as_deref().unwrap_or("deterministic").to_owned();
         state.slots.insert(
             role,
             LoadedSlot {
@@ -494,6 +515,7 @@ impl OrtModelManager {
                 last_used_unix_ms: unix_ms,
                 lru_seq: seq,
                 backend,
+                dtype,
                 sessions,
             },
         );
@@ -501,6 +523,7 @@ impl OrtModelManager {
             role = ?role,
             vram_bytes = needed_bytes,
             backend = backend.as_str(),
+            dtype = %dtype_label,
             "loaded model slot"
         );
         Ok(())
@@ -509,7 +532,15 @@ impl OrtModelManager {
     fn prepare_backend(
         &self,
         role: ModelRole,
-    ) -> Result<(ExecutionProviderKind, Vec<OrtSessionHandle>, bool), UvError> {
+    ) -> Result<
+        (
+            ExecutionProviderKind,
+            Vec<OrtSessionHandle>,
+            bool,
+            Option<String>,
+        ),
+        UvError,
+    > {
         let verified_models = self.verify_role_models(role)?;
         if verified_models.is_empty() {
             let cpu_fallback = self.config.ep_preference != ExecutionProviderPreference::Cpu;
@@ -517,9 +548,11 @@ impl OrtModelManager {
                 ExecutionProviderKind::DeterministicOffline,
                 Vec::new(),
                 cpu_fallback,
+                None,
             ));
         }
 
+        let loaded_dtype = verified_models.first().map(|model| model.dtype.clone());
         let mut sessions = Vec::with_capacity(verified_models.len());
         let mut chosen_ep = None;
         let mut used_cpu_fallback = false;
@@ -560,6 +593,7 @@ impl OrtModelManager {
                                 ExecutionProviderKind::DeterministicOffline,
                                 Vec::new(),
                                 true,
+                                None,
                             ));
                         }
                     },
@@ -568,7 +602,7 @@ impl OrtModelManager {
         }
 
         let final_ep = chosen_ep.unwrap_or(ExecutionProviderKind::Cpu);
-        Ok((final_ep, sessions, used_cpu_fallback))
+        Ok((final_ep, sessions, used_cpu_fallback, loaded_dtype))
     }
 
     fn verify_role_models(&self, role: ModelRole) -> Result<Vec<VerifiedModel>, UvError> {
@@ -591,9 +625,10 @@ impl OrtModelManager {
         };
 
         let ids = model_ids_for_role(role);
+        let preferred_dtypes: &[&str] = if self.prefers_fp16() { &["fp16"] } else { &[] };
         let mut verified = Vec::new();
         for &id in ids {
-            match manifest.verify_model(id.as_str(), models_dir) {
+            match manifest.verify_model_preferring(id.as_str(), models_dir, preferred_dtypes) {
                 Ok(ok) => verified.push(ok),
                 Err(err) => {
                     // Divergent checksums / tampered file sizes must ALWAYS be refused.

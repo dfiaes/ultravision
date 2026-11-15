@@ -8,6 +8,8 @@ use uv_core::{ModelManager, ModelRole, RgbaImage, UvError};
 
 use crate::embed_gemma2::{EmbeddingGemma2Embedder, validate_rgba_image};
 use crate::manager::OrtModelManager;
+use crate::manifest::ModelCalibration;
+use crate::siglip::{SiglipVariant, caption_confidence, siglip_model_id, siglip_score};
 
 static VLM_TOKENIZER_CACHE: OnceLock<Option<Tokenizer>> = OnceLock::new();
 
@@ -42,6 +44,23 @@ pub struct VisualCaptionOutput {
     pub confidence: f32,
     pub is_adult_context: bool,
     pub detected_elements: Vec<String>,
+    /// Provenance identifier of the scorer that produced this output
+    /// (e.g. `siglip2-base-224@1.1@fp16`); batch reindexing compares it to decide staleness.
+    #[serde(default)]
+    pub model_id: String,
+    /// Calibrated per-tag scores, ordered by score (only tags at/above the threshold).
+    #[serde(default)]
+    pub tag_scores: Vec<TagScore>,
+}
+
+/// Calibrated zero-shot tag score produced by [`UncensoredCaptioner::tag_image_zero_shot`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TagScore {
+    pub tag_pt: String,
+    pub tag_en: String,
+    /// `sigmoid(logit_scale * cosine + logit_bias)`, inside `(0, 1)`.
+    pub score: f32,
+    pub is_adult: bool,
 }
 
 /// Comprehensive zero-shot semantic tags covering all categories without censorship.
@@ -790,47 +809,100 @@ impl UncensoredCaptioner {
         Ok(())
     }
 
+    /// Returns the SigLIP zero-shot calibration declared by the manifest (defaults otherwise).
+    ///
+    /// `models/manifest.json` may carry a `calibration` block on the SigLIP 2 vision entry with
+    /// `logit_scale`, `logit_bias`, `threshold` and `version`. When it is absent the documented
+    /// defaults from [`crate::siglip`] are used and the calibration version stays `1.1`.
+    pub fn calibration(&self) -> ModelCalibration {
+        self.manager
+            .config()
+            .manifest
+            .as_ref()
+            .and_then(|manifest| {
+                manifest.find(crate::siglip::model_ids::SIGLIP2_BASE_VISION.as_str())
+            })
+            .and_then(|entry| entry.calibration.clone())
+            .unwrap_or_default()
+    }
+
+    /// Composes the real provenance identifier for the scorer used by this captioner.
+    ///
+    /// The variant comes from the weights actually loaded by the model manager (`fp16`/`int8`),
+    /// falling back to `deterministic` when no ONNX session was available.
+    pub fn scorer_model_id(&self, calibration: &ModelCalibration) -> String {
+        let variant = self
+            .manager
+            .loaded_dtype(ModelRole::EmbedVision)
+            .as_deref()
+            .and_then(SiglipVariant::from_dtype)
+            .unwrap_or(SiglipVariant::Deterministic);
+        siglip_model_id(variant, &calibration.version)
+    }
+
     /// Tags an image zero-shot across all categories without censorship using SigLIP 2.
+    ///
+    /// Scores are calibrated (`sigmoid(logit_scale * cosine + logit_bias)`) and sorted by score;
+    /// only tags at or above the calibration threshold are returned. The legacy tuple API is
+    /// kept as [`Self::tag_image_zero_shot_tags`].
     pub fn tag_image_zero_shot(
         &self,
         image: &RgbaImage,
         top_k: usize,
-    ) -> Result<(Vec<String>, Vec<String>, bool), UvError> {
+    ) -> Result<Vec<TagScore>, UvError> {
         validate_rgba_image(image)?;
+        let calibration = self.calibration();
         let img_emb = self.embedder.embed_image_768(image)?;
         let cached_vocab = self.get_or_init_vocab_embeddings()?;
 
-        let mut scored: Vec<(&SemanticConcept, f32)> =
-            Vec::with_capacity(UNCENSORED_VOCABULARY.len());
+        let mut scored: Vec<TagScore> = Vec::with_capacity(UNCENSORED_VOCABULARY.len());
         for (concept, txt_emb) in UNCENSORED_VOCABULARY.iter().zip(cached_vocab.iter()) {
-            let sim = uv_core::cosine_similarity_f32(&img_emb, txt_emb).unwrap_or(0.0);
-            scored.push((concept, sim));
+            let cosine = uv_core::cosine_similarity_f32(&img_emb, txt_emb).unwrap_or(0.0);
+            scored.push(TagScore {
+                tag_pt: concept.tag_pt.to_owned(),
+                tag_en: concept.tag_en.to_owned(),
+                score: siglip_score(cosine, calibration.logit_scale, calibration.logit_bias),
+                is_adult: concept.is_adult,
+            });
         }
 
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Deterministic ordering: score desc, then PT-BR tag for stable ties.
+        scored.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.tag_pt.cmp(&b.tag_pt))
+        });
+        scored.retain(|tag| tag.score >= calibration.threshold);
+        scored.truncate(top_k.clamp(3, 20));
 
-        let mut tags_pt = Vec::new();
-        let mut tags_en = Vec::new();
-        let mut is_adult = false;
+        Ok(scored)
+    }
 
-        let limit = top_k.clamp(3, 20);
-        for (concept, sim) in scored.into_iter().take(limit) {
-            if sim > 0.05 {
-                tags_pt.push(concept.tag_pt.to_owned());
-                tags_en.push(concept.tag_en.to_owned());
-                if concept.is_adult {
-                    is_adult = true;
-                }
-            }
-        }
-
+    /// Legacy tuple API (`tags_pt`, `tags_en`, `is_adult`) over the calibrated tagger.
+    pub fn tag_image_zero_shot_tags(
+        &self,
+        image: &RgbaImage,
+        top_k: usize,
+    ) -> Result<(Vec<String>, Vec<String>, bool), UvError> {
+        let scores = self.tag_image_zero_shot(image, top_k)?;
+        let tags_pt = scores.iter().map(|tag| tag.tag_pt.clone()).collect();
+        let tags_en = scores.iter().map(|tag| tag.tag_en.clone()).collect();
+        let is_adult = scores.iter().any(|tag| tag.is_adult);
         Ok((tags_pt, tags_en, is_adult))
     }
 
     /// Generates rich, uncensored bilingual captions and tags for an image using CUDA ONNX.
     pub fn caption_image(&self, image: &RgbaImage) -> Result<VisualCaptionOutput, UvError> {
         validate_rgba_image(image)?;
-        let (tags_pt, tags_en, is_adult) = self.tag_image_zero_shot(image, 10)?;
+        let calibration = self.calibration();
+        let tag_scores = self.tag_image_zero_shot(image, 10)?;
+        // Resolve provenance before Florence runs, because acquiring the VLM slot may evict the
+        // vision session and clear the loaded dtype.
+        let model_id = self.scorer_model_id(&calibration);
+
+        let tags_pt: Vec<String> = tag_scores.iter().map(|tag| tag.tag_pt.clone()).collect();
+        let tags_en: Vec<String> = tag_scores.iter().map(|tag| tag.tag_en.clone()).collect();
+        let is_adult = tag_scores.iter().any(|tag| tag.is_adult);
 
         let florence_caption = self.try_florence_caption(image).unwrap_or_default();
 
@@ -842,16 +914,19 @@ impl UncensoredCaptioner {
             synthesize_bilingual_caption(&tags_pt, &tags_en, is_adult)
         };
 
-        let conf = if !tags_pt.is_empty() { 0.92 } else { 0.75 };
+        let evidence: Vec<f32> = tag_scores.iter().map(|tag| tag.score).collect();
+        let confidence = caption_confidence(&evidence, calibration.threshold);
 
         Ok(VisualCaptionOutput {
             caption_pt,
             caption_en,
             tags_pt: tags_pt.clone(),
             tags_en,
-            confidence: conf,
+            confidence,
             is_adult_context: is_adult,
             detected_elements: tags_pt,
+            model_id,
+            tag_scores,
         })
     }
 

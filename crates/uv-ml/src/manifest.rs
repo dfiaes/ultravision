@@ -11,6 +11,9 @@ use uv_core::{ModelId, ModelRole, UvError, model_ids};
 /// Expected schema version for `models/manifest.json`.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Dtype assumed for baseline files when the manifest entry omits `dtype`.
+pub const DEFAULT_BASELINE_DTYPE: &str = "fp32";
+
 /// Errors raised while parsing, validating, or verifying `models/manifest.json`.
 #[derive(Debug, Error)]
 pub enum ManifestError {
@@ -28,6 +31,9 @@ pub enum ManifestError {
 
     #[error("model '{0}' has no declared files")]
     EmptyFiles(String),
+
+    #[error("model '{model_id}' declares an invalid or duplicate variant dtype '{dtype}'")]
+    InvalidVariant { model_id: String, dtype: String },
 
     #[error("model '{model_id}' has invalid dimensions: dim={dim}, search_dim={search_dim}")]
     InvalidDimensions {
@@ -110,19 +116,22 @@ impl From<ManifestError> for UvError {
 }
 
 /// Top-level `models/manifest.json` structure.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelManifest {
     pub schema: u32,
     pub models: Vec<ManifestModel>,
 }
 
 /// Single model entry declared in `models/manifest.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManifestModel {
     pub id: String,
     pub role: String,
     pub name: String,
     pub version: String,
+    /// Checkpoint family shared by the baseline files and their variants (e.g. `siglip2-base-224`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dim: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,7 +147,49 @@ pub struct ManifestModel {
     pub input: Option<VisionInputSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub languages: Option<Vec<String>>,
+    /// Baseline (offline fallback) files, normally the `int8`/`fp32` weights.
     pub files: Vec<ManifestFile>,
+    /// Optional alternative weight files (e.g. `fp16`) used when the provider supports them
+    /// and the files are installed. Selection never downloads anything on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ModelVariant>,
+    /// Optional zero-shot score calibration for this checkpoint family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<ModelCalibration>,
+}
+
+/// Alternative weight files for a single dtype variant of a manifest model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelVariant {
+    /// Variant token (`fp16`, `int8`, ...); compared case-insensitively during selection.
+    pub dtype: String,
+    /// Files that replace the baseline files when this variant is selected.
+    pub files: Vec<ManifestFile>,
+}
+
+/// SigLIP zero-shot calibration block (`score = sigmoid(logit_scale * cosine + logit_bias)`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelCalibration {
+    /// Calibration revision embedded in the provenance `model_id` (e.g. `1.1`).
+    pub version: String,
+    /// Learned temperature (`logit_scale`).
+    pub logit_scale: f32,
+    /// Learned bias (`logit_bias`).
+    pub logit_bias: f32,
+    /// Minimum calibrated score accepted as a tag.
+    pub threshold: f32,
+}
+
+impl Default for ModelCalibration {
+    fn default() -> Self {
+        Self {
+            version: crate::siglip::SIGLIP2_CALIBRATION_VERSION.to_owned(),
+            logit_scale: crate::siglip::DEFAULT_LOGIT_SCALE,
+            logit_bias: crate::siglip::DEFAULT_LOGIT_BIAS,
+            threshold: crate::siglip::DEFAULT_TAG_SCORE_THRESHOLD,
+        }
+    }
 }
 
 /// Mandatory prompt prefixes for EmbeddingGemma 2 text tower.
@@ -188,10 +239,12 @@ pub struct VerifiedFile {
 }
 
 /// Manifest entry whose files on disk passed strict size and SHA-256 (and optional BLAKE3) checks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedModel {
     pub entry: ManifestModel,
     pub files: Vec<VerifiedFile>,
+    /// Dtype of the files that were actually selected (`fp16`, `int8`, `fp32`, ...).
+    pub dtype: String,
 }
 
 impl VerifiedModel {
@@ -249,6 +302,21 @@ impl ModelManifest {
             for file in &model.files {
                 validate_relative_path(&model.id, &file.path)?;
             }
+            let mut seen_dtypes = HashSet::with_capacity(model.variants.len());
+            for variant in &model.variants {
+                if variant.dtype.trim().is_empty() || !seen_dtypes.insert(variant.dtype.as_str()) {
+                    return Err(ManifestError::InvalidVariant {
+                        model_id: model.id.clone(),
+                        dtype: variant.dtype.clone(),
+                    });
+                }
+                if variant.files.is_empty() {
+                    return Err(ManifestError::EmptyFiles(model.id.clone()));
+                }
+                for file in &variant.files {
+                    validate_relative_path(&model.id, &file.path)?;
+                }
+            }
         }
 
         Ok(())
@@ -268,7 +336,7 @@ impl ModelManifest {
             .collect()
     }
 
-    /// Strictly verifies all files for `model_id` inside `models_dir`.
+    /// Strictly verifies all baseline files for `model_id` inside `models_dir`.
     ///
     /// Refuses to succeed if any checksum is unpinned (`"TODO"` or invalid hex), any file is
     /// missing, any byte count mismatches, or any SHA-256 (or optional BLAKE3) digest mismatches.
@@ -281,9 +349,69 @@ impl ModelManifest {
             .find(model_id)
             .ok_or_else(|| ManifestError::ModelNotFound(model_id.to_owned()))?
             .clone();
+        let dtype = entry
+            .dtype
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BASELINE_DTYPE.to_owned());
+        self.verify_files(&entry, &entry.files, &dtype, models_dir)
+    }
 
-        let mut verified_files = Vec::with_capacity(entry.files.len());
-        for file in &entry.files {
+    /// Strictly verifies `model_id` preferring the first installed dtype variant.
+    ///
+    /// `preferred_dtypes` is ordered (e.g. `["fp16"]` on GPU-capable providers). A variant is
+    /// only considered when every declared file is already present on disk; nothing is
+    /// downloaded here. When no preferred variant is installed, the baseline files are verified
+    /// as the offline fallback. Integrity failures (size/SHA-256 mismatch) are never downgraded
+    /// to a fallback: a corrupted fp16 file is reported instead of silently using int8.
+    pub fn verify_model_preferring(
+        &self,
+        model_id: &str,
+        models_dir: &Path,
+        preferred_dtypes: &[&str],
+    ) -> Result<VerifiedModel, ManifestError> {
+        let entry = self
+            .find(model_id)
+            .ok_or_else(|| ManifestError::ModelNotFound(model_id.to_owned()))?
+            .clone();
+        let baseline_dtype = entry
+            .dtype
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BASELINE_DTYPE.to_owned());
+
+        let mut variant_error = None;
+        for dtype in preferred_dtypes {
+            let Some(variant) = entry
+                .variants
+                .iter()
+                .find(|v| v.dtype.eq_ignore_ascii_case(dtype))
+            else {
+                continue;
+            };
+            if !files_present(&variant.files, models_dir) {
+                continue;
+            }
+            match self.verify_files(&entry, &variant.files, &variant.dtype, models_dir) {
+                Ok(verified) => return Ok(verified),
+                Err(err) if err.is_integrity_failure() => return Err(err),
+                Err(err) => variant_error = Some(err),
+            }
+        }
+
+        match self.verify_files(&entry, &entry.files, &baseline_dtype, models_dir) {
+            Ok(verified) => Ok(verified),
+            Err(err) => Err(variant_error.unwrap_or(err)),
+        }
+    }
+
+    fn verify_files(
+        &self,
+        entry: &ManifestModel,
+        files: &[ManifestFile],
+        dtype: &str,
+        models_dir: &Path,
+    ) -> Result<VerifiedModel, ManifestError> {
+        let mut verified_files = Vec::with_capacity(files.len());
+        for file in files {
             let rel_path = validate_relative_path(&entry.id, &file.path)?;
             if !is_valid_digest_hex(&file.sha256) {
                 return Err(ManifestError::UnpinnedChecksum {
@@ -350,8 +478,9 @@ impl ModelManifest {
         }
 
         Ok(VerifiedModel {
-            entry,
+            entry: entry.clone(),
             files: verified_files,
+            dtype: dtype.to_owned(),
         })
     }
 
@@ -395,11 +524,21 @@ pub fn is_valid_digest_hex(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Returns `true` when every file of `files` exists inside `models_dir` and has a safe path.
+fn files_present(files: &[ManifestFile], models_dir: &Path) -> bool {
+    !files.is_empty()
+        && files.iter().all(|file| {
+            validate_relative_path("variant", &file.path)
+                .map(|rel| models_dir.join(rel).is_file())
+                .unwrap_or(false)
+        })
+}
+
 /// Maps a `ModelRole` to its canonical `ModelId`s in `models/manifest.json`.
 pub fn model_ids_for_role(role: ModelRole) -> &'static [ModelId] {
     match role {
-        ModelRole::EmbedText => &[model_ids::EMBED_GEMMA2_TEXT],
-        ModelRole::EmbedVision => &[model_ids::EMBED_GEMMA2_VISION],
+        ModelRole::EmbedText => &[crate::siglip::model_ids::SIGLIP2_BASE_TEXT],
+        ModelRole::EmbedVision => &[crate::siglip::model_ids::SIGLIP2_BASE_VISION],
         ModelRole::EmbedAudio => &[model_ids::EMBED_GEMMA2_AUDIO],
         ModelRole::Vad => &[model_ids::VAD_SILERO_V5],
         ModelRole::Asr => &[model_ids::ASR_PARAKEET_V3],

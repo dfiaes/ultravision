@@ -761,47 +761,103 @@ fn preprocess_normalized_224(image: &RgbaImage, mean: [f32; 3], std: [f32; 3]) -
         return out;
     }
 
-    let scale_x = w as f32 / VISION_INPUT_SIZE as f32;
-    let scale_y = h as f32 / VISION_INPUT_SIZE as f32;
+    // Antialiased resampling: on reduction each output pixel is the area-weighted mean of every
+    // source pixel it covers (box filter) instead of a point sample. This removes the
+    // moiré/aliasing of the old 2x2 bilinear point sampling on large photos
+    // (e.g. 448x448 -> 224x224) and is deterministic for a fixed input.
+    let x_taps = resample_taps(w, VISION_INPUT_SIZE);
+    let y_taps = resample_taps(h, VISION_INPUT_SIZE);
 
-    for dy in 0..VISION_INPUT_SIZE {
-        let src_y = (dy as f32 + 0.5) * scale_y - 0.5;
-        let y0 = (src_y.floor() as isize).clamp(0, (h - 1) as isize) as usize;
-        let y1 = (y0 + 1).min(h - 1);
-        let fy = (src_y - y0 as f32).clamp(0.0, 1.0);
-        let inv_fy = 1.0 - fy;
-
-        for dx in 0..VISION_INPUT_SIZE {
-            let src_x = (dx as f32 + 0.5) * scale_x - 0.5;
-            let x0 = (src_x.floor() as isize).clamp(0, (w - 1) as isize) as usize;
-            let x1 = (x0 + 1).min(w - 1);
-            let fx = (src_x - x0 as f32).clamp(0.0, 1.0);
-            let inv_fx = 1.0 - fx;
-
-            let w00 = inv_fx * inv_fy;
-            let w10 = fx * inv_fy;
-            let w01 = inv_fx * fy;
-            let w11 = fx * fy;
-
-            let idx00 = (y0 * w + x0) * 4;
-            let idx10 = (y0 * w + x1) * 4;
-            let idx01 = (y1 * w + x0) * 4;
-            let idx11 = (y1 * w + x1) * 4;
-
+    for (dy, y_row) in y_taps.iter().enumerate() {
+        for (dx, x_row) in x_taps.iter().enumerate() {
             let dst = dy * VISION_INPUT_SIZE + dx;
-
-            for c in 0..3 {
-                let p00 = image.data[idx00 + c] as f32;
-                let p10 = image.data[idx10 + c] as f32;
-                let p01 = image.data[idx01 + c] as f32;
-                let p11 = image.data[idx11 + c] as f32;
-                let val = w00 * p00 + w10 * p10 + w01 * p01 + w11 * p11;
-                let norm = val / 255.0;
-                out[c * plane + dst] = (norm - mean[c]) / std[c];
+            let mut acc = [0.0_f32; 3];
+            for &(sy, wy) in y_row {
+                let row_base = sy * w;
+                for &(sx, wx) in x_row {
+                    let weight = wy * wx;
+                    let idx = (row_base + sx) * 4;
+                    for (channel, value) in acc.iter_mut().enumerate() {
+                        *value += weight * image.data[idx + channel] as f32;
+                    }
+                }
+            }
+            for (channel, value) in acc.iter().enumerate() {
+                let norm = value / 255.0;
+                out[channel * plane + dst] = (norm - mean[channel]) / std[channel];
             }
         }
     }
     out
+}
+
+/// Builds normalized resampling taps from `src` samples to `dst` samples.
+///
+/// - Downscale (`scale >= 1`): exact area-average (box) filter. Every output pixel is the mean
+///   of the source area it covers, which is the antialiasing reduction SigLIP preprocessing
+///   needs and keeps flat/checkerboard regions unbiased even at the borders.
+/// - Upscale (`scale < 1`): plain bilinear (triangle) interpolation.
+///
+/// Weights are normalized to sum to `1.0` for every output sample.
+fn resample_taps(src: usize, dst: usize) -> Vec<Vec<(usize, f32)>> {
+    let scale = src as f32 / dst as f32;
+    let mut taps = Vec::with_capacity(dst);
+
+    if scale >= 1.0 {
+        for d in 0..dst {
+            let start = d as f32 * scale;
+            let end = (d + 1) as f32 * scale;
+            let span = end - start;
+            let first = start.floor() as isize;
+            let last = (end.ceil() as isize - 1).max(first);
+            let mut row: Vec<(usize, f32)> = Vec::new();
+            for s in first..=last {
+                if s < 0 || s >= src as isize {
+                    continue;
+                }
+                let overlap =
+                    (end.min(s as f32 + 1.0) - start.max(s as f32)).clamp(0.0, span.max(0.0));
+                if overlap > 0.0 {
+                    row.push((s as usize, overlap / span));
+                }
+            }
+            if row.is_empty() {
+                let clamped = (start.floor() as isize).clamp(0, src as isize - 1) as usize;
+                row.push((clamped, 1.0));
+            }
+            taps.push(row);
+        }
+        return taps;
+    }
+
+    for d in 0..dst {
+        let center = (d as f32 + 0.5) * scale - 0.5;
+        let base = center.floor();
+        let mut row: Vec<(usize, f32)> = Vec::new();
+        let mut total = 0.0_f32;
+        for offset in 0..=1 {
+            let s = base + offset as f32;
+            let weight = 1.0 - (s - center).abs();
+            if weight <= 0.0 {
+                continue;
+            }
+            let clamped = (s as isize).clamp(0, src as isize - 1) as usize;
+            row.push((clamped, weight));
+            total += weight;
+        }
+        if total <= f32::EPSILON {
+            let clamped = (center.round() as isize).clamp(0, src as isize - 1) as usize;
+            row.clear();
+            row.push((clamped, 1.0));
+        } else {
+            for (_, weight) in row.iter_mut() {
+                *weight /= total;
+            }
+        }
+        taps.push(row);
+    }
+
+    taps
 }
 
 fn pool_hidden_output(shape: &[i64], raw: &[f32], dim: usize) -> Result<Vec<f32>, UvError> {
@@ -858,4 +914,94 @@ fn assemble_hierarchical_embedding(
 
     let _ = l2_normalize_in_place(&mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checkerboard(size: u32) -> RgbaImage {
+        let mut data = Vec::with_capacity((size * size * 4) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                let value = if (x + y) % 2 == 0 { 0 } else { 255 };
+                data.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        RgbaImage {
+            width: size,
+            height: size,
+            data,
+        }
+    }
+
+    fn solid(size: u32, value: u8) -> RgbaImage {
+        let mut data = Vec::with_capacity((size * size * 4) as usize);
+        for _ in 0..(size * size) {
+            data.extend_from_slice(&[value, value, value, 255]);
+        }
+        RgbaImage {
+            width: size,
+            height: size,
+            data,
+        }
+    }
+
+    #[test]
+    fn siglip_preprocess_downscales_checkerboard_to_area_mean_without_aliasing() {
+        // 448x448 -> 224x224 is an exact 2x reduction: every output pixel must be the mean of
+        // the 2x2 source area (0.5 for a black/white checkerboard), not a point sample.
+        let out = preprocess_siglip_224(&checkerboard(448));
+        let plane = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        assert_eq!(out.len(), 3 * plane);
+
+        for channel in 0..3 {
+            for (index, &value) in out[channel * plane..(channel + 1) * plane]
+                .iter()
+                .enumerate()
+            {
+                assert!(
+                    value.abs() < 1e-4,
+                    "pixel {index} channel {channel} = {value}; checkerboard must average to the neutral mean"
+                );
+            }
+        }
+
+        // Deterministic: the same input always produces byte-identical tensors.
+        let again = preprocess_siglip_224(&checkerboard(448));
+        assert_eq!(out, again);
+    }
+
+    #[test]
+    fn siglip_preprocess_preserves_solid_colors_and_edge_clamping() {
+        let out = preprocess_siglip_224(&solid(100, 200));
+        let expected = (200.0_f32 / 255.0 - SIGLIP_MEAN[0]) / SIGLIP_STD[0];
+        let plane = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        for &value in &out[..plane] {
+            assert!(
+                (value - expected).abs() < 1e-4,
+                "solid color must stay uniform after antialiased resampling: {value} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn resample_taps_are_normalized_and_cover_the_reduction_area() {
+        let taps = resample_taps(448, 224);
+        assert_eq!(taps.len(), 224);
+        for row in &taps {
+            let total: f32 = row.iter().map(|(_, weight)| *weight).sum();
+            assert!((total - 1.0).abs() < 1e-5, "taps must sum to 1: {total}");
+            assert!(
+                row.len() >= 2,
+                "2x reduction must average at least two source samples"
+            );
+        }
+
+        // Upscale still produces valid, normalized bilinear taps.
+        for row in &resample_taps(112, 224) {
+            let total: f32 = row.iter().map(|(_, weight)| *weight).sum();
+            assert!((total - 1.0).abs() < 1e-5);
+        }
+    }
 }

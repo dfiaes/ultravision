@@ -13,6 +13,7 @@ pub mod ocr;
 pub mod ort_runtime;
 pub mod rerank;
 pub mod semantics;
+pub mod siglip;
 pub mod vad;
 pub mod vlm;
 
@@ -34,9 +35,10 @@ pub use manager::{
     ModelManagerConfig, OrtModelManager, default_role_vram_bytes, is_heavy_gpu_role,
 };
 pub use manifest::{
-    FileDigests, MANIFEST_SCHEMA_VERSION, ManifestError, ManifestFile, ManifestModel,
-    ModelManifest, TextPrefixes, VerifiedFile, VerifiedModel, VisionInputSpec,
-    compute_file_digests, is_valid_digest_hex, model_ids_for_role, primary_model_id_for_role,
+    DEFAULT_BASELINE_DTYPE, FileDigests, MANIFEST_SCHEMA_VERSION, ManifestError, ManifestFile,
+    ManifestModel, ModelCalibration, ModelManifest, ModelVariant, TextPrefixes, VerifiedFile,
+    VerifiedModel, VisionInputSpec, compute_file_digests, is_valid_digest_hex, model_ids_for_role,
+    primary_model_id_for_role,
 };
 pub use ocr::{
     PpOcrRecognizer, SystemOcrEngine, check_system_ocr_available, render_ascii_text_rgba,
@@ -49,5 +51,10 @@ pub use ort_runtime::{
 };
 pub use rerank::BgeReranker;
 pub use semantics::{fold_ptbr_ascii, tokenize_normalized};
+pub use siglip::{
+    DEFAULT_LOGIT_BIAS, DEFAULT_LOGIT_SCALE, DEFAULT_TAG_SCORE_THRESHOLD, SIGLIP2_BASE_FAMILY,
+    SIGLIP2_CALIBRATION_VERSION, SiglipVariant, caption_confidence, siglip_model_id, siglip_score,
+    sigmoid,
+};
 pub use vad::SileroVadDetector;
-pub use vlm::{UncensoredCaptioner, VisualCaptionOutput};
+pub use vlm::{TagScore, UncensoredCaptioner, VisualCaptionOutput};
