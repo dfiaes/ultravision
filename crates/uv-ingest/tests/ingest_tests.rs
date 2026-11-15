@@ -11,14 +11,14 @@ use uv_core::{
 };
 use uv_db::{
     AssetRepo, AssetStatus, DbWriterActor, DerivativeKind, DerivativeRepo, FrameReason, FrameRepo,
-    JobRepo, JobState, NewAsset, NewFace, NewFrame, NewJob, PersonFaceRepo, SearchRepo,
+    JobRepo, JobState, NewAsset, NewFace, NewFrame, NewJob, PersonFaceRepo, SceneRepo, SearchRepo,
     StageStatusRepo, VolumeRecord, VolumeRepo, WriterConfig, now_unix_ms,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::{
     BestShotOptions, DuplicateMatchKind, DuplicateOptions, FaceClusterOptions, IngestConfig,
-    IngestOrchestrator, IngestProfile, JobPriority, JobQueue, RetryDisposition, backoff_delay_ms,
-    compute_input_key, job_kinds,
+    IngestOrchestrator, IngestProfile, JobPriority, JobQueue, KeyframePolicy, RetryDisposition,
+    backoff_delay_ms, compute_input_key, job_kinds, plan_keyframe_timestamps,
 };
 use uv_media::phash_from_rgba;
 
@@ -1799,6 +1799,607 @@ fn scene_detect_job_stamps_the_scenes_stage() {
     assert_eq!(scenes.model_id.as_deref(), Some("ffmpeg.scene-detect"));
     assert_eq!(scenes.provider.as_deref(), Some("cpu"));
     assert_eq!(scenes.mode.as_deref(), Some("local"));
+    drop(conn);
+
+    db.shutdown().expect("shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// F3.7 — video keyframes proportional to duration, pHash dedup, OCR/face coverage
+// ---------------------------------------------------------------------------
+
+/// `true` when an `ffmpeg` sidecar is on `PATH`; the video tests skip otherwise (hermetic CI).
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// Writes a 32x32 still: seed-dependent background plus a warm, face-like center.
+///
+/// The center is skin-toned enough for the deterministic face fallback
+/// (`has_warm_center_region`), and the seeded background keeps each still's pHash distinct.
+fn write_portrait_png(path: &Path, seed: u32) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir parent");
+    }
+    let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(32, 32);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let r = ((seed.wrapping_mul(53) + x * 9 + y * 3) & 0xff) as u8;
+        let g = ((seed.wrapping_mul(97) + y * 13 + x * 5) & 0xff) as u8;
+        let b = (((seed ^ (x * 31) ^ (y * 17)) + 41) & 0xff) as u8;
+        *px = Rgba([r, g, b, 255]);
+    }
+    for y in 9..23u32 {
+        for x in 9..23u32 {
+            let eye = (y == 13 && (x == 13 || x == 18)) || (y == 19 && (12..=19).contains(&x));
+            let px = if eye {
+                [40, 28, 24, 255]
+            } else {
+                [212, 152, 116, 255]
+            };
+            img.put_pixel(x, y, Rgba(px));
+        }
+    }
+    img.save(path).expect("save portrait png");
+}
+
+/// Writes a copy of `src` with every channel lifted by 3: visually almost identical.
+fn write_near_identical_png(src: &Path, dst: &Path) {
+    let img = image::open(src).expect("open still").to_rgba8();
+    let mut out: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(img.width(), img.height());
+    for (x, y, px) in img.enumerate_pixels() {
+        out.put_pixel(
+            x,
+            y,
+            Rgba([
+                px[0].saturating_add(3),
+                px[1].saturating_add(3),
+                px[2].saturating_add(3),
+                255,
+            ]),
+        );
+    }
+    out.save(dst).expect("save near-identical png");
+}
+
+fn png_phash(path: &Path) -> u64 {
+    let img = image::open(path).expect("open png").to_rgba8();
+    phash_from_rgba(&uv_core::RgbaImage {
+        width: img.width(),
+        height: img.height(),
+        data: img.into_raw(),
+    })
+    .expect("phash")
+}
+
+/// Encodes `stills` (each shown for `hold_ms`) into an all-intra H.264 mp4.
+///
+/// All-intra (`-g 1`) keeps FFmpeg's fast input seek exact, so the decoder lands on the still that
+/// covers the requested timestamp. Returns `None` when ffmpeg is missing or the encode fails.
+fn write_synthetic_video(
+    dir: &Path,
+    name: &str,
+    stills: &[PathBuf],
+    hold_ms: u64,
+    fps: u32,
+) -> Option<PathBuf> {
+    let last = stills.last()?;
+    if !ffmpeg_available() {
+        return None;
+    }
+    let list_path = dir.join(format!("{name}.concat.txt"));
+    let mut list = String::new();
+    for still in stills {
+        list.push_str(&format!(
+            "file '{}'\nduration {:.3}\n",
+            still.to_string_lossy().replace('\\', "/"),
+            hold_ms as f64 / 1000.0
+        ));
+    }
+    // The concat demuxer only honors the last duration when the last file is listed twice.
+    list.push_str(&format!(
+        "file '{}'\n",
+        last.to_string_lossy().replace('\\', "/")
+    ));
+    fs::write(&list_path, list).expect("write concat list");
+
+    // The duplicated last entry makes the demuxer repeat its duration; `-t` cuts the output back
+    // to the intended `stills * hold_ms` so the probed duration is exact.
+    let total_secs = (hold_ms as f64 * stills.len() as f64) / 1000.0;
+    let out = dir.join(name);
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list_path)
+        .args(["-t", &format!("{total_secs:.3}")])
+        .args([
+            "-vf",
+            &format!("fps={fps},format=yuv420p"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "10",
+            "-g",
+            "1",
+            "-keyint_min",
+            "1",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&out)
+        .output()
+        .expect("run ffmpeg");
+    if !status.status.success() {
+        return None;
+    }
+    out.is_file().then_some(out)
+}
+
+/// Keyframes stored for `asset_id`, ordered by timestamp.
+fn stored_frames(conn: &rusqlite::Connection, asset_id: i64) -> Vec<uv_db::FrameRecord> {
+    FrameRepo::list_for_asset(conn, asset_id).expect("list frames")
+}
+
+#[test]
+fn keyframe_policy_scales_with_duration_and_covers_scenes() {
+    let policy = KeyframePolicy::default();
+    assert_eq!(policy.interval_ms, 5_000);
+    assert_eq!(policy.min_keyframes, 4);
+    assert_eq!(policy.max_keyframes, 32);
+
+    // Floor for short clips, proportional above it, absolute ceiling for long ones.
+    assert_eq!(policy.target_count(0), 1);
+    assert_eq!(policy.target_count(4_800), 4);
+    assert_eq!(policy.target_count(38_400), 8);
+    assert_eq!(policy.target_count(90_000), 18);
+    assert_eq!(policy.target_count(3_600_000), 32);
+
+    // Without scenes the slots are spread over the whole clip (never all at the start).
+    let plan = plan_keyframe_timestamps(5_000, &[], policy);
+    let ts: Vec<i64> = plan.iter().map(|(_, ts)| *ts).collect();
+    assert_eq!(ts, vec![625, 1_875, 3_125, 4_375]);
+    assert!(plan.iter().all(|(scene, _)| scene.is_none()));
+
+    // Two 20 s scenes: 8 slots, 4 per scene, first and last far from the clip edges.
+    let scenes = [(11_i64, 0_i64, 20_000_i64), (12, 20_000, 40_000)];
+    let plan = plan_keyframe_timestamps(40_000, &scenes, policy);
+    assert_eq!(plan.len(), 8);
+    let per_scene = |id: i64| plan.iter().filter(|(scene, _)| *scene == Some(id)).count();
+    assert_eq!(per_scene(11), 4);
+    assert_eq!(per_scene(12), 4);
+    assert!(plan.first().expect("first").1 < 5_000);
+    assert!(plan.last().expect("last").1 > 35_000);
+
+    // A tiny leading scene still gets a frame when every scene fits under the ceiling.
+    let scenes = [(1_i64, 0_i64, 900_i64), (2, 900, 10_000)];
+    let plan = plan_keyframe_timestamps(10_000, &scenes, policy);
+    assert_eq!(plan.len(), 4);
+    assert!(plan.iter().any(|(scene, _)| *scene == Some(1)));
+    assert!(plan.iter().any(|(scene, _)| *scene == Some(2)));
+
+    // More scenes than frames: the sampled scenes span the list from first to last.
+    let many: Vec<(i64, i64, i64)> = (0..20).map(|i| (i, i * 2_000, (i + 1) * 2_000)).collect();
+    let plan = plan_keyframe_timestamps(40_000, &many, policy);
+    assert_eq!(plan.len(), 8);
+    assert_eq!(plan.first().expect("first").0, Some(0));
+    assert_eq!(plan.last().expect("last").0, Some(19));
+}
+
+#[test]
+fn short_video_keyframes_cover_scenes_with_ocr_and_faces() {
+    let temp = TempDir::new("video_short");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+
+    let stills: Vec<PathBuf> = (0..4)
+        .map(|i| {
+            let path = temp.path.join(format!("still_short_{i}.png"));
+            write_portrait_png(&path, 300 + i as u32);
+            path
+        })
+        .collect();
+    let Some(_video) = write_synthetic_video(&root, "short.mp4", &stills, 1_200, 10) else {
+        return; // no ffmpeg: hermetic skip
+    };
+    let hashes: Vec<u64> = stills.iter().map(|path| png_phash(path)).collect();
+    for i in 0..hashes.len() {
+        for j in (i + 1)..hashes.len() {
+            assert!(
+                uv_media::hamming_distance(hashes[i], hashes[j]) > 8,
+                "stills {i}/{j} must be visually distinct"
+            );
+        }
+    }
+
+    let (orch, db, _vec_index) = orchestrator_without_models(&temp, IngestProfile::Full);
+    let stats = orch
+        .ingest_root(&root, &CancelToken::new(), None)
+        .expect("ingest short video");
+    assert_eq!(stats.added, 1);
+    assert_eq!(
+        stats.keyframes_deduplicated, 0,
+        "visually distinct stills must not be deduplicated"
+    );
+    assert_eq!(stats.video_frames_failed, 0);
+
+    let conn = db.read_conn().expect("read");
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let asset = AssetRepo::get_by_path(&conn, &vol, "short.mp4")
+        .expect("get asset")
+        .expect("asset exists");
+    let duration_ms = asset.duration_ms.expect("probed duration");
+    assert!(
+        (4_000..=6_000).contains(&duration_ms),
+        "unexpected short duration {duration_ms}"
+    );
+
+    let frames = stored_frames(&conn, asset.id);
+    assert_eq!(
+        frames.len(),
+        4,
+        "a 5 s clip must get the floor of 4 keyframes"
+    );
+    assert!(frames.iter().all(|f| f.reason == FrameReason::Keyframe));
+
+    let scenes = SceneRepo::list_for_asset(&conn, asset.id).expect("scenes");
+    assert!(
+        !scenes.is_empty(),
+        "scene detection must store at least one scene"
+    );
+    for scene in &scenes {
+        assert!(
+            frames.iter().any(|f| f.scene_id == Some(scene.id)),
+            "scene {} has no keyframe",
+            scene.seq
+        );
+    }
+    let ts: Vec<i64> = frames.iter().map(|f| f.ts_ms).collect();
+    assert!(ts.first().copied().unwrap_or(i64::MAX) < 2_000);
+    assert!(ts.last().copied().unwrap_or(0) > 3_000);
+
+    // OCR ran on every kept keyframe, none skipped as duplicate.
+    assert_eq!(
+        stats.ocr_frames_processed,
+        frames.len(),
+        "OCR must run on every kept keyframe"
+    );
+    assert_eq!(stats.ocr_frames_skipped_phash, 0);
+
+    // Faces cover every kept keyframe and carry that frame's timestamp.
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.id, f.ts_ms, COUNT(fc.id)
+             FROM frames f LEFT JOIN faces fc ON fc.frame_id = f.id AND fc.ts_ms = f.ts_ms
+             WHERE f.asset_id = ?1 GROUP BY f.id ORDER BY f.ts_ms",
+        )
+        .expect("prepare face coverage");
+    let rows: Vec<(i64, i64, i64)> = stmt
+        .query_map(rusqlite::params![asset.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .expect("query face coverage")
+        .collect::<Result<_, _>>()
+        .expect("collect face coverage");
+    assert_eq!(rows.len(), frames.len());
+    for (frame_id, frame_ts, faces) in rows {
+        assert!(faces >= 1, "frame {frame_id} at {frame_ts} ms has no face");
+    }
+    drop(stmt);
+    drop(conn);
+
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
+fn long_video_keyframes_scale_proportionally_within_the_ceiling() {
+    let temp = TempDir::new("video_long");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+
+    let stills: Vec<PathBuf> = (0..8)
+        .map(|i| {
+            let path = temp.path.join(format!("still_long_{i}.png"));
+            write_portrait_png(&path, 400 + i as u32);
+            path
+        })
+        .collect();
+    let Some(_video) = write_synthetic_video(&root, "long.mp4", &stills, 4_800, 10) else {
+        return; // no ffmpeg: hermetic skip
+    };
+    let hashes: Vec<u64> = stills.iter().map(|path| png_phash(path)).collect();
+    for i in 0..hashes.len() {
+        for j in (i + 1)..hashes.len() {
+            assert!(
+                uv_media::hamming_distance(hashes[i], hashes[j]) > 8,
+                "stills {i}/{j} must be visually distinct"
+            );
+        }
+    }
+
+    let (orch, db, _vec_index) = orchestrator_without_models(&temp, IngestProfile::M0Default);
+    let stats = orch
+        .ingest_root(&root, &CancelToken::new(), None)
+        .expect("ingest long video");
+    assert_eq!(stats.added, 1);
+    assert_eq!(stats.keyframes_deduplicated, 0);
+    assert_eq!(stats.video_frames_failed, 0);
+
+    let conn = db.read_conn().expect("read");
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let asset = AssetRepo::get_by_path(&conn, &vol, "long.mp4")
+        .expect("get asset")
+        .expect("asset exists");
+    let duration_ms = asset.duration_ms.expect("probed duration");
+    assert!(
+        (36_000..=42_000).contains(&duration_ms),
+        "unexpected long duration {duration_ms}"
+    );
+
+    let frames = stored_frames(&conn, asset.id);
+    let ceiling = orch.config().max_keyframes_per_video;
+    assert_eq!(frames.len(), 8, "~40 s must scale to 8 keyframes");
+    assert!(
+        frames.len() <= ceiling,
+        "keyframes must respect the ceiling"
+    );
+    let ts: Vec<i64> = frames.iter().map(|f| f.ts_ms).collect();
+    assert!(
+        ts.first().copied().unwrap_or(i64::MAX) < duration_ms / 4,
+        "first keyframe must not be pushed to the middle"
+    );
+    assert!(
+        ts.last().copied().unwrap_or(0) > duration_ms * 3 / 4,
+        "last keyframe must cover the end of the clip"
+    );
+
+    let scenes = SceneRepo::list_for_asset(&conn, asset.id).expect("scenes");
+    if scenes.len() <= frames.len() {
+        for scene in &scenes {
+            assert!(
+                frames.iter().any(|f| f.scene_id == Some(scene.id)),
+                "scene {} has no keyframe",
+                scene.seq
+            );
+        }
+    }
+
+    assert_eq!(stats.ocr_frames_processed, frames.len());
+    assert_eq!(stats.ocr_frames_skipped_phash, 0);
+    drop(conn);
+
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
+fn near_identical_keyframes_are_deduplicated_before_ocr_and_faces() {
+    let temp = TempDir::new("video_dedup");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+
+    let base = temp.path.join("still_base.png");
+    let variant = temp.path.join("still_variant.png");
+    write_portrait_png(&base, 500);
+    write_near_identical_png(&base, &variant);
+    assert!(
+        uv_media::hamming_distance(png_phash(&base), png_phash(&variant)) <= 4,
+        "the two stills must be near-identical for this test"
+    );
+    let stills = vec![base, variant];
+    let Some(_video) = write_synthetic_video(&root, "static.mp4", &stills, 4_800, 10) else {
+        return; // no ffmpeg: hermetic skip
+    };
+
+    let (orch, db, _vec_index) = orchestrator_without_models(&temp, IngestProfile::Full);
+    let stats = orch
+        .ingest_root(&root, &CancelToken::new(), None)
+        .expect("ingest near-static video");
+    assert_eq!(stats.added, 1);
+    assert_eq!(
+        stats.keyframes_deduplicated, 3,
+        "near-identical frames must collapse to a single representative"
+    );
+
+    let conn = db.read_conn().expect("read");
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let asset = AssetRepo::get_by_path(&conn, &vol, "static.mp4")
+        .expect("get asset")
+        .expect("asset exists");
+
+    let frames = stored_frames(&conn, asset.id);
+    assert_eq!(frames.len(), 1, "only the group representative is kept");
+    assert_eq!(stats.ocr_frames_processed, 1);
+    assert_eq!(stats.ocr_frames_skipped_phash, 0);
+
+    let distinct_face_frames: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT frame_id) FROM faces WHERE asset_id = ?1",
+            rusqlite::params![asset.id],
+            |r| r.get(0),
+        )
+        .expect("count face frames");
+    assert_eq!(
+        distinct_face_frames, 1,
+        "faces must be detected only for the kept representative"
+    );
+    let face_ts: Option<i64> = conn
+        .query_row(
+            "SELECT MIN(ts_ms) FROM faces WHERE asset_id = ?1",
+            rusqlite::params![asset.id],
+            |r| r.get(0),
+        )
+        .expect("face ts");
+    assert_eq!(face_ts, Some(frames[0].ts_ms));
+    drop(conn);
+
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
+fn video_ocr_writes_blocks_for_every_kept_keyframe() {
+    let temp = TempDir::new("video_ocr_blocks");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    let video_path = root.join("slides.mp4");
+    fs::write(&video_path, b"synthetic-mp4-container").expect("write dummy mp4");
+
+    let (orch, db, _vec_index) = orchestrator_without_models(&temp, IngestProfile::M0Default);
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let cache = orch.config().cache_dir.clone();
+
+    let texts = ["ALFA 01", "BRAVO 02", "CARTAO 03", "DELTA 04"];
+    let mut seeded: Vec<(i64, String, i64)> = Vec::new();
+    let mut hashes: Vec<u64> = Vec::new();
+    for (idx, text) in texts.iter().enumerate() {
+        let rel = format!("seeded_kf/f{idx}.png");
+        let out = cache.join(&rel);
+        fs::create_dir_all(out.parent().expect("parent")).expect("mkdir frames");
+        let rgba = uv_ml::render_ascii_text_rgba(text, 3);
+        let phash = phash_from_rgba(&rgba).expect("phash rendered text");
+        image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.data)
+            .expect("rgba buffer")
+            .save(&out)
+            .expect("save rendered text");
+        hashes.push(phash);
+        seeded.push(((idx as i64 + 1) * 1_500, rel, phash as i64));
+    }
+    for i in 0..hashes.len() {
+        for j in (i + 1)..hashes.len() {
+            assert!(
+                uv_media::hamming_distance(hashes[i], hashes[j]) > 4,
+                "rendered stills {i}/{j} must not be deduplicated by the OCR stage"
+            );
+        }
+    }
+
+    let now_ms = now_unix_ms();
+    let (asset_id, frame_ids) = db
+        .write_bulk(move |conn| {
+            let asset_id = AssetRepo::upsert(
+                conn,
+                &NewAsset {
+                    volume_id: vol.clone(),
+                    rel_path: "slides.mp4".to_owned(),
+                    file_name: "slides.mp4".to_owned(),
+                    ext: Some("mp4".to_owned()),
+                    kind: AssetKind::Video,
+                    mime: None,
+                    size_bytes: 23,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    content_hash: Some(vec![11u8; 16]),
+                    quick_hash: Some(vec![11u8; 16]),
+                    phash: None,
+                    dominant_color: None,
+                    aspect_ratio: None,
+                    burst_group_id: None,
+                    width: Some(32),
+                    height: Some(32),
+                    duration_ms: Some(8_000),
+                    orientation: None,
+                    rotation: None,
+                    has_audio: Some(false),
+                    captured_at: None,
+                    captured_src: None,
+                    gps_lat: None,
+                    gps_lon: None,
+                    gps_alt: None,
+                    camera_make: None,
+                    camera_model: None,
+                    lens: None,
+                    iso: None,
+                    f_number: None,
+                    exposure: None,
+                    focal_len: None,
+                    codec_video: None,
+                    codec_audio: None,
+                    fps: None,
+                    bitrate_bps: None,
+                    color_primaries: None,
+                    hdr: None,
+                    rating: 0,
+                    favorite: false,
+                    note: None,
+                    status: AssetStatus::Pending,
+                    error: None,
+                    indexed_at: None,
+                    now_ms,
+                },
+            )?;
+            let mut frame_ids = Vec::with_capacity(seeded.len());
+            for (ts_ms, rel, phash) in &seeded {
+                let id = FrameRepo::upsert(
+                    conn,
+                    &NewFrame {
+                        asset_id,
+                        scene_id: None,
+                        ts_ms: *ts_ms,
+                        reason: FrameReason::Keyframe,
+                        thumb_path: Some(rel.clone()),
+                        phash: Some(*phash),
+                    },
+                )?;
+                frame_ids.push((id, *ts_ms));
+            }
+            JobQueue::enqueue(
+                conn,
+                &NewJob {
+                    kind: job_kinds::OCR.to_owned(),
+                    asset_id: Some(asset_id),
+                    volume_id: Some(vol),
+                    priority: JobPriority::INTERACTIVE,
+                    max_attempts: 4,
+                    input_key: compute_input_key(
+                        job_kinds::OCR,
+                        Some(asset_id),
+                        Some(&[11u8; 16]),
+                        "m0",
+                        "v",
+                    ),
+                    payload_json: None,
+                    created_at: now_ms,
+                },
+            )?;
+            Ok((asset_id, frame_ids))
+        })
+        .expect("seed video frames");
+
+    let mut path_map = std::collections::HashMap::new();
+    path_map.insert(asset_id, video_path);
+    let mut stats = uv_ingest::IngestStats::default();
+    orch.drain_queue_for_root(&root, &path_map, &CancelToken::new(), None, &mut stats)
+        .expect("drain OCR job");
+    assert_eq!(stats.ocr_frames_processed, 4);
+    assert_eq!(stats.ocr_frames_skipped_phash, 0);
+    assert_eq!(stats.video_frames_failed, 0);
+
+    let conn = db.read_conn().expect("read");
+    for (frame_id, frame_ts) in frame_ids {
+        let blocks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ocr_blocks WHERE frame_id = ?1 AND ts_ms = ?2",
+                rusqlite::params![frame_id, frame_ts],
+                |r| r.get(0),
+            )
+            .expect("count ocr blocks");
+        assert!(
+            blocks >= 1,
+            "keyframe {frame_id} at {frame_ts} ms has no OCR block"
+        );
+    }
+    let orphan_blocks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ocr_blocks WHERE asset_id = ?1 AND frame_id IS NULL",
+            rusqlite::params![asset_id],
+            |r| r.get(0),
+        )
+        .expect("count orphan blocks");
+    assert_eq!(orphan_blocks, 0, "video OCR must always reference a frame");
     drop(conn);
 
     db.shutdown().expect("shutdown");

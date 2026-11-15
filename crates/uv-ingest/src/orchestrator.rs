@@ -40,7 +40,7 @@ use crate::organize::{
 };
 use crate::pipeline::{
     IngestConfig, IngestProfile, IngestStats, dynamic_to_rgba, load_wav_mono_16k,
-    matryoshka_to_vector_parts, write_waveform_png,
+    matryoshka_to_vector_parts, plan_keyframe_timestamps, write_waveform_png,
 };
 use crate::queue::{JobPriority, JobQueue, RetryDisposition, compute_input_key, job_kinds};
 use crate::scanner::{DiscoveredFile, classify_extension, normalize_rel_path, scan_directory};
@@ -908,7 +908,7 @@ impl IngestOrchestrator {
             job_kinds::PROBE => self.run_probe_stage(asset, abs_path),
             job_kinds::THUMB => self.run_thumb_stage(asset, abs_path, stats),
             job_kinds::SCENE_DETECT => self.run_scene_detect_stage(asset, abs_path, cancel),
-            job_kinds::KEYFRAMES => self.run_keyframes_stage(asset, abs_path, cancel),
+            job_kinds::KEYFRAMES => self.run_keyframes_stage(asset, abs_path, cancel, stats),
             job_kinds::VAD => self.run_vad_stage(asset, abs_path),
             job_kinds::ASR => self.run_asr_stage(asset, abs_path, cancel, stats),
             job_kinds::OCR => self.run_ocr_stage(asset, abs_path, stats),
@@ -1373,88 +1373,96 @@ impl IngestOrchestrator {
         Ok(JobOutcome::Done)
     }
 
+    /// Samples video keyframes proportionally to the clip duration (F3.7).
+    ///
+    /// The policy is [`crate::KeyframePolicy`]: one keyframe every `keyframe_interval_ms`, at least
+    /// `min_keyframes_per_video`, at most `max_keyframes_per_video` (absolute ceiling). Timestamps
+    /// are planned over the detected `scenes` so the whole clip is covered — at least one frame per
+    /// scene when the ceiling allows it, and no concentration at the beginning. Near-identical
+    /// frames (pHash Hamming distance ≤ `phash_ocr_threshold`) are dropped **before** the expensive
+    /// OCR/face stages, keeping one representative per visual group.
     fn run_keyframes_stage(
         &self,
         asset: &AssetRecord,
         abs_path: &Path,
         cancel: &CancelToken,
+        stats: &mut IngestStats,
     ) -> Result<JobOutcome, UvError> {
         let Ok(mut session) = self.video_decoder.open(abs_path) else {
             return Ok(JobOutcome::Skipped("video_decoder_unavailable".to_owned()));
         };
+        let duration_ms = session.duration_ms().max(asset.duration_ms.unwrap_or(0));
         let scenes = self.load_scenes_for_asset(asset.id)?;
-        let mut timestamps: Vec<(Option<SceneId>, TsMs)> = if !scenes.is_empty() {
-            scenes
-                .into_iter()
-                .take(self.config.max_keyframes_per_video)
-                .map(|(sid, start, end)| (Some(sid), (start + end) / 2))
-                .collect()
-        } else {
-            let dur = asset.duration_ms.unwrap_or(1000).max(1);
-            let step = (dur / 4).max(1);
-            (0..4)
-                .map(|i| (None, (i * step).min(dur - 1)))
-                .take(self.config.max_keyframes_per_video)
-                .collect()
-        };
-        if timestamps.is_empty() {
-            timestamps.push((None, 0));
-        }
+        let policy = self.config.keyframe_policy();
+        let target = policy.target_count(duration_ms);
+        let plan = plan_keyframe_timestamps(duration_ms, &scenes, policy);
 
         let chash = asset.content_hash.as_deref().unwrap_or(&[]);
         let hash16 = to_hash16(chash);
-        let mut extracted: Vec<(Option<SceneId>, TsMs, i64, String, i64)> = Vec::new();
-        for (scene_id, ts_ms) in timestamps {
+        let threshold = self.config.phash_ocr_threshold;
+        let mut extracted: Vec<ExtractedKeyframe> = Vec::new();
+        let mut kept_hashes: Vec<u64> = Vec::new();
+
+        for (scene_id, ts_ms) in plan {
             cancel.check()?;
-            if session.seek(ts_ms).is_ok()
-                && let Some(frame) = session.next_frame()?
+            if session.seek(ts_ms).is_err() {
+                continue;
+            }
+            let Some(frame) = session.next_frame()? else {
+                continue;
+            };
+            let rgba = frame_ref_to_rgba(&frame)?;
+            let phash = phash_from_rgba(&rgba)?;
+            if kept_hashes
+                .iter()
+                .any(|kept| hamming_distance(*kept, phash) <= threshold)
             {
+                stats.keyframes_deduplicated += 1;
+                continue;
+            }
+            kept_hashes.push(phash);
+            let (rel_path, bytes) = self.save_keyframe_png(&hash16, &rgba, ts_ms)?;
+            extracted.push(ExtractedKeyframe {
+                scene_id,
+                ts_ms,
+                phash: phash as i64,
+                rel_path,
+                bytes,
+            });
+        }
+
+        // Seeking can be unsupported by a decoder backend; walk the stream instead. The same pHash
+        // dedup applies so this path cannot reintroduce duplicate OCR/face work.
+        if extracted.is_empty() {
+            let _ = session.seek(0);
+            while let Some(frame) = session.next_frame()? {
+                if extracted.len() >= target {
+                    break;
+                }
+                cancel.check()?;
                 let rgba = frame_ref_to_rgba(&frame)?;
-                let phash = phash_from_rgba(&rgba)? as i64;
-                let rel = content_addressed_rel_path(
-                    &hash16,
-                    ThumbVariant::Thumb1024,
-                    Some(ts_ms),
-                    "png",
-                );
-                let out_path = self.config.cache_dir.join(&rel);
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
+                let phash = phash_from_rgba(&rgba)?;
+                if kept_hashes
+                    .iter()
+                    .any(|kept| hamming_distance(*kept, phash) <= threshold)
+                {
+                    stats.keyframes_deduplicated += 1;
+                    continue;
                 }
-                if let Some(buf) = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.data) {
-                    buf.save(&out_path)
-                        .map_err(|e| UvError::Media(format!("save keyframe png: {e}")))?;
-                    let bytes = std::fs::metadata(&out_path)?.len() as i64;
-                    extracted.push((scene_id, ts_ms, phash, rel_to_slash(&rel), bytes));
-                }
+                kept_hashes.push(phash);
+                let (rel_path, bytes) = self.save_keyframe_png(&hash16, &rgba, frame.ts_ms)?;
+                extracted.push(ExtractedKeyframe {
+                    scene_id: None,
+                    ts_ms: frame.ts_ms,
+                    phash: phash as i64,
+                    rel_path,
+                    bytes,
+                });
             }
         }
 
         if extracted.is_empty() {
-            while let Some(frame) = session.next_frame()? {
-                if extracted.len() >= self.config.max_keyframes_per_video {
-                    break;
-                }
-                let rgba = frame_ref_to_rgba(&frame)?;
-                let phash = phash_from_rgba(&rgba)? as i64;
-                let rel = content_addressed_rel_path(
-                    &hash16,
-                    ThumbVariant::Thumb1024,
-                    Some(frame.ts_ms),
-                    "png",
-                );
-                let out_path = self.config.cache_dir.join(&rel);
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                if let Some(buf) = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.data) {
-                    buf.save(&out_path).map_err(|e| {
-                        UvError::Media(format!("save sequential keyframe png: {e}"))
-                    })?;
-                    let bytes = std::fs::metadata(&out_path)?.len() as i64;
-                    extracted.push((None, frame.ts_ms, phash, rel_to_slash(&rel), bytes));
-                }
-            }
+            return Ok(JobOutcome::Skipped("no_keyframes".to_owned()));
         }
 
         let now_ms = now_unix_ms();
@@ -1462,20 +1470,20 @@ impl IngestOrchestrator {
         let width_opt = asset.width;
         let height_opt = asset.height;
         self.db.write_bulk(move |conn| {
-            for (scene_id_opt, ts_ms, phash, rel, byte_size) in extracted {
-                let resolved_scene = match scene_id_opt {
+            for frame in extracted {
+                let resolved_scene = match frame.scene_id {
                     Some(sid) => Some(sid),
-                    None => SceneRepo::find_scene_at(conn, asset_id, ts_ms)?,
+                    None => SceneRepo::find_scene_at(conn, asset_id, frame.ts_ms)?,
                 };
                 FrameRepo::upsert(
                     conn,
                     &NewFrame {
                         asset_id,
                         scene_id: resolved_scene,
-                        ts_ms,
+                        ts_ms: frame.ts_ms,
                         reason: FrameReason::Keyframe,
-                        thumb_path: Some(rel.clone()),
-                        phash: Some(phash),
+                        thumb_path: Some(frame.rel_path.clone()),
+                        phash: Some(frame.phash),
                     },
                 )?;
                 DerivativeRepo::upsert(
@@ -1483,12 +1491,12 @@ impl IngestOrchestrator {
                     &NewDerivative {
                         asset_id,
                         kind: DerivativeKind::Keyframe,
-                        variant: format!("kf_{ts_ms}"),
-                        rel_path: rel,
+                        variant: format!("kf_{}", frame.ts_ms),
+                        rel_path: frame.rel_path,
                         width: width_opt,
                         height: height_opt,
-                        ts_ms: Some(ts_ms),
-                        bytes: Some(byte_size),
+                        ts_ms: Some(frame.ts_ms),
+                        bytes: Some(frame.bytes),
                         created_at: now_ms,
                     },
                 )?;
@@ -1497,6 +1505,31 @@ impl IngestOrchestrator {
         })?;
 
         Ok(JobOutcome::Done)
+    }
+
+    /// Writes a decoded keyframe as a content-addressed PNG and returns `(rel_path, bytes)`.
+    fn save_keyframe_png(
+        &self,
+        hash16: &[u8; 16],
+        rgba: &RgbaImage,
+        ts_ms: TsMs,
+    ) -> Result<(String, i64), UvError> {
+        let rel = content_addressed_rel_path(hash16, ThumbVariant::Thumb1024, Some(ts_ms), "png");
+        let out_path = self.config.cache_dir.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let buf = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.data.clone())
+            .ok_or_else(|| {
+                UvError::Media(format!(
+                    "invalid RGBA keyframe buffer {}x{}",
+                    rgba.width, rgba.height
+                ))
+            })?;
+        buf.save(&out_path)
+            .map_err(|e| UvError::Media(format!("save keyframe png: {e}")))?;
+        let bytes = i64::try_from(std::fs::metadata(&out_path)?.len()).unwrap_or(i64::MAX);
+        Ok((rel_to_slash(&rel), bytes))
     }
 
     fn run_vad_stage(&self, asset: &AssetRecord, abs_path: &Path) -> Result<JobOutcome, UvError> {
@@ -1594,43 +1627,39 @@ impl IngestOrchestrator {
                 if frames.is_empty() {
                     return Ok(JobOutcome::Skipped("no_keyframes".to_owned()));
                 }
+                // OCR runs on every deduplicated keyframe; a frame that fails is recorded and the
+                // rest of the video continues (F3.7).
                 let mut prev_phash: Option<u64> = None;
+                let mut processed = 0usize;
+                let mut skipped_phash = 0usize;
+                let mut first_error: Option<UvError> = None;
                 for frame in frames {
-                    let Some(rel_path) = frame.thumb_path else {
-                        continue;
-                    };
-                    let full_path = self
-                        .config
-                        .cache_dir
-                        .join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    if !full_path.exists() {
-                        continue;
+                    match self.ocr_keyframe(asset.id, &frame, prev_phash) {
+                        Ok(KeyframeOutcome::Processed(phash)) => {
+                            prev_phash = Some(phash);
+                            processed += 1;
+                        }
+                        Ok(KeyframeOutcome::Duplicate) => skipped_phash += 1,
+                        Ok(KeyframeOutcome::Unavailable) => {}
+                        Err(UvError::Cancelled) => return Err(UvError::Cancelled),
+                        Err(err) => {
+                            tracing::warn!(
+                                asset_id = asset.id,
+                                ts_ms = frame.ts_ms,
+                                error = %err,
+                                "OCR failed for one keyframe; continuing with the rest of the video"
+                            );
+                            stats.video_frames_failed += 1;
+                            first_error.get_or_insert(err);
+                        }
                     }
-                    let img = image::open(&full_path)
-                        .map_err(|e| UvError::Media(format!("open keyframe for OCR: {e}")))?;
-                    let rgba = dynamic_to_rgba(&img);
-                    let curr_phash = match frame.phash {
-                        Some(v) => v as u64,
-                        None => phash_from_rgba(&rgba)?,
-                    };
-
-                    if let Some(prev) = prev_phash
-                        && hamming_distance(prev, curr_phash) <= self.config.phash_ocr_threshold
-                    {
-                        stats.ocr_frames_skipped_phash += 1;
-                        continue;
-                    }
-
-                    let lines = self.ocr.recognize(&rgba)?;
-                    self.persist_ocr_lines(
-                        asset.id,
-                        frame.scene_id,
-                        Some(frame.id),
-                        frame.ts_ms,
-                        &lines,
-                    )?;
-                    prev_phash = Some(curr_phash);
-                    stats.ocr_frames_processed += 1;
+                }
+                stats.ocr_frames_processed += processed;
+                stats.ocr_frames_skipped_phash += skipped_phash;
+                if processed == 0
+                    && let Some(err) = first_error
+                {
+                    return Err(err);
                 }
                 Ok(JobOutcome::Done)
             }
@@ -1666,29 +1695,34 @@ impl IngestOrchestrator {
                 if frames.is_empty() {
                     return Ok(JobOutcome::Skipped("no_keyframes".to_owned()));
                 }
+                // Face detection runs on every deduplicated keyframe; one failing frame does not
+                // abort the video (F3.7).
+                let mut processed = 0usize;
+                let mut first_error: Option<UvError> = None;
                 for frame in frames {
-                    let Some(rel_path) = frame.thumb_path else {
-                        continue;
-                    };
-                    let full_path = self
-                        .config
-                        .cache_dir
-                        .join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    if !full_path.exists() {
-                        continue;
+                    match self.face_keyframe(asset.id, &frame) {
+                        Ok(Some(count)) => {
+                            stats.faces_detected += count;
+                            processed += 1;
+                        }
+                        Ok(None) => {}
+                        Err(UvError::Cancelled) => return Err(UvError::Cancelled),
+                        Err(err) => {
+                            tracing::warn!(
+                                asset_id = asset.id,
+                                ts_ms = frame.ts_ms,
+                                error = %err,
+                                "face detection failed for one keyframe; continuing with the rest"
+                            );
+                            stats.video_frames_failed += 1;
+                            first_error.get_or_insert(err);
+                        }
                     }
-                    let img = image::open(&full_path).map_err(|e| {
-                        UvError::Media(format!("open keyframe for face detection: {e}"))
-                    })?;
-                    let rgba = dynamic_to_rgba(&img);
-                    let count = self.detect_and_store_faces(
-                        asset.id,
-                        &rgba,
-                        frame.scene_id,
-                        Some(frame.id),
-                        Some(frame.ts_ms),
-                    )?;
-                    stats.faces_detected += count;
+                }
+                if processed == 0
+                    && let Some(err) = first_error
+                {
+                    return Err(err);
                 }
                 Ok(JobOutcome::Done)
             }
@@ -1773,6 +1807,77 @@ impl IngestOrchestrator {
             items.iter().map(|i| (i, None)).collect();
         self.vec_index.upsert_with_full_blobs(&refs)?;
         Ok(face_ids.len())
+    }
+
+    /// Loads one cached keyframe image, or `None` when the file is no longer in the cache.
+    fn load_keyframe_image(&self, frame: &FrameRow) -> Result<Option<RgbaImage>, UvError> {
+        let Some(rel_path) = frame.thumb_path.as_deref() else {
+            return Ok(None);
+        };
+        let full_path = self
+            .config
+            .cache_dir
+            .join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !full_path.exists() {
+            return Ok(None);
+        }
+        let img = image::open(&full_path).map_err(|e| {
+            UvError::Media(format!(
+                "open keyframe {}: {e}",
+                full_path.to_string_lossy()
+            ))
+        })?;
+        Ok(Some(dynamic_to_rgba(&img)))
+    }
+
+    /// Runs OCR on a single keyframe of `asset_id`.
+    ///
+    /// Returns the frame pHash when the frame was processed so the caller can deduplicate the next
+    /// frame against it.
+    fn ocr_keyframe(
+        &self,
+        asset_id: AssetId,
+        frame: &FrameRow,
+        prev_phash: Option<u64>,
+    ) -> Result<KeyframeOutcome, UvError> {
+        let Some(rgba) = self.load_keyframe_image(frame)? else {
+            return Ok(KeyframeOutcome::Unavailable);
+        };
+        let curr_phash = match frame.phash {
+            Some(v) => v as u64,
+            None => phash_from_rgba(&rgba)?,
+        };
+        if let Some(prev) = prev_phash
+            && hamming_distance(prev, curr_phash) <= self.config.phash_ocr_threshold
+        {
+            return Ok(KeyframeOutcome::Duplicate);
+        }
+        let lines = self.ocr.recognize(&rgba)?;
+        self.persist_ocr_lines(
+            asset_id,
+            frame.scene_id,
+            Some(frame.id),
+            frame.ts_ms,
+            &lines,
+        )?;
+        Ok(KeyframeOutcome::Processed(curr_phash))
+    }
+
+    /// Runs face detection + encoding on a single keyframe of `asset_id`.
+    ///
+    /// Returns `None` when the cached image is gone, otherwise the number of faces stored.
+    fn face_keyframe(&self, asset_id: AssetId, frame: &FrameRow) -> Result<Option<usize>, UvError> {
+        let Some(rgba) = self.load_keyframe_image(frame)? else {
+            return Ok(None);
+        };
+        let count = self.detect_and_store_faces(
+            asset_id,
+            &rgba,
+            frame.scene_id,
+            Some(frame.id),
+            Some(frame.ts_ms),
+        )?;
+        Ok(Some(count))
     }
 
     fn run_embed_visual_stage(
@@ -2643,6 +2748,25 @@ struct FrameRow {
     ts_ms: TsMs,
     phash: Option<i64>,
     thumb_path: Option<String>,
+}
+
+/// One keyframe kept by `run_keyframes_stage`, ready to be persisted.
+struct ExtractedKeyframe {
+    scene_id: Option<SceneId>,
+    ts_ms: TsMs,
+    phash: i64,
+    rel_path: String,
+    bytes: i64,
+}
+
+/// Outcome of running OCR on one cached video keyframe.
+enum KeyframeOutcome {
+    /// The frame was OCR'd; carries its pHash for the next frame's dedup check.
+    Processed(u64),
+    /// Near-duplicate of the previous frame (`pHash` within `phash_ocr_threshold`).
+    Duplicate,
+    /// The cached keyframe image is gone (cache cleared); nothing to do.
+    Unavailable,
 }
 
 /// Maps a `jobs.kind` to the `asset_stage_status.stage` key the app persists (`STAGE_KEYS`).

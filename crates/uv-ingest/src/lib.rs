@@ -14,8 +14,8 @@ pub use organize::{
     find_duplicates, select_best_shots,
 };
 pub use pipeline::{
-    IngestConfig, IngestProfile, IngestStats, dynamic_to_rgba, f32_bytes_to_vec, load_wav_mono_16k,
-    matryoshka_to_vector_parts, write_waveform_png,
+    IngestConfig, IngestProfile, IngestStats, KeyframePolicy, dynamic_to_rgba, f32_bytes_to_vec,
+    load_wav_mono_16k, matryoshka_to_vector_parts, plan_keyframe_timestamps, write_waveform_png,
 };
 pub use queue::{
     BACKOFF_SCHEDULE_MS, DEFAULT_LEASE_MS, DEFAULT_LEASE_RENEW_MS, DEFAULT_MAX_ATTEMPTS,

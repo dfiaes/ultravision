@@ -1,5 +1,6 @@
 //! Pipeline configuration, statistics, and pure media/embedding helpers.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,177 @@ pub enum IngestProfile {
     Full,
 }
 
+/// Video keyframe sampling policy (F3.7).
+///
+/// The number of keyframes scales with the clip duration instead of being a fixed count:
+/// one keyframe every [`Self::interval_ms`], never fewer than [`Self::min_keyframes`] (so short
+/// clips still get OCR/face coverage) and never more than [`Self::max_keyframes`] (the absolute
+/// ceiling, also bounded by [`IngestConfig::max_keyframes_per_video`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyframePolicy {
+    /// One keyframe per this many milliseconds of video.
+    pub interval_ms: TsMs,
+    /// Floor, so a very short clip is still covered.
+    pub min_keyframes: usize,
+    /// Absolute ceiling; also the cap on OCR/face work per video.
+    pub max_keyframes: usize,
+}
+
+impl Default for KeyframePolicy {
+    fn default() -> Self {
+        // 5 s instead of the 10 s sketched in the plan: with 10 s every clip up to 40 s saturates
+        // the floor of 4, so scaling would only start at 40 s. At 5 s a 40 s clip gets 8 frames
+        // and the ceiling of 32 is reached at ~160 s; pHash dedup removes the redundant frames
+        // before the expensive stages, so the extra cost is bounded by the ceiling.
+        Self {
+            interval_ms: 5_000,
+            min_keyframes: 4,
+            max_keyframes: 32,
+        }
+    }
+}
+
+impl KeyframePolicy {
+    /// Number of keyframes to sample for a clip of `duration_ms`.
+    ///
+    /// A zero/unknown duration still yields one keyframe (the first frame).
+    pub fn target_count(&self, duration_ms: TsMs) -> usize {
+        if duration_ms <= 0 {
+            // Unknown duration: one frame is all we can place; seeking further is meaningless.
+            return 1;
+        }
+        let max = self.max_keyframes.max(1);
+        let min = self.min_keyframes.max(1).min(max);
+        let interval = self.interval_ms.max(1);
+        let by_duration = usize::try_from(duration_ms.saturating_add(interval - 1) / interval)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        by_duration.clamp(min, max)
+    }
+}
+
+/// Plans keyframe timestamps for a clip, distributing them over the detected `scenes`.
+///
+/// Returns `(scene_id, ts_ms)` pairs ordered by time. Rules (F3.7):
+/// - timestamps are the centers of `target` equal slots spanning the whole clip, so they scale
+///   with duration and never concentrate at the beginning;
+/// - when there are no scenes (detection skipped/failed), those slots are used as-is;
+/// - when every scene can fit under the ceiling, each scene is guaranteed at least one frame: an
+///   empty scene takes over the slot closest to its midpoint from a scene that has more than one;
+/// - when there are more scenes than the ceiling allows, `target` scenes are picked evenly across
+///   the list and sampled at their midpoints.
+///
+/// `scenes` is `(id, start_ms, end_ms)` as stored in the `scenes` table.
+pub fn plan_keyframe_timestamps(
+    duration_ms: TsMs,
+    scenes: &[(SceneId, TsMs, TsMs)],
+    policy: KeyframePolicy,
+) -> Vec<(Option<SceneId>, TsMs)> {
+    let duration_ms = duration_ms.max(1);
+    let last_ms = duration_ms - 1;
+    let target = policy.target_count(duration_ms);
+
+    let mut spans: Vec<(SceneId, TsMs, TsMs)> = scenes
+        .iter()
+        .copied()
+        .filter(|(_, start, end)| end > start)
+        .map(|(id, start, end)| (id, start.clamp(0, last_ms), end.clamp(0, duration_ms)))
+        .collect();
+    spans.sort_by_key(|(_, start, end)| (*start, *end));
+
+    let mut slots: Vec<TsMs> = (0..target)
+        .map(|i| slot_center(duration_ms, target, i))
+        .collect();
+
+    let mut plan: Vec<(Option<SceneId>, TsMs)> = if spans.is_empty() {
+        slots.into_iter().map(|ts| (None, ts)).collect()
+    } else if spans.len() > target {
+        spread_indices(spans.len(), target)
+            .into_iter()
+            .map(|idx| {
+                let (id, start, end) = spans[idx];
+                (Some(id), clamp_ts(start + (end - start) / 2, last_ms))
+            })
+            .collect()
+    } else {
+        // Assign each slot to the scene that contains it, then backfill scenes that got none.
+        let mut assigned: Vec<Option<SceneId>> = slots
+            .iter()
+            .map(|ts| {
+                spans
+                    .iter()
+                    .find(|(_, start, end)| start <= ts && ts < end)
+                    .map(|(id, _, _)| *id)
+            })
+            .collect();
+        let counts = |assigned: &[Option<SceneId>]| -> HashMap<SceneId, usize> {
+            let mut counts: HashMap<SceneId, usize> = HashMap::new();
+            for scene in assigned.iter().flatten() {
+                *counts.entry(*scene).or_insert(0) += 1;
+            }
+            counts
+        };
+        for (id, start, end) in &spans {
+            if assigned.contains(&Some(*id)) {
+                continue;
+            }
+            let mid = start + (end - start) / 2;
+            let current = counts(&assigned);
+            let donor = (0..slots.len())
+                .filter(|&i| {
+                    assigned[i].is_some_and(|scene| {
+                        scene != *id && current.get(&scene).copied().unwrap_or(0) > 1
+                    })
+                })
+                .min_by_key(|&i| (slots[i] - mid).abs());
+            if let Some(i) = donor {
+                assigned[i] = Some(*id);
+                slots[i] = clamp_ts(mid, last_ms);
+            }
+        }
+        slots
+            .into_iter()
+            .zip(assigned)
+            .map(|(ts, scene)| (scene, ts))
+            .collect()
+    };
+
+    plan.sort_by_key(|(_, ts)| *ts);
+    plan.dedup_by_key(|(_, ts)| *ts);
+    plan
+}
+
+/// Center of the `i`-th of `count` equal slots spanning `duration_ms`.
+fn slot_center(duration_ms: TsMs, count: usize, i: usize) -> TsMs {
+    let count = count.max(1) as TsMs;
+    let slot = duration_ms.max(1);
+    clamp_ts(((2 * i as TsMs + 1) * slot) / (2 * count), slot - 1)
+}
+
+fn clamp_ts(ts: TsMs, last_ms: TsMs) -> TsMs {
+    ts.clamp(0, last_ms.max(0))
+}
+
+/// Picks `take` indices out of `len`, evenly spread from the first to the last.
+fn spread_indices(len: usize, take: usize) -> Vec<usize> {
+    if take == 0 || len == 0 {
+        return Vec::new();
+    }
+    if take >= len {
+        return (0..len).collect();
+    }
+    if take == 1 {
+        return vec![len / 2];
+    }
+    let mut out = Vec::with_capacity(take);
+    for i in 0..take {
+        let idx = (i * (len - 1) + (take - 1) / 2) / (take - 1);
+        out.push(idx.min(len - 1));
+    }
+    out.dedup();
+    out
+}
+
 /// Configuration for [`crate::IngestOrchestrator`].
 #[derive(Clone, Debug)]
 pub struct IngestConfig {
@@ -37,9 +209,16 @@ pub struct IngestConfig {
     pub enable_video_ocr: bool,
     /// Run speech transcription on audio/video with detected speech.
     pub enable_transcribe: bool,
-    /// Maximum Hamming distance between consecutive keyframe pHashes to skip redundant OCR.
+    /// Maximum Hamming distance between keyframe pHashes that are considered the same frame.
+    ///
+    /// Applied when deduplicating keyframes before OCR/faces (F3.7) and, defensively, between
+    /// consecutive frames inside the OCR stage.
     pub phash_ocr_threshold: u32,
-    /// Maximum number of keyframes sampled per video asset.
+    /// One video keyframe per this many milliseconds (default `5_000`).
+    pub keyframe_interval_ms: TsMs,
+    /// Floor on the number of keyframes per video (default `4`).
+    pub min_keyframes_per_video: usize,
+    /// Absolute ceiling on the number of keyframes per video (default `32`).
     pub max_keyframes_per_video: usize,
     /// Worker lease duration in milliseconds (default `120_000` ms).
     pub lease_ms: i64,
@@ -55,6 +234,7 @@ impl IngestConfig {
     /// Builds a configuration rooted at `cache_dir` with the requested [`IngestProfile`].
     pub fn with_profile(cache_dir: impl Into<PathBuf>, profile: IngestProfile) -> Self {
         let full = matches!(profile, IngestProfile::Full);
+        let keyframes = KeyframePolicy::default();
         Self {
             cache_dir: cache_dir.into(),
             profile,
@@ -63,7 +243,9 @@ impl IngestConfig {
             enable_video_ocr: true,
             enable_transcribe: true,
             phash_ocr_threshold: 4,
-            max_keyframes_per_video: 16,
+            keyframe_interval_ms: keyframes.interval_ms,
+            min_keyframes_per_video: keyframes.min_keyframes,
+            max_keyframes_per_video: keyframes.max_keyframes,
             lease_ms: DEFAULT_LEASE_MS,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             default_priority: JobPriority::BACKGROUND,
@@ -72,6 +254,18 @@ impl IngestConfig {
             } else {
                 "m0-ege2-v1".to_owned()
             },
+        }
+    }
+
+    /// Keyframe sampling policy derived from the config fields.
+    ///
+    /// `max_keyframes_per_video` is the absolute ceiling: the policy can never sample more frames
+    /// per video, even if `min_keyframes_per_video` is configured higher.
+    pub fn keyframe_policy(&self) -> KeyframePolicy {
+        KeyframePolicy {
+            interval_ms: self.keyframe_interval_ms,
+            min_keyframes: self.min_keyframes_per_video,
+            max_keyframes: self.max_keyframes_per_video,
         }
     }
 }
@@ -99,8 +293,12 @@ pub struct IngestStats {
     pub leases_recovered: usize,
     pub thumbs_generated: usize,
     pub embeddings_computed: usize,
+    /// Keyframes dropped as near-duplicates of an already kept frame (pHash, F3.7).
+    pub keyframes_deduplicated: usize,
     pub ocr_frames_processed: usize,
     pub ocr_frames_skipped_phash: usize,
+    /// Video keyframes whose OCR/face work failed without aborting the rest of the video (F3.7).
+    pub video_frames_failed: usize,
     pub transcript_segments_written: usize,
     pub faces_detected: usize,
     /// Real Florence-2 captions stored in `assets.ai_caption` (F3.5).
