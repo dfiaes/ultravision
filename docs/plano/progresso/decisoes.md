@@ -23,6 +23,9 @@
 | D22 | 2026-11-15 | CI remoto continua `ci-local` + hook; instaladores v1.0.0 não assinados, com aviso de SmartScreen documentado | Decisão do usuário; sem certificado de assinatura | F0.17, entrega |
 | D23 | 2026-11-15 | F2: corte imediato para o SQLite após a importação; `F2.11` (modo sombra) cancelada | Decisão do usuário | F2.4, F2.11 |
 | D24 | 2026-11-15 | F4.5: watcher incremental com debounce para add/modify/rename/delete | Decisão do usuário | F4.5 |
+| D25 | 2026-11-15 | Lugares adiados: manter GPS lat/lon; mapa e agrupamento por local no F6; F1.7 fica parcial | Decisão do usuário; sem dataset/rede agora | F1.7, F6.5 |
+| D26 | 2026-11-15 | F3.1: fila de revisão no app, ~200 mídias e ~50 consultas; IA pré-rotula e o usuário revisa | Decisão do usuário | F3.1 |
+| D27 | 2026-11-15 | Manter o bundle offline dos modelos atuais, com avisos de licença no README/instalador | Decisão do usuário | F3.2, F3.5, instaladores |
 
 ## Pendentes
 

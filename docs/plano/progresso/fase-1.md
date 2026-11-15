@@ -10,7 +10,7 @@
 | F1.4 | Cache de IDs filtrados/ordenados | S | pendente | — | — | Invalidar em metadados |
 | F1.5 | Busca em thread própria, debounce e cancelamento | S | feito | 41325d4 | debounce 250 ms; cache de tokens por revisão; `xtask ci` verde | Busca permanece no ator (O4); worker dedicado em F2.6 |
 | F1.6 | Relevância padrão com consulta ativa | H | feito | f0d7e81 | `xtask ci` verde | Alterna para relevância e restaura a ordem anterior ao limpar |
-| F1.7 | Unificar filtros num só predicado | S | pendente | — | — | — |
+| F1.7 | Unificar filtros num só predicado | S | pendente | — | — | — | D25: lugares adiados; data/cor/proporção/pessoa/volume seguem |
 | F1.8 | Corrigir parser de filtros | S | feito | 830b362 | testes de prefixos; `xtask ci` verde | Ano/tag/deep/ocr/vertical exigem prefixo; pessoa implícita reforça e permanece |
 | F1.9 | Pool de miniaturas por bytes/LRU/workers | S | feito | dd9984e | 256 MB; 3 workers; TTL 60 s; `xtask ci` verde | Prioridade explícita ao visível fica para F5 |
 | F1.10 | Visualizador com thumb_1024 e decode em worker | S | pendente | — | — | — |

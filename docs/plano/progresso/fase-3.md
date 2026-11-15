@@ -4,7 +4,7 @@
 
 | ID | Tarefa | M | Estado | Commit | Verificação | Observações |
 |---|---|---|---|---|---|---|
-| F3.1 | Conjunto de avaliação real e sem vazamento: 200–300 mídias do usuário, ~50 consultas (adultas, gírias PT-BR, inglês e negativas), relevância graduada, conjunto congelado, nomes de arquivo neutros, split dev/test; rotulagem por IA + revisão rápida do usuário (D18); `uv-cli eval` e o app usam o mesmo caminho; linha de base registrada | S | pendente | — | — | — | D18 |
+| F3.1 | Conjunto de avaliação real e sem vazamento: ~200 mídias, ~50 consultas (adultas, gírias PT-BR, inglês e negativas), relevância graduada, conjunto congelado, nomes de arquivo neutros, split dev/test; fila de revisão no app (IA pré-rotula, usuário revisa); `uv-cli eval` e o app usam o mesmo caminho; linha de base registrada | S | pendente | — | — | — | D18, D26 |
 | F3.2 | SigLIP 2 em fp16, redução com antialias, score por sigmoid com `logit_scale`/`bias`; testar provider real (CUDA/DirectML/CPU); bump de `model_id` e reindexação por versão | S | pendente | — | — | Depende de D8 |
 | F3.3 | Tagger híbrido: zero-shot SigLIP com vocabulário aberto + tags livres de VLM, sem vocabulário fixo e sem censura (adultos, gírias PT-BR e inglês), calibração por tag no dev set, dicionário PT-BR com termo original; eliminar confiança fixa `0.92` | S | pendente | — | — | D3, D19 |
 | F3.4 | Tags personalizadas: texto livre pontuado pelo SigLIP em toda a biblioteca, sem reindexar | S | pendente | — | — | — |
