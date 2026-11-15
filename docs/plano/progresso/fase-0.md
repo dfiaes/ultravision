@@ -19,7 +19,7 @@
 | F0.13 | Corrigir 8 violações de `cfg` + ADR do ORT | S | feito | facfe50 | `cargo xtask ci` verde (arch/fmt/clippy/testes) | Código movido para `uv-platform::process`; ADR `docs/adr/0001` |
 | F0.14 | Fixar toolchain | H | feito | c788fcc | `rustc 1.100.0`; override ativo; `fmt`/`check` ok | Toolchain exato instalado |
 | F0.15 | README e gate-m0 refletem o estado real | H | pendente | — | — | — |
-| F0.16 | Proveniência e quarentena do legado | S | pendente | — | — | — |
+| F0.16 | Proveniência e quarentena do legado | S | feito | 4cf57c9 | proveniência carimbada; blob e busca visual excluem legado; `xtask ci` verde | Legado marcado no load; selo na UI; D11/D12 registradas em `f05bfae` |
 | F0.17 | CI remoto mínimo ou `ci-local` + hook | H | feito | 825e41b | `cargo xtask ci-local` ok; hook validado | Sem remote/`gh`: D7 adiado para F6.11; ADR `docs/adr/0002` |
 | F0.18 | Linha de base reproduzível | S | pendente | — | — | — |
 | F0.19 | Testes de falha de persistência | S | feito | 8077bc8 | 7 testes de persistência ok | JSON truncado, `.tmp` órfão, backup, falha de escrita/rename; concorrência serializada pelo ator |
