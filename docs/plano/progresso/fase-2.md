@@ -9,7 +9,7 @@
 | F2.3 | Importador `library.json` → `library.db`: dry-run, idempotente, preserva notas/favoritos/tags manuais/pessoas/rostos fixados; IA legada como `legacy_unverified`, fora do FTS/ranking; JSON como backup; relatório de contagens | S | feito | b3e8d80 | teste end-to-end idempotente; `xtask ci` verde | Importador no `uv-cli` |
 | F2.4 | Serviço grava pelo `DbWriterActor`; `LibraryCatalog` em memória deixa de ser fonte de verdade; transações e `busy_timeout` | S | feito | 3e0a9bf | store DB + `open_library`/`persist_catalog`; `xtask ci` verde | Gravação em transação direta; `DbWriterActor`/incremental em F2.12; cenas/OCR/transcrição em F2.14 |
 | F2.5 | Grade paginada por consulta leve (keyset, não `OFFSET`); detalhes sob demanda no inspetor | S | pendente | — | — | — |
-| F2.6 | Busca do app passa pelo `SearchOrchestrator`; remover a busca BM25/vetorial duplicada; avaliar o caminho do app, não só o CLI | S | pendente | — | — | — |
+| F2.6 | Busca do app passa pelo `SearchOrchestrator`; remover a busca BM25/vetorial duplicada; avaliar o caminho do app, não só o CLI | S | feito | b8ebb93 | orquestrador no modo DB; ids remapeados; teste DB-only; `xtask ci` verde | Fallback JSON mantido; busca ainda síncrona no ator |
 | F2.7 | Vetores em matriz contígua f16 por espaço, carregada sob demanda; interface pronta para ANN; orçamento de memória documentado | S | pendente | — | — | — |
 | F2.8 | Unificar ingestão no `IngestOrchestrator` com fila `jobs`, leases e retomada | S | pendente | — | — | — |
 | F2.9 | Exportar/importar biblioteca e backup do banco; verificação de integridade | H | pendente | — | — | — |
