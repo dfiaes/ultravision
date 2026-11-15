@@ -248,6 +248,31 @@ impl PersonFaceRepo {
         })
     }
 
+    /// Deletes every face of `asset_id` (feedback rows cascade) and refreshes the asset FTS.
+    pub fn delete_faces_for_asset(conn: &Connection, asset_id: AssetId) -> Result<usize, UvError> {
+        with_savepoint(conn, "faces_delete_asset", || {
+            let removed = conn
+                .execute("DELETE FROM faces WHERE asset_id = ?1", params![asset_id])
+                .map_db()?;
+            AssetRepo::refresh_fts(conn, asset_id)?;
+            Ok(removed)
+        })
+    }
+
+    /// Deletes people that are not in `keep` (catalog sync cleanup).
+    pub fn delete_people_except(conn: &Connection, keep: &[PersonId]) -> Result<usize, UvError> {
+        if keep.is_empty() {
+            return conn.execute("DELETE FROM people", []).map_db();
+        }
+        let placeholders: Vec<String> = (1..=keep.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "DELETE FROM people WHERE id NOT IN ({})",
+            placeholders.join(", ")
+        );
+        conn.execute(&sql, rusqlite::params_from_iter(keep.iter().copied()))
+            .map_db()
+    }
+
     pub fn list_faces_for_asset(
         conn: &Connection,
         asset_id: AssetId,

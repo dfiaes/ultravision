@@ -4909,6 +4909,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uv-core",
+ "uv-db",
  "uv-index",
  "uv-ingest",
  "uv-media",

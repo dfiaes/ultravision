@@ -119,6 +119,15 @@ impl TagAlbumRepo {
         })
     }
 
+    /// Removes tags no longer linked to any asset (catalog sync cleanup).
+    pub fn delete_unused_tags(conn: &Connection) -> Result<usize, UvError> {
+        conn.execute(
+            "DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM asset_tags at WHERE at.tag_id = tags.id)",
+            [],
+        )
+        .map_db()
+    }
+
     pub fn list_tags_for_asset(
         conn: &Connection,
         asset_id: AssetId,

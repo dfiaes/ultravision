@@ -160,6 +160,8 @@ pub struct AssetRecord {
     pub status: AssetStatus,
     pub error: Option<String>,
     pub indexed_at: Option<i64>,
+    /// Verified AI caption (F2.2). Legacy captions are never written here.
+    pub ai_caption: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -173,7 +175,7 @@ const ASSET_SELECT_COLS: &str = "
   captured_at, captured_src, gps_lat, gps_lon, gps_alt,
   camera_make, camera_model, lens, iso, f_number, exposure, focal_len,
   codec_video, codec_audio, fps, bitrate_bps, color_primaries, hdr,
-  rating, favorite, note, status, error, indexed_at, created_at, updated_at
+  rating, favorite, note, status, error, indexed_at, created_at, updated_at, ai_caption
 ";
 
 impl AssetRepo {
@@ -314,6 +316,29 @@ impl AssetRepo {
         conn.query_row(&sql, params![id], row_to_asset)
             .optional()
             .map_db()
+    }
+
+    /// Lists every asset in the library ordered by row id (catalog load path).
+    pub fn list_all(conn: &Connection) -> Result<Vec<AssetRecord>, UvError> {
+        let sql = format!("SELECT {ASSET_SELECT_COLS} FROM assets ORDER BY id");
+        let mut stmt = conn.prepare(&sql).map_db()?;
+        let rows = stmt
+            .query_map([], row_to_asset)
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?;
+        Ok(rows)
+    }
+
+    /// Returns only the ids of every asset, for diffing a full catalog sync.
+    pub fn list_ids(conn: &Connection) -> Result<Vec<AssetId>, UvError> {
+        let mut stmt = conn.prepare("SELECT id FROM assets ORDER BY id").map_db()?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?;
+        Ok(rows)
     }
 
     pub fn get_by_path(
@@ -549,7 +574,7 @@ impl AssetRepo {
               a.gps_alt, a.camera_make, a.camera_model, a.lens, a.iso, a.f_number, a.exposure,
               a.focal_len, a.codec_video, a.codec_audio, a.fps, a.bitrate_bps, a.color_primaries,
               a.hdr, a.rating, a.favorite, a.note, a.status, a.error, a.indexed_at, a.created_at,
-              a.updated_at
+              a.updated_at, a.ai_caption
             FROM assets a
             {where_sql}
             ORDER BY COALESCE(a.captured_at, a.created_at) DESC, a.id DESC
@@ -722,6 +747,7 @@ fn row_to_asset(row: &rusqlite::Row<'_>) -> Result<AssetRecord, rusqlite::Error>
         indexed_at: row.get(45)?,
         created_at: row.get(46)?,
         updated_at: row.get(47)?,
+        ai_caption: row.get(48)?,
     })
 }
 

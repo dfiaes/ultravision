@@ -1,0 +1,1121 @@
+//! Durable catalog storage backed by `library.db` (F2.4, decisions D14/D23).
+//!
+//! `library.db` is the source of truth once it exists: [`CatalogDbStore::load`] rebuilds the
+//! in-memory [`LibraryCatalog`] and [`CatalogDbStore::save`] writes the whole catalog back in one
+//! transaction. `library.json` is exported afterwards as a backup only.
+//!
+//! Boundary (ADR-0003): `uv-db` (and `rusqlite`, re-exported by it) may only be imported from
+//! `uv-app/src/service/**`. No UI module talks to SQLite.
+//!
+//! Scope notes (deliberate, documented instead of inventing data):
+//! - Scenes, OCR blocks and transcript segments are **not** reconstructed yet: `uv-db` has no
+//!   listing repo for them. Their stage status is preserved, so a reindex knows what is missing.
+//!   A save never deletes those rows either; it only owns assets, tags, people, faces, stages,
+//!   derivatives and vectors. TODO(F2.5/F3.10): round-trip `scenes`/`ocr_blocks`/`transcript_segments`.
+//! - Visual vectors are only loaded when the `visual_embedding` stage is `done` (provenance rule,
+//!   D14). Legacy vectors stay out of the DB instead of being imported as if they were real.
+//! - `visual_vec_f32`/face embeddings are only written when their stage is `done`; the model id
+//!   comes from the stage provenance, never guessed.
+//! - Detached assets live under the `vol-detached` volume with the absolute path in `rel_path`, so
+//!   the absolute `path` survives the round trip even when the asset is outside every root.
+//! - `FaceSnippet.bbox` is stored positionally as the `faces` x1/y1/x2/y2 columns (same mapping the
+//!   F2.3 importer uses), which keeps the round trip lossless.
+//! - `locked_person` is not reconstructed: the `faces` table has no locked flag (F2.3 writes a
+//!   `face_feedback(assign)` row instead) and clustering already skips assigned faces.
+//! - The store owns the `asset_tags` links: a save replaces the asset's manual and AI tags and
+//!   removes orphan tags. `CatalogAsset.people` is derived from `face_entries.person_id` on load,
+//!   matching the invariant the service keeps when it clusters faces.
+//! - Session-only fields have no column yet and are reset on load: `preview_unavailable`,
+//!   `xmp_exported`, `duplicate_group`, `best_shot_score` and `is_best_shot`. The F0.9 "sem preview"
+//!   marker needs a migration before it can survive a restart.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use uv_core::{
+    AssetId, FaceId, LibraryId, PersonId, RefKind, Space, TagId, UvError, VolumeKind, VolumeState,
+    model_ids,
+};
+use uv_db::rusqlite::Connection;
+use uv_db::{
+    AssetRecord, AssetRepo, AssetStatus, DerivativeKind, DerivativeRepo, FaceRecord, NewAsset,
+    NewDerivative, NewFace, NewVectorEntry, PersonFaceRepo, SearchRepo, StageStatusRecord,
+    StageStatusRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
+};
+
+use super::{
+    AssetStages, CatalogAsset, FaceSnippet, LibraryCatalog, SmartFolder, StageProvenance,
+    StageStatus, build_asset_text_blob, default_smart_folders, hex_encode,
+};
+
+/// Volume id prefix that carries the absolute root path (`root:E:\fotos`).
+const VOLUME_ROOT_PREFIX: &str = "root:";
+/// Volume used for assets whose root was removed but which are still catalogued.
+const VOLUME_DETACHED: &str = "vol-detached";
+/// Volume used for assets that are outside every registered root.
+const VOLUME_UNROOTED: &str = "vol-unrooted";
+/// `settings` key holding [`CatalogMeta`] (roots, library identity, counters, smart folders).
+const META_KEY: &str = "uv.catalog.meta";
+/// `settings` key holding the `db asset id -> catalog asset id` map.
+const ASSET_ID_MAP_KEY: &str = "uv.catalog.asset_ids";
+
+/// Stage keys persisted in `asset_stage_status`, matching `AssetStages` field names.
+const STAGE_KEYS: [&str; 7] = [
+    "visual_embedding",
+    "caption",
+    "tags",
+    "ocr",
+    "faces",
+    "asr",
+    "scenes",
+];
+
+/// Library-level fields that have no dedicated `uv-db` table.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CatalogMeta {
+    #[serde(default)]
+    library_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    roots: Vec<std::path::PathBuf>,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    next_asset_id: AssetId,
+    #[serde(default)]
+    next_tag_id: TagId,
+    #[serde(default)]
+    next_person_id: PersonId,
+    #[serde(default)]
+    next_face_id: i64,
+    #[serde(default)]
+    smart_folders: Vec<SmartFolder>,
+}
+
+/// One asset loaded from the DB before the catalog-level maps are complete.
+struct LoadedAsset {
+    record: AssetRecord,
+    catalog_id: AssetId,
+    stages: AssetStages,
+    manual_tag_ids: Vec<TagId>,
+    ai_tags: Vec<String>,
+    faces: Vec<FaceRecord>,
+    thumb_256_path: Option<String>,
+    thumb_1024_path: Option<String>,
+}
+
+/// Durable `library.db` store for the app catalog.
+pub struct CatalogDbStore {
+    db_path: std::path::PathBuf,
+}
+
+impl CatalogDbStore {
+    pub fn new(db_path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Rebuilds the in-memory catalog from `library.db`.
+    pub fn load(&self) -> Result<LibraryCatalog, UvError> {
+        let conn = uv_db::open_rw(&self.db_path)?;
+        let meta = read_meta(&conn);
+        let id_map = read_asset_id_map(&conn);
+
+        let mut volumes: Vec<VolumeRecord> = VolumeRepo::list(&conn)?;
+        volumes.sort_by(|a, b| a.id.cmp(&b.id));
+        let volume_map: HashMap<String, VolumeRecord> = volumes
+            .iter()
+            .map(|volume| (volume.id.clone(), volume.clone()))
+            .collect();
+
+        let mut people: HashMap<PersonId, String> = HashMap::new();
+        for person in PersonFaceRepo::list_people(&conn)? {
+            people.insert(person.id, person.name);
+        }
+
+        let mut tags: HashMap<TagId, String> = HashMap::new();
+        let mut visual_models: HashSet<String> = HashSet::new();
+        let mut face_models: HashSet<String> = HashSet::new();
+        let mut loaded: Vec<LoadedAsset> = Vec::new();
+
+        for record in AssetRepo::list_all(&conn)? {
+            let catalog_id = id_map.get(&record.id).copied().unwrap_or(record.id);
+            let stages = load_stages(&conn, record.id)?;
+
+            let mut manual_tag_ids = Vec::new();
+            let mut ai_tags = Vec::new();
+            for tag in TagAlbumRepo::list_tags_for_asset(&conn, record.id)? {
+                if tag.kind == "manual" {
+                    tags.entry(tag.id).or_insert(tag.name);
+                    manual_tag_ids.push(tag.id);
+                } else {
+                    ai_tags.push(tag.name);
+                }
+            }
+
+            if stages.visual_embedding.is_done()
+                && let Some(model_id) = &stages.visual_embedding.model_id
+            {
+                visual_models.insert(model_id.clone());
+            }
+
+            let faces = PersonFaceRepo::list_faces_for_asset(&conn, record.id)?;
+            for face in &faces {
+                face_models.insert(face.embedding_model.clone());
+            }
+
+            let mut thumb_256_path = None;
+            let mut thumb_1024_path = None;
+            for derivative in DerivativeRepo::list_for_asset(&conn, record.id)? {
+                match derivative.kind {
+                    DerivativeKind::Thumb256 => {
+                        thumb_256_path.get_or_insert(derivative.rel_path);
+                    }
+                    DerivativeKind::Thumb1024 => {
+                        thumb_1024_path.get_or_insert(derivative.rel_path);
+                    }
+                    _ => {}
+                }
+            }
+
+            loaded.push(LoadedAsset {
+                record,
+                catalog_id,
+                stages,
+                manual_tag_ids,
+                ai_tags,
+                faces,
+                thumb_256_path,
+                thumb_1024_path,
+            });
+        }
+
+        // Vectors are loaded once per model id (never mixing models) and joined in memory.
+        let mut visual_vectors: HashMap<AssetId, Vec<f32>> = HashMap::new();
+        for model_id in &visual_models {
+            for row in SearchRepo::load_vectors(&conn, Space::Visual, model_id)? {
+                if row.ref_kind == RefKind::Photo && !row.embedding.is_empty() {
+                    visual_vectors
+                        .entry(row.asset_id)
+                        .or_insert_with(|| f32_vec(&row.embedding));
+                }
+            }
+        }
+        let mut face_vectors: HashMap<FaceId, Vec<f32>> = HashMap::new();
+        for model_id in &face_models {
+            for row in SearchRepo::load_vectors(&conn, Space::Face, model_id)? {
+                if let Some(face_id) = row.ref_id
+                    && !row.embedding.is_empty()
+                {
+                    face_vectors
+                        .entry(face_id)
+                        .or_insert_with(|| f32_vec(&row.embedding));
+                }
+            }
+        }
+
+        let mut roots = meta.roots.clone();
+        for volume in &volumes {
+            let candidate = if let Some(root) = volume.id.strip_prefix(VOLUME_ROOT_PREFIX) {
+                Some(std::path::PathBuf::from(root))
+            } else if volume.id != VOLUME_DETACHED {
+                volume.mount_path.as_deref().map(std::path::PathBuf::from)
+            } else {
+                None
+            };
+            if let Some(root) = candidate
+                && !root.as_os_str().is_empty()
+                && !roots.contains(&root)
+            {
+                roots.push(root);
+            }
+        }
+
+        let mut assets = Vec::new();
+        let mut detached_assets = Vec::new();
+        let mut max_face_id = 0_i64;
+        for item in loaded {
+            let (path, rel_path, detached) = location_for(&item.record, &volume_map);
+            let asset = build_catalog_asset(
+                &item,
+                path,
+                rel_path,
+                &people,
+                &visual_vectors,
+                &face_vectors,
+            );
+            if let Some(face_id) = asset.face_entries.iter().map(|f| f.face_id).max() {
+                max_face_id = max_face_id.max(face_id);
+            }
+            if detached {
+                detached_assets.push(asset);
+            } else {
+                assets.push(asset);
+            }
+        }
+        assets.sort_by_key(|asset| asset.id);
+        detached_assets.sort_by_key(|asset| asset.id);
+
+        // The text blob is derived, never persisted: rebuild it from the DB pieces.
+        for asset in assets.iter_mut().chain(detached_assets.iter_mut()) {
+            asset.text_blob = build_asset_text_blob(asset, &tags, &people);
+        }
+
+        let max_asset_id = assets
+            .iter()
+            .chain(detached_assets.iter())
+            .map(|asset| asset.id)
+            .max()
+            .unwrap_or(0);
+        let max_tag_id = tags.keys().copied().max().unwrap_or(0);
+        let max_person_id = people.keys().copied().max().unwrap_or(0);
+
+        Ok(LibraryCatalog {
+            library_id: if meta.library_id.is_empty() {
+                LibraryId::new("lib-1")
+            } else {
+                LibraryId::new(meta.library_id)
+            },
+            name: meta.name,
+            roots,
+            paused: meta.paused,
+            next_asset_id: meta.next_asset_id.max(max_asset_id + 1).max(1),
+            next_tag_id: meta.next_tag_id.max(max_tag_id + 1).max(1),
+            next_person_id: meta.next_person_id.max(max_person_id + 1).max(1),
+            next_face_id: meta.next_face_id.max(max_face_id + 1).max(1),
+            assets,
+            detached_assets,
+            tags,
+            people,
+            smart_folders: if meta.smart_folders.is_empty() {
+                default_smart_folders()
+            } else {
+                meta.smart_folders
+            },
+        })
+    }
+
+    /// Writes the whole catalog to `library.db` in a single transaction.
+    ///
+    /// Rows that are no longer part of the catalog are removed; rows that were never owned by this
+    /// store (scenes/OCR/transcript of an existing asset) are left untouched.
+    pub fn save(&self, catalog: &LibraryCatalog) -> Result<(), UvError> {
+        let mut conn = uv_db::open_rw(&self.db_path)?;
+        let tx = conn.transaction().map_err(db_err)?;
+        let now_ms = uv_db::now_unix_ms();
+
+        for root in &catalog.roots {
+            upsert_volume(&tx, root)?;
+        }
+        upsert_fixed_volume(&tx, VOLUME_DETACHED, "detached", None)?;
+
+        // People are name-keyed in `uv-db`; the F2.3 importer remaps ids the same way.
+        let mut people_map: HashMap<PersonId, PersonId> = HashMap::new();
+        for (person_id, name) in &catalog.people {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            people_map.insert(
+                *person_id,
+                PersonFaceRepo::create_person(&tx, name, now_ms)?,
+            );
+        }
+
+        // Manual tags: catalog tag id -> database tag id.
+        let mut tag_map: HashMap<TagId, TagId> = HashMap::new();
+        for (tag_id, name) in &catalog.tags {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            tag_map.insert(
+                *tag_id,
+                TagAlbumRepo::create_tag(&tx, name, "manual", None, now_ms)?,
+            );
+        }
+
+        let existing_ids = AssetRepo::list_ids(&tx)?;
+        let mut asset_id_map: HashMap<AssetId, AssetId> = HashMap::new();
+        let mut live_ids: Vec<AssetId> = Vec::new();
+
+        for asset in &catalog.assets {
+            sync_asset(
+                &tx,
+                &catalog.roots,
+                asset,
+                false,
+                &people_map,
+                &tag_map,
+                now_ms,
+                &mut asset_id_map,
+                &mut live_ids,
+            )?;
+        }
+        for asset in &catalog.detached_assets {
+            sync_asset(
+                &tx,
+                &catalog.roots,
+                asset,
+                true,
+                &people_map,
+                &tag_map,
+                now_ms,
+                &mut asset_id_map,
+                &mut live_ids,
+            )?;
+        }
+
+        let live: HashSet<AssetId> = live_ids.into_iter().collect();
+        for stale in existing_ids.into_iter().filter(|id| !live.contains(id)) {
+            AssetRepo::delete(&tx, stale)?;
+        }
+
+        let keep_people: Vec<PersonId> = people_map.values().copied().collect();
+        PersonFaceRepo::delete_people_except(&tx, &keep_people)?;
+        TagAlbumRepo::delete_unused_tags(&tx)?;
+
+        write_meta(&tx, catalog)?;
+        write_asset_id_map(&tx, &asset_id_map)?;
+
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_asset(
+    conn: &Connection,
+    roots: &[std::path::PathBuf],
+    asset: &CatalogAsset,
+    detached: bool,
+    people_map: &HashMap<PersonId, PersonId>,
+    tag_map: &HashMap<TagId, TagId>,
+    now_ms: i64,
+    asset_id_map: &mut HashMap<AssetId, AssetId>,
+    live_ids: &mut Vec<AssetId>,
+) -> Result<(), UvError> {
+    let (volume_id, rel_path) = db_location(roots, asset, detached);
+    let new_asset = new_asset_row(asset, volume_id, rel_path, now_ms);
+    let asset_id = AssetRepo::upsert(conn, &new_asset)?;
+
+    asset_id_map.insert(asset_id, asset.id);
+    live_ids.push(asset_id);
+
+    sync_tags(conn, asset_id, asset, tag_map, now_ms)?;
+    sync_caption(conn, asset_id, asset)?;
+    sync_derivatives(conn, asset_id, asset, now_ms)?;
+    sync_faces(conn, asset_id, asset, people_map, now_ms)?;
+    sync_visual_vector(conn, asset_id, asset, now_ms)?;
+    sync_stages(conn, asset_id, asset, now_ms)?;
+
+    Ok(())
+}
+
+/// Maps a catalog asset to its `(volume_id, rel_path)` pair inside the DB.
+fn db_location(
+    roots: &[std::path::PathBuf],
+    asset: &CatalogAsset,
+    detached: bool,
+) -> (String, String) {
+    if detached {
+        return (VOLUME_DETACHED.to_owned(), path_to_db(&asset.path));
+    }
+
+    // Longest matching root wins, so nested roots keep the shortest relative path.
+    let best = roots
+        .iter()
+        .filter(|root| asset.path.starts_with(root))
+        .max_by_key(|root| root.components().count());
+
+    match best {
+        Some(root) => {
+            let rel = asset.path.strip_prefix(root).unwrap_or(&asset.path);
+            (root_volume_id(root), path_to_db(rel))
+        }
+        None => (VOLUME_UNROOTED.to_owned(), path_to_db(&asset.path)),
+    }
+}
+
+fn location_for(
+    record: &AssetRecord,
+    volumes: &HashMap<String, VolumeRecord>,
+) -> (std::path::PathBuf, String, bool) {
+    let rel_path = record.rel_path.replace('\\', "/");
+    if record.volume_id == VOLUME_DETACHED {
+        // Detached assets keep the absolute path in `rel_path`.
+        return (std::path::PathBuf::from(&record.rel_path), rel_path, true);
+    }
+    let mount = if let Some(root) = record.volume_id.strip_prefix(VOLUME_ROOT_PREFIX) {
+        Some(std::path::PathBuf::from(root))
+    } else {
+        volumes
+            .get(&record.volume_id)
+            .and_then(|volume| volume.mount_path.as_deref())
+            .map(std::path::PathBuf::from)
+    };
+    match mount {
+        Some(root) => (root.join(&record.rel_path), rel_path, false),
+        None => (std::path::PathBuf::from(&record.rel_path), rel_path, false),
+    }
+}
+
+fn build_catalog_asset(
+    item: &LoadedAsset,
+    path: std::path::PathBuf,
+    rel_path: String,
+    people: &HashMap<PersonId, String>,
+    visual_vectors: &HashMap<AssetId, Vec<f32>>,
+    face_vectors: &HashMap<FaceId, Vec<f32>>,
+) -> CatalogAsset {
+    let record = &item.record;
+    let stages = &item.stages;
+
+    let face_entries: Vec<FaceSnippet> = item
+        .faces
+        .iter()
+        .map(|face| FaceSnippet {
+            face_id: face.id,
+            person_id: face.person_id,
+            // Positional mapping: the F2.3 importer stores the same four numbers.
+            bbox: [
+                face.x1 as f32,
+                face.y1 as f32,
+                face.x2 as f32,
+                face.y2 as f32,
+            ],
+            confidence: face.det_confidence.unwrap_or(0.0) as f32,
+            embedding: face_vectors.get(&face.id).cloned().unwrap_or_default(),
+            locked_person: false,
+        })
+        .collect();
+
+    let mut asset_people: Vec<PersonId> = Vec::new();
+    for face in &face_entries {
+        if let Some(person_id) = face.person_id
+            && people.contains_key(&person_id)
+            && !asset_people.contains(&person_id)
+        {
+            asset_people.push(person_id);
+        }
+    }
+
+    let visual_vec_f32 = if stages.visual_embedding.is_done() {
+        visual_vectors.get(&record.id).cloned()
+    } else {
+        None
+    };
+
+    CatalogAsset {
+        id: item.catalog_id,
+        path,
+        rel_path,
+        file_name: record.file_name.clone(),
+        kind: record.kind,
+        file_size_bytes: u64::try_from(record.size_bytes).unwrap_or(0),
+        modified_at_ms: record.mtime_ns.div_euclid(1_000_000),
+        width: record.width.and_then(|w| u32::try_from(w).ok()),
+        height: record.height.and_then(|h| u32::try_from(h).ok()),
+        duration_ms: record.duration_ms,
+        captured_at_ms: record.captured_at,
+        gps_lat: record.gps_lat,
+        gps_lon: record.gps_lon,
+        camera_make: record.camera_make.clone(),
+        camera_model: record.camera_model.clone(),
+        content_hash: record
+            .content_hash
+            .as_deref()
+            .map(hex_encode)
+            .unwrap_or_default(),
+        phash: record.phash,
+        dominant_color: record.dominant_color.clone(),
+        aspect_ratio: record.aspect_ratio.map(|value| value as f32),
+        thumb_256_path: item.thumb_256_path.clone(),
+        thumb_1024_path: item.thumb_1024_path.clone(),
+        preview_unavailable: false,
+        ai_caption: record.ai_caption.clone(),
+        ai_tags: item.ai_tags.clone(),
+        rating: record.rating,
+        favorite: record.favorite,
+        tags: item.manual_tag_ids.clone(),
+        people: asset_people,
+        faces: Vec::new(),
+        // TODO(F2.5/F3.10): transcript segments, OCR blocks and scenes have no listing repo.
+        transcript_segments: Vec::new(),
+        ocr_blocks: Vec::new(),
+        scenes: Vec::new(),
+        face_entries,
+        duplicate_group: None,
+        best_shot_score: 0.0,
+        is_best_shot: false,
+        text_blob: String::new(),
+        visual_vec_f32,
+        xmp_exported: false,
+        vlm_done: stages.visual_embedding.is_done(),
+        ocr_done: stages.ocr.is_done(),
+        faces_done: stages.faces.is_done(),
+        asr_done: stages.asr.is_done(),
+        scenes_done: stages.scenes.is_done(),
+        stages: item.stages.clone(),
+    }
+}
+
+fn load_stages(conn: &Connection, asset_id: AssetId) -> Result<AssetStages, UvError> {
+    let mut stages = AssetStages::default();
+    for record in StageStatusRepo::list_for_asset(conn, asset_id)? {
+        let Some(status) = stage_status_from_str(&record.status) else {
+            tracing::warn!(
+                asset = asset_id,
+                stage = %record.stage,
+                status = %record.status,
+                "unknown stage status in library.db"
+            );
+            continue;
+        };
+        let provenance = StageProvenance {
+            status,
+            error: record.error,
+            model_id: record.model_id,
+            provider: record.provider,
+            mode: record.mode,
+            updated_at_ms: Some(record.updated_at),
+        };
+        match record.stage.as_str() {
+            "visual_embedding" => stages.visual_embedding = provenance,
+            "caption" => stages.caption = provenance,
+            "tags" => stages.tags = provenance,
+            "ocr" => stages.ocr = provenance,
+            "faces" => stages.faces = provenance,
+            "asr" => stages.asr = provenance,
+            "scenes" => stages.scenes = provenance,
+            other => tracing::warn!(asset = asset_id, stage = other, "unknown stage key"),
+        }
+    }
+    Ok(stages)
+}
+
+fn new_asset_row(
+    asset: &CatalogAsset,
+    volume_id: String,
+    rel_path: String,
+    now_ms: i64,
+) -> NewAsset {
+    let ext = Path::new(&asset.file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+
+    NewAsset {
+        volume_id,
+        rel_path,
+        file_name: asset.file_name.clone(),
+        ext,
+        kind: asset.kind,
+        mime: None,
+        size_bytes: i64::try_from(asset.file_size_bytes).unwrap_or(i64::MAX),
+        mtime_ns: asset.modified_at_ms.saturating_mul(1_000_000),
+        ctime_ns: None,
+        content_hash: hex_decode(&asset.content_hash),
+        quick_hash: None,
+        phash: asset.phash,
+        dominant_color: asset.dominant_color.clone(),
+        aspect_ratio: asset.aspect_ratio.map(f64::from),
+        burst_group_id: None,
+        width: asset.width.and_then(|w| i32::try_from(w).ok()),
+        height: asset.height.and_then(|h| i32::try_from(h).ok()),
+        duration_ms: asset.duration_ms,
+        orientation: None,
+        rotation: None,
+        has_audio: None,
+        captured_at: asset.captured_at_ms,
+        captured_src: None,
+        gps_lat: asset.gps_lat,
+        gps_lon: asset.gps_lon,
+        gps_alt: None,
+        camera_make: asset.camera_make.clone(),
+        camera_model: asset.camera_model.clone(),
+        lens: None,
+        iso: None,
+        f_number: None,
+        exposure: None,
+        focal_len: None,
+        codec_video: None,
+        codec_audio: None,
+        fps: None,
+        bitrate_bps: None,
+        color_primaries: None,
+        hdr: None,
+        rating: asset.rating.clamp(0, 5),
+        favorite: asset.favorite,
+        note: None,
+        status: AssetStatus::Ready,
+        error: None,
+        indexed_at: Some(now_ms),
+        now_ms,
+    }
+}
+
+fn sync_tags(
+    conn: &Connection,
+    asset_id: AssetId,
+    asset: &CatalogAsset,
+    tag_map: &HashMap<TagId, TagId>,
+    now_ms: i64,
+) -> Result<(), UvError> {
+    let existing = TagAlbumRepo::list_tags_for_asset(conn, asset_id)?;
+    let existing_manual: HashSet<TagId> = existing
+        .iter()
+        .filter(|tag| tag.kind == "manual")
+        .map(|tag| tag.id)
+        .collect();
+    let existing_ai: HashMap<TagId, String> = existing
+        .iter()
+        .filter(|tag| tag.kind != "manual")
+        .map(|tag| (tag.id, tag.name.clone()))
+        .collect();
+
+    let mut wanted_manual: HashSet<TagId> = HashSet::new();
+    for tag_id in &asset.tags {
+        match tag_map.get(tag_id) {
+            Some(db_tag_id) => {
+                wanted_manual.insert(*db_tag_id);
+            }
+            None => tracing::warn!(
+                asset = asset.id,
+                tag = tag_id,
+                "catalog tag referenced by asset is missing from catalog.tags"
+            ),
+        }
+    }
+    for stale in existing_manual.difference(&wanted_manual) {
+        TagAlbumRepo::untag_asset(conn, asset_id, *stale)?;
+    }
+    for added in wanted_manual.difference(&existing_manual) {
+        TagAlbumRepo::tag_asset(conn, asset_id, *added, "manual", Some(1.0), now_ms)?;
+    }
+
+    let mut wanted_ai: HashSet<TagId> = HashSet::new();
+    if asset.stages.tags.is_done() {
+        let model_id = asset.stages.tags.model_id.as_deref();
+        for name in &asset.ai_tags {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let db_tag_id = TagAlbumRepo::create_tag(conn, name, "auto", None, now_ms)?;
+            // Manual provenance always wins over a generated tag with the same name.
+            if wanted_manual.contains(&db_tag_id) {
+                continue;
+            }
+            wanted_ai.insert(db_tag_id);
+            TagAlbumRepo::tag_asset_with_model(
+                conn, asset_id, db_tag_id, "ai", None, model_id, now_ms,
+            )?;
+        }
+    }
+    for stale in existing_ai.keys().filter(|id| !wanted_ai.contains(id)) {
+        TagAlbumRepo::untag_asset(conn, asset_id, *stale)?;
+    }
+
+    Ok(())
+}
+
+fn sync_caption(conn: &Connection, asset_id: AssetId, asset: &CatalogAsset) -> Result<(), UvError> {
+    let caption = if asset.stages.caption.is_done() {
+        asset
+            .ai_caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|caption| !caption.is_empty())
+    } else {
+        // A legacy/withheld caption never reaches `assets.ai_caption` (F2.3/D14).
+        None
+    };
+    AssetRepo::set_ai_caption(conn, asset_id, caption)
+}
+
+fn sync_derivatives(
+    conn: &Connection,
+    asset_id: AssetId,
+    asset: &CatalogAsset,
+    now_ms: i64,
+) -> Result<(), UvError> {
+    let thumbs: [(DerivativeKind, &Option<String>); 2] = [
+        (DerivativeKind::Thumb256, &asset.thumb_256_path),
+        (DerivativeKind::Thumb1024, &asset.thumb_1024_path),
+    ];
+
+    for (kind, path) in thumbs {
+        // `delete_by_kind` keeps the upsert idempotent (the `ts_ms` NULL never conflicts).
+        DerivativeRepo::delete_by_kind(conn, asset_id, kind)?;
+        let Some(rel_path) = path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            continue;
+        };
+        DerivativeRepo::upsert(
+            conn,
+            &NewDerivative {
+                asset_id,
+                kind,
+                variant: "default".to_owned(),
+                rel_path: rel_path.replace('\\', "/"),
+                width: None,
+                height: None,
+                ts_ms: None,
+                bytes: None,
+                created_at: now_ms,
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+fn sync_faces(
+    conn: &Connection,
+    asset_id: AssetId,
+    asset: &CatalogAsset,
+    people_map: &HashMap<PersonId, PersonId>,
+    now_ms: i64,
+) -> Result<(), UvError> {
+    // Face vectors are keyed by face id, so they must be dropped before the faces are recreated.
+    SearchRepo::delete_vectors_for_asset(conn, asset_id, Space::Face)?;
+    PersonFaceRepo::delete_faces_for_asset(conn, asset_id)?;
+
+    for face in &asset.face_entries {
+        let person_id = face
+            .person_id
+            .and_then(|person| people_map.get(&person).copied());
+        let model_id = model_ids::FACE_ARCFACE_R100.to_string();
+        let face_id = PersonFaceRepo::insert_face(
+            conn,
+            &NewFace {
+                asset_id,
+                scene_id: None,
+                frame_id: None,
+                ts_ms: None,
+                x1: f64::from(face.bbox[0]),
+                y1: f64::from(face.bbox[1]),
+                x2: f64::from(face.bbox[2]),
+                y2: f64::from(face.bbox[3]),
+                det_confidence: Some(f64::from(face.confidence)),
+                quality: None,
+                blur_score: None,
+                pose_yaw: None,
+                pose_pitch: None,
+                embedding_model: model_id.clone(),
+                person_id,
+                cluster_id: None,
+                cluster_conf: None,
+                created_at: now_ms,
+            },
+        )?;
+
+        if face.locked_person
+            && let Some(person_id) = person_id
+        {
+            PersonFaceRepo::assign_face(conn, face_id, person_id, now_ms)?;
+        }
+
+        if !face.embedding.is_empty() {
+            SearchRepo::insert_vector(
+                conn,
+                &NewVectorEntry {
+                    space: Space::Face,
+                    embedding: f32_bytes(&face.embedding),
+                    ref_kind: RefKind::Face,
+                    ref_id: Some(face_id),
+                    asset_id,
+                    scene_id: None,
+                    frame_id: None,
+                    ts_ms: None,
+                    model_id: model_id.clone(),
+                    dim: i32::try_from(face.embedding.len()).unwrap_or(i32::MAX),
+                    created_at: now_ms,
+                    full_blob_f16: None,
+                },
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn sync_visual_vector(
+    conn: &Connection,
+    asset_id: AssetId,
+    asset: &CatalogAsset,
+    now_ms: i64,
+) -> Result<(), UvError> {
+    SearchRepo::delete_vectors_for_asset(conn, asset_id, Space::Visual)?;
+
+    let stage = &asset.stages.visual_embedding;
+    if !stage.is_done() {
+        return Ok(());
+    }
+    let (Some(embedding), Some(model_id)) =
+        (asset.visual_vec_f32.as_ref(), stage.model_id.as_deref())
+    else {
+        return Ok(());
+    };
+    if embedding.is_empty() {
+        return Ok(());
+    }
+
+    SearchRepo::insert_vector(
+        conn,
+        &NewVectorEntry {
+            space: Space::Visual,
+            embedding: f32_bytes(embedding),
+            ref_kind: RefKind::Photo,
+            ref_id: Some(asset_id),
+            asset_id,
+            scene_id: None,
+            frame_id: None,
+            ts_ms: None,
+            model_id: model_id.to_owned(),
+            dim: i32::try_from(embedding.len()).unwrap_or(i32::MAX),
+            created_at: now_ms,
+            full_blob_f16: None,
+        },
+    )?;
+
+    Ok(())
+}
+
+fn sync_stages(
+    conn: &Connection,
+    asset_id: AssetId,
+    asset: &CatalogAsset,
+    now_ms: i64,
+) -> Result<(), UvError> {
+    for (stage, provenance) in stage_entries(&asset.stages) {
+        StageStatusRepo::upsert(
+            conn,
+            &StageStatusRecord {
+                asset_id,
+                stage: stage.to_owned(),
+                status: status_str(provenance.status).to_owned(),
+                model_id: provenance.model_id.clone(),
+                provider: provenance.provider.clone(),
+                mode: provenance.mode.clone(),
+                error: provenance.error.clone(),
+                updated_at: provenance.updated_at_ms.unwrap_or(now_ms),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn stage_entries(stages: &AssetStages) -> [(&'static str, &StageProvenance); 7] {
+    [
+        (STAGE_KEYS[0], &stages.visual_embedding),
+        (STAGE_KEYS[1], &stages.caption),
+        (STAGE_KEYS[2], &stages.tags),
+        (STAGE_KEYS[3], &stages.ocr),
+        (STAGE_KEYS[4], &stages.faces),
+        (STAGE_KEYS[5], &stages.asr),
+        (STAGE_KEYS[6], &stages.scenes),
+    ]
+}
+
+fn status_str(status: StageStatus) -> &'static str {
+    match status {
+        StageStatus::Pending => "pending",
+        StageStatus::Running => "running",
+        StageStatus::Done => "done",
+        StageStatus::Failed => "failed",
+        StageStatus::Skipped => "skipped",
+        StageStatus::LegacyUnverified => "legacy_unverified",
+    }
+}
+
+fn stage_status_from_str(raw: &str) -> Option<StageStatus> {
+    match raw {
+        "pending" => Some(StageStatus::Pending),
+        "running" => Some(StageStatus::Running),
+        "done" => Some(StageStatus::Done),
+        "failed" => Some(StageStatus::Failed),
+        "skipped" => Some(StageStatus::Skipped),
+        "legacy_unverified" => Some(StageStatus::LegacyUnverified),
+        _ => None,
+    }
+}
+
+fn read_meta(conn: &Connection) -> CatalogMeta {
+    let Ok(Some(raw)) = SearchRepo::get_setting(conn, META_KEY) else {
+        return CatalogMeta::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "invalid catalog metadata in library.db; using defaults");
+        CatalogMeta::default()
+    })
+}
+
+fn write_meta(conn: &Connection, catalog: &LibraryCatalog) -> Result<(), UvError> {
+    let meta = CatalogMeta {
+        library_id: catalog.library_id.as_str().to_owned(),
+        name: catalog.name.clone(),
+        roots: catalog.roots.clone(),
+        paused: catalog.paused,
+        next_asset_id: catalog.next_asset_id,
+        next_tag_id: catalog.next_tag_id,
+        next_person_id: catalog.next_person_id,
+        next_face_id: catalog.next_face_id,
+        smart_folders: catalog.smart_folders.clone(),
+    };
+    let raw = serde_json::to_string(&meta)
+        .map_err(|error| UvError::Database(format!("serialize catalog metadata: {error}")))?;
+    SearchRepo::set_setting(conn, META_KEY, &raw)
+}
+
+fn read_asset_id_map(conn: &Connection) -> HashMap<AssetId, AssetId> {
+    let Ok(Some(raw)) = SearchRepo::get_setting(conn, ASSET_ID_MAP_KEY) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "invalid asset id map in library.db; using row ids");
+        HashMap::new()
+    })
+}
+
+fn write_asset_id_map(
+    conn: &Connection,
+    id_map: &HashMap<AssetId, AssetId>,
+) -> Result<(), UvError> {
+    let raw = serde_json::to_string(id_map)
+        .map_err(|error| UvError::Database(format!("serialize asset id map: {error}")))?;
+    SearchRepo::set_setting(conn, ASSET_ID_MAP_KEY, &raw)
+}
+
+fn upsert_volume(conn: &Connection, root: &Path) -> Result<(), UvError> {
+    let label = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path_to_db(root));
+    upsert_fixed_volume(conn, &root_volume_id(root), &label, Some(&path_to_db(root)))
+}
+
+fn upsert_fixed_volume(
+    conn: &Connection,
+    id: &str,
+    label: &str,
+    mount_path: Option<&str>,
+) -> Result<(), UvError> {
+    VolumeRepo::upsert(
+        conn,
+        &VolumeRecord {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            kind: VolumeKind::Fixed,
+            serial: None,
+            mount_path: mount_path.map(str::to_owned),
+            fs: None,
+            total_bytes: None,
+            free_bytes: None,
+            last_seen_at: None,
+            state: VolumeState::Online,
+        },
+    )
+}
+
+fn root_volume_id(root: &Path) -> String {
+    format!("{VOLUME_ROOT_PREFIX}{}", path_to_db(root))
+}
+
+fn path_to_db(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn f32_vec(bytes: &[u8]) -> Vec<f32> {
+    let (chunks, _remainder) = bytes.as_chunks::<4>();
+    chunks
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn hex_decode(raw: &str) -> Option<Vec<u8>> {
+    let raw = raw.trim();
+    if raw.is_empty() || !raw.len().is_multiple_of(2) || !raw.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    let (pairs, _remainder) = raw.as_bytes().as_chunks::<2>();
+    for pair in pairs {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        bytes.push(((hi << 4) | lo) as u8);
+    }
+    Some(bytes)
+}
+
+fn db_err(error: impl std::fmt::Display) -> UvError {
+    UvError::Database(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trip_and_rejects_invalid_input() {
+        let bytes = vec![0x00, 0x7f, 0xff, 0x10];
+        let encoded = hex_encode(&bytes);
+        assert_eq!(hex_decode(&encoded), Some(bytes));
+        assert_eq!(hex_decode("abc"), None);
+        assert_eq!(hex_decode("zz"), None);
+        assert_eq!(hex_decode(""), None);
+    }
+
+    #[test]
+    fn f32_bytes_round_trip() {
+        let values = vec![1.0_f32, -0.5, 3.25];
+        assert_eq!(f32_vec(&f32_bytes(&values)), values);
+    }
+
+    #[test]
+    fn db_location_prefers_the_longest_matching_root() {
+        let roots = vec![
+            std::path::PathBuf::from("C:/fotos"),
+            std::path::PathBuf::from("C:/fotos/viagem"),
+        ];
+        let mut asset = CatalogAsset {
+            path: std::path::PathBuf::from("C:/fotos/viagem/praia.jpg"),
+            ..CatalogAsset::default()
+        };
+        let (volume, rel) = db_location(&roots, &asset, false);
+        assert_eq!(volume, "root:C:/fotos/viagem");
+        assert_eq!(rel, "praia.jpg");
+
+        asset.path = std::path::PathBuf::from("D:/fora/a.jpg");
+        let (volume, rel) = db_location(&roots, &asset, false);
+        assert_eq!(volume, VOLUME_UNROOTED);
+        assert_eq!(rel, "D:/fora/a.jpg");
+
+        let (volume, rel) = db_location(&roots, &asset, true);
+        assert_eq!(volume, VOLUME_DETACHED);
+        assert_eq!(rel, "D:/fora/a.jpg");
+    }
+}

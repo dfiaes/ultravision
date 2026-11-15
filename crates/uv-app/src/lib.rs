@@ -1,7 +1,8 @@
 //! UltraVision desktop application engine (`uv-app`).
 //!
-//! Strictly communicates with core crates through `AppService` (`flume` channels)
-//! without direct SQL dependencies or platform-specific conditional blocks.
+//! UI views strictly communicate with core crates through `AppService` (`flume` channels).
+//! SQLite access (`uv-db`/`rusqlite`) is confined to `service/**` (ADR-0003); no UI module imports
+//! it or writes SQL.
 
 pub mod grid;
 pub mod player;

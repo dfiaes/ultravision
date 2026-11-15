@@ -471,6 +471,34 @@ impl SearchRepo {
         .map_db()
     }
 
+    /// Deletes every vector of one space that belongs to `asset_id` (catalog re-sync).
+    pub fn delete_vectors_for_asset(
+        conn: &Connection,
+        asset_id: AssetId,
+        space: Space,
+    ) -> Result<usize, UvError> {
+        with_savepoint(conn, "vec_delete_asset", || {
+            let table = vec_table_name(space);
+            let del_vec_sql = format!(
+                "DELETE FROM {table} WHERE rowid IN (SELECT vec_rowid FROM vec_map WHERE space = ?1 AND asset_id = ?2)"
+            );
+            let removed = conn
+                .execute(&del_vec_sql, params![space.as_str(), asset_id])
+                .map_db()?;
+            conn.execute(
+                "DELETE FROM vec_full_blobs WHERE space = ?1 AND asset_id = ?2",
+                params![space.as_str(), asset_id],
+            )
+            .map_db()?;
+            conn.execute(
+                "DELETE FROM vec_map WHERE space = ?1 AND asset_id = ?2",
+                params![space.as_str(), asset_id],
+            )
+            .map_db()?;
+            Ok(removed)
+        })
+    }
+
     pub fn delete_vectors_for_space(
         conn: &Connection,
         space: Space,

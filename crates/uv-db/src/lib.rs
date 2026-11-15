@@ -21,3 +21,7 @@ pub use repos::{
     StoredVectorRow, TagAlbumRepo, TagRecord, TranscriptFtsHit, VolumeRecord, VolumeRepo,
     append_asset_filter_clauses, sanitize_fts5_query,
 };
+
+/// Re-exported so crates that must hold a `Connection` (ADR-0003) do not need a
+/// second `rusqlite` dependency of their own.
+pub use rusqlite;

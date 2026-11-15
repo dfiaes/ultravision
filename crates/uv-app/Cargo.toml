@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 uv-core.workspace = true
+uv-db.workspace = true
 uv-index.workspace = true
 uv-ingest.workspace = true
 uv-media.workspace = true

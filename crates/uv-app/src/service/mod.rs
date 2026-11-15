@@ -38,9 +38,11 @@ use uv_ml::{
 use uv_platform::{NotifyFileWatcher, WindowsShellIntegration, WindowsVolumeProvider};
 use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, tokenize_ptbr};
 
+mod db_store;
 mod persistence;
 mod stages;
 
+pub use db_store::CatalogDbStore;
 use persistence::*;
 pub use stages::*;
 
@@ -1192,6 +1194,8 @@ struct ServiceActor {
     reranker: BgeReranker,
     active_library_dir: Option<PathBuf>,
     catalog: Option<LibraryCatalog>,
+    /// Set only when `library.db` exists: from then on the DB is the catalog source of truth.
+    catalog_db: Option<CatalogDbStore>,
     search_orchestrator: Option<SearchOrchestrator>,
     active_searches: Arc<Mutex<HashMap<SearchToken, CancelToken>>>,
     catalog_revision: AtomicU64,
@@ -1252,6 +1256,7 @@ impl ServiceActor {
             reranker: BgeReranker::new(Arc::clone(&toolbox.manager)),
             active_library_dir: None,
             catalog: None,
+            catalog_db: None,
             search_orchestrator: None,
             active_searches: Arc::new(Mutex::new(HashMap::new())),
             catalog_revision: AtomicU64::new(0),
@@ -1377,6 +1382,7 @@ impl ServiceActor {
         self.scan_worker = None;
         self.dirty_since = None;
         self.pending_watch_rescan = false;
+        self.catalog_db = None;
         let _ = self.shell.set_tray(uv_core::TrayState::Idle);
 
         let mut searches = self
@@ -1933,33 +1939,6 @@ impl ServiceActor {
         fs::create_dir_all(&lib_dir)?;
         fs::create_dir_all(lib_dir.join("cache"))?;
 
-        let mut catalog = if let Some(catalog) = read_catalog_with_recovery(&lib_dir)? {
-            catalog
-        } else {
-            LibraryCatalog {
-                library_id: LibraryId::new("lib-1"),
-                name: lib_dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "UltraVision".to_owned()),
-                roots: Vec::new(),
-                paused: false,
-                next_asset_id: 1,
-                next_tag_id: 1,
-                next_person_id: 1,
-                next_face_id: 1,
-                assets: Vec::new(),
-                detached_assets: Vec::new(),
-                tags: HashMap::new(),
-                people: HashMap::new(),
-                smart_folders: default_smart_folders(),
-            }
-        };
-        if catalog.smart_folders.is_empty() {
-            catalog.smart_folders = default_smart_folders();
-        }
-        sanitize_legacy_catalog_artifacts(&mut catalog);
-
         let db_candidate =
             if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("db") {
                 Some(path.to_path_buf())
@@ -1967,6 +1946,45 @@ impl ServiceActor {
                 let default_db = lib_dir.join("library.db");
                 default_db.is_file().then_some(default_db)
             };
+
+        // D23: as soon as `library.db` exists it is the catalog source of truth; `library.json`
+        // becomes an export/backup. Without a DB the legacy JSON path stays untouched.
+        let catalog_store = db_candidate.clone().map(CatalogDbStore::new);
+        let mut catalog = match &catalog_store {
+            Some(store) => store.load()?,
+            None => match read_catalog_with_recovery(&lib_dir)? {
+                Some(catalog) => catalog,
+                None => LibraryCatalog {
+                    library_id: LibraryId::new("lib-1"),
+                    name: lib_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "UltraVision".to_owned()),
+                    roots: Vec::new(),
+                    paused: false,
+                    next_asset_id: 1,
+                    next_tag_id: 1,
+                    next_person_id: 1,
+                    next_face_id: 1,
+                    assets: Vec::new(),
+                    detached_assets: Vec::new(),
+                    tags: HashMap::new(),
+                    people: HashMap::new(),
+                    smart_folders: default_smart_folders(),
+                },
+            },
+        };
+        if catalog.name.trim().is_empty() {
+            catalog.name = lib_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "UltraVision".to_owned());
+        }
+        if catalog.smart_folders.is_empty() {
+            catalog.smart_folders = default_smart_folders();
+        }
+        sanitize_legacy_catalog_artifacts(&mut catalog);
+
         self.search_orchestrator = db_candidate.and_then(|db_path| {
             SqliteVecIndex::open(&db_path).ok().map(|idx| {
                 SearchOrchestrator::new(Arc::new(idx), Arc::clone(&self.toolbox.embedder), None)
@@ -1975,6 +1993,7 @@ impl ServiceActor {
 
         self.active_library_dir = Some(lib_dir.clone());
         self.catalog = Some(catalog);
+        self.catalog_db = catalog_store;
         self.recompute_unused_cache_bytes();
         if !self.config.headless {
             persist_last_library_dir(&lib_dir);
@@ -4213,6 +4232,21 @@ impl ServiceActor {
         let (Some(dir), Some(cat)) = (&self.active_library_dir, &self.catalog) else {
             return Ok(());
         };
+
+        // DB mode (D23): SQLite is the source of truth; the JSON below is only an export/backup,
+        // so a failing backup must not report the save as failed.
+        if let Some(store) = &self.catalog_db {
+            store.save(cat)?;
+            if let Err(err) = write_catalog_atomic(dir, cat) {
+                tracing::warn!(
+                    error = %err,
+                    path = %dir.display(),
+                    "failed to export the library.json backup after a database save"
+                );
+            }
+            return Ok(());
+        }
+
         let mut last_error = None;
         for attempt in 0_u64..3 {
             match write_catalog_atomic(dir, cat) {

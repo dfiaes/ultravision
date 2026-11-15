@@ -1,0 +1,441 @@
+//! F2.4: `library.db` is the durable source of truth for the app catalog.
+//!
+//! These tests exercise the real store and the real `AppService`: a catalog is written to a
+//! temporary DB, read back, and then opened by the service **without any `library.json`**.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use uv_app::service::{
+    AppService, AppServiceConfig, AssetStages, CatalogAsset, CatalogDbStore, FaceSnippet,
+    LibraryCatalog, StageProvenance, StageStatus,
+};
+use uv_core::{AppCommand, AppEvent, AssetKind, LibraryId, model_ids};
+
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(name: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("uv_db_catalog_{name}_{nanos}"));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn done_stage(model: &str) -> StageProvenance {
+    StageProvenance {
+        status: StageStatus::Done,
+        error: None,
+        model_id: Some(model.to_owned()),
+        provider: Some("cpu".to_owned()),
+        mode: Some("real".to_owned()),
+        updated_at_ms: Some(1_700_000_000_000),
+    }
+}
+
+fn skipped_stage() -> StageProvenance {
+    StageProvenance::skipped("desabilitado")
+}
+
+fn sample_catalog(root: &Path) -> LibraryCatalog {
+    let mut stages = AssetStages {
+        visual_embedding: done_stage(model_ids::EMBED_GEMMA2_VISION.as_str()),
+        caption: done_stage(model_ids::VLM_FLORENCE2_BASE.as_str()),
+        tags: done_stage(model_ids::VLM_FLORENCE2_BASE.as_str()),
+        faces: done_stage(model_ids::FACE_SCRFD_2_5G.as_str()),
+        ocr: skipped_stage(),
+        asr: skipped_stage(),
+        scenes: skipped_stage(),
+    };
+    stages.ocr.provider = Some("cpu".to_owned());
+
+    let photo = CatalogAsset {
+        id: 1,
+        path: root.join("praia.jpg"),
+        rel_path: "praia.jpg".to_owned(),
+        file_name: "praia.jpg".to_owned(),
+        kind: AssetKind::Photo,
+        file_size_bytes: 2048,
+        modified_at_ms: 1_700_000_000_000,
+        width: Some(4000),
+        height: Some(3000),
+        duration_ms: None,
+        captured_at_ms: Some(1_699_000_000_000),
+        gps_lat: Some(-23.5),
+        gps_lon: Some(-46.6),
+        camera_make: Some("Fujifilm".to_owned()),
+        camera_model: Some("X-T5".to_owned()),
+        content_hash: "0123456789abcdef".to_owned(),
+        phash: Some(42),
+        dominant_color: Some("#3366aa".to_owned()),
+        aspect_ratio: Some(4.0 / 3.0),
+        thumb_256_path: Some("thumbs/aa/256.jpg".to_owned()),
+        thumb_1024_path: Some("thumbs/aa/1024.jpg".to_owned()),
+        preview_unavailable: false,
+        ai_caption: Some("uma praia ao pôr do sol".to_owned()),
+        ai_tags: vec!["oceano".to_owned(), "pôr do sol".to_owned()],
+        rating: 4,
+        favorite: true,
+        tags: vec![7],
+        people: vec![3],
+        faces: vec![11],
+        transcript_segments: Vec::new(),
+        ocr_blocks: Vec::new(),
+        scenes: Vec::new(),
+        face_entries: vec![FaceSnippet {
+            face_id: 11,
+            person_id: Some(3),
+            bbox: [0.10, 0.20, 0.30, 0.40],
+            confidence: 0.97,
+            embedding: vec![0.10, 0.20, 0.30],
+            locked_person: true,
+        }],
+        duplicate_group: None,
+        best_shot_score: 0.0,
+        is_best_shot: false,
+        text_blob: String::new(),
+        visual_vec_f32: Some(vec![0.5, 0.25, -0.125, 1.0]),
+        xmp_exported: false,
+        vlm_done: true,
+        ocr_done: false,
+        faces_done: true,
+        asr_done: false,
+        scenes_done: false,
+        stages,
+    };
+
+    let video = CatalogAsset {
+        id: 2,
+        path: root.join("sub").join("viagem.mp4"),
+        rel_path: "sub/viagem.mp4".to_owned(),
+        file_name: "viagem.mp4".to_owned(),
+        kind: AssetKind::Video,
+        file_size_bytes: 8192,
+        modified_at_ms: 1_700_100_000_000,
+        width: Some(1920),
+        height: Some(1080),
+        duration_ms: Some(15_000),
+        captured_at_ms: Some(1_699_100_000_000),
+        content_hash: String::new(),
+        thumb_256_path: Some("thumbs/bb/256.jpg".to_owned()),
+        thumb_1024_path: None,
+        rating: 0,
+        favorite: false,
+        stages: AssetStages {
+            visual_embedding: skipped_stage(),
+            caption: skipped_stage(),
+            tags: skipped_stage(),
+            ocr: skipped_stage(),
+            faces: skipped_stage(),
+            asr: skipped_stage(),
+            scenes: skipped_stage(),
+        },
+        ..CatalogAsset::default()
+    };
+
+    let mut tags = HashMap::new();
+    tags.insert(7, "viagem".to_owned());
+    let mut people = HashMap::new();
+    people.insert(3, "Ana".to_owned());
+
+    LibraryCatalog {
+        library_id: LibraryId::new("lib-1"),
+        name: "Biblioteca DB".to_owned(),
+        roots: vec![root.to_path_buf()],
+        paused: true,
+        next_asset_id: 3,
+        next_tag_id: 8,
+        next_person_id: 4,
+        next_face_id: 12,
+        assets: vec![photo, video],
+        detached_assets: Vec::new(),
+        tags,
+        people,
+        smart_folders: Vec::new(),
+    }
+}
+
+fn collect_events_until<F>(service: &AppService, timeout: Duration, mut stop: F) -> Vec<AppEvent>
+where
+    F: FnMut(&[AppEvent]) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        while let Ok(event) = service.events().try_recv() {
+            events.push(event);
+        }
+        if stop(&events) {
+            return events;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Ok(event) = service
+            .events()
+            .recv_timeout(remaining.min(Duration::from_millis(25)))
+        {
+            events.push(event);
+            if stop(&events) {
+                return events;
+            }
+        }
+    }
+    events
+}
+
+#[test]
+fn catalog_round_trips_through_library_db() {
+    let workspace = TempWorkspace::new("round_trip");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    let catalog = sample_catalog(&root);
+    let db_path = lib_dir.join("library.db");
+    let store = CatalogDbStore::new(&db_path);
+    store.save(&catalog).expect("save catalog to library.db");
+    assert!(db_path.is_file(), "library.db must exist after save");
+
+    let loaded = store.load().expect("load catalog from library.db");
+
+    // Counts and identity.
+    assert_eq!(loaded.assets.len(), 2);
+    assert!(loaded.detached_assets.is_empty());
+    assert_eq!(loaded.roots, vec![root.clone()]);
+    assert_eq!(loaded.name, "Biblioteca DB");
+    assert_eq!(loaded.library_id, LibraryId::new("lib-1"));
+    assert!(loaded.paused);
+    assert_eq!(
+        loaded
+            .assets
+            .iter()
+            .map(|asset| asset.id)
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+        "catalog asset ids must survive the round trip"
+    );
+    assert_eq!(loaded.next_asset_id, 3);
+    assert_eq!(loaded.next_face_id, 12);
+
+    let photo = loaded
+        .assets
+        .iter()
+        .find(|asset| asset.id == 1)
+        .expect("photo");
+    assert_eq!(photo.rating, 4);
+    assert!(photo.favorite);
+    assert_eq!(photo.width, Some(4000));
+    assert_eq!(photo.height, Some(3000));
+    assert_eq!(photo.content_hash, "0123456789abcdef");
+    assert_eq!(photo.camera_model.as_deref(), Some("X-T5"));
+    assert_eq!(photo.dominant_color.as_deref(), Some("#3366aa"));
+    assert_eq!(photo.thumb_256_path.as_deref(), Some("thumbs/aa/256.jpg"));
+    assert_eq!(photo.thumb_1024_path.as_deref(), Some("thumbs/aa/1024.jpg"));
+    assert_eq!(photo.path, root.join("praia.jpg"));
+    assert_eq!(photo.rel_path, "praia.jpg");
+
+    // Manual + AI tags.
+    assert_eq!(photo.tags.len(), 1);
+    let manual_tag_name = loaded.tags.get(&photo.tags[0]).expect("manual tag name");
+    assert_eq!(manual_tag_name, "viagem");
+    assert_eq!(photo.ai_tags, vec!["oceano", "pôr do sol"]);
+
+    // People and faces.
+    assert_eq!(loaded.people.len(), 1);
+    let (ana_id, ana_name) = loaded.people.iter().next().expect("person");
+    assert_eq!(ana_name, "Ana");
+    assert_eq!(photo.people, vec![*ana_id]);
+    assert_eq!(photo.face_entries.len(), 1);
+    let face = &photo.face_entries[0];
+    assert_eq!(face.person_id, Some(*ana_id));
+    assert_eq!(face.bbox, [0.10, 0.20, 0.30, 0.40]);
+    assert_eq!(face.embedding, vec![0.10, 0.20, 0.30]);
+    assert!((face.confidence - 0.97).abs() < 1e-6);
+
+    // Stage provenance and artifacts.
+    assert_eq!(photo.stages.visual_embedding.status, StageStatus::Done);
+    assert_eq!(
+        photo.stages.visual_embedding.model_id.as_deref(),
+        Some(model_ids::EMBED_GEMMA2_VISION.as_str())
+    );
+    assert_eq!(photo.stages.caption.status, StageStatus::Done);
+    assert_eq!(photo.stages.ocr.status, StageStatus::Skipped);
+    assert_eq!(photo.ai_caption.as_deref(), Some("uma praia ao pôr do sol"));
+    assert_eq!(photo.visual_vec_f32, Some(vec![0.5, 0.25, -0.125, 1.0]));
+    assert!(photo.vlm_done);
+    assert!(!photo.ocr_done);
+
+    let video = loaded
+        .assets
+        .iter()
+        .find(|asset| asset.id == 2)
+        .expect("video");
+    assert_eq!(video.kind, AssetKind::Video);
+    assert_eq!(video.duration_ms, Some(15_000));
+    assert_eq!(video.thumb_256_path.as_deref(), Some("thumbs/bb/256.jpg"));
+    assert!(video.thumb_1024_path.is_none());
+    assert!(
+        video.visual_vec_f32.is_none(),
+        "skipped stage keeps no vector"
+    );
+    assert_eq!(video.rating, 0);
+    assert!(!video.favorite);
+
+    // Saving the loaded catalog again must be idempotent.
+    store.save(&loaded).expect("re-save loaded catalog");
+    let reloaded = store.load().expect("reload catalog");
+    assert_eq!(reloaded.assets.len(), 2);
+    assert_eq!(reloaded.tags.len(), 1);
+    assert_eq!(reloaded.people.len(), 1);
+    assert_eq!(
+        reloaded
+            .assets
+            .iter()
+            .map(|asset| asset.id)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+}
+
+#[test]
+fn app_service_opens_a_database_backed_library_without_json() {
+    let workspace = TempWorkspace::new("service_open");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    let catalog = sample_catalog(&root);
+    let store = CatalogDbStore::new(lib_dir.join("library.db"));
+    store.save(&catalog).expect("save catalog to library.db");
+
+    // The cut is immediate (D23): no `library.json` exists at open time.
+    assert!(
+        !lib_dir.join("library.json").is_file(),
+        "the test must not depend on library.json"
+    );
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("send open library");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { counts, .. } if counts.total_assets == 2)),
+        "LibraryOpened must report both assets: {events:?}"
+    );
+
+    let snapshot = service.snapshot();
+    assert_eq!(snapshot.library_name, "Biblioteca DB");
+    assert_eq!(snapshot.assets.len(), 2);
+    assert_eq!(snapshot.counts.total_assets, 2);
+    assert_eq!(snapshot.counts.photos, 1);
+    assert_eq!(snapshot.counts.videos, 1);
+    assert_eq!(snapshot.roots, vec![root.clone()]);
+    assert!(
+        snapshot
+            .assets
+            .iter()
+            .any(|asset| asset.id == 1 && asset.rating == 4 && asset.favorite),
+        "snapshot must expose the DB-backed metadata"
+    );
+    assert!(
+        snapshot
+            .assets
+            .iter()
+            .any(|asset| asset.file_name == "viagem.mp4"),
+        "snapshot must expose the video from the DB"
+    );
+
+    service.shutdown().expect("shutdown service");
+
+    // The DB stays the source of truth; the JSON is only an export written after the save.
+    assert!(lib_dir.join("library.db").is_file());
+    assert!(
+        lib_dir.join("library.json").is_file(),
+        "the DB save must still export the JSON backup"
+    );
+
+    // Reopening from scratch must read the DB again (the JSON backup must not win).
+    let reopened = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    reopened
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("send reopen library");
+    let _ = collect_events_until(&reopened, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    let snapshot = reopened.snapshot();
+    assert_eq!(snapshot.assets.len(), 2);
+    assert_eq!(
+        snapshot
+            .assets
+            .iter()
+            .map(|asset| asset.id)
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+        "asset ids must survive service restarts"
+    );
+    assert!(snapshot.assets.iter().any(
+        |asset| asset.file_name == "praia.jpg" && asset.ai_tags == vec!["oceano", "pôr do sol"]
+    ));
+    reopened.shutdown().expect("shutdown reopened service");
+}
+
+#[test]
+fn saving_a_pruned_catalog_removes_rows_from_the_database() {
+    let workspace = TempWorkspace::new("prune");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    let mut catalog = sample_catalog(&root);
+    let store = CatalogDbStore::new(lib_dir.join("library.db"));
+    store.save(&catalog).expect("initial save");
+
+    catalog.assets.retain(|asset| asset.id == 2);
+    catalog.people.clear();
+    catalog.tags.clear();
+    store.save(&catalog).expect("save pruned catalog");
+
+    let loaded = store.load().expect("load pruned catalog");
+    assert_eq!(loaded.assets.len(), 1);
+    assert_eq!(loaded.assets[0].id, 2);
+    assert!(loaded.people.is_empty());
+    assert!(loaded.tags.is_empty());
+}
