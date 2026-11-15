@@ -118,13 +118,13 @@ fn migrations_are_idempotent_and_db_check_passes_in_wal_mode() {
     let report = db_check(&conn).expect("db_check should pass");
     assert!(report.integrity_ok);
     assert!(report.foreign_keys_ok);
-    assert_eq!(report.schema_version, 4);
+    assert_eq!(report.schema_version, 5);
     assert_eq!(report.journal_mode.to_lowercase(), "wal");
 
     // Re-running migrations must be a safe idempotent no-op.
     let v = run_migrations(&mut conn).expect("idempotent re-migration should succeed");
-    assert_eq!(v, 4);
-    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
+    assert_eq!(v, 5);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 5);
 
     // Read-only connection should read cleanly and reject writes.
     seed_volume(&conn, "vol-main");
@@ -181,7 +181,7 @@ fn migration_v2_adds_stage_status_tag_model_and_caption_fts() {
         )
         .expect("query caption");
     assert!(caption.contains("gato"));
-    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 5);
 }
 
 #[test]
@@ -234,7 +234,103 @@ fn migration_v4_adds_asset_preview_and_face_lock_flags() {
     PersonFaceRepo::set_face_locked(&conn, face_id, true).expect("set face lock");
     let faces = PersonFaceRepo::list_faces_for_asset(&conn, asset_id).expect("list faces");
     assert!(faces[0].locked_person);
-    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 5);
+}
+
+#[test]
+fn migration_v5_persists_local_adult_score_and_filters_it() {
+    let conn = open_in_memory().expect("open_in_memory");
+    seed_volume(&conn, "vol-v5");
+
+    // 1. The migration adds both columns and defaults every existing row to NULL.
+    for column in ["adult_score", "adult_score_model"] {
+        let present: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('assets') WHERE name = ?1",
+                [column],
+                |row| row.get(0),
+            )
+            .expect("read assets column");
+        assert_eq!(present, 1, "assets.{column} must exist after v5");
+    }
+
+    let adult = AssetRepo::upsert(
+        &conn,
+        &make_new_asset("vol-v5", "private/adult.jpg", "adult.jpg", AssetKind::Photo),
+    )
+    .expect("insert adult asset");
+    let neutral = AssetRepo::upsert(
+        &conn,
+        &make_new_asset("vol-v5", "trip/beach.jpg", "beach.jpg", AssetKind::Photo),
+    )
+    .expect("insert neutral asset");
+    let unscored = AssetRepo::upsert(
+        &conn,
+        &make_new_asset("vol-v5", "trip/old.jpg", "old.jpg", AssetKind::Photo),
+    )
+    .expect("insert unscored asset");
+
+    let fresh = AssetRepo::get_by_id(&conn, unscored)
+        .expect("get asset")
+        .expect("asset exists");
+    assert_eq!(fresh.adult_score, None, "legacy rows start unscored");
+    assert_eq!(fresh.adult_score_model, None);
+
+    // 2. Persisted score + provenance round trip through the record.
+    AssetRepo::set_adult_score(
+        &conn,
+        adult,
+        Some(0.87),
+        Some("siglip2-base-224@1.1@fp16#adult-score@1.0"),
+    )
+    .expect("set adult score");
+    AssetRepo::set_adult_score(
+        &conn,
+        neutral,
+        Some(0.12),
+        Some("siglip2-base-224@1.1@fp16"),
+    )
+    .expect("set neutral score");
+
+    let record = AssetRepo::get_by_id(&conn, adult)
+        .expect("get adult")
+        .expect("adult exists");
+    let score = record.adult_score.expect("adult score persisted");
+    assert!((score - 0.87).abs() < 1e-6);
+    assert_eq!(
+        record.adult_score_model.as_deref(),
+        Some("siglip2-base-224@1.1@fp16#adult-score@1.0")
+    );
+
+    // 3. Opt-in filter: `Some(true)` keeps only scored adult assets, `Some(false)` keeps the
+    //    rest (including the unscored one) and `None` adds no constraint at all.
+    let ids = |adult: Option<bool>| {
+        let filter = AssetFilter {
+            adult,
+            ..Default::default()
+        };
+        AssetRepo::list_filtered(&conn, &filter, 50, 0)
+            .expect("list filtered")
+            .into_iter()
+            .map(|record| record.id)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(ids(Some(true)), vec![adult]);
+    let mut not_adult = ids(Some(false));
+    not_adult.sort_unstable();
+    let mut expected = vec![neutral, unscored];
+    expected.sort_unstable();
+    assert_eq!(not_adult, expected);
+    let mut all = ids(None);
+    all.sort_unstable();
+    let mut expected_all = vec![adult, neutral, unscored];
+    expected_all.sort_unstable();
+    assert_eq!(all, expected_all, "no adult filter must keep every asset");
+
+    // 4. Invalid scores are rejected instead of being clamped silently.
+    assert!(AssetRepo::set_adult_score(&conn, adult, Some(1.5), None).is_err());
+    assert_eq!(db_check(&conn).unwrap().schema_version, 5);
 }
 
 #[test]
@@ -293,7 +389,7 @@ fn stage_status_tag_model_and_caption_are_persisted() {
     AssetRepo::set_ai_caption(&conn, asset_id, Some("um gato na praia")).expect("caption");
     let hits = SearchRepo::search_asset_fts(&conn, "gato", 10).expect("fts caption search");
     assert!(hits.iter().any(|hit| hit.asset_id == asset_id));
-    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 5);
 }
 
 /// F3.3: AI tags are versioned by `model_id` and never overwrite a tag the user owns.
@@ -388,7 +484,7 @@ fn ai_tagging_never_overwrites_manual_tags() {
     assert_eq!(source, "ai");
     assert_eq!(model.as_deref(), Some("siglip2-base-224@1.2@fp16"));
     assert_eq!(confidence, Some(0.79));
-    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 5);
 }
 
 #[test]

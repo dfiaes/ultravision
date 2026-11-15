@@ -3,6 +3,7 @@
 //! `uv-ml` implements the ML domain traits from `uv-core` without leaking any `ort` types
 //! across crate boundaries.
 
+pub mod adult;
 pub mod asr;
 pub mod downloader;
 pub mod embed_gemma2;
@@ -17,6 +18,10 @@ pub mod siglip;
 pub mod vad;
 pub mod vlm;
 
+pub use adult::{
+    ADULT_SCORE_VERSION, ADULT_SKIN_WEIGHT, ADULT_TAG_WEIGHT, adult_score, adult_score_for_image,
+    adult_score_model_id, is_adult_score,
+};
 pub use asr::ParakeetTranscriber;
 pub use downloader::{
     CudaProvisionReport, ProvisionAction, ProvisionOptions, ProvisionReport, ProvisionedFileStatus,
@@ -50,7 +55,7 @@ pub use ort_runtime::{
     loaded_ort_path,
 };
 pub use rerank::BgeReranker;
-pub use semantics::{fold_ptbr_ascii, tokenize_normalized};
+pub use semantics::{fold_ptbr_ascii, skin_ratio, tokenize_normalized};
 pub use siglip::{
     DEFAULT_LOGIT_BIAS, DEFAULT_LOGIT_SCALE, DEFAULT_TAG_SCORE_THRESHOLD, SIGLIP2_BASE_FAMILY,
     SIGLIP2_CALIBRATION_VERSION, SiglipVariant, caption_confidence, siglip_model_id, siglip_score,

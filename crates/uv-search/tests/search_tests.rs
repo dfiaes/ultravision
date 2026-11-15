@@ -1408,3 +1408,104 @@ fn face_channel_reports_real_confidence() {
         "a face without a stored confidence must not be given a fabricated score"
     );
 }
+
+/// F3.8: the parser turns `adulto:` into `AssetFilter.adult` and the orchestrator applies it
+/// against the persisted score. The default (no token, `adult == None`) keeps everything.
+#[test]
+fn adult_filter_is_opt_in_and_applies_to_persisted_scores() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+    let ts = days_from_civil(2025, 6, 1) * MS_PER_DAY;
+
+    let (adult, neutral, unscored) = index
+        .with_conn(|conn| {
+            let adult = seed_asset(
+                conn,
+                "vol-adult",
+                "private/one.jpg",
+                AssetKind::Photo,
+                ts,
+                0,
+                false,
+                None,
+            );
+            let neutral = seed_asset(
+                conn,
+                "vol-adult",
+                "trip/two.jpg",
+                AssetKind::Photo,
+                ts + 1000,
+                0,
+                false,
+                None,
+            );
+            let unscored = seed_asset(
+                conn,
+                "vol-adult",
+                "trip/three.jpg",
+                AssetKind::Photo,
+                ts + 2000,
+                0,
+                false,
+                None,
+            );
+            AssetRepo::set_adult_score(
+                conn,
+                adult,
+                Some(0.91),
+                Some("siglip2-base-224@1.1@fp16#adult-score@1.0"),
+            )?;
+            AssetRepo::set_adult_score(conn, neutral, Some(0.08), None)?;
+            Ok((adult, neutral, unscored))
+        })
+        .unwrap();
+
+    let run = |query: &str| {
+        let out = orchestrator
+            .search_sync(&SearchRequest {
+                query: query.to_owned(),
+                ..SearchRequest::default()
+            })
+            .expect("search");
+        let mut ids: Vec<AssetId> = out.iter().map(|m| m.asset).collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    let mut all = vec![adult, neutral, unscored];
+    all.sort_unstable();
+    // No adult constraint: `None` adds no clause, so a filter-only browse keeps every asset.
+    let unfiltered = orchestrator
+        .search_sync(&SearchRequest {
+            filters: AssetFilter {
+                min_rating: Some(0),
+                ..AssetFilter::default()
+            },
+            ..SearchRequest::default()
+        })
+        .expect("filter-only browse");
+    let mut unfiltered_ids: Vec<AssetId> = unfiltered.iter().map(|m| m.asset).collect();
+    unfiltered_ids.sort_unstable();
+    assert_eq!(unfiltered_ids, all, "no adult filter must keep every asset");
+    assert_eq!(run("adulto:sim"), vec![adult]);
+    let mut not_adult = vec![neutral, unscored];
+    not_adult.sort_unstable();
+    assert_eq!(run("adulto:não"), not_adult);
+    assert_eq!(run("adult:yes"), vec![adult]);
+    assert_eq!(run("adult:no"), not_adult);
+
+    // The explicit filter also wins over a request-level default of `Some(false)`.
+    let out = orchestrator
+        .search_sync(&SearchRequest {
+            query: "adulto:sim".to_owned(),
+            filters: AssetFilter {
+                adult: Some(false),
+                ..AssetFilter::default()
+            },
+            ..SearchRequest::default()
+        })
+        .expect("search with explicit override");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].asset, adult);
+}

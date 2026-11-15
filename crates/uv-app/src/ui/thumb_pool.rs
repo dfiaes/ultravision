@@ -6,6 +6,9 @@ struct ThumbRequestMsg {
     key: String,
     path: PathBuf,
     crop_bbox: Option<[f32; 4]>,
+    /// F3.8 discrete mode: decode a deliberately tiny preview so the GPU's linear upscale
+    /// produces a presentation-only blur.
+    blur: bool,
     generation: u64,
 }
 
@@ -25,6 +28,25 @@ pub(super) struct ThumbDecodePool {
     used_bytes: usize,
     failed: HashMap<String, Instant>,
     generation: u64,
+}
+
+/// Presentation-only blur for the F3.8 discrete mode.
+///
+/// The image is downsampled to a tiny thumbnail (`<= 24px` on the long edge) with a triangle
+/// filter; egui then upscales it with linear sampling, which reads as a blur. No pixel data is
+/// destroyed on disk and the original is never modified.
+fn blur_color_image(rgba: &image::RgbaImage) -> ColorImage {
+    const BLUR_MAX_EDGE: f32 = 24.0;
+    let w = rgba.width().max(1);
+    let h = rgba.height().max(1);
+    let scale = (w.max(h) as f32 / BLUR_MAX_EDGE).max(1.0);
+    let tw = ((w as f32 / scale).round() as u32).max(1);
+    let th = ((h as f32 / scale).round() as u32).max(1);
+    let small = image::imageops::resize(rgba, tw, th, image::imageops::FilterType::Triangle);
+    ColorImage::from_rgba_unmultiplied(
+        [small.width() as usize, small.height() as usize],
+        small.as_raw(),
+    )
 }
 
 fn crop_face_color_image(rgba: &image::RgbaImage, bbox: [f32; 4]) -> ColorImage {
@@ -71,7 +93,9 @@ impl ThumbDecodePool {
                     while let Ok(req) = req_rx.recv() {
                         let decoded = image::open(&req.path).ok().map(|img| {
                             let rgba = img.to_rgba8();
-                            if let Some(bbox) = req.crop_bbox {
+                            if req.blur {
+                                blur_color_image(&rgba)
+                            } else if let Some(bbox) = req.crop_bbox {
                                 crop_face_color_image(&rgba, bbox)
                             } else {
                                 let size = [rgba.width() as usize, rgba.height() as usize];
@@ -140,7 +164,16 @@ impl ThumbDecodePool {
     }
 
     pub(super) fn get_or_request(&mut self, key: &str, path: &Path) -> Option<egui::TextureId> {
-        self.get_or_request_with_crop(key, path, None)
+        self.get_or_request_with_crop(key, path, None, false)
+    }
+
+    /// Requests a presentation-only blurred texture (F3.8 discrete mode).
+    pub(super) fn get_or_request_blurred(
+        &mut self,
+        key: &str,
+        path: &Path,
+    ) -> Option<egui::TextureId> {
+        self.get_or_request_with_crop(key, path, None, true)
     }
 
     pub(super) fn get_or_request_face(
@@ -149,7 +182,7 @@ impl ThumbDecodePool {
         path: &Path,
         bbox: [f32; 4],
     ) -> Option<egui::TextureId> {
-        self.get_or_request_with_crop(key, path, Some(bbox))
+        self.get_or_request_with_crop(key, path, Some(bbox), false)
     }
 
     fn get_or_request_with_crop(
@@ -157,6 +190,7 @@ impl ThumbDecodePool {
         key: &str,
         path: &Path,
         crop_bbox: Option<[f32; 4]>,
+        blur: bool,
     ) -> Option<egui::TextureId> {
         if let Some((handle, _)) = self.textures.get(key) {
             let id = handle.id();
@@ -178,6 +212,7 @@ impl ThumbDecodePool {
                 key: key.to_string(),
                 path: path.to_path_buf(),
                 crop_bbox,
+                blur,
                 generation: self.generation,
             });
         }

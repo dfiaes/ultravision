@@ -164,6 +164,12 @@ impl DeterministicQueryPlanner {
             remaining = remove_phrase(&remaining, &matched_expr);
         }
 
+        // 3b. Opt-in adult filter (F3.8). The bare words "adulto"/"adult" stay free text.
+        if let Some((adult, matched_expr)) = extract_adult_filter(&remaining) {
+            filters.adult = Some(adult);
+            remaining = remove_phrase(&remaining, &matched_expr);
+        }
+
         // 4. Dates (relative PT-BR phrases + explicit 4-digit year)
         let (now_year, now_month, _now_day) = civil_from_unix_ms(ctx.now_unix_ms);
         if contains_phrase(&remaining, "hoje") {
@@ -403,6 +409,29 @@ fn extract_explicit_year(padded: &str) -> Option<(i32, String)> {
             && (1970..=2099).contains(&year)
         {
             return Some((year, format!("{token} {next}")));
+        }
+    }
+    None
+}
+
+/// Extracts the opt-in adult filter (F3.8): `adulto:sim`, `adulto:não` (normalized to
+/// `adulto:nao`), `adult:yes` and `adult:no`, with/without accents.
+///
+/// Returns `None` when the query has no such token, which is the default: adult content is
+/// never filtered unless the user asks for it. The bare words "adulto"/"adult" are ordinary
+/// free text and remain in the semantic query.
+fn extract_adult_filter(padded: &str) -> Option<(bool, String)> {
+    for token in padded.split_whitespace() {
+        let Some(value) = token
+            .strip_prefix("adulto:")
+            .or_else(|| token.strip_prefix("adult:"))
+        else {
+            continue;
+        };
+        match value {
+            "sim" | "yes" | "true" | "1" => return Some((true, token.to_owned())),
+            "nao" | "no" | "false" | "0" => return Some((false, token.to_owned())),
+            _ => {}
         }
     }
     None
@@ -719,4 +748,58 @@ pub fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(query: &str) -> DetailedQueryPlan {
+        DeterministicQueryPlanner::new().parse_detailed(query, &PlannerContext::default())
+    }
+
+    #[test]
+    fn adult_filter_is_parsed_in_pt_and_en_with_and_without_accents() {
+        for (query, expected) in [
+            ("adulto:sim", Some(true)),
+            ("adulto:não", Some(false)),
+            ("adulto:nao", Some(false)),
+            ("adult:yes", Some(true)),
+            ("adult:no", Some(false)),
+        ] {
+            let parsed = plan(query);
+            assert_eq!(parsed.plan.filters.adult, expected, "query: {query}");
+            assert!(
+                parsed.plan.lexical_terms.is_empty(),
+                "the filter token must not leak into free text: {query}"
+            );
+            assert!(
+                parsed.plan.semantic_text.is_none(),
+                "a filter-only query has no semantic text: {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn adult_filter_is_absent_by_default_and_never_censors_free_text() {
+        // No filter unless the user writes the explicit `adulto:`/`adult:` token.
+        assert_eq!(plan("praia").plan.filters.adult, None);
+        assert_eq!(plan("mulheres sensuais").plan.filters.adult, None);
+
+        // The bare word stays in the free-text query: no censorship.
+        let free = plan("adulto na praia");
+        assert_eq!(free.plan.filters.adult, None);
+        assert!(free.plan.lexical_terms.iter().any(|t| t == "adulto"));
+    }
+
+    #[test]
+    fn adult_filter_combines_with_other_terms() {
+        let parsed = plan("adulto:sim praia");
+        assert_eq!(parsed.plan.filters.adult, Some(true));
+        assert_eq!(parsed.plan.semantic_text.as_deref(), Some("praia"));
+
+        let parsed = plan("adulto:não fotos favoritas");
+        assert_eq!(parsed.plan.filters.adult, Some(false));
+        assert!(parsed.plan.filters.favorite_only);
+    }
 }

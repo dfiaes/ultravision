@@ -51,6 +51,14 @@ fn caption_preview(caption: &str) -> String {
     }
 }
 
+/// `true` when the query explicitly carries an `adulto:`/`adult:` filter token (F3.8).
+fn query_has_adult_filter(query: &str) -> bool {
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .any(|token| token.starts_with("adulto:") || token.starts_with("adult:"))
+}
+
 fn confirm_reindex_message(total: usize, root: Option<&Path>) -> String {
     match root {
         Some(root) => format!(
@@ -713,6 +721,11 @@ impl UltraVisionGui {
         if let Some(pid) = self.active_person_filter {
             filters.people.push(pid);
         }
+        // F3.8: the app-level default only applies when the query does not say `adulto:`; the
+        // parser token always wins (see `merge_filters`).
+        if self.snapshot.runtime_settings.adult_filter_default {
+            filters.adult = Some(false);
+        }
 
         let _ = self.service.send(AppCommand::Search {
             token: tok,
@@ -782,6 +795,7 @@ impl UltraVisionGui {
                 self.active_person_filter
                     .is_none_or(|pid| a.people.contains(&pid))
             })
+            .filter(|a| !self.adult_default_hides(a))
             .filter(|a| color_matches_filter(a.dominant_color.as_deref(), self.color_filter))
             .collect();
         if active_search && self.search_state.in_flight && self.search_state.ordered_ids.is_empty()
@@ -826,6 +840,16 @@ impl UltraVisionGui {
         });
 
         filtered
+    }
+
+    /// F3.8: whether the opt-in adult default hides `asset` from the current view.
+    ///
+    /// The explicit `adulto:`/`adult:` token in the query always wins, so `adulto:sim` still
+    /// shows adult content with the default filter enabled.
+    fn adult_default_hides(&self, asset: &CatalogAsset) -> bool {
+        self.snapshot.runtime_settings.adult_filter_default
+            && !query_has_adult_filter(&self.search_query)
+            && uv_ml::is_adult_score(asset.adult_score)
     }
 
     /// "Carregar mais" footer (F2.5): requests the next keyset page when pressed.
@@ -881,6 +905,11 @@ impl UltraVisionGui {
         if let Some(person) = self.active_person_filter {
             filter.people.push(person);
         }
+        // F3.8: optional adult filter, off by default. Pushed down because the DB evaluates it
+        // exactly (`adult_score` is a column); unscored assets count as "not adult".
+        if self.snapshot.runtime_settings.adult_filter_default {
+            filter.adult = Some(false);
+        }
         filter
     }
 
@@ -900,7 +929,7 @@ impl UltraVisionGui {
     /// Identity of the current grid filters; a change restarts paging from the first page.
     fn paged_filter_signature(&self) -> String {
         format!(
-            "{:?}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+            "{:?}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
             self.section,
             self.search_query.trim(),
             self.min_rating_filter,
@@ -911,6 +940,7 @@ impl UltraVisionGui {
             self.color_filter,
             self.active_smart_folder,
             self.active_custom_tag,
+            self.snapshot.runtime_settings.adult_filter_default,
         )
     }
     /// Clears and reloads the grid pages whenever the library/filter/search changes (F2.5).
@@ -1095,37 +1125,44 @@ impl UltraVisionGui {
         asset: &CatalogAsset,
         size_px: f32,
     ) -> Option<egui::TextureId> {
-        let cache_dir = self.snapshot.cache_dir.as_ref()?;
+        // F3.8 discrete mode: presentation-only blur for high adult scores. It changes which
+        // texture is requested, never which assets are listed or searchable.
+        let discrete = self.snapshot.runtime_settings.discrete_mode
+            && uv_ml::is_adult_score(asset.adult_score);
         let use_high_res = should_use_high_res_thumb(size_px);
 
         if use_high_res {
-            if let Some(rel) = asset.thumb_1024_path.as_deref() {
-                let full = cache_dir.join(rel);
-                if let Some(tex) = self.thumb_pool.get_or_request(rel, &full) {
-                    return Some(tex);
-                }
+            if let Some(rel) = asset.thumb_1024_path.as_deref()
+                && let Some(tex) = self.request_thumb_texture(rel, discrete)
+            {
+                return Some(tex);
             }
             if let Some(rel) = asset.thumb_256_path.as_deref() {
-                let full = cache_dir.join(rel);
-                if let Some(tex) = self.thumb_pool.get_or_request(rel, &full) {
-                    return Some(tex);
-                }
+                return self.request_thumb_texture(rel, discrete);
             }
         } else {
-            if let Some(rel) = asset.thumb_256_path.as_deref() {
-                let full = cache_dir.join(rel);
-                if let Some(tex) = self.thumb_pool.get_or_request(rel, &full) {
-                    return Some(tex);
-                }
+            if let Some(rel) = asset.thumb_256_path.as_deref()
+                && let Some(tex) = self.request_thumb_texture(rel, discrete)
+            {
+                return Some(tex);
             }
             if let Some(rel) = asset.thumb_1024_path.as_deref() {
-                let full = cache_dir.join(rel);
-                if let Some(tex) = self.thumb_pool.get_or_request(rel, &full) {
-                    return Some(tex);
-                }
+                return self.request_thumb_texture(rel, discrete);
             }
         }
         None
+    }
+
+    /// Requests a thumbnail texture, optionally through the presentation-only blur variant.
+    fn request_thumb_texture(&mut self, rel: &str, discrete: bool) -> Option<egui::TextureId> {
+        let cache_dir = self.snapshot.cache_dir.as_ref()?;
+        let full = cache_dir.join(rel);
+        if discrete {
+            let key = format!("{rel}#discrete");
+            self.thumb_pool.get_or_request_blurred(&key, &full)
+        } else {
+            self.thumb_pool.get_or_request(rel, &full)
+        }
     }
 
     fn resolve_thumb_path(&self, rel: Option<&str>) -> Option<PathBuf> {
@@ -4053,7 +4090,49 @@ impl UltraVisionGui {
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label(
-                    RichText::new("4. Armazenamento, Monitoramento & Cache de Indexação").strong(),
+                    RichText::new("4. Conteúdo Adulto (local, opcional e sem censura)").strong(),
+                );
+                ui.label(
+                    RichText::new(
+                        "O score adulto é calculado localmente por mídia. Nada é censurado: \
+                         conteúdo adulto continua indexado, tagueado e buscável.",
+                    )
+                    .small()
+                    .color(Color32::GRAY),
+                );
+                if ui
+                    .checkbox(
+                        &mut edited.adult_filter_default,
+                        "Filtrar conteúdo adulto por padrão (filtro opcional, local, desligado por padrão)",
+                    )
+                    .on_hover_text(
+                        "Quando ligado, a grade e a busca escondem itens com score adulto local alto. \
+                         É uma escolha sua, apenas local: nada é enviado para fora nem removido do índice. \
+                         Digite adulto:sim na busca para ver o conteúdo adulto mesmo com o filtro ligado.",
+                    )
+                    .changed()
+                {
+                    apply_settings = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut edited.discrete_mode,
+                        "Modo discreto: desfocar miniaturas com score adulto alto (modo discreto apenas visual)",
+                    )
+                    .on_hover_text(
+                        "Apenas apresentação: desfoca as miniaturas de itens com score adulto local alto. \
+                         Nada é removido, ocultado da busca ou reordenado; abrir a mídia continua funcionando.",
+                    )
+                    .changed()
+                {
+                    apply_settings = true;
+                }
+            });
+
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(
+                    RichText::new("5. Armazenamento, Monitoramento & Cache de Indexação").strong(),
                 );
                 if ui
                     .checkbox(
@@ -4145,7 +4224,7 @@ impl UltraVisionGui {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("5. Inventário de Modelos de IA (models/manifest.json)").strong());
+                ui.label(RichText::new("6. Inventário de Modelos de IA (models/manifest.json)").strong());
                 if self.snapshot.model_inventory.is_empty() {
                     ui.label(RichText::new("Nenhum manifesto carregado.").color(Color32::GRAY));
                 } else {
@@ -4173,7 +4252,7 @@ impl UltraVisionGui {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("6. Integrações & Manutenção").strong());
+                ui.label(RichText::new("7. Integrações & Manutenção").strong());
                 ui.horizontal_wrapped(|ui| {
                     if let Some(lib_dir) = &self.snapshot.library_dir
                         && ui.button("📂 Abrir Pasta da Biblioteca").clicked()

@@ -871,6 +871,10 @@ fn merge_filters(explicit: &AssetFilter, parsed: &AssetFilter) -> AssetFilter {
     if out.aspect_ratio.is_none() {
         out.aspect_ratio.clone_from(&parsed.aspect_ratio);
     }
+    // The adult filter is opt-in and the query token is the strongest signal: an explicit
+    // `adulto:sim`/`adulto:não` in the text overrides the app-level default carried by the
+    // request, while the request still applies when the query says nothing (F3.8).
+    out.adult = parsed.adult.or(out.adult);
     out
 }
 
@@ -887,6 +891,7 @@ fn has_any_filter(f: &AssetFilter) -> bool {
         || f.has_text.is_some()
         || f.dominant_color.is_some()
         || f.aspect_ratio.is_some()
+        || f.adult.is_some()
 }
 
 fn load_filtered_asset_set(

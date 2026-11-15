@@ -334,6 +334,13 @@ pub struct AspectRatioFilter {
     pub max_x1000: Option<u32>,
 }
 
+/// Minimum persisted adult score treated as adult content (F3.8).
+///
+/// The score is local and derived from calibrated SigLIP adult tags corroborated by skin
+/// proportion (see `uv_ml::adult_score`). `0.5` is the documented boundary: a strong adult tag
+/// alone already crosses it, while skin proportion by itself can never create the evidence.
+pub const ADULT_SCORE_THRESHOLD: f32 = 0.5;
+
 /// Structured filter constraints applied alongside vector/lexical retrieval.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetFilter {
@@ -353,6 +360,12 @@ pub struct AssetFilter {
     /// Aspect ratio filter (`portrait`, `landscape`, `square`, or thousandths bounds).
     #[serde(default)]
     pub aspect_ratio: Option<AspectRatioFilter>,
+    /// Optional adult-content filter (F3.8). `None` means "no filter" (the default):
+    /// adult content stays indexed, tagged and searchable. `Some(true)` keeps assets whose
+    /// persisted `adult_score` is at/above [`ADULT_SCORE_THRESHOLD`]; `Some(false)` keeps the
+    /// rest, treating assets without a score as "not adult".
+    #[serde(default)]
+    pub adult: Option<bool>,
 }
 
 /// Ranked asset or video temporal interval returned by search.

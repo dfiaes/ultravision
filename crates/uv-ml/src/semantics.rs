@@ -858,6 +858,43 @@ pub fn is_skin_rgb(r: u8, g: u8, b: u8) -> bool {
     ycbcr_skin && warm_rgb
 }
 
+/// Fraction of the central image region covered by [`is_skin_rgb`] pixels, in `0.0..=1.0`.
+///
+/// This is the same skin cue already used as descriptor dimension 40 of
+/// [`extract_visual_descriptor`]: the central 60% box is subsampled so the cost stays O(4096)
+/// pixels. It is a **corroborating** cue only: the local adult score (F3.8) never derives
+/// adult evidence from skin proportion alone.
+pub fn skin_ratio(image: &RgbaImage) -> f32 {
+    let w = image.width as usize;
+    let h = image.height as usize;
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let step_x = (w / 64).max(1);
+    let step_y = (h / 64).max(1);
+    let mut total = 0usize;
+    let mut skin = 0usize;
+    for y in (0..h).step_by(step_y) {
+        if y * 5 < h || y * 5 >= 4 * h {
+            continue;
+        }
+        for x in (0..w).step_by(step_x) {
+            if x * 5 < w || x * 5 >= 4 * w {
+                continue;
+            }
+            let idx = (y * w + x) * 4;
+            total += 1;
+            if is_skin_rgb(image.data[idx], image.data[idx + 1], image.data[idx + 2]) {
+                skin += 1;
+            }
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    (skin as f32 / total as f32).clamp(0.0, 1.0)
+}
+
 #[inline]
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.040_45 {

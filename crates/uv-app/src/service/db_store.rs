@@ -763,6 +763,17 @@ fn sync_asset(
     let new_asset = new_asset_row(asset, volume_id, rel_path, now_ms);
     let asset_id = AssetRepo::upsert(conn, &new_asset)?;
     AssetRepo::set_preview_unavailable(conn, asset_id, asset.preview_unavailable)?;
+    // F3.8: sanitize legacy/hand-edited JSON instead of failing the whole save on a bad score.
+    let adult_score = asset
+        .adult_score
+        .filter(|score| score.is_finite())
+        .map(|score| score.clamp(0.0, 1.0));
+    AssetRepo::set_adult_score(
+        conn,
+        asset_id,
+        adult_score,
+        asset.adult_score_model.as_deref(),
+    )?;
 
     asset_id_map.insert(asset_id, asset.id);
 
@@ -909,6 +920,8 @@ fn build_catalog_asset(
         thumb_256_path: item.thumb_256_path.clone(),
         thumb_1024_path: item.thumb_1024_path.clone(),
         preview_unavailable: record.preview_unavailable,
+        adult_score: record.adult_score,
+        adult_score_model: record.adult_score_model.clone(),
         ai_caption: record.ai_caption.clone(),
         ai_tags: item.ai_tags.clone(),
         rating: record.rating,

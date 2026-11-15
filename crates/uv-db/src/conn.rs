@@ -12,6 +12,8 @@ const MIGRATION_0003_NAME: &str = "0003_asset_caption";
 const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_asset_caption.sql");
 const MIGRATION_0004_NAME: &str = "0004_asset_face_flags";
 const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_asset_face_flags.sql");
+const MIGRATION_0005_NAME: &str = "0005_adult_score";
+const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_adult_score.sql");
 
 /// Summary returned by [`db_check`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +109,8 @@ pub fn run_migrations(conn: &mut Connection) -> Result<u32, UvError> {
     apply_migration(conn, 2, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
     apply_migration(conn, 3, MIGRATION_0003_NAME, MIGRATION_0003_SQL)?;
     apply_migration(conn, 4, MIGRATION_0004_NAME, MIGRATION_0004_SQL)?;
-    Ok(4)
+    apply_migration(conn, 5, MIGRATION_0005_NAME, MIGRATION_0005_SQL)?;
+    Ok(5)
 }
 
 fn apply_migration(

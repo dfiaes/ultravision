@@ -35,9 +35,9 @@ use uv_ml::{
     ArcFaceEncoder, BgeReranker, CaptionSource, EmbeddingGemma2Embedder, LoadedOrtFlavor,
     ModelLoadPolicy, ModelManagerConfig, ModelManifest, NvidiaHardwareProbe, OrtModelManager,
     ParakeetTranscriber, PpOcrRecognizer, ScrfdFaceDetector, SileroVadDetector,
-    UncensoredCaptioner, VisualCaptionOutput, detect_nvidia_cuda_hardware,
-    ensure_cuda_runtime_provisioned, inspect_cuda_runtime, is_ort_env_initialized,
-    loaded_ort_flavor,
+    UncensoredCaptioner, VisualCaptionOutput, adult_score_for_image, adult_score_model_id,
+    detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned, inspect_cuda_runtime,
+    is_ort_env_initialized, loaded_ort_flavor,
 };
 use uv_platform::{NotifyFileWatcher, WindowsShellIntegration, WindowsVolumeProvider};
 use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, tokenize_ptbr};
@@ -231,6 +231,17 @@ pub struct RuntimeSettings {
     pub max_audio_transcribe_secs: u64,
     #[serde(default = "default_true")]
     pub watch_directories_auto: bool,
+    /// F3.8: apply the local adult filter by default when browsing/searching.
+    ///
+    /// Off by default: adult content stays indexed, tagged and searchable. Turning it on hides
+    /// assets whose persisted local score is at/above `ADULT_SCORE_THRESHOLD` unless the query
+    /// explicitly says `adulto:sim`.
+    #[serde(default)]
+    pub adult_filter_default: bool,
+    /// F3.8: presentation-only discrete mode. When on, thumbnails of high-score assets are
+    /// blurred. It never removes, hides or reorders anything, and it is off by default.
+    #[serde(default)]
+    pub discrete_mode: bool,
 }
 
 impl Default for RuntimeSettings {
@@ -246,6 +257,8 @@ impl Default for RuntimeSettings {
             enable_scene_detection: true,
             max_audio_transcribe_secs: 0,
             watch_directories_auto: true,
+            adult_filter_default: false,
+            discrete_mode: false,
         }
     }
 }
@@ -328,6 +341,12 @@ pub struct CatalogAsset {
     /// True when the source format has no decoder available and no preview can be generated.
     #[serde(default)]
     pub preview_unavailable: bool,
+    /// Local adult-content score (F3.8) in `0.0..=1.0`; `None` when the tagger never ran.
+    #[serde(default)]
+    pub adult_score: Option<f32>,
+    /// Provenance of [`Self::adult_score`] (scorer + formula version).
+    #[serde(default)]
+    pub adult_score_model: Option<String>,
     #[serde(default)]
     pub ai_caption: Option<String>,
     #[serde(default)]
@@ -3512,6 +3531,8 @@ impl ServiceActor {
         let mut visual_vec_f32 = None;
         let mut ai_caption = None;
         let mut ai_tags = Vec::new();
+        let mut adult_score = None;
+        let mut adult_score_model = None;
         let mut transcript_segments = Vec::new();
         let mut ocr_blocks = Vec::new();
         let mut scenes = Vec::new();
@@ -3604,6 +3625,12 @@ impl ServiceActor {
                         faces_done = faces_ok;
 
                         if let Ok(cap_out) = toolbox.captioner.caption_image(&rgba_input) {
+                            // F3.8: persist the local adult score whenever the tagger ran (photo
+                            // or the primary video keyframe). A scoring failure never blocks
+                            // indexing; the columns stay NULL.
+                            adult_score =
+                                Some(adult_score_for_image(&rgba_input, &cap_out.tag_scores));
+                            adult_score_model = Some(adult_score_model_id(&cap_out.model_id));
                             ai_caption = Self::real_caption_text(&cap_out);
                             ai_tags = cap_out.tags_pt;
                             caption_done = ai_caption.is_some();
@@ -3774,6 +3801,12 @@ impl ServiceActor {
                         ocr_done = ocr_ok;
                         faces_done = faces_ok;
                         if let Ok(cap_out) = toolbox.captioner.caption_image(&rgba_input) {
+                            // F3.8: persist the local adult score whenever the tagger ran (photo
+                            // or the primary video keyframe). A scoring failure never blocks
+                            // indexing; the columns stay NULL.
+                            adult_score =
+                                Some(adult_score_for_image(&rgba_input, &cap_out.tag_scores));
+                            adult_score_model = Some(adult_score_model_id(&cap_out.model_id));
                             ai_caption = Self::real_caption_text(&cap_out);
                             ai_tags = cap_out.tags_pt;
                             caption_done = ai_caption.is_some();
@@ -4045,6 +4078,8 @@ impl ServiceActor {
             thumb_256_path,
             thumb_1024_path,
             preview_unavailable,
+            adult_score,
+            adult_score_model,
             ai_caption,
             ai_tags,
             rating: 0,
@@ -6660,6 +6695,12 @@ fn matches_filters(
             return false;
         }
     }
+    // F3.8: the query token wins over the app-level default; unscored assets are "not adult".
+    if let Some(adult) = plan_filter.adult.or(req_filter.adult)
+        && uv_ml::is_adult_score(asset.adult_score) != adult
+    {
+        return false;
+    }
     true
 }
 
@@ -6689,6 +6730,25 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[test]
+    fn adult_filter_and_discrete_mode_are_off_by_default() {
+        let settings = RuntimeSettings::default();
+        assert!(
+            !settings.adult_filter_default,
+            "the adult filter is opt-in and must be off by default"
+        );
+        assert!(
+            !settings.discrete_mode,
+            "discrete mode is presentation-only and must be off by default"
+        );
+
+        // Round-tripping the settings keeps both flags off (the UI persists them).
+        let json = serde_json::to_string(&settings).expect("serialize settings");
+        let parsed: RuntimeSettings = serde_json::from_str(&json).expect("deserialize settings");
+        assert!(!parsed.adult_filter_default);
+        assert!(!parsed.discrete_mode);
+    }
 
     #[test]
     fn real_caption_text_prefers_real_output_and_never_synthesizes() {

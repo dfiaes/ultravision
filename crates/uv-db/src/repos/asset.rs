@@ -164,6 +164,10 @@ pub struct AssetRecord {
     pub ai_caption: Option<String>,
     /// F0.9 marker: no preview could be rendered for this asset (retry is skipped).
     pub preview_unavailable: bool,
+    /// Local adult-content score (F3.8) inside `0.0..=1.0`; `None` means "not scored yet".
+    pub adult_score: Option<f32>,
+    /// Provenance of [`Self::adult_score`]: scorer identity plus the formula version.
+    pub adult_score_model: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -193,7 +197,7 @@ const ASSET_SELECT_COLS: &str = "
   camera_make, camera_model, lens, iso, f_number, exposure, focal_len,
   codec_video, codec_audio, fps, bitrate_bps, color_primaries, hdr,
   rating, favorite, note, status, error, indexed_at, created_at, updated_at, ai_caption,
-  preview_unavailable
+  preview_unavailable, adult_score, adult_score_model
 ";
 
 impl AssetRepo {
@@ -573,6 +577,39 @@ impl AssetRepo {
         Ok(())
     }
 
+    /// Persists the local adult-content score and its provenance (F3.8).
+    ///
+    /// `score` must be inside `0.0..=1.0` (the output of `uv_ml::adult_score`); `None` clears
+    /// both the score and its provenance. Nothing is censored here: the value only feeds the
+    /// opt-in `adulto:` filter and the presentation-only discrete mode.
+    pub fn set_adult_score(
+        conn: &Connection,
+        asset_id: AssetId,
+        score: Option<f32>,
+        model_id: Option<&str>,
+    ) -> Result<(), UvError> {
+        let score = match score {
+            Some(score) if score.is_finite() && (0.0..=1.0).contains(&score) => Some(score),
+            Some(score) => {
+                return Err(UvError::InvalidInput(format!(
+                    "adult_score must be in 0..=1, got {score}"
+                )));
+            }
+            None => None,
+        };
+        conn.execute(
+            "UPDATE assets SET adult_score = ?2, adult_score_model = ?3, updated_at = ?4 WHERE id = ?1",
+            params![
+                asset_id,
+                score.map(f64::from),
+                score.and(model_id),
+                now_unix_ms()
+            ],
+        )
+        .map_db()?;
+        Ok(())
+    }
+
     /// Queries assets matching an [`AssetFilter`] ordered by capture time descending.
     pub fn list_filtered(
         conn: &Connection,
@@ -606,7 +643,8 @@ impl AssetRepo {
               a.gps_alt, a.camera_make, a.camera_model, a.lens, a.iso, a.f_number, a.exposure,
               a.focal_len, a.codec_video, a.codec_audio, a.fps, a.bitrate_bps, a.color_primaries,
               a.hdr, a.rating, a.favorite, a.note, a.status, a.error, a.indexed_at, a.created_at,
-              a.updated_at, a.ai_caption, a.preview_unavailable
+              a.updated_at, a.ai_caption, a.preview_unavailable, a.adult_score,
+              a.adult_score_model
             FROM assets a
             {where_sql}
             ORDER BY COALESCE(a.captured_at, a.created_at) DESC, a.id DESC
@@ -799,6 +837,8 @@ fn row_to_asset(row: &rusqlite::Row<'_>) -> Result<AssetRecord, rusqlite::Error>
     let fav_i: i64 = row.get(41)?;
     let status_s: String = row.get(43)?;
     let preview_unavailable_i: i64 = row.get(49)?;
+    let adult_score: Option<f64> = row.get(50)?;
+    let adult_score_model: Option<String> = row.get(51)?;
 
     Ok(AssetRecord {
         id: row.get(0)?,
@@ -856,6 +896,8 @@ fn row_to_asset(row: &rusqlite::Row<'_>) -> Result<AssetRecord, rusqlite::Error>
         updated_at: row.get(47)?,
         ai_caption: row.get(48)?,
         preview_unavailable: preview_unavailable_i != 0,
+        adult_score: adult_score.map(|value| value as f32),
+        adult_score_model,
     })
 }
 
@@ -1016,6 +1058,23 @@ pub fn append_asset_filter_clauses(
             clauses.push(format!(
                 "({ratio_expr} IS NOT NULL AND {ratio_expr} <= ?{})",
                 args.len()
+            ));
+        }
+    }
+
+    // F3.8: opt-in adult filter. `None` (the default) adds no clause at all, so adult content
+    // stays in every result. The threshold is the shared `ADULT_SCORE_THRESHOLD`; assets without
+    // a score count as "not adult" for `Some(false)` and never match `Some(true)`.
+    if let Some(adult) = filter.adult {
+        args.push(Value::Real(f64::from(uv_core::ADULT_SCORE_THRESHOLD)));
+        let threshold = args.len();
+        if adult {
+            clauses.push(format!(
+                "(a.adult_score IS NOT NULL AND a.adult_score >= ?{threshold})"
+            ));
+        } else {
+            clauses.push(format!(
+                "(a.adult_score IS NULL OR a.adult_score < ?{threshold})"
             ));
         }
     }

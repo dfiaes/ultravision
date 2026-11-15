@@ -92,6 +92,8 @@ fn sample_catalog(root: &Path) -> LibraryCatalog {
         thumb_256_path: Some("thumbs/aa/256.jpg".to_owned()),
         thumb_1024_path: Some("thumbs/aa/1024.jpg".to_owned()),
         preview_unavailable: true,
+        adult_score: Some(0.87),
+        adult_score_model: Some("siglip2-base-224@1.1@fp16#adult-score@1.0".to_owned()),
         ai_caption: Some("uma praia ao pôr do sol".to_owned()),
         ai_tags: vec!["oceano".to_owned(), "pôr do sol".to_owned()],
         rating: 4,
@@ -317,7 +319,7 @@ fn catalog_round_trips_through_library_db() {
             .expect("read locked_person");
         assert_eq!(locked, 1);
         let report = uv_db::db_check(&conn).expect("db_check");
-        assert_eq!(report.schema_version, 4);
+        assert_eq!(report.schema_version, 5);
     }
 
     // Stage provenance and artifacts.
@@ -330,6 +332,12 @@ fn catalog_round_trips_through_library_db() {
     assert_eq!(photo.stages.ocr.status, StageStatus::Skipped);
     assert_eq!(photo.ai_caption.as_deref(), Some("uma praia ao pôr do sol"));
     assert_eq!(photo.visual_vec_f32, Some(vec![0.5, 0.25, -0.125, 1.0]));
+    assert_eq!(
+        photo.adult_score_model.as_deref(),
+        Some("siglip2-base-224@1.1@fp16#adult-score@1.0")
+    );
+    let adult_score = photo.adult_score.expect("adult score must round trip");
+    assert!((adult_score - 0.87).abs() < 1e-6);
     assert!(photo.vlm_done);
     assert!(!photo.ocr_done);
 
