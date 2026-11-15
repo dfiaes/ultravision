@@ -191,6 +191,16 @@ impl DbHandle {
         }
     }
 
+    /// Stable identity of the underlying writer thread.
+    ///
+    /// Two handles returned by the same [`DbWriterActor::spawn`] share the same id; clones of one
+    /// handle do too. Diagnostics and tests use it to prove that the catalog store and the ingest
+    /// pipeline write through a single actor (F2.12).
+    #[must_use]
+    pub fn writer_id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.join) as usize
+    }
+
     /// Returns how many messages are queued and the configured queue capacities.
     pub fn writer_queue_stats(&self) -> WriterQueueStats {
         WriterQueueStats {

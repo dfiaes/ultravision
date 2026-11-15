@@ -1,8 +1,14 @@
 //! Durable catalog storage backed by `library.db` (F2.4, decisions D14/D23).
 //!
 //! `library.db` is the source of truth once it exists: [`CatalogDbStore::load`] rebuilds the
-//! in-memory [`LibraryCatalog`] and [`CatalogDbStore::save`] writes the whole catalog back in one
-//! transaction. `library.json` is exported afterwards as a backup only.
+//! in-memory [`LibraryCatalog`], [`CatalogDbStore::save`] writes the whole catalog back in one
+//! transaction and [`CatalogDbStore::save_assets`] writes only the assets a user edit touched.
+//! `library.json` is exported afterwards as a backup only.
+//!
+//! F2.12: every write goes through the [`DbHandle`] the store owns, so the catalog store and the
+//! ingest pipeline share a single [`uv_db::DbWriterActor`] per library instead of racing two
+//! writers. Structural changes (roots, import, prune, end of scan) use the full [`save`]; user
+//! mutations use [`save_assets`].
 //!
 //! Boundary (ADR-0003): `uv-db` (and `rusqlite`, re-exported by it) may only be imported from
 //! `uv-app/src/service/**`. No UI module talks to SQLite.
@@ -28,12 +34,16 @@
 //! - The store owns the `asset_tags` links: a save replaces the asset's manual and AI tags and
 //!   removes orphan tags. `CatalogAsset.people` is derived from `face_entries.person_id` on load,
 //!   matching the invariant the service keeps when it clusters faces.
+//! - F2.12: orphan people and unused tags are only pruned by the full [`CatalogDbStore::save`].
+//!   After a rename/merge the previous `people` row (or a tag nothing links to) stays in the DB
+//!   until the next structural save; the incremental path never deletes them, because a rating
+//!   click must not scan the whole catalog.
 //! - Session-only fields have no column yet and are reset on load: `xmp_exported`,
 //!   `duplicate_group`, `best_shot_score` and `is_best_shot`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use uv_core::{
@@ -42,9 +52,10 @@ use uv_core::{
 };
 use uv_db::rusqlite::Connection;
 use uv_db::{
-    AssetRecord, AssetRepo, AssetStatus, DerivativeKind, DerivativeRepo, FaceRecord, NewAsset,
-    NewDerivative, NewFace, NewVectorEntry, PersonFaceRepo, SearchRepo, StageStatusRecord,
-    StageStatusRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
+    AssetRecord, AssetRepo, AssetStatus, DbHandle, DbWriterActor, DerivativeKind, DerivativeRepo,
+    FaceRecord, NewAsset, NewDerivative, NewFace, NewVectorEntry, PersonFaceRepo, SearchRepo,
+    StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord, VolumeRepo, WriterConfig,
+    with_savepoint,
 };
 
 use super::{
@@ -112,26 +123,89 @@ struct LoadedAsset {
 /// One keyset page of the grid: the assets plus the cursor of the following page (`None` = last).
 pub type CatalogAssetPage = (Vec<CatalogAsset>, Option<(i64, i64)>);
 
+/// Counters of one [`CatalogDbStore`] write (F2.12).
+///
+/// `assets_written` counts upserted assets, so a full [`CatalogDbStore::save`] of a 50-asset
+/// catalog reports 50 and an incremental [`CatalogDbStore::save_assets`] of one rating edit
+/// reports 1. `tags_linked` is the number of `asset_tags` links the written assets keep after the
+/// sync (manual + AI), and `faces_written`/`stages_written` count the rows re-created for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveStats {
+    pub assets_written: usize,
+    pub assets_deleted: usize,
+    pub tags_linked: usize,
+    pub faces_written: usize,
+    pub stages_written: usize,
+}
+
+impl SaveStats {
+    fn merge(&mut self, other: Self) {
+        self.assets_written += other.assets_written;
+        self.assets_deleted += other.assets_deleted;
+        self.tags_linked += other.tags_linked;
+        self.faces_written += other.faces_written;
+        self.stages_written += other.stages_written;
+    }
+}
+
 /// Durable `library.db` store for the app catalog.
 pub struct CatalogDbStore {
-    db_path: std::path::PathBuf,
-    /// `db asset id -> catalog asset id` as last written by [`CatalogDbStore::save`] or read by
-    /// [`CatalogDbStore::load`]. Search runs inside the DB and returns row ids, while the app and
-    /// the UI key assets by the catalog id that survived the JSON -> DB import (F2.3/F2.6).
+    /// Single writer actor for this library, shared with the ingest pipeline (F2.12).
+    db: DbHandle,
+    /// `db asset id -> catalog asset id` as last written by [`CatalogDbStore::save`],
+    /// [`CatalogDbStore::save_assets`] or read by [`CatalogDbStore::load`]. Search runs inside the
+    /// DB and returns row ids, while the app and the UI key assets by the catalog id that survived
+    /// the JSON -> DB import (F2.3/F2.6).
     asset_ids: RwLock<HashMap<AssetId, AssetId>>,
+    /// Counters of the last full or incremental write, for diagnostics and tests.
+    last_save_stats: Mutex<SaveStats>,
 }
 
 impl CatalogDbStore {
-    pub fn new(db_path: impl Into<std::path::PathBuf>) -> Self {
+    /// Opens a store that owns its own writer actor.
+    ///
+    /// The app uses [`CatalogDbStore::with_handle`] instead, so the catalog store and the ingest
+    /// pipeline share one writer; this constructor is for standalone callers (CLI, tests).
+    pub fn new(db_path: impl Into<std::path::PathBuf>) -> Result<Self, UvError> {
+        let db = DbWriterActor::spawn(db_path.into(), WriterConfig::default())?;
+        Ok(Self::with_handle(db))
+    }
+
+    /// Wraps an existing writer actor (F2.12).
+    #[must_use]
+    pub fn with_handle(db: DbHandle) -> Self {
         Self {
-            db_path: db_path.into(),
+            db,
             asset_ids: RwLock::new(HashMap::new()),
+            last_save_stats: Mutex::new(SaveStats::default()),
         }
     }
 
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.db_path
+        self.db.path()
+    }
+
+    /// The writer actor this store writes through, shared with the ingest pipeline (F2.12).
+    #[must_use]
+    pub fn db(&self) -> &DbHandle {
+        &self.db
+    }
+
+    /// Counters of the last full or incremental write.
+    #[must_use]
+    pub fn last_save_stats(&self) -> SaveStats {
+        *self
+            .last_save_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_last_save_stats(&self, stats: SaveStats) {
+        *self
+            .last_save_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stats;
     }
 
     /// Ensures the `root:<path>` volume row exists (F2.8).
@@ -139,8 +213,9 @@ impl CatalogDbStore {
     /// The ingest orchestrator writes assets under the same `root:<path>` volume ids this store
     /// uses, and `assets.volume_id` is a foreign key, so the row must exist before a scan starts.
     pub fn ensure_root_volume(&self, root: &Path) -> Result<(), UvError> {
-        let conn = uv_db::open_rw(&self.db_path)?;
-        upsert_volume(&conn, root)
+        let root = root.to_path_buf();
+        self.db
+            .write_interactive(move |conn| upsert_volume(conn, &root))
     }
 
     /// Returns the `db asset id -> catalog asset id` map of the last load/save.
@@ -163,7 +238,7 @@ impl CatalogDbStore {
 
     /// Rebuilds the in-memory catalog from `library.db`.
     pub fn load(&self) -> Result<LibraryCatalog, UvError> {
-        let conn = uv_db::open_rw(&self.db_path)?;
+        let conn = self.db.read_conn()?;
         let meta = read_meta(&conn);
         let id_map = read_asset_id_map(&conn);
         self.set_asset_id_map(id_map.clone());
@@ -315,7 +390,7 @@ impl CatalogDbStore {
         limit: usize,
         filter: &AssetFilter,
     ) -> Result<CatalogAssetPage, UvError> {
-        let conn = uv_db::open_rw(&self.db_path)?;
+        let conn = self.db.read_conn()?;
         let id_map = self.asset_id_map();
 
         let volume_map: HashMap<String, VolumeRecord> = VolumeRepo::list(&conn)?
@@ -363,101 +438,283 @@ impl CatalogDbStore {
         Ok((assets, page.next_cursor))
     }
 
-    /// Writes the whole catalog to `library.db` in a single transaction.
+    /// Writes the whole catalog to `library.db` in a single transaction (structural save).
     ///
     /// Rows that are no longer part of the catalog are removed; rows that were never owned by this
-    /// store (scenes/OCR/transcript of an existing asset) are left untouched.
+    /// store (scenes/OCR/transcript of an existing asset) are left untouched. Orphan people and
+    /// unused tags are pruned here and only here.
+    ///
+    /// F2.12: the transaction runs inside the shared writer actor (`write_bulk`), so a scan and a
+    /// structural save never race two connections. Cost: the closure must be `Send + 'static`, so
+    /// the catalog is cloned once per full save; that is why user edits go through
+    /// [`CatalogDbStore::save_assets`] instead.
     pub fn save(&self, catalog: &LibraryCatalog) -> Result<(), UvError> {
-        let mut conn = uv_db::open_rw(&self.db_path)?;
-        let tx = conn.transaction().map_err(db_err)?;
-        let now_ms = uv_db::now_unix_ms();
-
-        for root in &catalog.roots {
-            upsert_volume(&tx, root)?;
-        }
-        upsert_fixed_volume(&tx, VOLUME_DETACHED, "detached", None)?;
-
-        // People are name-keyed in `uv-db`; the F2.3 importer remaps ids the same way.
-        let mut people_map: HashMap<PersonId, PersonId> = HashMap::new();
-        for (person_id, name) in &catalog.people {
-            let name = name.trim();
-            if name.is_empty() {
-                continue;
-            }
-            people_map.insert(
-                *person_id,
-                PersonFaceRepo::create_person(&tx, name, now_ms)?,
-            );
-        }
-
-        // Manual tags: catalog tag id -> database tag id.
-        let mut tag_map: HashMap<TagId, TagId> = HashMap::new();
-        for (tag_id, name) in &catalog.tags {
-            let name = name.trim();
-            if name.is_empty() {
-                continue;
-            }
-            tag_map.insert(
-                *tag_id,
-                TagAlbumRepo::create_tag(&tx, name, "manual", None, now_ms)?,
-            );
-        }
-
-        let existing_ids = AssetRepo::list_ids(&tx)?;
-        let mut asset_id_map: HashMap<AssetId, AssetId> = HashMap::new();
-        let mut live_ids: Vec<AssetId> = Vec::new();
-
-        for asset in &catalog.assets {
-            sync_asset(
-                &tx,
-                &catalog.roots,
-                asset,
-                false,
-                &people_map,
-                &tag_map,
-                now_ms,
-                &mut asset_id_map,
-                &mut live_ids,
-            )?;
-        }
-        for asset in &catalog.detached_assets {
-            sync_asset(
-                &tx,
-                &catalog.roots,
-                asset,
-                true,
-                &people_map,
-                &tag_map,
-                now_ms,
-                &mut asset_id_map,
-                &mut live_ids,
-            )?;
-        }
-
-        let live: HashSet<AssetId> = live_ids.into_iter().collect();
+        let catalog = catalog.clone();
         // F2.8: only rows this store already owned may be deleted. The ingest orchestrator writes
         // assets/jobs directly to `library.db`, so a save that runs while a scan is in flight
         // would otherwise delete rows the scan just created (they are not in the in-memory
         // projection yet). Rows created outside the store join the owned set on the next load.
         let owned: HashSet<AssetId> = self.asset_id_map().into_keys().collect();
-        for stale in existing_ids
-            .into_iter()
-            .filter(|id| owned.contains(id) && !live.contains(id))
-        {
-            AssetRepo::delete(&tx, stale)?;
-        }
 
-        let keep_people: Vec<PersonId> = people_map.values().copied().collect();
-        PersonFaceRepo::delete_people_except(&tx, &keep_people)?;
-        TagAlbumRepo::delete_unused_tags(&tx)?;
+        let (stats, asset_id_map) = self.db.write_bulk(move |conn| {
+            // A failing full save must not commit a half-written catalog: the savepoint rolls back
+            // inside the actor's micro-batch transaction.
+            with_savepoint(conn, "catalog_save", || {
+                write_full_catalog(conn, &catalog, &owned)
+            })
+        })?;
 
-        write_meta(&tx, catalog)?;
-        write_asset_id_map(&tx, &asset_id_map)?;
-
-        tx.commit().map_err(db_err)?;
         self.set_asset_id_map(asset_id_map);
+        self.set_last_save_stats(stats);
+
+        // A12/F2.17: `write_bulk` replies before the actor commits the micro-batch. A structural
+        // save must be visible to the next reader, so wait for an interactive barrier: interactive
+        // tasks only run after the in-flight bulk batch committed.
+        self.db.write_interactive(|_conn| Ok(()))?;
         Ok(())
     }
+
+    /// Writes only `ids` to `library.db`, in one interactive (UI priority) transaction (F2.12).
+    ///
+    /// Used by user mutations (rating, favorite, tags, people/faces) so editing one asset no longer
+    /// rewrites the whole catalog. Unlike [`CatalogDbStore::save`] it never prunes orphan people or
+    /// unused tags: those are structural cleanups owned by the full save. Assets in `ids` that are
+    /// no longer in `catalog` are deleted when this store owned them.
+    pub fn save_assets(
+        &self,
+        catalog: &LibraryCatalog,
+        ids: &[AssetId],
+    ) -> Result<SaveStats, UvError> {
+        let wanted: HashSet<AssetId> = ids.iter().copied().collect();
+        if wanted.is_empty() {
+            return Ok(SaveStats::default());
+        }
+
+        let meta = catalog_meta(catalog);
+        let roots = catalog.roots.clone();
+
+        // Only the affected assets are cloned: a full `CatalogAsset` carries vectors, faces and
+        // transcript, so this keeps an edit proportional to what it touched.
+        let mut selected: Vec<(CatalogAsset, bool)> = Vec::new();
+        for asset in &catalog.assets {
+            if wanted.contains(&asset.id) {
+                selected.push((asset.clone(), false));
+            }
+        }
+        for asset in &catalog.detached_assets {
+            if wanted.contains(&asset.id) {
+                selected.push((asset.clone(), true));
+            }
+        }
+
+        let present: HashSet<AssetId> = selected.iter().map(|(asset, _)| asset.id).collect();
+        let asset_id_map = self.asset_id_map();
+        let missing: Vec<AssetId> = wanted
+            .iter()
+            .filter(|id| !present.contains(id))
+            .filter_map(|id| {
+                asset_id_map
+                    .iter()
+                    .find(|(_, catalog_id)| *catalog_id == id)
+                    .map(|(db_id, _)| *db_id)
+            })
+            .collect();
+
+        // Names are only needed for the people/tags the affected assets reference; creating every
+        // tag in a 50k library on a rating click would defeat the incremental path.
+        let mut person_ids: HashSet<PersonId> = HashSet::new();
+        let mut tag_ids: HashSet<TagId> = HashSet::new();
+        for (asset, _) in &selected {
+            person_ids.extend(asset.people.iter().copied());
+            person_ids.extend(asset.face_entries.iter().filter_map(|face| face.person_id));
+            tag_ids.extend(asset.tags.iter().copied());
+        }
+        let people: Vec<(PersonId, String)> = person_ids
+            .into_iter()
+            .filter_map(|id| catalog.people.get(&id).map(|name| (id, name.clone())))
+            .collect();
+        let tags: Vec<(TagId, String)> = tag_ids
+            .into_iter()
+            .filter_map(|id| catalog.tags.get(&id).map(|name| (id, name.clone())))
+            .collect();
+
+        let (stats, asset_id_map) = self.db.write_interactive(move |conn| {
+            with_savepoint(conn, "catalog_save_assets", || {
+                write_asset_subset(
+                    conn,
+                    &meta,
+                    &roots,
+                    &people,
+                    &tags,
+                    &selected,
+                    &missing,
+                    asset_id_map,
+                )
+            })
+        })?;
+
+        self.set_asset_id_map(asset_id_map);
+        self.set_last_save_stats(stats);
+        Ok(stats)
+    }
+}
+
+/// Writes every asset of `catalog` and prunes the rows the store owns but the catalog dropped.
+fn write_full_catalog(
+    conn: &Connection,
+    catalog: &LibraryCatalog,
+    owned: &HashSet<AssetId>,
+) -> Result<(SaveStats, HashMap<AssetId, AssetId>), UvError> {
+    let now_ms = uv_db::now_unix_ms();
+
+    for root in &catalog.roots {
+        upsert_volume(conn, root)?;
+    }
+    upsert_fixed_volume(conn, VOLUME_DETACHED, "detached", None)?;
+
+    // People are name-keyed in `uv-db`; the F2.3 importer remaps ids the same way.
+    let mut people_map: HashMap<PersonId, PersonId> = HashMap::new();
+    for (person_id, name) in &catalog.people {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        people_map.insert(
+            *person_id,
+            PersonFaceRepo::create_person(conn, name, now_ms)?,
+        );
+    }
+
+    // Manual tags: catalog tag id -> database tag id.
+    let mut tag_map: HashMap<TagId, TagId> = HashMap::new();
+    for (tag_id, name) in &catalog.tags {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        tag_map.insert(
+            *tag_id,
+            TagAlbumRepo::create_tag(conn, name, "manual", None, now_ms)?,
+        );
+    }
+
+    let existing_ids = AssetRepo::list_ids(conn)?;
+    let mut asset_id_map: HashMap<AssetId, AssetId> = HashMap::new();
+    let mut stats = SaveStats::default();
+
+    for asset in &catalog.assets {
+        let asset_stats = sync_asset(
+            conn,
+            &catalog.roots,
+            asset,
+            false,
+            &people_map,
+            &tag_map,
+            now_ms,
+            &mut asset_id_map,
+        )?;
+        stats.merge(asset_stats);
+    }
+    for asset in &catalog.detached_assets {
+        let asset_stats = sync_asset(
+            conn,
+            &catalog.roots,
+            asset,
+            true,
+            &people_map,
+            &tag_map,
+            now_ms,
+            &mut asset_id_map,
+        )?;
+        stats.merge(asset_stats);
+    }
+
+    let live: HashSet<AssetId> = asset_id_map.keys().copied().collect();
+    for stale in existing_ids
+        .into_iter()
+        .filter(|id| owned.contains(id) && !live.contains(id))
+    {
+        AssetRepo::delete(conn, stale)?;
+        stats.assets_deleted += 1;
+    }
+
+    let keep_people: Vec<PersonId> = people_map.values().copied().collect();
+    PersonFaceRepo::delete_people_except(conn, &keep_people)?;
+    TagAlbumRepo::delete_unused_tags(conn)?;
+
+    write_meta(conn, &catalog_meta(catalog))?;
+    write_asset_id_map(conn, &asset_id_map)?;
+
+    Ok((stats, asset_id_map))
+}
+
+/// Writes the affected assets, deleting the ones the catalog no longer has.
+#[allow(clippy::too_many_arguments)]
+fn write_asset_subset(
+    conn: &Connection,
+    meta: &CatalogMeta,
+    roots: &[std::path::PathBuf],
+    people: &[(PersonId, String)],
+    tags: &[(TagId, String)],
+    selected: &[(CatalogAsset, bool)],
+    missing: &[AssetId],
+    mut asset_id_map: HashMap<AssetId, AssetId>,
+) -> Result<(SaveStats, HashMap<AssetId, AssetId>), UvError> {
+    let now_ms = uv_db::now_unix_ms();
+
+    for root in roots {
+        upsert_volume(conn, root)?;
+    }
+    upsert_fixed_volume(conn, VOLUME_DETACHED, "detached", None)?;
+
+    let mut people_map: HashMap<PersonId, PersonId> = HashMap::new();
+    for (person_id, name) in people {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        people_map.insert(
+            *person_id,
+            PersonFaceRepo::create_person(conn, name, now_ms)?,
+        );
+    }
+
+    let mut tag_map: HashMap<TagId, TagId> = HashMap::new();
+    for (tag_id, name) in tags {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        tag_map.insert(
+            *tag_id,
+            TagAlbumRepo::create_tag(conn, name, "manual", None, now_ms)?,
+        );
+    }
+
+    let mut stats = SaveStats::default();
+    for (asset, detached) in selected {
+        let asset_stats = sync_asset(
+            conn,
+            roots,
+            asset,
+            *detached,
+            &people_map,
+            &tag_map,
+            now_ms,
+            &mut asset_id_map,
+        )?;
+        stats.merge(asset_stats);
+    }
+
+    for db_id in missing {
+        AssetRepo::delete(conn, *db_id)?;
+        asset_id_map.remove(db_id);
+        stats.assets_deleted += 1;
+    }
+
+    write_meta(conn, meta)?;
+    write_asset_id_map(conn, &asset_id_map)?;
+    Ok((stats, std::mem::take(&mut asset_id_map)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,24 +727,28 @@ fn sync_asset(
     tag_map: &HashMap<TagId, TagId>,
     now_ms: i64,
     asset_id_map: &mut HashMap<AssetId, AssetId>,
-    live_ids: &mut Vec<AssetId>,
-) -> Result<(), UvError> {
+) -> Result<SaveStats, UvError> {
     let (volume_id, rel_path) = db_location(roots, asset, detached);
     let new_asset = new_asset_row(asset, volume_id, rel_path, now_ms);
     let asset_id = AssetRepo::upsert(conn, &new_asset)?;
     AssetRepo::set_preview_unavailable(conn, asset_id, asset.preview_unavailable)?;
 
     asset_id_map.insert(asset_id, asset.id);
-    live_ids.push(asset_id);
 
-    sync_tags(conn, asset_id, asset, tag_map, now_ms)?;
+    let tags_linked = sync_tags(conn, asset_id, asset, tag_map, now_ms)?;
     sync_caption(conn, asset_id, asset)?;
     sync_derivatives(conn, asset_id, asset, now_ms)?;
-    sync_faces(conn, asset_id, asset, people_map, now_ms)?;
+    let faces_written = sync_faces(conn, asset_id, asset, people_map, now_ms)?;
     sync_visual_vector(conn, asset_id, asset, now_ms)?;
-    sync_stages(conn, asset_id, asset, now_ms)?;
+    let stages_written = sync_stages(conn, asset_id, asset, now_ms)?;
 
-    Ok(())
+    Ok(SaveStats {
+        assets_written: 1,
+        assets_deleted: 0,
+        tags_linked,
+        faces_written,
+        stages_written,
+    })
 }
 
 /// Maps a catalog asset to its `(volume_id, rel_path)` pair inside the DB.
@@ -800,7 +1061,7 @@ fn sync_tags(
     asset: &CatalogAsset,
     tag_map: &HashMap<TagId, TagId>,
     now_ms: i64,
-) -> Result<(), UvError> {
+) -> Result<usize, UvError> {
     let existing = TagAlbumRepo::list_tags_for_asset(conn, asset_id)?;
     let existing_manual: HashSet<TagId> = existing
         .iter()
@@ -856,7 +1117,7 @@ fn sync_tags(
         TagAlbumRepo::untag_asset(conn, asset_id, *stale)?;
     }
 
-    Ok(())
+    Ok(wanted_manual.len() + wanted_ai.len())
 }
 
 fn sync_caption(conn: &Connection, asset_id: AssetId, asset: &CatalogAsset) -> Result<(), UvError> {
@@ -919,7 +1180,7 @@ fn sync_faces(
     asset: &CatalogAsset,
     people_map: &HashMap<PersonId, PersonId>,
     now_ms: i64,
-) -> Result<(), UvError> {
+) -> Result<usize, UvError> {
     // Face vectors are keyed by face id, so they must be dropped before the faces are recreated.
     SearchRepo::delete_vectors_for_asset(conn, asset_id, Space::Face)?;
     PersonFaceRepo::delete_faces_for_asset(conn, asset_id)?;
@@ -986,7 +1247,7 @@ fn sync_faces(
         }
     }
 
-    Ok(())
+    Ok(asset.face_entries.len())
 }
 
 fn sync_visual_vector(
@@ -1046,8 +1307,9 @@ fn sync_stages(
     asset_id: AssetId,
     asset: &CatalogAsset,
     now_ms: i64,
-) -> Result<(), UvError> {
-    for (stage, provenance) in stage_entries(&asset.stages) {
+) -> Result<usize, UvError> {
+    let entries = stage_entries(&asset.stages);
+    for (stage, provenance) in entries {
         StageStatusRepo::upsert(
             conn,
             &StageStatusRecord {
@@ -1062,7 +1324,7 @@ fn sync_stages(
             },
         )?;
     }
-    Ok(())
+    Ok(entries.len())
 }
 
 fn stage_entries(stages: &AssetStages) -> [(&'static str, &StageProvenance); 7] {
@@ -1110,8 +1372,15 @@ fn read_meta(conn: &Connection) -> CatalogMeta {
     })
 }
 
-fn write_meta(conn: &Connection, catalog: &LibraryCatalog) -> Result<(), UvError> {
-    let meta = CatalogMeta {
+fn write_meta(conn: &Connection, meta: &CatalogMeta) -> Result<(), UvError> {
+    let raw = serde_json::to_string(meta)
+        .map_err(|error| UvError::Database(format!("serialize catalog metadata: {error}")))?;
+    SearchRepo::set_setting(conn, META_KEY, &raw)
+}
+
+/// Library-level fields of `catalog` that have no dedicated `uv-db` table.
+fn catalog_meta(catalog: &LibraryCatalog) -> CatalogMeta {
+    CatalogMeta {
         library_id: catalog.library_id.as_str().to_owned(),
         name: catalog.name.clone(),
         roots: catalog.roots.clone(),
@@ -1121,10 +1390,7 @@ fn write_meta(conn: &Connection, catalog: &LibraryCatalog) -> Result<(), UvError
         next_person_id: catalog.next_person_id,
         next_face_id: catalog.next_face_id,
         smart_folders: catalog.smart_folders.clone(),
-    };
-    let raw = serde_json::to_string(&meta)
-        .map_err(|error| UvError::Database(format!("serialize catalog metadata: {error}")))?;
-    SearchRepo::set_setting(conn, META_KEY, &raw)
+    }
 }
 
 fn read_asset_id_map(conn: &Connection) -> HashMap<AssetId, AssetId> {
@@ -1222,10 +1488,6 @@ fn hex_decode(raw: &str) -> Option<Vec<u8>> {
         bytes.push(((hi << 4) | lo) as u8);
     }
     Some(bytes)
-}
-
-fn db_err(error: impl std::fmt::Display) -> UvError {
-    UvError::Database(error.to_string())
 }
 
 #[cfg(test)]

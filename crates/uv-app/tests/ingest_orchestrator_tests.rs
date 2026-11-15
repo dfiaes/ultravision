@@ -181,6 +181,7 @@ fn open_empty_db_library(workspace: &TempWorkspace) -> (AppService, PathBuf, Pat
 
     let catalog = empty_catalog(&root, false);
     CatalogDbStore::new(lib_dir.join("library.db"))
+        .expect("spawn db writer")
         .save(&catalog)
         .expect("save catalog to library.db");
 
@@ -716,7 +717,7 @@ fn db_scan_persists_stage_provenance_and_reloads_the_visual_vector() {
     // 3. A load/save round-trip must preserve the vector now that the stage is `done` (the store
     //    only writes vectors backed by provenance and never deletes a proven one).
     {
-        let store = CatalogDbStore::new(&db_path);
+        let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
         let catalog = store.load().expect("load catalog");
         store.save(&catalog).expect("save catalog back");
         let reloaded = store.load().expect("reload catalog");

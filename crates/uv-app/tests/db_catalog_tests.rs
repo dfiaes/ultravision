@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use uv_app::service::{
-    AppService, AppServiceConfig, AssetStages, CatalogAsset, CatalogDbStore, FaceSnippet,
-    LibraryCatalog, StageProvenance, StageStatus,
+    AppService, AppServiceConfig, AssetStages, CatalogAsset, CatalogDbStore, DbWriterDiagnostics,
+    FaceSnippet, LibraryCatalog, StageProvenance, StageStatus,
 };
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetKind, LibraryId, SearchMode, SearchRequest,
@@ -212,7 +212,7 @@ fn catalog_round_trips_through_library_db() {
 
     let catalog = sample_catalog(&root);
     let db_path = lib_dir.join("library.db");
-    let store = CatalogDbStore::new(&db_path);
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
     store.save(&catalog).expect("save catalog to library.db");
     assert!(db_path.is_file(), "library.db must exist after save");
 
@@ -370,7 +370,7 @@ fn app_service_opens_a_database_backed_library_without_json() {
     fs::create_dir_all(&lib_dir).expect("create library dir");
 
     let catalog = sample_catalog(&root);
-    let store = CatalogDbStore::new(lib_dir.join("library.db"));
+    let store = CatalogDbStore::new(lib_dir.join("library.db")).expect("spawn db writer");
     store.save(&catalog).expect("save catalog to library.db");
 
     // The cut is immediate (D23): no `library.json` exists at open time.
@@ -501,7 +501,7 @@ fn app_search_runs_through_the_db_orchestrator() {
     catalog.assets[1].id = 202;
     catalog.next_asset_id = 203;
     let db_path = lib_dir.join("library.db");
-    let store = CatalogDbStore::new(&db_path);
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
     store.save(&catalog).expect("save catalog to library.db");
     assert!(
         !lib_dir.join("library.json").is_file(),
@@ -691,7 +691,7 @@ fn service_pages_the_grid_and_appends_keyset_pages() {
     catalog.assets = assets;
     catalog.next_asset_id = 20;
 
-    let store = CatalogDbStore::new(lib_dir.join("library.db"));
+    let store = CatalogDbStore::new(lib_dir.join("library.db")).expect("spawn db writer");
     store.save(&catalog).expect("save catalog to library.db");
 
     let service = AppService::spawn_with_config(AppServiceConfig {
@@ -845,7 +845,7 @@ fn saving_a_pruned_catalog_removes_rows_from_the_database() {
     fs::create_dir_all(&lib_dir).expect("create library dir");
 
     let mut catalog = sample_catalog(&root);
-    let store = CatalogDbStore::new(lib_dir.join("library.db"));
+    let store = CatalogDbStore::new(lib_dir.join("library.db")).expect("spawn db writer");
     store.save(&catalog).expect("initial save");
 
     catalog.assets.retain(|asset| asset.id == 2);
@@ -858,4 +858,353 @@ fn saving_a_pruned_catalog_removes_rows_from_the_database() {
     assert_eq!(loaded.assets[0].id, 2);
     assert!(loaded.people.is_empty());
     assert!(loaded.tags.is_empty());
+}
+
+// -------------------------------------------------------------------------------------------------
+// F2.12: incremental writes through the shared writer actor
+// -------------------------------------------------------------------------------------------------
+
+/// Builds a catalog with `count` photos under `root` (ids `1..=count`), all tagged with `viagem`.
+fn catalog_with_assets(root: &Path, count: i64) -> LibraryCatalog {
+    let mut assets = Vec::new();
+    for id in 1..=count {
+        let file_name = format!("a{id:03}.jpg");
+        assets.push(CatalogAsset {
+            id,
+            path: root.join(&file_name),
+            rel_path: file_name.clone(),
+            file_name,
+            kind: AssetKind::Photo,
+            file_size_bytes: 1024 + id as u64,
+            modified_at_ms: 1_700_000_000_000 + id,
+            width: Some(800),
+            height: Some(600),
+            captured_at_ms: Some(1_699_000_000_000 + id),
+            content_hash: format!("{id:016x}"),
+            rating: 0,
+            favorite: false,
+            tags: vec![7],
+            ..CatalogAsset::default()
+        });
+    }
+
+    let mut tags = HashMap::new();
+    tags.insert(7, "viagem".to_owned());
+
+    LibraryCatalog {
+        library_id: LibraryId::new("lib-1"),
+        name: "Biblioteca incremental".to_owned(),
+        roots: vec![root.to_path_buf()],
+        paused: true,
+        next_asset_id: count + 1,
+        next_tag_id: 8,
+        next_person_id: 1,
+        next_face_id: 1,
+        assets,
+        detached_assets: Vec::new(),
+        tags,
+        people: HashMap::new(),
+        smart_folders: Vec::new(),
+    }
+}
+
+/// `rel_path -> (rating, indexed_at, favorite)` of every asset row in `library.db`.
+fn asset_db_rows(db_path: &Path) -> HashMap<String, (i64, i64, i64)> {
+    let conn = uv_db::open_ro(db_path).expect("open library.db read-only");
+    let mut stmt = conn
+        .prepare("SELECT rel_path, rating, indexed_at, favorite FROM assets")
+        .expect("prepare asset rows");
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .expect("query asset rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect asset rows");
+    rows.into_iter()
+        .map(|(rel_path, rating, indexed_at, favorite)| (rel_path, (rating, indexed_at, favorite)))
+        .collect()
+}
+
+/// Number of manual `asset_tags` links of one asset.
+fn manual_tag_links(db_path: &Path, rel_path: &str) -> i64 {
+    let conn = uv_db::open_ro(db_path).expect("open library.db read-only");
+    conn.query_row(
+        "SELECT COUNT(*) FROM asset_tags t JOIN assets a ON a.id = t.asset_id
+         WHERE a.rel_path = ?1 AND t.source = 'manual'",
+        [rel_path],
+        |row| row.get(0),
+    )
+    .expect("count manual tag links")
+}
+
+fn tag_exists(db_path: &Path, name: &str) -> bool {
+    let conn = uv_db::open_ro(db_path).expect("open library.db read-only");
+    conn.query_row("SELECT COUNT(*) FROM tags WHERE name = ?1", [name], |row| {
+        row.get::<_, i64>(0)
+    })
+    .expect("count tags")
+        > 0
+}
+
+/// F2.12: editing one asset writes only that asset, leaving the other 49 rows untouched.
+#[test]
+fn incremental_save_writes_only_the_touched_asset() {
+    let workspace = TempWorkspace::new("incremental_rating");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    let mut catalog = catalog_with_assets(&root, 50);
+    let db_path = lib_dir.join("library.db");
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+
+    store.save(&catalog).expect("full save");
+    let full = store.last_save_stats();
+    assert_eq!(full.assets_written, 50, "a full save rewrites every asset");
+    assert_eq!(full.assets_deleted, 0);
+
+    let before = asset_db_rows(&db_path);
+    assert_eq!(before.len(), 50);
+
+    // Let the millisecond clock move: a rewritten row would get a new `indexed_at`.
+    std::thread::sleep(Duration::from_millis(5));
+
+    let target = catalog
+        .assets
+        .iter_mut()
+        .find(|asset| asset.id == 7)
+        .expect("asset 7");
+    target.rating = 5;
+
+    let stats = store
+        .save_assets(&catalog, &[7])
+        .expect("incremental rating save");
+    assert_eq!(stats.assets_written, 1, "only the edited asset is written");
+    assert_eq!(stats.assets_deleted, 0);
+    assert_eq!(
+        store.last_save_stats(),
+        stats,
+        "the store must remember the incremental counters"
+    );
+
+    let after = asset_db_rows(&db_path);
+    assert_eq!(after.len(), 50);
+    assert_eq!(after["a007.jpg"].0, 5, "the edited rating reaches the DB");
+    for (rel_path, (rating, indexed_at, favorite)) in &before {
+        if rel_path == "a007.jpg" {
+            continue;
+        }
+        let (new_rating, new_indexed_at, new_favorite) =
+            after.get(rel_path).expect("untouched asset kept");
+        assert_eq!(new_rating, rating, "{rel_path} rating must stay untouched");
+        assert_eq!(
+            new_indexed_at, indexed_at,
+            "{rel_path} must not be rewritten by an edit of another asset"
+        );
+        assert_eq!(new_favorite, favorite, "{rel_path} favorite must stay");
+    }
+
+    // A reload must see the new rating and keep every other asset intact.
+    let reloaded = store.load().expect("reload after the incremental save");
+    assert_eq!(reloaded.assets.len(), 50);
+    let edited = reloaded
+        .assets
+        .iter()
+        .find(|asset| asset.id == 7)
+        .expect("asset 7 after reload");
+    assert_eq!(edited.rating, 5);
+    assert!(
+        reloaded
+            .assets
+            .iter()
+            .filter(|asset| asset.id != 7)
+            .all(|asset| asset.rating == 0)
+    );
+}
+
+/// F2.12: removing a tag from one asset unlinks only that asset; the orphan tag row is pruned by
+/// the full save, never by the incremental path.
+#[test]
+fn incremental_tag_removal_unlinks_one_asset_and_keeps_the_tag_row() {
+    let workspace = TempWorkspace::new("incremental_tags");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    let mut catalog = catalog_with_assets(&root, 3);
+    let db_path = lib_dir.join("library.db");
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+    store.save(&catalog).expect("full save");
+    assert_eq!(manual_tag_links(&db_path, "a001.jpg"), 1);
+    assert_eq!(manual_tag_links(&db_path, "a002.jpg"), 1);
+
+    catalog.assets[0].tags.clear();
+    let stats = store
+        .save_assets(&catalog, &[1])
+        .expect("incremental tag removal");
+    assert_eq!(stats.assets_written, 1);
+    assert_eq!(stats.tags_linked, 0, "the edited asset keeps no tag link");
+    assert_eq!(manual_tag_links(&db_path, "a001.jpg"), 0);
+    assert_eq!(
+        manual_tag_links(&db_path, "a002.jpg"),
+        1,
+        "the other assets must keep their links"
+    );
+    assert!(
+        tag_exists(&db_path, "viagem"),
+        "orphan tags are pruned only by the full save"
+    );
+
+    // Dropping the tag everywhere and running the full save prunes the orphan tag row.
+    for asset in &mut catalog.assets {
+        asset.tags.clear();
+    }
+    catalog.tags.clear();
+    store
+        .save(&catalog)
+        .expect("full save prunes the orphan tag");
+    assert!(
+        !tag_exists(&db_path, "viagem"),
+        "delete_unused_tags must run on the full save"
+    );
+}
+
+/// Waits until the service published diagnostics that include the ingest pipeline writer.
+fn wait_for_writer_diagnostics(service: &AppService, timeout: Duration) -> DbWriterDiagnostics {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(diag) = service.db_writer_diagnostics()
+            && diag.ingest_writer_id.is_some()
+        {
+            return diag;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the service never published the DB writer diagnostics"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// F2.12: `SetRating`/`ToggleFavorite` persist through the same writer the ingest pipeline uses and
+/// report a single written asset.
+#[test]
+fn app_service_persists_edits_incrementally_through_the_shared_writer() {
+    let workspace = TempWorkspace::new("service_incremental");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    let catalog = catalog_with_assets(&root, 3);
+    let db_path = lib_dir.join("library.db");
+    {
+        // Seed the DB with a standalone writer, then drop it before the service opens the library.
+        let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+        store.save(&catalog).expect("seed library.db");
+    }
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("send open library");
+    let opened = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    assert!(
+        opened
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. })),
+        "the DB library must open: {opened:?}"
+    );
+
+    // Opening is structural: it saves the whole catalog.
+    let open_stats = service
+        .last_db_save_stats()
+        .expect("the open must save through the DB writer");
+    assert_eq!(open_stats.assets_written, 3);
+
+    // The catalog store and the ingest pipeline must share one writer actor.
+    let diag = wait_for_writer_diagnostics(&service, Duration::from_secs(5));
+    assert_eq!(
+        diag.ingest_writer_id,
+        Some(diag.writer_id),
+        "the catalog store and the ingest pipeline must share one DbWriterActor"
+    );
+
+    service.drain_events();
+    service
+        .send(AppCommand::SetRating {
+            asset: 1,
+            rating: 5,
+        })
+        .expect("send set rating");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetUpdated { asset } if *asset == 1))
+    });
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetUpdated { asset } if *asset == 1)),
+        "SetRating must emit AssetUpdated: {events:?}"
+    );
+    let rating_stats = service
+        .last_db_save_stats()
+        .expect("SetRating must record its DB counters");
+    assert_eq!(
+        rating_stats.assets_written, 1,
+        "a rating edit must write exactly one asset"
+    );
+    assert_eq!(asset_db_rows(&db_path)["a001.jpg"].0, 5);
+    assert_eq!(asset_db_rows(&db_path)["a002.jpg"].0, 0);
+
+    service.drain_events();
+    service
+        .send(AppCommand::ToggleFavorite { asset: 2 })
+        .expect("send toggle favorite");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetUpdated { asset } if *asset == 2))
+    });
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetUpdated { asset } if *asset == 2)),
+        "ToggleFavorite must emit AssetUpdated: {events:?}"
+    );
+    let favorite_stats = service
+        .last_db_save_stats()
+        .expect("ToggleFavorite must record its DB counters");
+    assert_eq!(
+        favorite_stats.assets_written, 1,
+        "a favorite edit must write exactly one asset"
+    );
+    assert_eq!(asset_db_rows(&db_path)["a002.jpg"].2, 1);
+
+    // The writer is still the same actor after the edits.
+    let after = service
+        .db_writer_diagnostics()
+        .expect("diagnostics after the edits");
+    assert_eq!(after.writer_id, diag.writer_id);
+    assert_eq!(after.ingest_writer_id, Some(diag.writer_id));
+
+    service.shutdown().expect("shutdown service");
 }

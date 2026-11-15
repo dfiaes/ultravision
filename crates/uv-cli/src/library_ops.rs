@@ -215,7 +215,7 @@ pub fn run_export_json(args: &ExportJsonArgs) -> Result<ExportJsonOut, UvError> 
         fs::create_dir_all(parent)?;
     }
 
-    let catalog = CatalogDbStore::new(db_path.clone()).load()?;
+    let catalog = CatalogDbStore::new(db_path.clone())?.load()?;
     let json = serde_json::to_string_pretty(&catalog)
         .map_err(|error| UvError::InvalidInput(format!("serialize library.json: {error}")))?;
 

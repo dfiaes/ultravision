@@ -23,7 +23,7 @@ use uv_core::{
     VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEventKind, WatchSession,
     cosine_similarity_f32, model_ids,
 };
-use uv_db::{DbHandle, DbWriterActor, WriterConfig};
+use uv_db::{DbHandle, DbWriterActor, WriterConfig, WriterQueueStats};
 use uv_index::SqliteVecIndex;
 use uv_ingest::{IngestConfig, IngestOrchestrator, IngestProfile, scan_directory};
 use uv_media::{
@@ -44,7 +44,7 @@ mod db_store;
 mod persistence;
 mod stages;
 
-pub use db_store::{CatalogAssetPage, CatalogDbStore};
+pub use db_store::{CatalogAssetPage, CatalogDbStore, SaveStats};
 use persistence::*;
 pub use stages::*;
 
@@ -851,6 +851,8 @@ pub struct AppService {
     shell: Arc<WindowsShellIntegration>,
     snapshot: Arc<RwLock<UiSnapshot>>,
     extra_tx: Sender<ServiceExtraCmd>,
+    db_save_stats: Arc<Mutex<Option<SaveStats>>>,
+    db_writer_diag: Arc<Mutex<Option<DbWriterDiagnostics>>>,
 }
 
 enum ServiceExtraCmd {
@@ -926,6 +928,10 @@ impl AppService {
             ..UiSnapshot::default()
         }));
         let snapshot_worker = Arc::clone(&snapshot);
+        let db_save_stats = Arc::new(Mutex::new(None));
+        let db_writer_diag = Arc::new(Mutex::new(None));
+        let db_save_stats_worker = Arc::clone(&db_save_stats);
+        let db_writer_diag_worker = Arc::clone(&db_writer_diag);
 
         let extra_tx_worker = extra_tx.clone();
         let worker = thread::Builder::new()
@@ -937,6 +943,8 @@ impl AppService {
                     extra_tx_worker,
                     shell_worker,
                     snapshot_worker,
+                    db_save_stats_worker,
+                    db_writer_diag_worker,
                 );
                 actor.run(cmd_rx, extra_rx);
             })
@@ -949,6 +957,8 @@ impl AppService {
             shell,
             snapshot,
             extra_tx,
+            db_save_stats,
+            db_writer_diag,
         }
     }
 
@@ -1069,6 +1079,30 @@ impl AppService {
     /// Exposes the shell integration instance used for tray and single-instance state inspection.
     pub fn shell(&self) -> &Arc<WindowsShellIntegration> {
         &self.shell
+    }
+
+    /// Counters of the last `library.db` save performed by the service (F2.12).
+    ///
+    /// `None` before the first save of a DB-backed library. A structural save reports every asset
+    /// in the catalog; a user mutation reports one (or the number of assets it touched).
+    #[must_use]
+    pub fn last_db_save_stats(&self) -> Option<SaveStats> {
+        *self
+            .db_save_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Diagnostics of the single DB writer that owns the open library (F2.12).
+    ///
+    /// `None` while no DB-backed library is open. When the ingest pipeline is open,
+    /// `ingest_writer_id` must equal `writer_id`: the catalog store and the scan share one actor.
+    #[must_use]
+    pub fn db_writer_diagnostics(&self) -> Option<DbWriterDiagnostics> {
+        *self
+            .db_writer_diag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Requests clean shutdown and joins the background worker thread.
@@ -1208,14 +1242,17 @@ struct DbIngestPipeline {
 }
 
 impl DbIngestPipeline {
+    /// Opens the DB ingestion path on top of an existing writer (F2.12).
+    ///
+    /// The writer is the one `CatalogDbStore` uses, so the scan and the catalog store share a
+    /// single SQLite writer per library instead of racing two connections.
     fn open(
-        db_path: &Path,
+        db: DbHandle,
         cache_dir: &Path,
         manager: Arc<OrtModelManager>,
         profile: IngestProfile,
     ) -> Result<Self, UvError> {
-        let db = DbWriterActor::spawn(db_path, WriterConfig::default())?;
-        let vec_index = Arc::new(SqliteVecIndex::open(db_path)?);
+        let vec_index = Arc::new(SqliteVecIndex::open(db.path())?);
         let config = IngestConfig::with_profile(cache_dir, profile);
         let orchestrator =
             IngestOrchestrator::with_model_manager(db.clone(), vec_index, config, manager);
@@ -1270,12 +1307,31 @@ impl Drop for ActiveSearchGuard {
     }
 }
 
+/// Diagnostics of the single DB writer that owns the open library (F2.12).
+///
+/// `writer_id` comes from the `DbHandle` held by `CatalogDbStore`; `ingest_writer_id` comes from
+/// the handle the ingest pipeline was opened with. Both are equal whenever the catalog store and
+/// the ingestion path share one `DbWriterActor`, which is the F2.12 invariant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DbWriterDiagnostics {
+    /// Identity of the writer actor used by the catalog store.
+    pub writer_id: usize,
+    /// Identity of the writer actor used by the ingest pipeline, once it is open.
+    pub ingest_writer_id: Option<usize>,
+    /// Queue occupancy/capacities of the shared writer.
+    pub queue: WriterQueueStats,
+}
+
 struct ServiceActor {
     config: AppServiceConfig,
     event_tx: Sender<AppEvent>,
     extra_tx: Sender<ServiceExtraCmd>,
     shell: Arc<WindowsShellIntegration>,
     snapshot: Arc<RwLock<UiSnapshot>>,
+    /// Last `library.db` save counters, shared with `AppService` (F2.12).
+    db_save_stats: Arc<Mutex<Option<SaveStats>>>,
+    /// Writer diagnostics, shared with `AppService` (F2.12).
+    db_writer_diag: Arc<Mutex<Option<DbWriterDiagnostics>>>,
     volumes: WindowsVolumeProvider,
     toolbox: Arc<IngestToolbox>,
     reranker: BgeReranker,
@@ -1311,6 +1367,8 @@ impl ServiceActor {
         extra_tx: Sender<ServiceExtraCmd>,
         shell: Arc<WindowsShellIntegration>,
         snapshot: Arc<RwLock<UiSnapshot>>,
+        db_save_stats: Arc<Mutex<Option<SaveStats>>>,
+        db_writer_diag: Arc<Mutex<Option<DbWriterDiagnostics>>>,
     ) -> Self {
         let volumes = WindowsVolumeProvider::new();
         let last_volumes = volumes.enumerate().unwrap_or_default();
@@ -1342,6 +1400,8 @@ impl ServiceActor {
             extra_tx,
             shell,
             snapshot,
+            db_save_stats,
+            db_writer_diag,
             volumes,
             toolbox: Arc::clone(&toolbox),
             reranker: BgeReranker::new(Arc::clone(&toolbox.manager)),
@@ -1467,17 +1527,57 @@ impl ServiceActor {
             && self.active_library_dir.as_deref() == Some(library_dir)
     }
 
+    /// Tears down the writer actor of the open library (F2.12).
+    ///
+    /// The catalog store and the DB pipeline hold clones of the same handle. A scan worker still
+    /// running also owns a clone, so shutting the actor down under it would fail its writes: in
+    /// that case the last handle drop ends the writer thread once the worker exits.
+    fn close_db_writer(&mut self) {
+        let store = self.catalog_db.take();
+        let pipeline = self.db_ingest.take();
+        let worker_running = self
+            .scan_worker
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
+        self.scan_worker = None;
+        *self
+            .db_save_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .db_writer_diag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let Some(handle) = store
+            .as_ref()
+            .map(|store| store.db().clone())
+            .or_else(|| pipeline.as_ref().map(|pipeline| pipeline.db.clone()))
+        else {
+            return;
+        };
+        drop(store);
+        drop(pipeline);
+
+        if worker_running {
+            tracing::debug!("deferring the db writer shutdown: a scan worker still holds it");
+            return;
+        }
+        if let Err(err) = handle.shutdown() {
+            tracing::warn!(error = %err, "failed to shut down the db writer");
+        }
+    }
+
     fn reset_for_library_switch(&mut self) {
         if let Some(cancel) = self.active_scan_cancel.take() {
             cancel.cancel();
         }
         self.scan_generation = self.scan_generation.wrapping_add(1);
-        self.scan_worker = None;
         self.dirty_since = None;
         self.pending_watch_rescan = false;
-        self.catalog_db = None;
-        // F2.8: the DB pipeline belongs to the library that created it.
-        self.db_ingest = None;
+        // F2.12: close the library's single writer before the next open creates a new one. The
+        // catalog store and the DB pipeline hold the same actor, so it is shut down exactly once.
+        self.close_db_writer();
         self.db_resume_started = false;
         let _ = self.shell.set_tray(uv_core::TrayState::Idle);
 
@@ -1989,15 +2089,12 @@ impl ServiceActor {
                 if let Some(mut w) = self.active_watcher.take() {
                     let _ = w.stop();
                 }
-                // F2.8: after the scan worker is joined nothing else uses the DB writer, so it can
-                // be drained and its thread joined.
-                if let Some(pipeline) = self.db_ingest.take()
-                    && let Err(err) = pipeline.db.shutdown()
-                {
-                    tracing::warn!(error = %err, "failed to shut down the ingest db writer");
-                }
+                // F2.8/F2.12: after the scan worker is joined nothing else uses the DB writer, so
+                // persist first (it goes through the shared writer) and only then drain/join it.
+                let persisted = self.persist_catalog();
+                self.close_db_writer();
                 let _ = self.shell.set_tray(uv_core::TrayState::Idle);
-                self.persist_catalog()
+                persisted
             }
         }
     }
@@ -2207,7 +2304,14 @@ impl ServiceActor {
 
         // D23: as soon as `library.db` exists it is the catalog source of truth; `library.json`
         // becomes an export/backup. Without a DB the legacy JSON path stays untouched.
-        let catalog_store = db_candidate.clone().map(CatalogDbStore::new);
+        // F2.12: one writer actor per library, shared by the catalog store and the ingest pipeline.
+        let catalog_store = match db_candidate.clone() {
+            Some(db_path) => {
+                let db = DbWriterActor::spawn(&db_path, WriterConfig::default())?;
+                Some(CatalogDbStore::with_handle(db))
+            }
+            None => None,
+        };
         let mut catalog = match &catalog_store {
             Some(store) => store.load()?,
             None => match read_catalog_with_recovery(&lib_dir)? {
@@ -2302,6 +2406,8 @@ impl ServiceActor {
         } else if should_auto_resume && let Some(lib_id) = lib_id_for_resume {
             let _ = self.scan_now(lib_id);
         }
+        // F2.12: publish the writer identity/queue once the ingest pipeline exists.
+        self.publish_db_writer_diag();
         Ok(())
     }
 
@@ -2882,6 +2988,8 @@ impl ServiceActor {
                 "no library is currently open".to_owned(),
             ));
         };
+        // F2.12: the scan writes through the same actor as the catalog store.
+        let db = store.db().clone();
         // `compute_embeddings` mirrors the legacy gate: headless/test runs use the M0 baseline
         // (probe/thumbnail/embedding, photo faces+OCR skipped), production runs the full pipeline.
         // TODO(F2.8 follow-up): map `enable_ocr`/`enable_face_detection`/`enable_speech` per stage
@@ -2892,7 +3000,7 @@ impl ServiceActor {
             IngestProfile::M0Default
         };
         let pipeline = DbIngestPipeline::open(
-            store.path(),
+            db,
             &lib_dir.join("cache"),
             Arc::clone(&self.toolbox.manager),
             profile,
@@ -4489,7 +4597,7 @@ impl ServiceActor {
         };
         entry.rating = rating.clamp(0, 5);
         self.refresh_paged_assets(Some(&[asset]));
-        self.persist_catalog()?;
+        self.persist_assets(&[asset])?;
         self.sync_snapshot();
         self.emit(AppEvent::AssetUpdated { asset });
         Ok(())
@@ -4504,7 +4612,7 @@ impl ServiceActor {
         };
         entry.favorite = !entry.favorite;
         self.refresh_paged_assets(Some(&[asset]));
-        self.persist_catalog()?;
+        self.persist_assets(&[asset])?;
         self.sync_snapshot();
         self.emit(AppEvent::AssetUpdated { asset });
         Ok(())
@@ -4546,7 +4654,7 @@ impl ServiceActor {
                 updated.push(*asset_id);
             }
         }
-        self.persist_catalog()?;
+        self.persist_assets(&updated)?;
         self.refresh_paged_assets(Some(&updated));
         self.sync_snapshot();
         for aid in updated {
@@ -4580,12 +4688,14 @@ impl ServiceActor {
         }
 
         cat.people.insert(person, trimmed);
+        let mut affected: Vec<AssetId> = Vec::new();
         for asset in &mut cat.assets {
             if asset.people.contains(&person) {
                 rebuild_text_blob(asset, &cat.tags, &cat.people);
+                affected.push(asset.id);
             }
         }
-        self.persist_catalog()?;
+        self.persist_assets(&affected)?;
         self.refresh_paged_assets(None);
         self.sync_snapshot();
         Ok(())
@@ -4641,7 +4751,7 @@ impl ServiceActor {
             }
         }
 
-        self.persist_catalog()?;
+        self.persist_assets(&updated_assets)?;
         self.refresh_paged_assets(Some(&updated_assets));
         self.sync_snapshot();
         for aid in updated_assets {
@@ -4698,7 +4808,7 @@ impl ServiceActor {
             if let Some(asset) = cat.assets.iter_mut().find(|a| a.id == aid) {
                 rebuild_text_blob(asset, &cat.tags, &cat.people);
             }
-            self.persist_catalog()?;
+            self.persist_assets(&[aid])?;
             self.refresh_paged_assets(Some(&[aid]));
             self.sync_snapshot();
             self.emit(AppEvent::AssetUpdated { asset: aid });
@@ -4728,7 +4838,7 @@ impl ServiceActor {
                 updated.push(asset.id);
             }
         }
-        self.persist_catalog()?;
+        self.persist_assets(&updated)?;
         self.refresh_paged_assets(Some(&updated));
         self.sync_snapshot();
         for aid in updated {
@@ -4951,13 +5061,8 @@ impl ServiceActor {
         // so a failing backup must not report the save as failed.
         if let Some(store) = &self.catalog_db {
             store.save(cat)?;
-            if let Err(err) = write_catalog_atomic(dir, cat) {
-                tracing::warn!(
-                    error = %err,
-                    path = %dir.display(),
-                    "failed to export the library.json backup after a database save"
-                );
-            }
+            self.record_db_save(store.last_save_stats());
+            self.export_json_backup();
             return Ok(());
         }
 
@@ -4974,6 +5079,55 @@ impl ServiceActor {
             }
         }
         Err(last_error.unwrap_or_else(|| UvError::Platform("persist catalog failed".to_owned())))
+    }
+
+    /// Persists only the assets a user edit touched (F2.12).
+    ///
+    /// In DB mode this writes just `ids` through the shared writer; the whole-catalog
+    /// [`ServiceActor::persist_catalog`] stays reserved for structural changes (roots, import,
+    /// prune, end of scan). JSON-only libraries keep the atomic full write, since JSON has no
+    /// incremental representation.
+    fn persist_assets(&self, ids: &[AssetId]) -> Result<(), UvError> {
+        let (Some(_dir), Some(cat)) = (&self.active_library_dir, &self.catalog) else {
+            return Ok(());
+        };
+        let Some(store) = &self.catalog_db else {
+            return self.persist_catalog();
+        };
+
+        let stats = store.save_assets(cat, ids)?;
+        self.record_db_save(stats);
+        // The JSON stays a backup/export; it is rewritten so a restore never loses the edit.
+        self.export_json_backup();
+        Ok(())
+    }
+
+    /// Records the counters of the last DB save and republishes the writer diagnostics (F2.12).
+    fn record_db_save(&self, stats: SaveStats) {
+        *self
+            .db_save_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
+        self.publish_db_writer_diag();
+    }
+
+    /// Publishes the identity/queue of the single writer that owns the open library (F2.12).
+    fn publish_db_writer_diag(&self) {
+        let diag = self.catalog_db.as_ref().map(|store| {
+            let db = store.db();
+            DbWriterDiagnostics {
+                writer_id: db.writer_id(),
+                ingest_writer_id: self
+                    .db_ingest
+                    .as_ref()
+                    .map(|pipeline| pipeline.db.writer_id()),
+                queue: db.writer_queue_stats(),
+            }
+        });
+        *self
+            .db_writer_diag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = diag;
     }
 
     fn mark_catalog_dirty(&mut self) {
