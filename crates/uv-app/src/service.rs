@@ -1374,7 +1374,7 @@ struct ServiceActor {
     active_scan_cancel: Option<CancelToken>,
     scan_worker: Option<JoinHandle<()>>,
     scan_generation: u64,
-    ingested_since_persist: usize,
+    dirty_since: Option<Instant>,
     last_volumes: Vec<VolumeInfo>,
     last_dependencies: DependencyStatus,
     runtime_settings: RuntimeSettings,
@@ -1434,7 +1434,7 @@ impl ServiceActor {
             active_scan_cancel: None,
             scan_worker: None,
             scan_generation: 0,
-            ingested_since_persist: 0,
+            dirty_since: None,
             last_volumes,
             last_dependencies,
             runtime_settings,
@@ -1514,6 +1514,12 @@ impl ServiceActor {
             if last_watcher_poll.elapsed() >= Duration::from_millis(500) {
                 last_watcher_poll = Instant::now();
                 self.poll_active_watcher();
+                if let Some(since) = self.dirty_since
+                    && since.elapsed() >= Duration::from_secs(30)
+                {
+                    self.dirty_since = None;
+                    self.persist_catalog_or_report();
+                }
             }
             match cmd_rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(cmd) => {
@@ -1544,7 +1550,7 @@ impl ServiceActor {
         }
         self.scan_generation = self.scan_generation.wrapping_add(1);
         self.scan_worker = None;
-        self.ingested_since_persist = 0;
+        self.dirty_since = None;
         self.pending_watch_rescan = false;
         let _ = self.shell.set_tray(uv_core::TrayState::Idle);
 
@@ -1831,7 +1837,7 @@ impl ServiceActor {
                         existing.face_entries = new_faces;
                         rebuild_text_blob(existing, &cat_mut.tags, &cat_mut.people);
                         added_id = Some(existing.id);
-                        self.ingested_since_persist += 1;
+                        self.mark_catalog_dirty();
                     } else if !cat_mut.assets.iter().any(|a| a.path == asset.path) {
                         asset.id = cat_mut.next_asset_id;
                         cat_mut.next_asset_id += 1;
@@ -1844,12 +1850,8 @@ impl ServiceActor {
                         rebuild_text_blob(&mut asset, &cat_mut.tags, &cat_mut.people);
                         cat_mut.assets.push(*asset);
                         added_id = Some(aid);
-                        self.ingested_since_persist += 1;
+                        self.mark_catalog_dirty();
                     }
-                }
-                if self.ingested_since_persist >= 10 {
-                    self.ingested_since_persist = 0;
-                    self.persist_catalog_or_report();
                 }
                 self.sync_snapshot();
                 if let Some(aid) = added_id {
@@ -1892,11 +1894,7 @@ impl ServiceActor {
                         asset.scenes = scenes;
                     }
                     rebuild_text_blob(asset, &cat_mut.tags, &cat_mut.people);
-                    self.ingested_since_persist += 1;
-                }
-                if self.ingested_since_persist >= 10 {
-                    self.ingested_since_persist = 0;
-                    self.persist_catalog_or_report();
+                    self.mark_catalog_dirty();
                 }
                 self.sync_snapshot();
                 self.emit(AppEvent::AssetUpdated { asset: asset_id });
@@ -1929,7 +1927,7 @@ impl ServiceActor {
                 }
                 self.active_scan_cancel = None;
                 self.scan_worker = None;
-                self.ingested_since_persist = 0;
+                self.dirty_since = None;
                 self.persist_catalog_or_report();
                 self.recompute_unused_cache_bytes();
                 self.sync_snapshot();
@@ -1943,7 +1941,7 @@ impl ServiceActor {
                 }
                 self.active_scan_cancel = None;
                 self.scan_worker = None;
-                self.ingested_since_persist = 0;
+                self.dirty_since = None;
                 if let Some(cat_mut) = self.catalog.as_mut() {
                     cluster_faces_in_catalog(cat_mut);
                     find_duplicates_and_best_shots(cat_mut);
@@ -4391,6 +4389,12 @@ impl ServiceActor {
         Err(last_error.unwrap_or_else(|| UvError::Platform("persist catalog failed".to_owned())))
     }
 
+    fn mark_catalog_dirty(&mut self) {
+        if self.dirty_since.is_none() {
+            self.dirty_since = Some(Instant::now());
+        }
+    }
+
     fn persist_catalog_or_report(&mut self) {
         if let Err(err) = self.persist_catalog() {
             tracing::error!(error = %err, "failed to persist library catalog");
@@ -4428,7 +4432,7 @@ fn write_catalog_atomic_with_backup(
 
     let json_path = catalog_json_path(dir);
     let tmp_path = catalog_tmp_path(dir);
-    let serialized = serde_json::to_string_pretty(catalog)
+    let serialized = serde_json::to_string(catalog)
         .map_err(|e| UvError::Platform(format!("serialize catalog: {e}")))?;
 
     {
