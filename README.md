@@ -72,11 +72,13 @@ O script [`installer/build-installer.ps1`](installer/build-installer.ps1) gera a
 .\installer\build-installer.ps1 -Variant All -Version 0.2.0 -SkipTests
 ```
 
-| Variante | Artefato | Conteúdo |
-|---|---|---|
-| Offline DirectML + CPU | `dist\UltraVision-Setup.exe` | Modelos + runtime DirectML/CPU |
-| Offline CUDA | `dist\UltraVision-Setup-CUDA.exe` | Modelos + runtime CUDA 13/cuDNN 9 |
-| Online | `dist\UltraVision-Setup-Online.exe` | Instalador leve; baixa modelos no setup |
+| Variante | Artefato | Tamanho | Conteúdo |
+|---|---|---:|---|
+| Offline DirectML + CPU | `dist\UltraVision-Setup.exe` | 1.514,77 MB | Modelos + runtime DirectML/CPU |
+| Offline CUDA | `dist\UltraVision-Setup-CUDA.exe` | 2.606,88 MB | Modelos + runtime CUDA 13/cuDNN 9 |
+| Online | `dist\UltraVision-Setup-Online.exe` | 19,71 MB | Instalador leve; baixa modelos no setup |
+
+Artefatos gerados em 2026-11-15 com a versão **0.2.0**.
 
 ## Desenvolvimento e verificação
 

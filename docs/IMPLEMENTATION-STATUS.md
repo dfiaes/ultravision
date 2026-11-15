@@ -93,6 +93,16 @@ Hardware: Ryzen 7 5800H, 31,4 GB, RTX 3060 Laptop 6 GB, NVMe, Windows 11 Pro.
 
 Detalhes: [`benchmarks/2026-11-14-f0-baseline.md`](benchmarks/2026-11-14-f0-baseline.md).
 
+## Artefatos de instalação (v0.2.0, 2026-11-15)
+
+| Variante | Arquivo | Tamanho |
+|---|---|---:|
+| Offline DirectML + CPU | `dist/UltraVision-Setup.exe` | 1.514,77 MB |
+| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.606,88 MB |
+| Online | `dist/UltraVision-Setup-Online.exe` | 19,71 MB |
+
+Os instaladores preservam `%LOCALAPPDATA%\UltraVision` e atualizam versões anteriores in-place.
+
 ## Como retomar
 
 1. Fechar F1.1 (modularização) e F1.2–F1.4 (resumo/`Arc`/cache) antes de F2.
