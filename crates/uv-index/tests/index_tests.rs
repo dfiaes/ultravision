@@ -109,6 +109,42 @@ fn i8_bytes(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+/// Little-endian `f32` bytes, the layout the app writes to `vec_<space>.embedding`.
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Inserts a raw stored vector exactly as the app does: bytes straight into
+/// `vec_<space>.embedding` and no `vec_full_blobs` row, so only the SQL row-scan fallback
+/// can serve it.
+fn seed_stored_vector(
+    conn: &rusqlite::Connection,
+    space: Space,
+    model: ModelId,
+    asset: AssetId,
+    embedding: Vec<u8>,
+    dim: usize,
+) -> i64 {
+    uv_db::SearchRepo::insert_vector(
+        conn,
+        &NewVectorEntry {
+            space,
+            embedding,
+            ref_kind: RefKind::Photo,
+            ref_id: Some(asset),
+            asset_id: asset,
+            scene_id: None,
+            frame_id: None,
+            ts_ms: None,
+            model_id: model.as_str().to_owned(),
+            dim: i32::try_from(dim).unwrap(),
+            created_at: 1000,
+            full_blob_f16: None,
+        },
+    )
+    .unwrap()
+}
+
 /// Inserts a vector the way the service does: `i8[dim]` search blob plus an `fp16` full blob.
 fn seed_vector(
     conn: &rusqlite::Connection,
@@ -1021,4 +1057,256 @@ fn matrix_decodes_face_f32_rows_without_full_blobs() {
     let hits = index.knn_matrix(Space::Face, &[1.0, 0.0, 0.0], 1).unwrap();
     assert_eq!(hits[0].0, face_asset);
     assert!((hits[0].1 - 1.0).abs() < 1e-3);
+}
+
+/// `f32[768]` vector with `e0 = a` and `e1 = b` (zeros elsewhere): the shape the app stores
+/// in `vec_visual.embedding`.
+fn basis_768(a: f32, b: f32) -> Vec<f32> {
+    let mut v = vec![0.0_f32; EMBEDDING_FULL_DIM];
+    v[0] = a;
+    v[1] = b;
+    v
+}
+
+/// Three `f32[768]` rows (like the app writes) plus an `i8[768]` query: the SQL fallback must
+/// decode them by size instead of comparing `blob.len()` with the i8 dimension.
+#[test]
+fn fallback_decodes_f32_stored_vectors_for_i8_query() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let dim = EMBEDDING_FULL_DIM;
+    index
+        .with_conn(|c| {
+            for (rel, values) in [
+                ("f1.jpg", basis_768(1.0, 0.0)),
+                ("f2.jpg", basis_768(0.6, 0.8)),
+                ("f3.jpg", basis_768(0.3, 0.953_939_2)),
+            ] {
+                let asset = seed_asset(c, "v1", rel, AssetKind::Photo, 100, 0, false);
+                seed_stored_vector(
+                    c,
+                    Space::Visual,
+                    model_ids::EMBED_GEMMA2_VISION,
+                    asset,
+                    f32_bytes(&values),
+                    dim,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let query = i8_bytes(&basis_768(1.0, 0.0));
+    assert_eq!(query.len(), dim, "i8[768] query, like `embed_query`");
+
+    let hits = index
+        .knn(&KnnQuery {
+            space: Space::Visual,
+            model: model_ids::EMBED_GEMMA2_VISION,
+            vector: &query,
+            dim,
+            k: 3,
+            filter: None,
+        })
+        .unwrap();
+
+    assert_eq!(hits.len(), 3, "f32 rows must be decoded, not dropped");
+    assert_eq!(
+        hits.iter().map(|n| n.vec_rowid).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "cosine order: 1.0 > 0.6 > 0.3"
+    );
+    let similarities: Vec<f32> = hits.iter().map(|n| 1.0 - n.distance).collect();
+    assert!(
+        similarities.iter().all(|s| *s > 0.0),
+        "similarities must be positive: {similarities:?}"
+    );
+    assert!((similarities[0] - 1.0).abs() < 1e-3);
+    assert!((similarities[1] - 0.6).abs() < 1e-3);
+    assert!((similarities[2] - 0.3).abs() < 1e-3);
+
+    // The fallback answered from SQLite and must not have materialized a matrix.
+    let stats = index.matrix_cache_stats().unwrap();
+    assert_eq!(stats.loads, 0);
+    assert_eq!(index.matrix_bytes(Space::Visual).unwrap(), 0);
+}
+
+/// The same space can hold `f32`, `f16` and `i8` rows; all of them must be comparable.
+#[test]
+fn fallback_compares_mixed_f32_f16_and_i8_rows() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let dim = EMBEDDING_FULL_DIM;
+    index
+        .with_conn(|c| {
+            let a1 = seed_asset(c, "v1", "m1.jpg", AssetKind::Photo, 100, 0, false);
+            let a2 = seed_asset(c, "v1", "m2.jpg", AssetKind::Photo, 200, 0, false);
+            let a3 = seed_asset(c, "v1", "m3.jpg", AssetKind::Photo, 300, 0, false);
+            let v1 = basis_768(1.0, 0.0);
+            let v2 = basis_768(0.6, 0.8);
+            let v3 = basis_768(0.3, 0.953_939_2);
+            seed_stored_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a1,
+                f32_bytes(&v1),
+                dim,
+            );
+            seed_stored_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a2,
+                encode_f16_slice(&v2),
+                dim,
+            );
+            seed_stored_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a3,
+                i8_bytes(&v3),
+                dim,
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let query = i8_bytes(&basis_768(1.0, 0.0));
+    let hits = index
+        .knn(&KnnQuery {
+            space: Space::Visual,
+            model: model_ids::EMBED_GEMMA2_VISION,
+            vector: &query,
+            dim,
+            k: 3,
+            filter: None,
+        })
+        .unwrap();
+
+    assert_eq!(hits.len(), 3, "f32 + f16 + i8 rows must all be scored");
+    assert_eq!(
+        hits.iter().map(|n| n.vec_rowid).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    let similarities: Vec<f32> = hits.iter().map(|n| 1.0 - n.distance).collect();
+    assert!((similarities[0] - 1.0).abs() < 1e-3, "f32 row");
+    assert!((similarities[1] - 0.6).abs() < 1e-3, "f16 row");
+    assert!((similarities[2] - 0.3).abs() < 1e-2, "i8 row");
+}
+
+/// A resident matrix keeps answering the query; `matrix_bytes`/cache counters do not move.
+#[test]
+fn fallback_decode_keeps_matrix_fast_path_and_cache_untouched() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let dim = EMBEDDING_FULL_DIM;
+    index
+        .with_conn(|c| {
+            for (rel, values) in [
+                ("c1.jpg", basis_768(1.0, 0.0)),
+                ("c2.jpg", basis_768(0.6, 0.8)),
+                ("c3.jpg", basis_768(0.3, 0.953_939_2)),
+            ] {
+                let asset = seed_asset(c, "v1", rel, AssetKind::Photo, 100, 0, false);
+                seed_stored_vector(
+                    c,
+                    Space::Visual,
+                    model_ids::EMBED_GEMMA2_VISION,
+                    asset,
+                    f32_bytes(&values),
+                    dim,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let query = i8_bytes(&basis_768(1.0, 0.0));
+    let q = KnnQuery {
+        space: Space::Visual,
+        model: model_ids::EMBED_GEMMA2_VISION,
+        vector: &query,
+        dim,
+        k: 3,
+        filter: None,
+    };
+
+    let from_rows = index.knn(&q).unwrap();
+    assert_eq!(from_rows.len(), 3);
+    assert_eq!(index.matrix_cache_stats().unwrap().loads, 0);
+
+    let matrix = index.load_matrix(Space::Visual).unwrap();
+    assert_eq!(matrix.dim, dim);
+    assert_eq!(matrix.rows(), 3);
+    let bytes = index.matrix_bytes(Space::Visual).unwrap();
+    assert_eq!(bytes, matrix.byte_size());
+
+    let from_matrix = index.knn(&q).unwrap();
+    assert_eq!(
+        from_matrix.iter().map(|n| n.vec_rowid).collect::<Vec<_>>(),
+        from_rows.iter().map(|n| n.vec_rowid).collect::<Vec<_>>(),
+        "matrix and row scan must agree on the order"
+    );
+    for (matrix_hit, row_hit) in from_matrix.iter().zip(&from_rows) {
+        assert!((matrix_hit.distance - row_hit.distance).abs() < 1e-2);
+    }
+
+    let stats = index.matrix_cache_stats().unwrap();
+    assert_eq!(stats.loads, 1, "knn reused the resident matrix");
+    assert_eq!(stats.hits, 1);
+    assert_eq!(stats.entries.len(), 1);
+    assert_eq!(index.matrix_bytes(Space::Visual).unwrap(), bytes);
+}
+
+/// A row whose blob length matches no known layout is skipped, never a panic or an error.
+#[test]
+fn fallback_skips_rows_with_incompatible_blob_len() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let dim = 4;
+    index
+        .with_conn(|c| {
+            let a1 = seed_asset(c, "v1", "ok.jpg", AssetKind::Photo, 100, 0, false);
+            let a2 = seed_asset(c, "v1", "bad.jpg", AssetKind::Photo, 200, 0, false);
+            seed_stored_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a1,
+                f32_bytes(&[1.0, 0.0, 0.0, 0.0]),
+                dim,
+            );
+            // 3 bytes for a `dim = 4` row: not i8 (4), f16 (8) or f32 (16).
+            seed_stored_vector(
+                c,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION,
+                a2,
+                vec![1, 2, 3],
+                dim,
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let query = i8_bytes(&[1.0, 0.0, 0.0, 0.0]);
+    let q = KnnQuery {
+        space: Space::Visual,
+        model: model_ids::EMBED_GEMMA2_VISION,
+        vector: &query,
+        dim,
+        k: 5,
+        filter: None,
+    };
+
+    let hits = index.knn(&q).unwrap();
+    assert_eq!(hits.len(), 1, "incompatible row must be skipped");
+    assert_eq!(hits[0].vec_rowid, 1);
+    assert!(hits[0].distance < 1e-3);
+
+    // The matrix path skips the same row and still answers the query.
+    let matrix = index.load_matrix(Space::Visual).unwrap();
+    assert_eq!(matrix.rows(), 1);
+    assert_eq!(matrix.skipped_rows, 1);
+    let from_matrix = index.knn(&q).unwrap();
+    assert_eq!(from_matrix.len(), 1);
+    assert_eq!(from_matrix[0].vec_rowid, 1);
 }

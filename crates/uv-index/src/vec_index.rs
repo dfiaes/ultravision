@@ -31,6 +31,13 @@ use uv_db::{SearchRepo, SqliteResultExt, now_unix_ms, open_in_memory, open_rw};
 /// and model, and silently fall back to the row scan otherwise (different model, unfiltered
 /// budget miss, or an `AssetFilter`, which the matrix scan does not push down). Writes
 /// (`upsert*`, `delete_asset`, `delete_space`) invalidate the affected matrices.
+///
+/// # Stored layouts (F2.15)
+///
+/// The row scan infers each `vec_<space>.embedding` dtype from its byte length (`i8`, `f16`
+/// or `f32` at the query's logical dimension) and compares every layout in `f32`, so the
+/// app-written `f32[768]` rows are reachable without the matrix. A row whose length matches
+/// no known layout is skipped, never reported as an error.
 pub struct SqliteVecIndex {
     conn: Arc<Mutex<Connection>>,
     matrices: Mutex<MatrixCache>,
@@ -281,13 +288,7 @@ impl SqliteVecIndex {
         q: &KnnQuery<'_>,
         full_query_f32: Option<&[f32]>,
     ) -> Result<Vec<Neighbor>, UvError> {
-        let query_f32: Vec<f32> = match q.space {
-            Space::Face => bytes_to_f32_vec(q.vector)?,
-            Space::Visual | Space::Audio | Space::Text => bytes_to_i8_vec(q.vector)
-                .iter()
-                .map(|&v| f32::from(v))
-                .collect(),
-        };
+        let query_f32 = decode_query_f32(q)?;
 
         let k_fetch = q.k.saturating_mul(5).max(50);
         let mut scored = scan_top_k(matrix, &query_f32, k_fetch);
@@ -440,43 +441,35 @@ impl SqliteVecIndex {
 
         let k_fetch = q.k.saturating_mul(5).max(50);
 
-        // Stage 1: fast vector scan in `int8[dim]` (or `f32[512]` for Face).
-        let mut stage1: Vec<Neighbor> = match q.space {
-            Space::Face => {
-                let q_f32 = bytes_to_f32_vec(q.vector)?;
-                candidates
-                    .iter()
-                    .filter_map(|(rowid, blob)| {
-                        let cand_f32 = bytes_to_f32_vec(blob).ok()?;
-                        if cand_f32.len() != q.dim {
-                            return None;
-                        }
-                        let cos = cosine_similarity_f32(&q_f32, &cand_f32).ok()?;
-                        Some(Neighbor {
-                            vec_rowid: *rowid,
-                            distance: (1.0 - cos).clamp(0.0, 2.0),
-                        })
-                    })
-                    .collect()
-            }
-            Space::Visual | Space::Audio | Space::Text => {
-                let q_i8 = bytes_to_i8_vec(q.vector);
-                candidates
-                    .iter()
-                    .filter_map(|(rowid, blob)| {
-                        if blob.len() != q.dim {
-                            return None;
-                        }
-                        let cand_i8 = bytes_to_i8_vec(blob);
-                        let cos = cosine_similarity_i8(&q_i8, &cand_i8);
-                        Some(Neighbor {
-                            vec_rowid: *rowid,
-                            distance: (1.0 - cos).clamp(0.0, 2.0),
-                        })
-                    })
-                    .collect()
-            }
-        };
+        // Stage 1: cosine over `vec_<space>.embedding`, decoded by byte length (F2.15).
+        //
+        // The same column holds different dtypes in the wild: `i8[dim]` quantized search
+        // vectors (what `embed_query` produces), legacy `f16[dim]` rows, and `f32[dim]` rows
+        // written by the app (`vec_visual.embedding` is `f32[768]`). Comparing every stored
+        // layout against `i8` used to drop the `f32` rows entirely, so the fallback returned
+        // no candidates. Both sides are now decoded to `f32` by size.
+        let q_f32 = decode_query_f32(q)?;
+        // `Some` only when the query itself is `i8[dim]`: i8-vs-i8 rows then keep the integer
+        // dot product (mathematically identical cosine, no per-row `f32` conversion).
+        let q_i8 = (q.vector.len() == q.dim).then(|| bytes_to_i8_vec(q.vector));
+
+        let mut stage1: Vec<Neighbor> = candidates
+            .iter()
+            .filter_map(|(rowid, blob)| {
+                let cos = if let Some(q_i8) = &q_i8
+                    && blob.len() == q.dim
+                {
+                    cosine_similarity_i8(q_i8, &bytes_to_i8_vec(blob))
+                } else {
+                    let cand_f32 = decode_vector_blob(blob, q.dim)?;
+                    cosine_similarity_f32(&q_f32, &cand_f32).ok()?
+                };
+                Some(Neighbor {
+                    vec_rowid: *rowid,
+                    distance: (1.0 - cos).clamp(0.0, 2.0),
+                })
+            })
+            .collect();
 
         stage1.sort_by(|a, b| {
             a.distance
@@ -493,11 +486,7 @@ impl SqliteVecIndex {
                     Some(full_q) if !full_q.is_empty() => {
                         truncate_and_l2_normalize(full_q, full_q.len())?
                     }
-                    _ => {
-                        let q_i8 = bytes_to_i8_vec(q.vector);
-                        let q_as_f32: Vec<f32> = q_i8.iter().map(|&v| v as f32).collect();
-                        truncate_and_l2_normalize(&q_as_f32, q_as_f32.len())?
-                    }
+                    _ => truncate_and_l2_normalize(&q_f32, q_f32.len())?,
                 };
 
                 for neighbor in &mut stage1 {
@@ -681,25 +670,62 @@ fn validate_vector_item(item: &VectorItem) -> Result<(), UvError> {
     Ok(())
 }
 
+/// Decodes one stored embedding `BLOB` into `f32`, inferring the dtype from its byte length.
+///
+/// `vec_<space>.embedding` holds more than one layout in the wild:
+///
+/// - `dim` bytes: quantized `i8[dim]` (the `embed_query` search vectors);
+/// - `dim * 2` bytes: little-endian `f16[dim]` (legacy rows);
+/// - `dim * 4` bytes: little-endian `f32[dim]` (what the app writes, e.g. `vec_visual.embedding`
+///   as `f32[768]`, and every `vec_face` row).
+///
+/// Returns `None` for a row whose byte length does not match any layout at `dim`: the row is
+/// simply incompatible with this query and must be skipped, never treated as an error.
+fn decode_vector_blob(blob: &[u8], dim: usize) -> Option<Vec<f32>> {
+    if dim == 0 {
+        return None;
+    }
+    if dim.checked_mul(4) == Some(blob.len()) {
+        bytes_to_f32_vec(blob).ok()
+    } else if dim.checked_mul(2) == Some(blob.len()) {
+        Some(decode_f16_bytes(blob))
+    } else if blob.len() == dim {
+        Some(bytes_to_i8_vec(blob).into_iter().map(f32::from).collect())
+    } else {
+        None
+    }
+}
+
+/// Decodes a kNN query payload to `f32` by byte length (see [`decode_vector_blob`]).
+///
+/// The logical dimension is always `q.dim`; only the storage layout varies (`i8`, `f16` or
+/// `f32`). This keeps `embed_query`'s `i8` payload and the face path's `f32` payload on the
+/// same comparison plane.
+fn decode_query_f32(q: &KnnQuery<'_>) -> Result<Vec<f32>, UvError> {
+    decode_vector_blob(q.vector, q.dim).ok_or_else(|| {
+        UvError::InvalidInput(format!(
+            "knn query vector byte len {} does not match an i8/f16/f32 layout for {:?} dim {}",
+            q.vector.len(),
+            q.space,
+            q.dim
+        ))
+    })
+}
+
 fn validate_knn_query(q: &KnnQuery<'_>) -> Result<(), UvError> {
     if q.dim == 0 {
         return Err(UvError::InvalidInput(
             "knn query dim must be greater than zero".to_owned(),
         ));
     }
-    let expected_bytes = match q.space {
-        Space::Face => q.dim.checked_mul(4),
-        Space::Visual | Space::Audio | Space::Text => Some(q.dim),
-    }
-    .ok_or_else(|| UvError::InvalidInput("knn query byte length overflow".to_owned()))?;
-
-    if q.vector.len() != expected_bytes {
+    // Accept any of the stored layouts (`i8`, `f16`, `f32`); `decode_query_f32` picks one.
+    let len = q.vector.len();
+    let known_layout =
+        len == q.dim || q.dim.checked_mul(2) == Some(len) || q.dim.checked_mul(4) == Some(len);
+    if !known_layout {
         return Err(UvError::InvalidInput(format!(
-            "knn query vector byte len {} does not match expected {} for {:?} dim {}",
-            q.vector.len(),
-            expected_bytes,
-            q.space,
-            q.dim
+            "knn query vector byte len {} does not match an i8/f16/f32 layout for {:?} dim {}",
+            len, q.space, q.dim
         )));
     }
     Ok(())
