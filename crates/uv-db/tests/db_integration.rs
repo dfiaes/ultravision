@@ -118,19 +118,70 @@ fn migrations_are_idempotent_and_db_check_passes_in_wal_mode() {
     let report = db_check(&conn).expect("db_check should pass");
     assert!(report.integrity_ok);
     assert!(report.foreign_keys_ok);
-    assert_eq!(report.schema_version, 1);
+    assert_eq!(report.schema_version, 2);
     assert_eq!(report.journal_mode.to_lowercase(), "wal");
 
     // Re-running migrations must be a safe idempotent no-op.
     let v = run_migrations(&mut conn).expect("idempotent re-migration should succeed");
-    assert_eq!(v, 1);
-    assert_eq!(db_check(&conn).unwrap().schema_version, 1);
+    assert_eq!(v, 2);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 2);
 
     // Read-only connection should read cleanly and reject writes.
     seed_volume(&conn, "vol-main");
     let ro = open_ro(&db_path).expect("open_ro should succeed");
     assert_eq!(VolumeRepo::list(&ro).unwrap().len(), 1);
     assert!(VolumeRepo::set_state(&ro, "vol-main", VolumeState::Offline, None).is_err());
+}
+
+#[test]
+fn migration_v2_adds_stage_status_tag_model_and_caption_fts() {
+    let conn = open_in_memory().expect("open_in_memory");
+    seed_volume(&conn, "vol-v2");
+    let asset = make_new_asset("vol-v2", "clips/v2.mp4", "v2.mp4", AssetKind::Video);
+    let asset_id = AssetRepo::upsert(&conn, &asset).expect("insert asset");
+
+    conn.execute(
+        "INSERT INTO asset_stage_status
+           (asset_id, stage, status, model_id, provider, mode, updated_at)
+         VALUES (?1, 'caption', 'done', 'vlm.florence2', 'CUDA', 'real', 1)",
+        [asset_id],
+    )
+    .expect("insert stage status");
+    let stage: (String, String) = conn
+        .query_row(
+            "SELECT status, model_id FROM asset_stage_status
+             WHERE asset_id = ?1 AND stage = 'caption'",
+            [asset_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read stage status");
+    assert_eq!(stage.0, "done");
+    assert_eq!(stage.1, "vlm.florence2");
+
+    let has_model_id: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('asset_tags') WHERE name = 'model_id'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("asset_tags has model_id");
+    assert_eq!(has_model_id, 1);
+
+    conn.execute(
+        "INSERT INTO asset_fts(rowid, file_name, note, tags, people, place, caption)
+         VALUES (?1, 'v2.mp4', '', '', '', '', 'um gato na praia')",
+        [asset_id + 1_000_000],
+    )
+    .expect("insert fts caption");
+    let caption: String = conn
+        .query_row(
+            "SELECT caption FROM asset_fts WHERE asset_fts MATCH 'gato'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query caption");
+    assert!(caption.contains("gato"));
+    assert_eq!(db_check(&conn).unwrap().schema_version, 2);
 }
 
 #[test]

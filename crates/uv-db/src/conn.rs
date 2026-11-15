@@ -6,6 +6,8 @@ use uv_core::UvError;
 
 const MIGRATION_0001_NAME: &str = "0001_init";
 const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_init.sql");
+const MIGRATION_0002_NAME: &str = "0002_provenance_and_caption";
+const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_provenance_and_caption.sql");
 
 /// Summary returned by [`db_check`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,36 +99,46 @@ pub fn run_migrations(conn: &mut Connection) -> Result<u32, UvError> {
     )
     .map_db()?;
 
-    let checksum = sha256_hex(MIGRATION_0001_SQL);
+    apply_migration(conn, 1, MIGRATION_0001_NAME, MIGRATION_0001_SQL)?;
+    apply_migration(conn, 2, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
+    Ok(2)
+}
+
+fn apply_migration(
+    conn: &mut Connection,
+    version: u32,
+    name: &str,
+    sql: &str,
+) -> Result<(), UvError> {
+    let checksum = sha256_hex(sql);
     let existing: Option<String> = conn
         .query_row(
-            "SELECT checksum FROM schema_migrations WHERE version = 1",
-            [],
+            "SELECT checksum FROM schema_migrations WHERE version = ?1",
+            [version],
             |row| row.get(0),
         )
         .optional()
         .map_db()?;
 
     match existing {
-        Some(found) if found == checksum => return Ok(1),
+        Some(found) if found == checksum => return Ok(()),
         Some(found) => {
             return Err(UvError::Database(format!(
-                "migration v1 checksum mismatch: expected {checksum}, found {found}"
+                "migration v{version} checksum mismatch: expected {checksum}, found {found}"
             )));
         }
         None => {}
     }
 
     let tx = conn.transaction().map_db()?;
-    tx.execute_batch(MIGRATION_0001_SQL).map_db()?;
+    tx.execute_batch(sql).map_db()?;
     tx.execute(
-        "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (1, ?1, ?2, ?3)",
-        rusqlite::params![MIGRATION_0001_NAME, checksum, now_unix_ms()],
+        "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![version, name, checksum, now_unix_ms()],
     )
     .map_db()?;
     tx.commit().map_db()?;
-
-    Ok(1)
+    Ok(())
 }
 
 /// Runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check` as required by Gate D2 (`uv-cli db check`).
