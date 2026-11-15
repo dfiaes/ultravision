@@ -10,6 +10,7 @@
 | O3 | 2026-11-14 | Eventos de scan carregam `library_dir` em vez de `library_id` | `LibraryId` é sempre `lib-1` no catálogo atual, então não distingue bibliotecas | Invalidação por geração + diretório; coberto por teste de troca durante scan |
 | D11 | 2026-11-14 | Fases 0–5 são o compromisso; F6 é backlog condicional | Decisão do usuário: F6 só entra se sobrar item diretamente ligado | Escopo de entrega e fechamento |
 | D12 | 2026-11-14 | Rotulagem da avaliação: manual no app + dinâmica por IA, sem vocabulário fixo e sem censura, com termos adultos, gírias PT-BR e inglês | Decisão do usuário; os rótulos dele são indispensáveis para a F3.1 | Altera F3.1, F3.3 e F3.4 |
+| O4 | 2026-11-15 | `F1.5` mantém a busca no ator, com debounce de 250 ms, cancelamento e cache de tokens/IDF; a thread própria fica para depois | Evita refatorar o compartilhamento do catálogo antes de `F1.3`; p95 de 65,8 ms em 10k já atende ≤ 150 ms | Worker dedicado entra em `F2.6`, com o `SearchOrchestrator` |
 
 ## Pendentes
 
