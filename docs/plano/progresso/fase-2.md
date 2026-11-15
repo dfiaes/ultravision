@@ -6,7 +6,7 @@
 |---|---|---|---|---|---|---|
 | F2.1 | Migração `0002`: proveniência/status por etapa, `asset_tags` com `source`/`confidence`/`model_id`, embeddings de rosto, legenda/tags no `asset_fts` | S | feito | ae4bd07 | migração v2; testes `uv-db`/`uv-cli`; `schema_version=2` | Rostos já em `vec_face`; legenda adicionada ao FTS |
 | F2.2 | Repositórios e testes para os campos novos; migração idempotente e reversível | S | feito | bc3e45d | migração v3; `StageStatusRepo`; `model_id` em tags; legenda no FTS; testes | Down migration explícita ainda pendente |
-| F2.3 | Importador `library.json` → `library.db`: dry-run, idempotente, preserva notas/favoritos/tags manuais/pessoas/rostos fixados; IA legada entra como `legacy_unverified`, fora do FTS e do ranking; JSON mantido como backup; relatório de contagens | S | pendente | — | — | Depende de D2 |
+| F2.3 | Importador `library.json` → `library.db`: dry-run, idempotente, preserva notas/favoritos/tags manuais/pessoas/rostos fixados; IA legada como `legacy_unverified`, fora do FTS/ranking; JSON como backup; relatório de contagens | S | feito | b3e8d80 | teste end-to-end idempotente; `xtask ci` verde | Importador no `uv-cli` |
 | F2.4 | Serviço grava pelo `DbWriterActor`; `LibraryCatalog` em memória deixa de ser fonte de verdade; transações e `busy_timeout` | S | pendente | — | — | — |
 | F2.5 | Grade paginada por consulta leve (keyset, não `OFFSET`); detalhes sob demanda no inspetor | S | pendente | — | — | — |
 | F2.6 | Busca do app passa pelo `SearchOrchestrator`; remover a busca BM25/vetorial duplicada; avaliar o caminho do app, não só o CLI | S | pendente | — | — | — |
