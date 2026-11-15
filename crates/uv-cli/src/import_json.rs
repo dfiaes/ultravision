@@ -14,8 +14,9 @@
 //!   otherwise; only a `done` stage enters `ocr_fts`/`transcript_fts`, so a legacy row is stored
 //!   with `legacy_unverified` provenance but stays out of search/ranking. The conversion mirrors
 //!   `CatalogDbStore`: scenes use the snippet index as `seq` and `rep_ts_ms` (or `start_ms`) as
-//!   `keyframe_ts_ms`, OCR uses a full-frame bbox (`0,0,1,1`) with NULL confidence/lang, and
-//!   transcript rows have NULL `lang` and no `transcript_words` (the snippet has no word timing).
+//!   `keyframe_ts_ms`; OCR keeps `bbox`/`confidence`/`lang` when the JSON has them (old JSON
+//!   without a bbox defaults to the whole frame `0,0,1,1`); transcript keeps `lang` and its model
+//!   id, and has no `transcript_words` (the snippet has no word timing).
 //! - `locked_person` is stored both as `faces.locked_person` and as a
 //!   `face_feedback(action = 'assign')` row, so the flag survives either read path.
 //! - `FaceSnippet.bbox` is `[x1, y1, largura, altura]`; the importer converts it to the
@@ -599,11 +600,11 @@ fn import_scenes(
     Ok(())
 }
 
-/// Writes the asset's OCR blocks, replacing a previous run (F2.14).
+/// Writes the asset's OCR blocks, replacing a previous run (F2.14/F2.20).
 ///
-/// The snippet has no geometry/confidence/lang: the row gets the whole-frame bbox (`0,0,1,1`) and
-/// NULL `confidence`/`lang`, exactly like the store. Only a `done` stage enters `ocr_fts`; a legacy
-/// row is stored but quarantined from search/ranking.
+/// `bbox`/`confidence`/`lang` come from the JSON when it has them; a snippet from old JSON without
+/// a bbox defaults to the whole frame (`0,0,1,1`), exactly like the store. Only a `done` stage
+/// enters `ocr_fts`; a legacy row is stored but quarantined from search/ranking.
 fn import_ocr_blocks(
     conn: &Connection,
     asset: &CatalogAsset,
@@ -629,13 +630,13 @@ fn import_ocr_blocks(
             scene_id: None,
             frame_id: None,
             ts_ms: block.ts_ms,
-            x1: 0.0,
-            y1: 0.0,
-            x2: 1.0,
-            y2: 1.0,
+            x1: f64::from(block.bbox[0]),
+            y1: f64::from(block.bbox[1]),
+            x2: f64::from(block.bbox[2]),
+            y2: f64::from(block.bbox[3]),
             text: text.to_owned(),
-            confidence: None,
-            lang: None,
+            confidence: block.confidence.map(f64::from),
+            lang: block.lang.clone(),
             model_id: model_id.to_owned(),
             created_at: now_ms,
         };
@@ -649,10 +650,11 @@ fn import_ocr_blocks(
     Ok(())
 }
 
-/// Writes the asset's transcript segments, replacing a previous run (F2.14).
+/// Writes the asset's transcript segments, replacing a previous run (F2.14/F2.20).
 ///
-/// `lang` is NULL and `transcript_words` is empty (the snippet has no word timing). Only a `done`
-/// stage enters `transcript_fts`; legacy segments are stored but quarantined.
+/// `lang` and the per-segment model id come from the JSON when present; old JSON has neither, so
+/// the `asr` stage model id is used. `transcript_words` is empty (the snippet has no word timing).
+/// Only a `done` stage enters `transcript_fts`; legacy segments are stored but quarantined.
 fn import_transcript(
     conn: &Connection,
     asset: &CatalogAsset,
@@ -667,7 +669,7 @@ fn import_transcript(
 
     let stage = &asset.stages.asr;
     let searchable = stage.status == StageStatus::Done;
-    let model_id = stage.model_id.as_deref().unwrap_or(ASR_MODEL_FALLBACK);
+    let stage_model = stage.model_id.as_deref().unwrap_or(ASR_MODEL_FALLBACK);
     for segment in &asset.transcript_segments {
         let text = segment.text.trim();
         if text.is_empty() {
@@ -679,11 +681,14 @@ fn import_transcript(
             start_ms: segment.start_ms,
             end_ms: segment.end_ms,
             text: text.to_owned(),
-            lang: None,
+            lang: segment.lang.clone(),
             speaker_label: None,
             avg_logprob: None,
             no_speech_prob: None,
-            model_id: model_id.to_owned(),
+            model_id: segment
+                .model_id
+                .clone()
+                .unwrap_or_else(|| stage_model.to_owned()),
             created_at: now_ms,
             words: Vec::new(),
         };

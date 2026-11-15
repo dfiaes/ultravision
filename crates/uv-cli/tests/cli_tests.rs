@@ -800,11 +800,15 @@ fn with_media_artifacts(mut asset: CatalogAsset) -> CatalogAsset {
             block_id: 1,
             ts_ms: 500,
             text: "PRAIA CENTRAL".to_owned(),
+            bbox: [0.1, 0.2, 0.3, 0.4],
+            confidence: Some(0.87),
+            lang: Some("pt".to_owned()),
         },
         OcrSnippet {
             block_id: 2,
             ts_ms: 3_500,
             text: "SAIDA".to_owned(),
+            ..OcrSnippet::default()
         },
     ];
     asset.transcript_segments = vec![
@@ -813,12 +817,15 @@ fn with_media_artifacts(mut asset: CatalogAsset) -> CatalogAsset {
             start_ms: 0,
             end_ms: 2_000,
             text: "bom dia".to_owned(),
+            lang: Some("pt".to_owned()),
+            model_id: Some("asr.parakeet".to_owned()),
         },
         TranscriptSnippet {
             segment_id: 2,
             start_ms: 3_000,
             end_ms: 5_000,
             text: "até logo".to_owned(),
+            ..TranscriptSnippet::default()
         },
     ];
     asset
@@ -854,6 +861,10 @@ fn import_json_round_trips_scenes_ocr_and_transcript() {
     legacy.id = 2;
     legacy.ocr_blocks[0].text = "LEGADOTEXTO".to_owned();
     legacy.transcript_segments[0].text = "fala legada".to_owned();
+    // Old JSON carries neither a per-segment model id nor a language: the importer must fall back
+    // to the stage model id and leave `lang` NULL instead of inventing values (F2.20).
+    legacy.transcript_segments[0].model_id = None;
+    legacy.transcript_segments[0].lang = None;
 
     let catalog = LibraryCatalog {
         library_id: LibraryId::new("lib-media"),
@@ -930,10 +941,20 @@ fn import_json_round_trips_scenes_ocr_and_transcript() {
     );
     assert_eq!(ocr[0].ts_ms, 500);
     assert_eq!(ocr[0].model_id, "ocr.ppocrv6");
+    // F2.20: bbox/confidence/lang come from the JSON, not from a hardcoded default.
+    assert!((ocr[0].x1 - 0.1).abs() < 1e-6);
+    assert!((ocr[0].y1 - 0.2).abs() < 1e-6);
+    assert!((ocr[0].x2 - 0.3).abs() < 1e-6);
+    assert!((ocr[0].y2 - 0.4).abs() < 1e-6);
+    assert!((ocr[0].confidence.expect("confidence") - 0.87).abs() < 1e-6);
+    assert_eq!(ocr[0].lang.as_deref(), Some("pt"));
+    // A block without geometry keeps the documented whole-frame default.
     assert_eq!(
-        (ocr[0].x1, ocr[0].y1, ocr[0].x2, ocr[0].y2),
+        (ocr[1].x1, ocr[1].y1, ocr[1].x2, ocr[1].y2),
         (0.0, 0.0, 1.0, 1.0)
     );
+    assert_eq!(ocr[1].confidence, None);
+    assert_eq!(ocr[1].lang, None);
     let legacy_ocr = uv_db::SearchRepo::list_ocr_blocks_for_asset(&conn, legacy_asset.id).unwrap();
     assert_eq!(legacy_ocr[0].model_id, "ocr.unknown");
 
@@ -947,6 +968,10 @@ fn import_json_round_trips_scenes_ocr_and_transcript() {
         vec![("bom dia", 0, 2_000), ("até logo", 3_000, 5_000)]
     );
     assert_eq!(segments[0].model_id, "asr.parakeet");
+    assert_eq!(segments[0].lang.as_deref(), Some("pt"));
+    // No per-segment model id in the JSON: the `asr` stage id is used.
+    assert_eq!(segments[1].model_id, "asr.parakeet");
+    assert_eq!(segments[1].lang, None);
     let legacy_segments =
         uv_db::SearchRepo::list_transcript_segments_for_asset(&conn, legacy_asset.id).unwrap();
     assert_eq!(legacy_segments[0].model_id, "asr.unknown");

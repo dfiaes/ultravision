@@ -14,13 +14,13 @@
 //! `uv-app/src/service/**`. No UI module talks to SQLite.
 //!
 //! Scope notes (deliberate, documented instead of inventing data):
-//! - Scenes, OCR blocks and transcript segments round-trip through `library.db` (F2.14). The
+//! - Scenes, OCR blocks and transcript segments round-trip through `library.db` (F2.14/F2.20). The
 //!   catalog snippets carry only what the app model has: scenes lose `seq`/`detector`/`threshold`
-//!   and keep `rep_ts_ms` = `scenes.keyframe_ts_ms`; OCR keeps `ts_ms`/`text` and re-writes a
-//!   full-frame bbox (`0,0,1,1`) with `confidence`/`lang` NULL; transcript keeps
-//!   `start_ms`/`end_ms`/`text` and re-writes `lang` NULL and the stage model id. Per-word timing
-//!   (`transcript_words`) and the `scene_id` links are not reconstructed because the snippets have
-//!   no field for them; the next reindex (F3.10) repopulates both.
+//!   and keep `rep_ts_ms` = `scenes.keyframe_ts_ms`; OCR keeps `ts_ms`/`text`, the
+//!   `[x1, y1, x2, y2]` corners, `confidence` and `lang` (old JSON without a bbox defaults to the
+//!   whole frame `0,0,1,1`); transcript keeps `start_ms`/`end_ms`/`text`, `lang` and its model id.
+//!   Per-word timing (`transcript_words`) and the `scene_id` links are not reconstructed because
+//!   the snippets have no field for them; the next reindex (F3.10) repopulates both.
 //! - Rows of `scenes`/`ocr_blocks`/`transcript_segments` are replaced when their stage is terminal
 //!   (`done`, `skipped`, `failed`, `legacy_unverified`) and left untouched while it is
 //!   `pending`/`running`, mirroring the vector rule: an in-flight ingest must not lose what it just
@@ -988,6 +988,15 @@ fn load_loaded_asset(
             block_id: block.id,
             ts_ms: block.ts_ms,
             text: block.text,
+            // `ocr_blocks` stores corners; the snippet uses the same `[x1, y1, x2, y2]` order.
+            bbox: [
+                block.x1 as f32,
+                block.y1 as f32,
+                block.x2 as f32,
+                block.y2 as f32,
+            ],
+            confidence: block.confidence.map(|confidence| confidence as f32),
+            lang: block.lang,
         })
         .collect();
     let transcript_segments: Vec<TranscriptSnippet> =
@@ -998,6 +1007,8 @@ fn load_loaded_asset(
                 start_ms: segment.start_ms,
                 end_ms: segment.end_ms,
                 text: segment.text,
+                lang: segment.lang,
+                model_id: Some(segment.model_id),
             })
             .collect();
 
@@ -1403,10 +1414,11 @@ fn sync_scenes(
     SceneRepo::upsert_batch(conn, asset_id, &scenes).map(|ids| ids.len())
 }
 
-/// Replaces the asset's `ocr_blocks` rows with the catalog snippets (F2.14).
+/// Replaces the asset's `ocr_blocks` rows with the catalog snippets (F2.14/F2.20).
 ///
-/// The snippet only carries `ts_ms`/`text`, so every row gets a full-frame bbox (`0,0,1,1`) and
-/// NULL `confidence`/`lang`; `model_id` comes from the `ocr` stage. Only a `done` stage syncs
+/// `bbox`/`confidence`/`lang` come from the snippet, so a rating edit no longer degrades real
+/// ingest geometry. A snippet deserialized from old JSON has no bbox and defaults to the whole
+/// frame (`0,0,1,1`); `model_id` still comes from the `ocr` stage. Only a `done` stage syncs
 /// `ocr_fts` — anything else is stored but quarantined from search/ranking.
 fn sync_ocr_blocks(
     conn: &Connection,
@@ -1434,15 +1446,13 @@ fn sync_ocr_blocks(
             scene_id: None,
             frame_id: None,
             ts_ms: block.ts_ms,
-            // The catalog snippet has no geometry (F2.14): use the whole frame instead of
-            // inventing a region.
-            x1: 0.0,
-            y1: 0.0,
-            x2: 1.0,
-            y2: 1.0,
+            x1: f64::from(block.bbox[0]),
+            y1: f64::from(block.bbox[1]),
+            x2: f64::from(block.bbox[2]),
+            y2: f64::from(block.bbox[3]),
             text: text.to_owned(),
-            confidence: None,
-            lang: None,
+            confidence: block.confidence.map(f64::from),
+            lang: block.lang.clone(),
             model_id: model_id.to_owned(),
             created_at: now_ms,
         };
@@ -1456,10 +1466,11 @@ fn sync_ocr_blocks(
     Ok(written)
 }
 
-/// Replaces the asset's `transcript_segments` rows with the catalog snippets (F2.14).
+/// Replaces the asset's `transcript_segments` rows with the catalog snippets (F2.14/F2.20).
 ///
-/// `lang` is NULL and the model id comes from the `asr` stage; `transcript_words` is not written
-/// because the snippet has no word timing. Only a `done` stage syncs `transcript_fts`.
+/// `lang` and the per-segment `model_id` come from the snippet when present; a snippet from old
+/// JSON has neither, so the `asr` stage model id is used. `transcript_words` is not written because
+/// the snippet has no word timing. Only a `done` stage syncs `transcript_fts`.
 fn sync_transcript(
     conn: &Connection,
     asset_id: AssetId,
@@ -1473,7 +1484,7 @@ fn sync_transcript(
 
     SearchRepo::delete_transcript_segments_for_asset(conn, asset_id)?;
 
-    let model_id = stage.model_id.as_deref().unwrap_or(ASR_MODEL_FALLBACK);
+    let stage_model = stage.model_id.as_deref().unwrap_or(ASR_MODEL_FALLBACK);
     let searchable = stage.is_done();
     let mut written = 0;
     for segment in &asset.transcript_segments {
@@ -1487,11 +1498,14 @@ fn sync_transcript(
             start_ms: segment.start_ms,
             end_ms: segment.end_ms,
             text: text.to_owned(),
-            lang: None,
+            lang: segment.lang.clone(),
             speaker_label: None,
             avg_logprob: None,
             no_speech_prob: None,
-            model_id: model_id.to_owned(),
+            model_id: segment
+                .model_id
+                .clone()
+                .unwrap_or_else(|| stage_model.to_owned()),
             created_at: now_ms,
             words: Vec::new(),
         };

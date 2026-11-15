@@ -88,14 +88,50 @@ pub struct TranscriptSnippet {
     pub start_ms: TsMs,
     pub end_ms: TsMs,
     pub text: String,
+    /// Language reported by the transcriber, when it reported one (F2.20).
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// Model that produced this segment, when known (F2.20). Legacy JSON has no value, so the
+    /// store falls back to the `asr` stage model id.
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 /// Time-aligned OCR text block attached to an asset.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OcrSnippet {
     pub block_id: i64,
     pub ts_ms: TsMs,
     pub text: String,
+    /// Normalized `[x1, y1, x2, y2]` corners, the same convention as the `ocr_blocks` columns
+    /// (unlike [`FaceSnippet::bbox`], which is `[x1, y1, largura, altura]`). JSON written before
+    /// F2.20 has no bbox and deserializes to the whole frame (`[0, 0, 1, 1]`).
+    #[serde(default = "default_ocr_bbox")]
+    pub bbox: [f32; 4],
+    /// Detector confidence, when known (F2.20).
+    #[serde(default)]
+    pub confidence: Option<f32>,
+    /// Detected language, when known (F2.20).
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+impl Default for OcrSnippet {
+    fn default() -> Self {
+        Self {
+            block_id: 0,
+            ts_ms: 0,
+            text: String::new(),
+            bbox: default_ocr_bbox(),
+            confidence: None,
+            lang: None,
+        }
+    }
+}
+
+/// Whole-frame OCR bbox used when a snippet carries no geometry (old JSON, F2.20).
+fn default_ocr_bbox() -> [f32; 4] {
+    [0.0, 0.0, 1.0, 1.0]
 }
 
 /// Detected video scene boundary.
@@ -3755,6 +3791,14 @@ impl ServiceActor {
                                             block_id: next_id,
                                             ts_ms: late_ts,
                                             text: trimmed.to_owned(),
+                                            bbox: [
+                                                line.bbox.x1,
+                                                line.bbox.y1,
+                                                line.bbox.x2,
+                                                line.bbox.y2,
+                                            ],
+                                            confidence: Some(line.confidence),
+                                            lang: line.lang.clone(),
                                         });
                                     }
                                 }
@@ -5243,6 +5287,9 @@ fn extract_ocr_and_faces(
                             block_id: next_id,
                             ts_ms,
                             text: trimmed.to_owned(),
+                            bbox: [line.bbox.x1, line.bbox.y1, line.bbox.x2, line.bbox.y2],
+                            confidence: Some(line.confidence),
+                            lang: line.lang.clone(),
                         });
                     }
                 }
@@ -5334,6 +5381,8 @@ fn extract_speech_snippets(
         };
         match asr.transcribe(&sub_audio, &opts, &|_| {}, &cancel) {
             Ok(tx) => {
+                let lang = Some(tx.lang.clone()).filter(|lang| !lang.trim().is_empty());
+                let model_id = Some(asr.model_id().to_string());
                 for seg in tx.segments {
                     let text = seg.text.trim();
                     if !text.is_empty() {
@@ -5346,6 +5395,8 @@ fn extract_speech_snippets(
                             start_ms: abs_start,
                             end_ms: abs_end,
                             text: text.to_owned(),
+                            lang: lang.clone(),
+                            model_id: model_id.clone(),
                         });
                     }
                 }
@@ -6249,12 +6300,14 @@ mod policy_tests {
                 block_id: 1,
                 ts_ms: 0,
                 text: "placa vermelha".into(),
+                ..OcrSnippet::default()
             }],
             transcript_segments: vec![TranscriptSnippet {
                 segment_id: 1,
                 start_ms: 0,
                 end_ms: 1,
                 text: "fala antiga".into(),
+                ..TranscriptSnippet::default()
             }],
             ..Default::default()
         };

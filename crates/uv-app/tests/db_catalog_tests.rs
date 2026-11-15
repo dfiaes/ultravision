@@ -395,11 +395,16 @@ fn media_catalog(root: &Path) -> LibraryCatalog {
                 block_id: 1,
                 ts_ms: 500,
                 text: "PRAIA CENTRAL".to_owned(),
+                bbox: [0.1, 0.2, 0.3, 0.4],
+                confidence: Some(0.87),
+                lang: Some("pt".to_owned()),
             },
             OcrSnippet {
                 block_id: 2,
                 ts_ms: 3_500,
                 text: "SAIDA".to_owned(),
+                // No geometry reported: the documented whole-frame default.
+                ..OcrSnippet::default()
             },
         ],
         transcript_segments: vec![
@@ -408,12 +413,15 @@ fn media_catalog(root: &Path) -> LibraryCatalog {
                 start_ms: 0,
                 end_ms: 2_000,
                 text: "bom dia".to_owned(),
+                lang: Some("pt".to_owned()),
+                model_id: Some("asr.parakeet".to_owned()),
             },
             TranscriptSnippet {
                 segment_id: 2,
                 start_ms: 3_000,
                 end_ms: 5_000,
                 text: "até logo".to_owned(),
+                ..TranscriptSnippet::default()
             },
         ],
         stages: AssetStages {
@@ -505,6 +513,14 @@ fn scenes_ocr_and_transcript_round_trip_through_library_db() {
             .collect::<Vec<_>>(),
         vec![500, 3_500]
     );
+    // F2.20: the real geometry/confidence/language survive the round trip.
+    assert_eq!(asset.ocr_blocks[0].bbox, [0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(asset.ocr_blocks[0].confidence, Some(0.87));
+    assert_eq!(asset.ocr_blocks[0].lang.as_deref(), Some("pt"));
+    // The block without geometry keeps the documented whole-frame default.
+    assert_eq!(asset.ocr_blocks[1].bbox, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(asset.ocr_blocks[1].confidence, None);
+    assert_eq!(asset.ocr_blocks[1].lang, None);
 
     let segments: Vec<(&str, i64, i64)> = asset
         .transcript_segments
@@ -515,9 +531,20 @@ fn scenes_ocr_and_transcript_round_trip_through_library_db() {
         segments,
         vec![("bom dia", 0, 2_000), ("até logo", 3_000, 5_000)]
     );
+    assert_eq!(asset.transcript_segments[0].lang.as_deref(), Some("pt"));
+    assert_eq!(
+        asset.transcript_segments[0].model_id.as_deref(),
+        Some("asr.parakeet")
+    );
+    assert_eq!(asset.transcript_segments[1].lang, None);
+    // The second segment had no model id, so it round-trips the stage model id.
+    assert_eq!(
+        asset.transcript_segments[1].model_id.as_deref(),
+        Some(model_ids::ASR_PARAKEET_V3.as_str())
+    );
 
     // The documented conversion: `rep_ts_ms` -> `keyframe_ts_ms`, snippet index -> `seq`, the
-    // stage model id -> `detector`, and the whole-frame bbox for OCR (the snippet has none).
+    // stage model id -> `detector`, and the OCR bbox straight from the snippet.
     {
         let conn = uv_db::open_rw(&db_path).expect("open library.db for verification");
         let (seq, keyframe, detector): (i64, i64, String) = conn
@@ -536,7 +563,19 @@ fn scenes_ocr_and_transcript_round_trip_through_library_db() {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .expect("read OCR bbox");
-        assert_eq!((x1, y1, x2, y2), (0.0, 0.0, 1.0, 1.0));
+        assert!((x1 - 0.1).abs() < 1e-6);
+        assert!((y1 - 0.2).abs() < 1e-6);
+        assert!((x2 - 0.3).abs() < 1e-6);
+        assert!((y2 - 0.4).abs() < 1e-6);
+        let (confidence, lang): (Option<f64>, Option<String>) = conn
+            .query_row(
+                "SELECT confidence, lang FROM ocr_blocks WHERE text = 'PRAIA CENTRAL'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read OCR metadata");
+        assert!((confidence.expect("confidence") - 0.87).abs() < 1e-6);
+        assert_eq!(lang.as_deref(), Some("pt"));
         assert!(
             !uv_db::SearchRepo::search_ocr_fts(&conn, "praia", 10)
                 .expect("search OCR")
@@ -555,15 +594,58 @@ fn scenes_ocr_and_transcript_round_trip_through_library_db() {
     store.save(&loaded).expect("re-save loaded catalog");
     assert_eq!(media_row_counts(&db_path), (2, 2, 2, 2, 2));
 
-    // The incremental path (used by user edits) also mirrors the snippets.
+    // F2.20: a rating edit goes through `save_assets` and must not degrade the OCR evidence.
+    let mut edited = loaded.clone();
+    edited.assets[0].rating = 5;
     store
-        .save_assets(&loaded, &[1])
+        .save_assets(&edited, &[1])
         .expect("incremental save of the video");
     assert_eq!(media_row_counts(&db_path), (2, 2, 2, 2, 2));
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db after the rating edit");
+        let (rating, x1, y1, x2, y2, confidence, lang): (
+            i64,
+            f64,
+            f64,
+            f64,
+            f64,
+            Option<f64>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT a.rating, o.x1, o.y1, o.x2, o.y2, o.confidence, o.lang
+                 FROM ocr_blocks o JOIN assets a ON a.id = o.asset_id
+                 WHERE o.text = 'PRAIA CENTRAL'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .expect("read OCR metadata after the rating edit");
+        assert_eq!(rating, 5, "the rating edit must be persisted");
+        assert!((x1 - 0.1).abs() < 1e-6);
+        assert!((y1 - 0.2).abs() < 1e-6);
+        assert!((x2 - 0.3).abs() < 1e-6);
+        assert!((y2 - 0.4).abs() < 1e-6);
+        assert!((confidence.expect("confidence") - 0.87).abs() < 1e-6);
+        assert_eq!(lang.as_deref(), Some("pt"));
+    }
 
     let reloaded = store.load().expect("reload after incremental save");
     let asset = reloaded.assets.first().expect("reloaded video");
+    assert_eq!(asset.rating, 5);
     assert_eq!(asset.scenes.len(), 2);
+    assert_eq!(asset.ocr_blocks[0].bbox, [0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(asset.ocr_blocks[0].confidence, Some(0.87));
+    assert_eq!(asset.ocr_blocks[0].lang.as_deref(), Some("pt"));
     assert_eq!(
         asset
             .ocr_blocks
@@ -580,6 +662,7 @@ fn scenes_ocr_and_transcript_round_trip_through_library_db() {
             .collect::<Vec<_>>(),
         vec!["bom dia", "até logo"]
     );
+    assert_eq!(asset.transcript_segments[0].lang.as_deref(), Some("pt"));
 }
 
 #[test]
