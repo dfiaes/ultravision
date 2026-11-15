@@ -10,7 +10,7 @@
 |---|---|---:|
 | F0 — Integridade e gate | **concluída** | 19/19 |
 | F1 — Responsividade sobre JSON | parcial | 8/15 |
-| F2 — SQLite como armazenamento único | em andamento | 13/18 |
+| F2 — SQLite como armazenamento único | em andamento | 17/19 |
 | F3 — Qualidade de busca/tags | pendente | 0/10 |
 | F4 — Throughput | pendente | 0/8 |
 | F5 — UX e produto | pendente | 0/14 |
