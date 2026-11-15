@@ -3607,12 +3607,12 @@ impl ServiceActor {
                 bm25_score += 2.0;
             }
 
-            // Exact filename match bonus
+            // Explicit, low-weight lexical filename bonus (never part of the semantic blob).
             let norm_fn = normalize_ptbr(&asset.file_name);
             let fn_matched =
                 !norm_query.is_empty() && (norm_fn == norm_query || norm_fn.contains(&norm_query));
             if fn_matched {
-                bm25_score += 1.5;
+                bm25_score += 0.4;
                 if evidence.is_empty() {
                     evidence.push(Evidence::Meta {
                         label: "arquivo".to_owned(),
@@ -5245,7 +5245,9 @@ fn build_asset_text_blob(
     tags: &HashMap<TagId, String>,
     people: &HashMap<PersonId, String>,
 ) -> String {
-    let mut parts = vec![asset.file_name.clone(), asset.rel_path.clone()];
+    // File names and paths are not semantic evidence. They get a separate, low-weight
+    // lexical bonus in `search` instead of contaminating the catalog blob.
+    let mut parts = Vec::new();
     if asset.stages.caption.is_done()
         && let Some(cap) = &asset.ai_caption
     {
@@ -5517,6 +5519,29 @@ mod policy_tests {
         assert!(blob.contains("praia"));
         assert!(blob.contains("placa vermelha"));
         assert!(blob.contains("fala antiga"));
+    }
+
+    #[test]
+    fn text_blob_is_independent_of_file_names() {
+        let mut first = CatalogAsset {
+            file_name: "praia_secreta.jpg".into(),
+            rel_path: "root/praia_secreta.jpg".into(),
+            ai_caption: Some("uma legenda neutra".into()),
+            ..Default::default()
+        };
+        first.stages.caption = StageProvenance::done();
+        let mut second = first.clone();
+        second.file_name = "nome_qualquer.jpg".into();
+        second.rel_path = "root/nome_qualquer.jpg".into();
+
+        let tags = HashMap::new();
+        let people = HashMap::new();
+        let blob_a = build_asset_text_blob(&first, &tags, &people);
+        let blob_b = build_asset_text_blob(&second, &tags, &people);
+
+        assert_eq!(blob_a, blob_b);
+        assert!(!blob_a.contains("praia_secreta"));
+        assert!(blob_a.contains("uma legenda neutra"));
     }
 
     #[test]
