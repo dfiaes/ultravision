@@ -547,6 +547,12 @@ fn test_is_asset_fully_indexed_logic() {
     // If thumb file is deleted:
     fs::remove_file(cache_dir.join(thumb256)).unwrap();
     assert!(!is_asset_fully_indexed(&asset, &settings, true, &cache_dir));
+
+    // Formats with no decoder are marked once and not retried forever.
+    asset.preview_unavailable = true;
+    asset.thumb_256_path = None;
+    asset.thumb_1024_path = None;
+    assert!(is_asset_fully_indexed(&asset, &settings, true, &cache_dir));
 }
 
 #[test]

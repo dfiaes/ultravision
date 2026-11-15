@@ -258,6 +258,9 @@ pub struct CatalogAsset {
     pub thumb_256_path: Option<String>,
     #[serde(default)]
     pub thumb_1024_path: Option<String>,
+    /// True when the source format has no decoder available and no preview can be generated.
+    #[serde(default)]
+    pub preview_unavailable: bool,
     #[serde(default)]
     pub ai_caption: Option<String>,
     #[serde(default)]
@@ -421,8 +424,10 @@ pub fn is_asset_fully_indexed(
         return false;
     }
 
-    // 2. Verify thumbnails exist for visual media (Photo / Video)
-    if asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video {
+    // 2. Verify thumbnails exist for visual media (Photo / Video), unless the format has no decoder.
+    if (asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video)
+        && !asset.preview_unavailable
+    {
         let Some(t256) = &asset.thumb_256_path else {
             return false;
         };
@@ -2372,6 +2377,7 @@ impl ServiceActor {
         let mut faces_done = false;
         let mut asr_done = false;
         let mut scenes_done = false;
+        let mut preview_unavailable = false;
 
         match kind {
             AssetKind::Photo => {
@@ -2411,6 +2417,7 @@ impl ServiceActor {
                 if hires_ok {
                     thumb_1024_path = Some(rel_1024.to_string_lossy().replace('\\', "/"));
                 }
+                preview_unavailable = thumb_256_path.is_none() && thumb_1024_path.is_none();
 
                 if compute_embeddings {
                     let analysis_path = if hires_ok && out_1024.is_file() {
@@ -2581,6 +2588,7 @@ impl ServiceActor {
                 if hires_ok {
                     thumb_1024_path = Some(rel_1024.to_string_lossy().replace('\\', "/"));
                 }
+                preview_unavailable = thumb_res.is_err() && !hires_ok;
 
                 if let Ok(details) = thumb_res {
                     dominant_color = details.result.dominant_color;
@@ -2803,6 +2811,7 @@ impl ServiceActor {
             aspect_ratio,
             thumb_256_path,
             thumb_1024_path,
+            preview_unavailable,
             ai_caption,
             ai_tags,
             rating: 0,

@@ -1826,6 +1826,13 @@ impl UltraVisionGui {
                             .small()
                             .color(Color32::GRAY),
                     );
+                    if asset.preview_unavailable {
+                        ui.label(
+                            RichText::new("Sem preview: formato sem decodificador disponível")
+                                .small()
+                                .color(Color32::from_rgb(250, 204, 21)),
+                        );
+                    }
                     ui.add_space(6.0);
 
                     // Primary actions
@@ -2629,6 +2636,15 @@ impl UltraVisionGui {
                                                         |(r, g, b)| Color32::from_rgb(r, g, b),
                                                     );
                                                 ui.painter().rect_filled(img_rect, 6.0, bg);
+                                                if asset.preview_unavailable {
+                                                    ui.painter().text(
+                                                        img_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "sem preview",
+                                                        egui::FontId::proportional(11.0),
+                                                        Color32::from_rgb(250, 204, 21),
+                                                    );
+                                                }
                                                 let icon = match asset.kind {
                                                     AssetKind::Photo => "📷",
                                                     AssetKind::Video => "🎬",
@@ -2806,6 +2822,15 @@ impl UltraVisionGui {
                                                         |(r, g, b)| Color32::from_rgb(r, g, b),
                                                     );
                                                 ui.painter().rect_filled(img_rect, 6.0, bg);
+                                                if asset.preview_unavailable {
+                                                    ui.painter().text(
+                                                        img_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "sem preview",
+                                                        egui::FontId::proportional(11.0),
+                                                        Color32::from_rgb(250, 204, 21),
+                                                    );
+                                                }
                                                 let icon = match asset.kind {
                                                     AssetKind::Photo => "📷",
                                                     AssetKind::Video => "🎬",

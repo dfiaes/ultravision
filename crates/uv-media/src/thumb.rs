@@ -12,6 +12,16 @@ use crate::exif::extract_exif_from_file;
 use crate::hash::{hash_to_hex, phash_from_dynamic};
 use crate::probe::find_binary_in_path;
 
+fn is_ffmpeg_only_image_extension(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("heic" | "heif" | "avif")
+    )
+}
+
 /// Extended thumbnail output including computed `aspect_ratio` and perceptual hash.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThumbDetails {
@@ -96,12 +106,29 @@ impl DefaultThumbnailer {
             return self.extract_video_frame_image(path, ts_ms.unwrap_or(0));
         }
 
-        let reader = image::ImageReader::open(path)?
-            .with_guessed_format()
-            .map_err(|e| UvError::Media(format!("failed to detect image format: {e}")))?;
-        let mut img = reader.decode().map_err(|e| {
-            UvError::Media(format!("failed to decode image {}: {e}", path.display()))
-        })?;
+        let decoded = image::ImageReader::open(path)
+            .map_err(|e| UvError::Media(format!("failed to open image {}: {e}", path.display())))
+            .and_then(|reader| {
+                reader
+                    .with_guessed_format()
+                    .map_err(|e| UvError::Media(format!("failed to detect image format: {e}")))
+            })
+            .and_then(|reader| {
+                reader.decode().map_err(|e| {
+                    UvError::Media(format!("failed to decode image {}: {e}", path.display()))
+                })
+            });
+        let mut img = match decoded {
+            Ok(img) => img,
+            Err(primary_error) if is_ffmpeg_only_image_extension(path) => self
+                .decode_image_with_ffmpeg(path)
+                .map_err(|ffmpeg_error| {
+                    UvError::Media(format!(
+                        "{primary_error}; ffmpeg fallback failed: {ffmpeg_error}"
+                    ))
+                })?,
+            Err(err) => return Err(err),
+        };
 
         if let Ok(Some(exif)) = extract_exif_from_file(path)
             && let Some(orient) = exif.orientation
@@ -109,6 +136,42 @@ impl DefaultThumbnailer {
             img = apply_exif_orientation(img, orient);
         }
         Ok(img)
+    }
+
+    fn decode_image_with_ffmpeg(&self, path: &Path) -> Result<DynamicImage, UvError> {
+        let ffmpeg = self.ffmpeg_path.as_deref().ok_or_else(|| {
+            UvError::UnsupportedCodec(format!("cannot decode {} without ffmpeg", path.display()))
+        })?;
+
+        let output = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+            .output()
+            .map_err(|e| {
+                UvError::Media(format!("failed to run ffmpeg for {}: {e}", path.display()))
+            })?;
+
+        if !output.status.success() {
+            return Err(UvError::Media(format!(
+                "ffmpeg could not decode {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        if output.stdout.is_empty() {
+            return Err(UvError::Media(format!(
+                "ffmpeg produced no image data for {}",
+                path.display()
+            )));
+        }
+
+        image::load_from_memory_with_format(&output.stdout, ImageFormat::Png).map_err(|e| {
+            UvError::Media(format!(
+                "failed to decode ffmpeg PNG for {}: {e}",
+                path.display()
+            ))
+        })
     }
 
     fn extract_video_frame_image(&self, path: &Path, ts_ms: TsMs) -> Result<DynamicImage, UvError> {
@@ -404,5 +467,91 @@ fn apply_exif_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
         7 => img.rotate270().fliph(),
         8 => img.rotate270(),
         _ => img,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("uv-thumb-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn heic_without_ffmpeg_reports_a_decode_error() {
+        let dir = temp_dir("heic-no-ffmpeg");
+        let path = dir.join("broken.heic");
+        fs::write(&path, b"not a real heic").expect("write fixture");
+
+        let thumb = DefaultThumbnailer::with_ffmpeg(None);
+        let error = thumb
+            .generate_with_details(
+                &path,
+                ThumbRequest {
+                    variant: ThumbVariant::Thumb256,
+                    max_edge_px: 64,
+                    ts_ms: None,
+                    out_path: dir.join("out.webp"),
+                },
+            )
+            .expect_err("must fail without ffmpeg");
+
+        assert!(matches!(
+            error,
+            UvError::Media(_) | UvError::UnsupportedCodec(_)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn avif_decodes_through_ffmpeg_fallback_when_available() {
+        let Some(ffmpeg) = find_binary_in_path("ffmpeg") else {
+            return;
+        };
+        let dir = temp_dir("avif");
+        let source = dir.join("sample.avif");
+        let generated = Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=1",
+                "-frames:v",
+                "1",
+                "-y",
+            ])
+            .arg(&source)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !generated || !source.is_file() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let thumb = DefaultThumbnailer::with_ffmpeg(Some(ffmpeg));
+        let out_path = dir.join("out.webp");
+        let details = thumb
+            .generate_with_details(
+                &source,
+                ThumbRequest {
+                    variant: ThumbVariant::Thumb256,
+                    max_edge_px: 64,
+                    ts_ms: None,
+                    out_path: out_path.clone(),
+                },
+            )
+            .expect("avif thumbnail through ffmpeg fallback");
+
+        assert!((details.aspect_ratio - 1.0).abs() < 0.01);
+        assert!(out_path.is_file());
+        assert!(details.result.bytes > 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
