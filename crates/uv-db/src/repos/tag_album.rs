@@ -77,16 +77,31 @@ impl TagAlbumRepo {
         confidence: Option<f64>,
         now_ms: i64,
     ) -> Result<(), UvError> {
+        Self::tag_asset_with_model(conn, asset_id, tag_id, source, confidence, None, now_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tag_asset_with_model(
+        conn: &Connection,
+        asset_id: AssetId,
+        tag_id: TagId,
+        source: &str,
+        confidence: Option<f64>,
+        model_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), UvError> {
         with_savepoint(conn, "tag_asset", || {
             conn.execute(
                 "
-                INSERT INTO asset_tags (asset_id, tag_id, source, confidence, created_at)
-                VALUES (?1, ?2, ?3, ?4, ?5)
+                INSERT INTO asset_tags
+                  (asset_id, tag_id, source, confidence, model_id, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                 ON CONFLICT(asset_id, tag_id) DO UPDATE SET
                   source = excluded.source,
-                  confidence = excluded.confidence
+                  confidence = excluded.confidence,
+                  model_id = excluded.model_id
                 ",
-                params![asset_id, tag_id, source, confidence, now_ms],
+                params![asset_id, tag_id, source, confidence, model_id, now_ms],
             )
             .map_db()?;
             AssetRepo::refresh_fts(conn, asset_id)

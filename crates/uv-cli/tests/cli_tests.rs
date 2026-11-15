@@ -56,7 +56,7 @@ fn cli_subcommands_end_to_end() {
     .unwrap();
     assert!(db_out.integrity_ok);
     assert!(db_out.foreign_keys_ok);
-    assert_eq!(db_out.schema_version, 2);
+    assert_eq!(db_out.schema_version, 3);
     assert_eq!(db_out.journal_mode.to_lowercase(), "wal");
 
     // 3. Index with --limit 10 (only first 10 files = theme 0 "cachorro na praia")

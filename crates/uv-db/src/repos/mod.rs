@@ -4,6 +4,7 @@ pub mod media;
 pub mod model;
 pub mod person_face;
 pub mod search;
+pub mod stage;
 pub mod tag_album;
 pub mod volume;
 
@@ -22,5 +23,6 @@ pub use search::{
     NewTranscriptWord, NewVectorEntry, OcrFtsHit, SearchRepo, StoredVectorRow, TranscriptFtsHit,
     sanitize_fts5_query,
 };
+pub use stage::{StageStatusRecord, StageStatusRepo};
 pub use tag_album::{AlbumRecord, NewPlace, SmartFolderRecord, TagAlbumRepo, TagRecord};
 pub use volume::{VolumeRecord, VolumeRepo};

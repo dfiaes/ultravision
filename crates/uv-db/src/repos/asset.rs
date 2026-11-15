@@ -1,4 +1,4 @@
-use crate::error::{OptionalExt, SqliteResultExt, with_savepoint};
+use crate::error::{OptionalExt, SqliteResultExt, now_unix_ms, with_savepoint};
 use rusqlite::{Connection, params, types::Value};
 use uv_core::{AspectRatioKind, AssetFilter, AssetId, AssetKind, LibraryCounts, Space, UvError};
 
@@ -434,16 +434,17 @@ impl AssetRepo {
 
     /// Rebuilds the `asset_fts` entry for `asset_id` from `assets`, `tags`, `people`, and `places`.
     pub fn refresh_fts(conn: &Connection, asset_id: AssetId) -> Result<(), UvError> {
-        let row: Option<(String, String)> = conn
+        let row: Option<(String, String, String)> = conn
             .query_row(
-                "SELECT file_name, COALESCE(note, '') FROM assets WHERE id = ?1",
+                "SELECT file_name, COALESCE(note, ''), COALESCE(ai_caption, '')
+                 FROM assets WHERE id = ?1",
                 params![asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_db()?;
 
-        let Some((file_name, note)) = row else {
+        let Some((file_name, note, caption)) = row else {
             conn.execute("DELETE FROM asset_fts WHERE rowid = ?1", params![asset_id])
                 .map_db()?;
             return Ok(());
@@ -491,12 +492,28 @@ impl AssetRepo {
         conn.execute("DELETE FROM asset_fts WHERE rowid = ?1", params![asset_id])
             .map_db()?;
         conn.execute(
-            "INSERT INTO asset_fts (rowid, file_name, note, tags, people, place) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![asset_id, file_name, note, tags, people, place],
+            "INSERT INTO asset_fts
+               (rowid, file_name, note, tags, people, place, caption)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![asset_id, file_name, note, tags, people, place, caption],
         )
         .map_db()?;
 
         Ok(())
+    }
+
+    /// Stores the AI caption and refreshes the asset FTS entry.
+    pub fn set_ai_caption(
+        conn: &Connection,
+        asset_id: AssetId,
+        caption: Option<&str>,
+    ) -> Result<(), UvError> {
+        conn.execute(
+            "UPDATE assets SET ai_caption = ?1, updated_at = ?2 WHERE id = ?3",
+            params![caption, now_unix_ms(), asset_id],
+        )
+        .map_db()?;
+        Self::refresh_fts(conn, asset_id)
     }
 
     /// Queries assets matching an [`AssetFilter`] ordered by capture time descending.

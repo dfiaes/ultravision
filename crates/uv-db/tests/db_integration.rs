@@ -9,8 +9,8 @@ use uv_db::{
     FrameReason, FrameRepo, JobRepo, JobState, ModelRecord, ModelRepo, NewAsset, NewDerivative,
     NewFace, NewFrame, NewJob, NewOcrBlock, NewPlace, NewScene, NewSearchEvent,
     NewSearchImpression, NewTranscriptSegment, NewTranscriptWord, NewVectorEntry, PersonFaceRepo,
-    SceneRepo, SearchRepo, TagAlbumRepo, VolumeRecord, VolumeRepo, WriterConfig, db_check,
-    open_in_memory, open_ro, open_rw, run_migrations,
+    SceneRepo, SearchRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord,
+    VolumeRepo, WriterConfig, db_check, open_in_memory, open_ro, open_rw, run_migrations,
 };
 
 struct TempDbDir {
@@ -118,13 +118,13 @@ fn migrations_are_idempotent_and_db_check_passes_in_wal_mode() {
     let report = db_check(&conn).expect("db_check should pass");
     assert!(report.integrity_ok);
     assert!(report.foreign_keys_ok);
-    assert_eq!(report.schema_version, 2);
+    assert_eq!(report.schema_version, 3);
     assert_eq!(report.journal_mode.to_lowercase(), "wal");
 
     // Re-running migrations must be a safe idempotent no-op.
     let v = run_migrations(&mut conn).expect("idempotent re-migration should succeed");
-    assert_eq!(v, 2);
-    assert_eq!(db_check(&conn).unwrap().schema_version, 2);
+    assert_eq!(v, 3);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 3);
 
     // Read-only connection should read cleanly and reject writes.
     seed_volume(&conn, "vol-main");
@@ -181,7 +181,66 @@ fn migration_v2_adds_stage_status_tag_model_and_caption_fts() {
         )
         .expect("query caption");
     assert!(caption.contains("gato"));
-    assert_eq!(db_check(&conn).unwrap().schema_version, 2);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 3);
+}
+
+#[test]
+fn stage_status_tag_model_and_caption_are_persisted() {
+    let conn = open_in_memory().expect("open_in_memory");
+    seed_volume(&conn, "vol-v3");
+    let asset = make_new_asset("vol-v3", "clips/v3.mp4", "v3.mp4", AssetKind::Video);
+    let asset_id = AssetRepo::upsert(&conn, &asset).expect("insert asset");
+
+    StageStatusRepo::upsert(
+        &conn,
+        &StageStatusRecord {
+            asset_id,
+            stage: "caption".to_owned(),
+            status: "done".to_owned(),
+            model_id: Some("vlm.florence2".to_owned()),
+            provider: Some("CUDA".to_owned()),
+            mode: Some("real".to_owned()),
+            error: None,
+            updated_at: 1,
+        },
+    )
+    .expect("upsert stage status");
+    let stage = StageStatusRepo::get(&conn, asset_id, "caption")
+        .expect("read stage")
+        .expect("stage exists");
+    assert_eq!(stage.status, "done");
+    assert_eq!(stage.model_id.as_deref(), Some("vlm.florence2"));
+    assert_eq!(
+        StageStatusRepo::list_for_asset(&conn, asset_id)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let tag_id = TagAlbumRepo::create_tag(&conn, "praia", "auto", None, 1).expect("tag");
+    TagAlbumRepo::tag_asset_with_model(
+        &conn,
+        asset_id,
+        tag_id,
+        "ai",
+        Some(0.9),
+        Some("siglip2"),
+        1,
+    )
+    .expect("tag with model");
+    let model: Option<String> = conn
+        .query_row(
+            "SELECT model_id FROM asset_tags WHERE asset_id = ?1 AND tag_id = ?2",
+            params![asset_id, tag_id],
+            |row| row.get(0),
+        )
+        .expect("read tag model");
+    assert_eq!(model.as_deref(), Some("siglip2"));
+
+    AssetRepo::set_ai_caption(&conn, asset_id, Some("um gato na praia")).expect("caption");
+    let hits = SearchRepo::search_asset_fts(&conn, "gato", 10).expect("fts caption search");
+    assert!(hits.iter().any(|hit| hit.asset_id == asset_id));
+    assert_eq!(db_check(&conn).unwrap().schema_version, 3);
 }
 
 #[test]

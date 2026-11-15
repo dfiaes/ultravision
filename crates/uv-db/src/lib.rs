@@ -17,7 +17,7 @@ pub use repos::{
     JobRepo, JobState, ModelRecord, ModelRepo, NewAsset, NewDerivative, NewFace, NewFrame, NewJob,
     NewOcrBlock, NewPlace, NewScene, NewSearchEvent, NewSearchImpression, NewTranscriptSegment,
     NewTranscriptWord, NewVectorEntry, OcrFtsHit, PersonFaceRepo, PersonRecord, PersonSummary,
-    SceneRecord, SceneRepo, SearchRepo, SmartFolderRecord, StoredVectorRow, TagAlbumRepo,
-    TagRecord, TranscriptFtsHit, VolumeRecord, VolumeRepo, append_asset_filter_clauses,
-    sanitize_fts5_query,
+    SceneRecord, SceneRepo, SearchRepo, SmartFolderRecord, StageStatusRecord, StageStatusRepo,
+    StoredVectorRow, TagAlbumRepo, TagRecord, TranscriptFtsHit, VolumeRecord, VolumeRepo,
+    append_asset_filter_clauses, sanitize_fts5_query,
 };
