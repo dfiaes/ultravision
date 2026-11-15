@@ -39,18 +39,76 @@ pub enum Command {
     /// Import a legacy `library.json` catalog into `library.db` (F2.3, D14).
     #[command(alias = "migrate-json")]
     ImportJson(ImportJsonArgs),
+    /// Export the `library.db` catalog back to `library.json` (F2.9 backup/portability).
+    #[command(alias = "library-export")]
+    ExportJson(ExportJsonArgs),
 }
 
 #[derive(Debug, Subcommand)]
 pub enum DbCommand {
     /// Apply idempotent migrations and run integrity_check + foreign_key_check.
     Check(DbCheckArgs),
+    /// Write a consistent, verified copy of `library.db` (F2.9).
+    Backup(DbBackupArgs),
+    /// Validate a backup file and atomically restore it into a library (F2.9).
+    Restore(DbRestoreArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct DbCheckArgs {
     #[arg(long)]
     pub library: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `uv-cli db backup`.
+#[derive(Debug, Args)]
+pub struct DbBackupArgs {
+    /// Library directory or the `library.db` file to back up.
+    #[arg(long, value_name = "PATH", visible_alias = "db")]
+    pub library: PathBuf,
+    /// Destination file for the backup database.
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+    /// Overwrite the destination file when it already exists.
+    #[arg(long)]
+    pub force: bool,
+    /// Print the backup report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `uv-cli db restore`.
+#[derive(Debug, Args)]
+pub struct DbRestoreArgs {
+    /// Library directory that receives `<dir>/library.db`.
+    #[arg(long, value_name = "DIR", visible_alias = "db")]
+    pub library: PathBuf,
+    /// Backup database file to validate and restore.
+    #[arg(long, value_name = "FILE")]
+    pub backup: PathBuf,
+    /// Replace an existing `<library>/library.db`.
+    #[arg(long)]
+    pub force: bool,
+    /// Print the restore report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `library.db` -> `library.json` export.
+#[derive(Debug, Args)]
+pub struct ExportJsonArgs {
+    /// Library directory or the `library.db` file to export.
+    #[arg(long, value_name = "PATH", visible_alias = "library")]
+    pub db: PathBuf,
+    /// Destination `library.json` (defaults to `<library>/library.json`).
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+    /// Overwrite the destination file when it already exists.
+    #[arg(long)]
+    pub force: bool,
+    /// Print the export report as JSON.
     #[arg(long)]
     pub json: bool,
 }

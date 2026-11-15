@@ -4,13 +4,15 @@ pub mod cli;
 pub mod commands;
 pub mod fixtures;
 pub mod import_json;
+pub mod library_ops;
 pub mod metrics;
 pub mod report;
 
 pub use cli::{
     BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
-    CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
-    ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
+    CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbRestoreArgs,
+    DuplicatesArgs, EvalArgs, ExportJsonArgs, ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs,
+    SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,
@@ -25,6 +27,9 @@ pub use fixtures::{
 pub use import_json::{
     IMPORT_VOLUME_ID, ImportJsonOut, LEGACY_REASON, load_catalog, resolve_catalog_path,
     resolve_db_path, run_import_json,
+};
+pub use library_ops::{
+    DbBackupOut, DbRestoreOut, ExportJsonOut, run_db_backup, run_db_restore, run_export_json,
 };
 pub use metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
 pub use report::{

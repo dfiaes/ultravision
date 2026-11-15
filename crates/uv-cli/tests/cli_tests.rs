@@ -6,11 +6,12 @@ use std::process::Command;
 use serde_json::Value;
 use uv_app::service::{CatalogAsset, FaceSnippet, LibraryCatalog, StageProvenance, StageStatus};
 use uv_cli::{
-    BenchIngestArgs, BenchSearchArgs, BenchThumbsArgs, CliSearchMode, DbCheckArgs, DuplicatesArgs,
-    EvalArgs, ImportJsonArgs, IndexArgs, LabeledQuery, PeopleArgs, SearchArgs, SetupArgs,
-    default_100_labeled_queries, ensure_photos_fixture, expected_rel_path, run_bench_ingest,
-    run_bench_search, run_bench_thumbs, run_db_check, run_duplicates, run_eval, run_import_json,
-    run_index, run_people, run_search, run_setup,
+    BenchIngestArgs, BenchSearchArgs, BenchThumbsArgs, CliSearchMode, DbBackupArgs, DbCheckArgs,
+    DbRestoreArgs, DuplicatesArgs, EvalArgs, ExportJsonArgs, ImportJsonArgs, IndexArgs,
+    LabeledQuery, PeopleArgs, SearchArgs, SetupArgs, default_100_labeled_queries,
+    ensure_photos_fixture, expected_rel_path, run_bench_ingest, run_bench_search, run_bench_thumbs,
+    run_db_backup, run_db_check, run_db_restore, run_duplicates, run_eval, run_export_json,
+    run_import_json, run_index, run_people, run_search, run_setup,
 };
 use uv_core::{AssetKind, LibraryId};
 
@@ -769,4 +770,270 @@ fn import_json_preserves_user_data_and_quarantines_legacy_ai() {
     assert_eq!(parsed["assets_imported"].as_u64(), Some(2));
     assert_eq!(parsed["stages_legacy"].as_u64(), Some(3));
     assert!(bin_db.is_file());
+}
+
+/// Builds a two-asset catalog: one verified asset with caption/AI tags/manual tag/stage and one
+/// plain asset. Used by the export/backup/restore tests.
+fn write_export_fixture_catalog(lib_dir: &Path) {
+    fs::create_dir_all(lib_dir).unwrap();
+
+    let mut verified = catalog_asset("2024/praia.jpg");
+    verified.id = 1;
+    verified.ai_caption = Some("um cachorro na praia ao pôr do sol".to_owned());
+    verified.ai_tags = vec!["praia".to_owned(), "sol".to_owned()];
+    verified.tags = vec![10];
+    verified.stages.caption = StageProvenance {
+        status: StageStatus::Done,
+        model_id: Some("vlm.florence2".to_owned()),
+        ..StageProvenance::default()
+    };
+    verified.stages.tags = StageProvenance {
+        status: StageStatus::Done,
+        model_id: Some("siglip2".to_owned()),
+        ..StageProvenance::default()
+    };
+    verified.face_entries = vec![FaceSnippet {
+        face_id: 501,
+        person_id: Some(7),
+        bbox: [0.1, 0.2, 0.4, 0.5],
+        confidence: 0.97,
+        embedding: vec![0.25; 512],
+        locked_person: false,
+    }];
+
+    let mut plain = catalog_asset("2023/serra.jpg");
+    plain.id = 2;
+
+    let mut tags = HashMap::new();
+    tags.insert(10, "viagem".to_owned());
+    let mut people = HashMap::new();
+    people.insert(7, "Maria".to_owned());
+
+    let catalog = LibraryCatalog {
+        library_id: LibraryId::new("lib-1"),
+        name: "Exportável".to_owned(),
+        roots: vec![PathBuf::from("E:\\Fotos")],
+        paused: false,
+        next_asset_id: 3,
+        next_tag_id: 100,
+        next_person_id: 8,
+        next_face_id: 600,
+        assets: vec![verified, plain],
+        detached_assets: Vec::new(),
+        tags,
+        people,
+        smart_folders: Vec::new(),
+    };
+    fs::write(
+        lib_dir.join("library.json"),
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
+}
+
+const COUNTED_TABLES: [&str; 6] = [
+    "assets",
+    "asset_tags",
+    "faces",
+    "people",
+    "derivatives",
+    "asset_stage_status",
+];
+
+fn assert_same_counts(left: &rusqlite::Connection, right: &rusqlite::Connection) {
+    for table in COUNTED_TABLES {
+        assert_eq!(
+            scalar_count(left, table),
+            scalar_count(right, table),
+            "row count differs for {table}"
+        );
+    }
+}
+
+#[test]
+fn export_json_round_trip_and_db_backup_restore() {
+    let tmp = TempDirGuard::new("library-ops");
+    let lib_dir = tmp.path().join("library");
+    write_export_fixture_catalog(&lib_dir);
+
+    let db_path = lib_dir.join("library.db");
+    let imported = run_import_json(&ImportJsonArgs {
+        json: lib_dir.clone(),
+        db: lib_dir.clone(),
+        dry_run: false,
+        json_output: true,
+    })
+    .unwrap();
+    assert_eq!(imported.assets_imported, 2);
+    assert!(imported.errors.is_empty(), "errors={:?}", imported.errors);
+
+    // 1. Export the DB back to `library.json` and inspect the readable backup.
+    let export_path = tmp.path().join("export").join("library.json");
+    let exported = run_export_json(&ExportJsonArgs {
+        db: lib_dir.clone(),
+        out: Some(export_path.clone()),
+        force: false,
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(exported.assets, 2);
+    assert_eq!(exported.detached_assets, 0);
+    assert_eq!(exported.tags_manual, 1);
+    assert_eq!(exported.tags_ai, 2);
+    assert_eq!(exported.people, 1);
+    assert_eq!(exported.faces, 1);
+    assert_eq!(exported.stages, 14);
+    assert_eq!(exported.roots, 1);
+    assert_eq!(exported.next_asset_id, 3);
+    assert!(exported.bytes > 0);
+    assert!(export_path.is_file());
+
+    let catalog_json: Value =
+        serde_json::from_str(&fs::read_to_string(&export_path).unwrap()).unwrap();
+    let assets = catalog_json["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2);
+    let praia = assets
+        .iter()
+        .find(|asset| asset["rel_path"] == "2024/praia.jpg")
+        .expect("exported praia asset");
+    assert_eq!(praia["ai_caption"], "um cachorro na praia ao pôr do sol");
+    let ai_tags: Vec<&str> = praia["ai_tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| tag.as_str().unwrap())
+        .collect();
+    assert!(ai_tags.contains(&"praia"), "ai_tags={ai_tags:?}");
+    assert!(ai_tags.contains(&"sol"), "ai_tags={ai_tags:?}");
+    assert_eq!(praia["stages"]["caption"]["status"], "Done");
+    assert_eq!(praia["stages"]["tags"]["status"], "Done");
+    assert!(
+        !catalog_json["tags"].as_object().unwrap().is_empty(),
+        "manual tags must be exported"
+    );
+    assert!(
+        !catalog_json["people"].as_object().unwrap().is_empty(),
+        "people must be exported"
+    );
+    assert_eq!(praia["face_entries"].as_array().unwrap().len(), 1);
+
+    // 2. Round-trip: export -> import into a fresh DB preserves the counts.
+    let round_db = tmp.path().join("roundtrip").join("library.db");
+    let roundtrip = run_import_json(&ImportJsonArgs {
+        json: export_path.clone(),
+        db: round_db.clone(),
+        dry_run: false,
+        json_output: true,
+    })
+    .unwrap();
+    assert!(roundtrip.errors.is_empty(), "errors={:?}", roundtrip.errors);
+    {
+        let source_conn = uv_db::open_ro(&db_path).unwrap();
+        let round_conn = uv_db::open_ro(&round_db).unwrap();
+        assert_same_counts(&source_conn, &round_conn);
+    }
+
+    // 3. Backup: consistent copy + integrity_check on the copy itself.
+    let backup_path = tmp.path().join("backups").join("library-backup.db");
+    let backup = run_db_backup(&DbBackupArgs {
+        library: lib_dir.clone(),
+        out: backup_path.clone(),
+        force: false,
+        json: true,
+    })
+    .unwrap();
+    assert!(backup_path.is_file());
+    assert!(backup.bytes > 0);
+    assert!(backup.integrity_ok);
+    assert!(backup.foreign_keys_ok);
+    assert_eq!(backup.schema_version, 4);
+
+    let backup_check = run_db_check(&DbCheckArgs {
+        library: backup_path.clone(),
+        json: true,
+    })
+    .unwrap();
+    assert!(backup_check.integrity_ok);
+    assert!(backup_check.foreign_keys_ok);
+    assert_eq!(backup_check.schema_version, backup.schema_version);
+
+    // 4. Restore into a fresh library directory keeps the same counts.
+    let restore_dir = tmp.path().join("restored");
+    let restored = run_db_restore(&DbRestoreArgs {
+        library: restore_dir.clone(),
+        backup: backup_path.clone(),
+        force: false,
+        json: true,
+    })
+    .unwrap();
+    assert!(restore_dir.join("library.db").is_file());
+    assert!(restored.integrity_ok);
+    assert!(restored.foreign_keys_ok);
+    assert_eq!(restored.schema_version, backup.schema_version);
+    {
+        let source_conn = uv_db::open_ro(&db_path).unwrap();
+        let restored_conn = uv_db::open_ro(&restore_dir.join("library.db")).unwrap();
+        assert_same_counts(&source_conn, &restored_conn);
+    }
+
+    // 5. Without --force nothing is overwritten.
+    let backup_before = fs::read(&backup_path).unwrap();
+    let backup_err = run_db_backup(&DbBackupArgs {
+        library: lib_dir.clone(),
+        out: backup_path.clone(),
+        force: false,
+        json: true,
+    })
+    .unwrap_err();
+    assert!(backup_err.to_string().contains("--force"));
+    assert_eq!(fs::read(&backup_path).unwrap(), backup_before);
+
+    let export_err = run_export_json(&ExportJsonArgs {
+        db: lib_dir.clone(),
+        out: Some(export_path.clone()),
+        force: false,
+        json: true,
+    })
+    .unwrap_err();
+    assert!(export_err.to_string().contains("--force"));
+
+    let restore_err = run_db_restore(&DbRestoreArgs {
+        library: restore_dir.clone(),
+        backup: backup_path.clone(),
+        force: false,
+        json: true,
+    })
+    .unwrap_err();
+    assert!(restore_err.to_string().contains("--force"));
+
+    // 6. A corrupt backup is rejected and the installed library stays untouched.
+    let corrupt_backup = tmp.path().join("corrupt-backup.db");
+    fs::write(&corrupt_backup, b"this is not a sqlite database").unwrap();
+    let corrupt_err = run_db_restore(&DbRestoreArgs {
+        library: restore_dir.clone(),
+        backup: corrupt_backup,
+        force: true,
+        json: true,
+    })
+    .unwrap_err();
+    assert!(
+        corrupt_err.to_string().to_lowercase().contains("database"),
+        "unexpected error: {corrupt_err}"
+    );
+    {
+        let source_conn = uv_db::open_ro(&db_path).unwrap();
+        let restored_conn = uv_db::open_ro(&restore_dir.join("library.db")).unwrap();
+        assert_same_counts(&source_conn, &restored_conn);
+    }
+
+    // 7. A restored library can be exported again (the restore is a real database).
+    let reexport = run_export_json(&ExportJsonArgs {
+        db: restore_dir.clone(),
+        out: Some(tmp.path().join("reexport").join("library.json")),
+        force: false,
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(reexport.assets, 2);
+    assert_eq!(reexport.stages, 14);
 }

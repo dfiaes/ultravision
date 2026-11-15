@@ -33,6 +33,7 @@ use crate::fixtures::{
     ensure_photos_fixture, ensure_queries_and_golden, load_labeled_queries, resolve_library_paths,
 };
 use crate::import_json::{ImportJsonOut, run_import_json};
+use crate::library_ops::{run_db_backup, run_db_restore, run_export_json};
 use crate::metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
 use crate::report::{
     BuildEnvInfo, M0BenchmarkSuiteReport, render_eval_markdown, render_suite_markdown,
@@ -203,30 +204,64 @@ pub struct PeopleOut {
 
 pub fn run_cli(cli: Cli) -> Result<(), UvError> {
     match cli.command {
-        Command::Db {
-            action: DbCommand::Check(args),
-        } => {
-            let out = run_db_check(&args)?;
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out)
-                        .map_err(|e| UvError::InvalidInput(e.to_string()))?
-                );
-            } else {
-                println!(
-                    "db check {}: integrity={} foreign_keys={} schema_v={} journal={}",
-                    out.library_db,
-                    out.integrity_ok,
-                    out.foreign_keys_ok,
-                    out.schema_version,
-                    out.journal_mode
-                );
+        Command::Db { action } => match action {
+            DbCommand::Check(args) => {
+                let out = run_db_check(&args)?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out)
+                            .map_err(|e| UvError::InvalidInput(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "db check {}: integrity={} foreign_keys={} schema_v={} journal={}",
+                        out.library_db,
+                        out.integrity_ok,
+                        out.foreign_keys_ok,
+                        out.schema_version,
+                        out.journal_mode
+                    );
+                }
+                if !out.integrity_ok || !out.foreign_keys_ok {
+                    return Err(UvError::Database("database check failed".to_owned()));
+                }
             }
-            if !out.integrity_ok || !out.foreign_keys_ok {
-                return Err(UvError::Database("database check failed".to_owned()));
+            DbCommand::Backup(args) => {
+                let out = run_db_backup(&args)?;
+                if args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    println!(
+                        "db backup {} ({} bytes) from {}: integrity={} foreign_keys={} schema_v={} journal={}",
+                        out.backup_path,
+                        out.bytes,
+                        out.source_db,
+                        out.integrity_ok,
+                        out.foreign_keys_ok,
+                        out.schema_version,
+                        out.journal_mode
+                    );
+                }
             }
-        }
+            DbCommand::Restore(args) => {
+                let out = run_db_restore(&args)?;
+                if args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    println!(
+                        "db restore {} ({} bytes) from {}: integrity={} foreign_keys={} schema_v={} journal={}",
+                        out.library_db,
+                        out.bytes,
+                        out.backup_path,
+                        out.integrity_ok,
+                        out.foreign_keys_ok,
+                        out.schema_version,
+                        out.journal_mode
+                    );
+                }
+            }
+        },
         Command::Index(args) => {
             let out = run_index(&args)?;
             if args.json {
@@ -485,6 +520,28 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     "import-json terminou com {} erro(s)",
                     out.errors.len()
                 )));
+            }
+        }
+        Command::ExportJson(args) => {
+            let out = run_export_json(&args)?;
+            if args.json {
+                print_json_pretty(&out)?;
+            } else {
+                println!(
+                    "export-json {} ({} bytes) from {}: {} assets, {} detached, {} manual tags, {} AI tags, {} people, {} faces, {} stages, {} roots, next_asset_id={}",
+                    out.json_path,
+                    out.bytes,
+                    out.library_db,
+                    out.assets,
+                    out.detached_assets,
+                    out.tags_manual,
+                    out.tags_ai,
+                    out.people,
+                    out.faces,
+                    out.stages,
+                    out.roots,
+                    out.next_asset_id
+                );
             }
         }
     }
