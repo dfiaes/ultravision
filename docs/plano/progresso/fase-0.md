@@ -10,7 +10,7 @@
 | F0.4 | Cortar legenda por caractere, não byte | H | feito | 39f73cd | teste com acentos/emoji ok | Preview por `chars()`; os `[..16]` restantes são bytes de hash ASCII |
 | F0.5 | Status por etapa; `is_asset_fully_indexed` verifica artefato | S | pendente | — | — | — |
 | F0.6 | Produção usa `StrictManifest`; proibido sintético | S | pendente | — | — | — |
-| F0.7 | Persistência atômica, fsync, backup e erro visível | S | pendente | — | — | — |
+| F0.7 | Persistência atômica, fsync, backup e erro visível | S | feito | 8077bc8 | `xtask ci` verde; retry 3x; `AppEvent::Error` na UI | Backup rotativo de 3; recuperação de `.tmp`/backup; `let _ =` removido |
 | F0.8 | Log rotativo, panic hook e “Abrir logs” | S | pendente | — | — | — |
 | F0.9 | HEIC/HEIF/AVIF via FFmpeg ou AVIF; sem preview se falhar | S | pendente | — | — | — |
 | F0.10 | Confirmação com escopo em ações destrutivas | H | feito | 39f73cd | modal com escopo/contagem; testes ok; `xtask ci` verde | Commit compartilhado com F0.4 por sobreposição em `ui.rs` |
@@ -22,7 +22,7 @@
 | F0.16 | Proveniência e quarentena do legado | S | pendente | — | — | — |
 | F0.17 | CI remoto mínimo ou `ci-local` + hook | H | feito | 825e41b | `cargo xtask ci-local` ok; hook validado | Sem remote/`gh`: D7 adiado para F6.11; ADR `docs/adr/0002` |
 | F0.18 | Linha de base reproduzível | S | pendente | — | — | — |
-| F0.19 | Testes de falha de persistência | S | pendente | — | — | — |
+| F0.19 | Testes de falha de persistência | S | feito | 8077bc8 | 7 testes de persistência ok | JSON truncado, `.tmp` órfão, backup, falha de escrita/rename; concorrência serializada pelo ator |
 
 ## Aceite
 
