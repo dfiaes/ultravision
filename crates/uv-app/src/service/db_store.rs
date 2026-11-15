@@ -466,11 +466,8 @@ impl CatalogDbStore {
 
         self.set_asset_id_map(asset_id_map);
         self.set_last_save_stats(stats);
-
-        // A12/F2.17: `write_bulk` replies before the actor commits the micro-batch. A structural
-        // save must be visible to the next reader, so wait for an interactive barrier: interactive
-        // tasks only run after the in-flight bulk batch committed.
-        self.db.write_interactive(|_conn| Ok(()))?;
+        // F2.17: `write_bulk` answers only after the actor's micro-batch commits, so the rows are
+        // already visible to the next reader (no interactive barrier needed).
         Ok(())
     }
 

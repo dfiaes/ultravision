@@ -7,7 +7,61 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use uv_core::UvError;
 
-type WriteTask = Box<dyn FnOnce(&mut Connection) -> Result<(), UvError> + Send>;
+/// Reply handed back to a producer once the transaction that contains its write is settled.
+///
+/// The argument is the outcome of the *transaction* (`COMMIT`/`ROLLBACK`), not of the write itself:
+/// `write_bulk` captures the write result inside this closure and combines both, so the producer only
+/// receives `Ok` when its rows are durable.
+type Reply = Box<dyn FnOnce(Result<(), UvError>) + Send>;
+
+/// What a task reports to the writer thread once it has run against the connection.
+///
+/// The producer's typed result (including its error) travels inside [`TaskOutcome::reply`], because
+/// the reply must only be delivered after the enclosing transaction commits. `failure` is a
+/// log-only copy of the operation error; it never replaces the error the producer receives.
+struct TaskOutcome {
+    failure: Option<String>,
+    reply: Option<Reply>,
+}
+
+impl TaskOutcome {
+    /// The task ran and already answered (or never had a producer to answer).
+    fn done() -> Self {
+        Self {
+            failure: None,
+            reply: None,
+        }
+    }
+
+    /// The task failed and nobody is waiting for a deferred reply (fire-and-forget bulk).
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            failure: Some(message.into()),
+            reply: None,
+        }
+    }
+
+    /// The task succeeded and its producer must be answered after the transaction settles.
+    fn deferred(reply: impl FnOnce(Result<(), UvError>) + Send + 'static) -> Self {
+        Self {
+            failure: None,
+            reply: Some(Box::new(reply)),
+        }
+    }
+
+    /// The task failed and its producer must still be answered after the transaction settles.
+    fn deferred_failure(
+        message: impl Into<String>,
+        reply: impl FnOnce(Result<(), UvError>) + Send + 'static,
+    ) -> Self {
+        Self {
+            failure: Some(message.into()),
+            reply: Some(Box::new(reply)),
+        }
+    }
+}
+
+type WriteTask = Box<dyn FnOnce(&mut Connection) -> TaskOutcome + Send>;
 
 enum ActorMsg {
     Interactive(WriteTask),
@@ -68,6 +122,10 @@ pub struct WriterQueueStats {
 /// [`DbHandle::enqueue_bulk`] also blocks (it is fire-and-forget only in the sense that it does not
 /// wait for the write to be applied), whereas [`DbHandle::try_enqueue_bulk`] never blocks and
 /// reports saturation with `UvError::Database("writer bulk queue full")`.
+///
+/// Replies are deferred until the micro-batch that contains the write is settled (F2.17): a
+/// [`DbHandle::write_bulk`] caller only receives `Ok` after the `COMMIT`, and a failed
+/// `COMMIT`/`ROLLBACK` reaches it as an error instead of being silently swallowed.
 pub struct DbWriterActor;
 
 impl DbWriterActor {
@@ -119,6 +177,7 @@ impl DbHandle {
     /// Executes a high-priority interactive write (e.g. UI favorite/rating/tag click).
     ///
     /// Blocks while the interactive queue is full (backpressure), then waits for the reply.
+    /// Interactive tasks run in autocommit, so the reply is sent as soon as the operation returns.
     pub fn write_interactive<R: Send + 'static>(
         &self,
         op: impl FnOnce(&mut Connection) -> Result<R, UvError> + Send + 'static,
@@ -127,7 +186,7 @@ impl DbHandle {
         let task: WriteTask = Box::new(move |conn| {
             let res = op(conn);
             let _ = reply_tx.send(res);
-            Ok(())
+            TaskOutcome::done()
         });
         self.interactive_tx
             .send(ActorMsg::Interactive(task))
@@ -139,17 +198,23 @@ impl DbHandle {
 
     /// Executes a background/ingestion bulk write, coalesced into micro-batches.
     ///
-    /// Blocks while the bulk queue is full (backpressure) and then waits for the reply. This is the
-    /// safe default for ingestion: it slows the producer down instead of buffering without bound.
+    /// Blocks while the bulk queue is full (backpressure) and then waits for the reply. The reply is
+    /// delivered only after the micro-batch that contains this write commits (F2.17): `Ok` means the
+    /// rows are durable and visible to a new reader, and a failed `COMMIT`/`ROLLBACK` is reported to
+    /// the producer instead of being lost.
     pub fn write_bulk<R: Send + 'static>(
         &self,
         op: impl FnOnce(&mut Connection) -> Result<R, UvError> + Send + 'static,
     ) -> Result<R, UvError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
-        let task: WriteTask = Box::new(move |conn| {
-            let res = op(conn);
-            let _ = reply_tx.send(res);
-            Ok(())
+        let task: WriteTask = Box::new(move |conn| match op(conn) {
+            Ok(value) => TaskOutcome::deferred(move |durability| {
+                let _ = reply_tx.send(durability.map(|()| value));
+            }),
+            Err(err) => TaskOutcome::deferred_failure(err.to_string(), move |_durability| {
+                // A failed write keeps its own error even when the micro-batch also fails to commit.
+                let _ = reply_tx.send(Err(err));
+            }),
         });
         self.bulk_tx
             .send(ActorMsg::Bulk(task))
@@ -167,8 +232,12 @@ impl DbHandle {
         &self,
         op: impl FnOnce(&mut Connection) -> Result<(), UvError> + Send + 'static,
     ) -> Result<(), UvError> {
+        let task: WriteTask = Box::new(move |conn| match op(conn) {
+            Ok(()) => TaskOutcome::done(),
+            Err(err) => TaskOutcome::failed(err.to_string()),
+        });
         self.bulk_tx
-            .send(ActorMsg::Bulk(Box::new(op)))
+            .send(ActorMsg::Bulk(task))
             .map_err(|_| UvError::Database("DbWriterActor channel closed".to_owned()))
     }
 
@@ -180,7 +249,11 @@ impl DbHandle {
         &self,
         op: impl FnOnce(&mut Connection) -> Result<(), UvError> + Send + 'static,
     ) -> Result<(), UvError> {
-        match self.bulk_tx.try_send(ActorMsg::Bulk(Box::new(op))) {
+        let task: WriteTask = Box::new(move |conn| match op(conn) {
+            Ok(()) => TaskOutcome::done(),
+            Err(err) => TaskOutcome::failed(err.to_string()),
+        });
+        match self.bulk_tx.try_send(ActorMsg::Bulk(task)) {
             Ok(()) => Ok(()),
             Err(flume::TrySendError::Full(_)) => {
                 Err(UvError::Database("writer bulk queue full".to_owned()))
@@ -282,8 +355,14 @@ fn run_writer_loop(
 }
 
 fn execute_single(conn: &mut Connection, task: WriteTask) {
-    if let Err(err) = task(conn) {
-        tracing::error!(error = %err, "interactive db task failed");
+    let outcome = task(conn);
+    if let Some(message) = &outcome.failure {
+        tracing::error!(error = %message, "interactive db task failed");
+    }
+    // Interactive tasks run in autocommit: the statement is already committed, so answering now is
+    // correct. `TaskOutcome::done` already answered inside the closure.
+    if let Some(reply) = outcome.reply {
+        reply(Ok(()));
     }
 }
 
@@ -299,13 +378,27 @@ fn execute_bulk_micro_batch(
 
     if let Err(err) = conn.execute_batch("BEGIN IMMEDIATE").map_db() {
         tracing::error!(error = %err, "failed to begin bulk micro-batch transaction");
-        let _ = first_task(conn);
+        // Autocommit fallback: still run the task and answer its producer, otherwise a `write_bulk`
+        // caller would block forever on a reply that never comes. Without a transaction there is
+        // nothing to commit, so the reply reflects the operation alone.
+        let outcome = first_task(conn);
+        if let Some(message) = &outcome.failure {
+            tracing::error!(error = %message, "bulk db task failed");
+        }
+        if let Some(reply) = outcome.reply {
+            reply(Ok(()));
+        }
         return;
     }
 
-    if let Err(err) = first_task(conn) {
-        tracing::error!(error = %err, "bulk db task failed");
+    // Replies are held back until the micro-batch is settled, so `Ok` always means "durable".
+    let mut replies: Vec<Reply> = Vec::with_capacity(max_items);
+
+    let outcome = first_task(conn);
+    if let Some(message) = &outcome.failure {
+        tracing::error!(error = %message, "bulk db task failed");
     }
+    replies.extend(outcome.reply);
 
     let mut count = 1usize;
     while count < max_items && started.elapsed() < config.bulk_batch_window {
@@ -315,9 +408,11 @@ fn execute_bulk_micro_batch(
         }
         match bulk_rx.try_recv() {
             Ok(ActorMsg::Bulk(task)) => {
-                if let Err(err) = task(conn) {
-                    tracing::error!(error = %err, "bulk db task failed");
+                let outcome = task(conn);
+                if let Some(message) = &outcome.failure {
+                    tracing::error!(error = %message, "bulk db task failed");
                 }
+                replies.extend(outcome.reply);
                 count += 1;
             }
             Ok(ActorMsg::Interactive(_)) | Ok(ActorMsg::Shutdown) => break,
@@ -327,10 +422,40 @@ fn execute_bulk_micro_batch(
 
     if let Err(err) = conn.execute_batch("COMMIT").map_db() {
         tracing::error!(error = %err, "failed to commit bulk micro-batch; rolling back");
-        let _ = conn.execute_batch("ROLLBACK");
+        if let Err(rollback_err) = conn.execute_batch("ROLLBACK") {
+            tracing::error!(error = %rollback_err, "failed to roll back bulk micro-batch");
+        }
+        // Every producer of this batch must learn that its rows are gone. A task that already
+        // failed keeps its own error (captured in its reply); this only covers the rest.
+        let failure = commit_failure_message(&err);
+        for reply in replies {
+            reply(Err(UvError::Database(failure.clone())));
+        }
+        return;
+    }
+
+    for reply in replies {
+        reply(Ok(()));
     }
 }
 
+/// Message handed to each producer of a micro-batch whose `COMMIT` failed.
+///
+/// Several producers share the same failure and [`UvError`] is not `Clone` (it can carry an
+/// `std::io::Error`), so the message is copied per producer while keeping the `Database` variant.
+fn commit_failure_message(err: &UvError) -> String {
+    match err {
+        UvError::Database(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Drains the bulk queue on shutdown using the same reply contract as the main loop.
+///
+/// Every task is executed inside a micro-batch and its producer is answered only after that batch
+/// commits (or with the commit error), so a producer never observes `Ok` for rows that were rolled
+/// back. Producers that are still blocked on a send once the receiver is dropped get a channel error
+/// instead of hanging.
 fn drain_remaining_bulk(
     conn: &mut Connection,
     bulk_rx: &flume::Receiver<ActorMsg>,

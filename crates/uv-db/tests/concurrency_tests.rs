@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uv_core::{AssetKind, UvError, VolumeKind, VolumeState};
 use uv_db::{
-    AssetRepo, AssetStatus, DbWriterActor, NewAsset, VolumeRecord, VolumeRepo, WriterConfig,
-    db_check, open_ro, open_rw,
+    AssetRepo, AssetStatus, DbWriterActor, NewAsset, SqliteResultExt, VolumeRecord, VolumeRepo,
+    WriterConfig, db_check, open_ro, open_rw,
 };
 
 /// `busy_timeout` configured by `apply_rw_pragmas`/`apply_ro_pragmas`.
@@ -217,11 +217,8 @@ fn wal_supports_two_readers_while_a_writer_batches() {
             .expect("bulk insert");
     }
     let write_elapsed = started.elapsed();
-    // `write_bulk` replies before the enclosing micro-batch commits, so flush with an interactive
-    // no-op: interactive tasks are only dequeued after the in-flight bulk batch commits.
-    handle
-        .write_interactive(|_conn| Ok(()))
-        .expect("flush the last bulk micro-batch");
+    // F2.17: `write_bulk` replies only after the enclosing micro-batch commits, so the last insert
+    // is already durable here (no barrier needed).
     stop.store(true, Ordering::SeqCst);
 
     for reader in readers {
@@ -410,6 +407,117 @@ fn bulk_queue_backpressure_is_bounded() {
     blocking_thread.join().expect("blocking producer thread");
 
     assert_eq!(handle.writer_queue_stats().bulk_queued, 0);
+    handle.shutdown().expect("shutdown");
+}
+
+/// F2.17: a `write_bulk` producer is answered only after the micro-batch `COMMIT`.
+///
+/// A failed `COMMIT` must reach the caller as `Err` (never `Ok`) and must leave no row behind.
+#[test]
+fn bulk_reply_waits_for_commit_and_reports_commit_failure() {
+    let tmp = TempDbDir::new("bulk_commit_failure");
+    let handle = DbWriterActor::spawn(
+        tmp.db_path(),
+        WriterConfig {
+            bulk_batch_max: 1,
+            bulk_batch_window: Duration::from_millis(5),
+            ..Default::default()
+        },
+    )
+    .expect("spawn writer actor");
+
+    handle
+        .write_interactive(|conn| {
+            seed_volume(conn, "vol-commit");
+            Ok(())
+        })
+        .expect("seed volume");
+
+    // The task itself succeeds; the failure is deferred to `COMMIT`. Deferred foreign keys are the
+    // portable way to make an otherwise valid write fail exactly at commit time (`PRAGMA query_only`
+    // does not block the commit of an already-open write transaction).
+    let err = handle
+        .write_bulk(|conn| {
+            conn.execute_batch("PRAGMA defer_foreign_keys = ON")
+                .map_db()?;
+            AssetRepo::upsert(
+                conn,
+                &make_new_asset("vol-missing", "photos/ghost.jpg", "ghost.jpg"),
+            )?;
+            Ok(())
+        })
+        .expect_err("a failed COMMIT must be reported to the bulk producer");
+    match err {
+        UvError::Database(message) => assert!(
+            !message.is_empty(),
+            "the commit failure must carry a diagnostic message"
+        ),
+        other => panic!("expected UvError::Database, got {other:?}"),
+    }
+
+    // The micro-batch was rolled back: the producer's `Err` must match what is on disk.
+    let ro = handle.read_conn().expect("read_conn");
+    assert_eq!(
+        AssetRepo::counts(&ro).expect("counts").photos,
+        0,
+        "a failed commit must not leave rows behind"
+    );
+    assert!(
+        AssetRepo::get_by_path(&ro, "vol-missing", "photos/ghost.jpg")
+            .expect("lookup rolled-back row")
+            .is_none(),
+        "the rolled-back row must not be visible"
+    );
+    drop(ro);
+
+    // The writer keeps working after a failed commit.
+    handle
+        .write_bulk(|conn| insert_asset_checked(conn, "vol-commit", 0))
+        .expect("the actor must recover after a failed commit");
+    let ro = handle.read_conn().expect("read_conn");
+    assert_eq!(AssetRepo::counts(&ro).expect("counts").photos, 1);
+    drop(ro);
+
+    handle.shutdown().expect("shutdown");
+}
+
+/// F2.17: when `write_bulk` returns `Ok`, the row is already committed and visible to a reader.
+#[test]
+fn bulk_reply_means_the_row_is_already_committed() {
+    let tmp = TempDbDir::new("bulk_commit_visible");
+    let handle = DbWriterActor::spawn(
+        tmp.db_path(),
+        WriterConfig {
+            bulk_batch_max: 4,
+            bulk_batch_window: Duration::from_millis(20),
+            ..Default::default()
+        },
+    )
+    .expect("spawn writer actor");
+
+    handle
+        .write_interactive(|conn| {
+            seed_volume(conn, "vol-visible");
+            Ok(())
+        })
+        .expect("seed volume");
+
+    // Opened before the write: a separate read-only connection must observe the committed row
+    // immediately after `write_bulk` returns, with no interactive barrier in between.
+    let ro = handle.read_conn().expect("open_ro");
+    let id = handle
+        .write_bulk(|conn| insert_asset_checked(conn, "vol-visible", 0))
+        .expect("bulk insert");
+
+    assert!(
+        AssetRepo::get_by_id(&ro, id)
+            .expect("read committed row")
+            .is_some(),
+        "the row must be committed before the bulk producer is answered"
+    );
+    assert_eq!(AssetRepo::counts(&ro).expect("counts").photos, 1);
+    drop(ro);
+
     handle.shutdown().expect("shutdown");
 }
 
