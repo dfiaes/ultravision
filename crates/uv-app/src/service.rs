@@ -28,11 +28,11 @@ use uv_media::{
     content_hash, hamming_distance_i64, phash_file,
 };
 use uv_ml::{
-    ArcFaceEncoder, BgeReranker, EmbeddingGemma2Embedder, LoadedOrtFlavor, ModelManagerConfig,
-    ModelManifest, NvidiaHardwareProbe, OrtModelManager, ParakeetTranscriber, PpOcrRecognizer,
-    ScrfdFaceDetector, SileroVadDetector, UncensoredCaptioner, detect_nvidia_cuda_hardware,
-    ensure_cuda_runtime_provisioned, inspect_cuda_runtime, is_ort_env_initialized,
-    loaded_ort_flavor,
+    ArcFaceEncoder, BgeReranker, EmbeddingGemma2Embedder, LoadedOrtFlavor, ModelLoadPolicy,
+    ModelManagerConfig, ModelManifest, NvidiaHardwareProbe, OrtModelManager, ParakeetTranscriber,
+    PpOcrRecognizer, ScrfdFaceDetector, SileroVadDetector, UncensoredCaptioner,
+    detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned, inspect_cuda_runtime,
+    is_ort_env_initialized, loaded_ort_flavor,
 };
 use uv_platform::{NotifyFileWatcher, WindowsShellIntegration, WindowsVolumeProvider};
 use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, tokenize_ptbr};
@@ -375,6 +375,19 @@ impl AssetStages {
             if stage.status == StageStatus::Failed {
                 *stage = StageProvenance::skipped(reason);
             }
+        }
+    }
+
+    pub fn mark_ai_skipped(&mut self, reason: &str) {
+        for stage in [
+            &mut self.visual_embedding,
+            &mut self.caption,
+            &mut self.tags,
+            &mut self.ocr,
+            &mut self.faces,
+            &mut self.asr,
+        ] {
+            *stage = StageProvenance::skipped(reason);
         }
     }
 }
@@ -1244,22 +1257,67 @@ struct IngestToolbox {
     vad: SileroVadDetector,
     asr: ParakeetTranscriber,
     captioner: Arc<UncensoredCaptioner>,
+    models_ready: bool,
+}
+
+fn model_load_policy_for(headless: bool, allow_deterministic_fallback: bool) -> ModelLoadPolicy {
+    if headless || allow_deterministic_fallback {
+        ModelLoadPolicy::DeterministicFallback
+    } else {
+        ModelLoadPolicy::StrictManifest
+    }
+}
+
+fn model_load_policy(headless: bool) -> ModelLoadPolicy {
+    let allow = std::env::var("ULTRAVISION_ALLOW_DETERMINISTIC_FALLBACK")
+        .ok()
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    model_load_policy_for(headless, allow)
 }
 
 impl IngestToolbox {
-    fn new(settings: &RuntimeSettings) -> Self {
+    fn new(settings: &RuntimeSettings, load_policy: ModelLoadPolicy) -> Self {
         let models_dir = uv_ml::default_models_dir();
         let manifest_path = models_dir.join("manifest.json");
         let manifest = fs::read_to_string(&manifest_path)
             .ok()
             .and_then(|raw| ModelManifest::parse_str(&raw).ok())
             .or_else(|| ModelManifest::parse_str(uv_ml::embedded_default_manifest_json()).ok());
+        let models_ready = manifest.as_ref().is_some_and(|manifest| {
+            !manifest.models.is_empty()
+                && manifest.models.iter().all(|model| {
+                    !model.files.is_empty()
+                        && model.files.iter().all(|file| {
+                            let path = models_dir.join(&file.path);
+                            let alt = Path::new(&file.path);
+                            let resolved = if path.is_file() {
+                                Some(path.as_path())
+                            } else if alt.is_file() {
+                                Some(alt)
+                            } else {
+                                None
+                            };
+                            resolved.is_some_and(|path| {
+                                file.bytes == 0
+                                    || fs::metadata(path)
+                                        .map(|meta| meta.len() >= 1024)
+                                        .unwrap_or(false)
+                            })
+                        })
+                })
+        });
+        if load_policy == ModelLoadPolicy::StrictManifest && !models_ready {
+            tracing::warn!(
+                "strict manifest policy active but some model files are missing; AI stages will be skipped"
+            );
+        }
         let mm_cfg = ModelManagerConfig {
             ep_preference: settings.execution_provider,
             intra_threads: settings.intra_threads.max(1),
             vram_budget_bytes: ((settings.vram_budget_gb.max(1.0) as u64) * 1024 * 1024 * 1024),
             models_dir: Some(models_dir),
             manifest,
+            load_policy,
             ..ModelManagerConfig::default()
         };
         let manager = Arc::new(OrtModelManager::new(mm_cfg));
@@ -1280,6 +1338,7 @@ impl IngestToolbox {
             vad: SileroVadDetector::new(Arc::clone(&manager)),
             asr: ParakeetTranscriber::new(manager),
             captioner,
+            models_ready,
         }
     }
 }
@@ -1338,7 +1397,10 @@ impl ServiceActor {
         } else {
             Vec::new()
         };
-        let toolbox = Arc::new(IngestToolbox::new(&runtime_settings));
+        let toolbox = Arc::new(IngestToolbox::new(
+            &runtime_settings,
+            model_load_policy(config.headless),
+        ));
         Self {
             config,
             event_tx,
@@ -1541,7 +1603,10 @@ impl ServiceActor {
                     if !self.last_dependencies.cuda_restart_required {
                         self.last_dependencies.cuda_notice = Some(format!("✅ {message}"));
                     }
-                    self.toolbox = Arc::new(IngestToolbox::new(&self.runtime_settings));
+                    self.toolbox = Arc::new(IngestToolbox::new(
+                        &self.runtime_settings,
+                        model_load_policy(self.config.headless),
+                    ));
                     self.reranker = BgeReranker::new(Arc::clone(&self.toolbox.manager));
                 } else {
                     self.last_dependencies.cuda_restart_required = false;
@@ -1579,7 +1644,10 @@ impl ServiceActor {
                 if !self.config.headless {
                     save_runtime_settings(&settings);
                 }
-                self.toolbox = Arc::new(IngestToolbox::new(&settings));
+                self.toolbox = Arc::new(IngestToolbox::new(
+                    &settings,
+                    model_load_policy(self.config.headless),
+                ));
                 self.reranker = BgeReranker::new(Arc::clone(&self.toolbox.manager));
                 if watcher_changed {
                     self.refresh_active_watcher();
@@ -2419,7 +2487,7 @@ impl ServiceActor {
                 }
 
                 let total = all_files.len() as u64;
-                if compute_embeddings && total > 0 {
+                if compute_embeddings && toolbox.models_ready && total > 0 {
                     let _ = toolbox.captioner.preload_vocabulary();
                 }
                 let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
@@ -2690,7 +2758,7 @@ impl ServiceActor {
                 }
                 preview_unavailable = thumb_256_path.is_none() && thumb_1024_path.is_none();
 
-                if compute_embeddings {
+                if compute_embeddings && toolbox.models_ready {
                     let analysis_path = if hires_ok && out_1024.is_file() {
                         &out_1024
                     } else {
@@ -2866,7 +2934,10 @@ impl ServiceActor {
                     } else {
                         &out_256
                     };
-                    if compute_embeddings && let Ok(img) = image::open(analysis_path) {
+                    if compute_embeddings
+                        && toolbox.models_ready
+                        && let Ok(img) = image::open(analysis_path)
+                    {
                         let rgba = img.to_rgba8();
                         let rgba_input = uv_core::RgbaImage {
                             width: rgba.width(),
@@ -2904,7 +2975,10 @@ impl ServiceActor {
                     }
 
                     // Multi-scene keyframe extraction & visual vectors
-                    if compute_embeddings && settings.enable_visual_embeddings {
+                    if compute_embeddings
+                        && toolbox.models_ready
+                        && settings.enable_visual_embeddings
+                    {
                         for (sc_idx, sc) in scenes.iter_mut().enumerate() {
                             let sc_ts = sc.rep_ts_ms.unwrap_or(sc.start_ms);
                             if sc_idx == 0 && visual_vec_f32.is_some() {
@@ -2958,6 +3032,7 @@ impl ServiceActor {
 
                     // Secondary high-res OCR check near 70% duration for videos whose text appears later.
                     if compute_embeddings
+                        && toolbox.models_ready
                         && settings.enable_ocr
                         && ocr_blocks.is_empty()
                         && duration >= 4_000
@@ -3002,7 +3077,7 @@ impl ServiceActor {
                     }
                 }
 
-                if compute_embeddings && settings.enable_asr {
+                if compute_embeddings && toolbox.models_ready && settings.enable_asr {
                     let audio_range = if settings.max_audio_transcribe_secs == 0 {
                         0..duration
                     } else {
@@ -3025,7 +3100,7 @@ impl ServiceActor {
             }
             AssetKind::Audio => {
                 let duration = info.duration_ms.unwrap_or(5_000).max(500);
-                if compute_embeddings && settings.enable_asr {
+                if compute_embeddings && toolbox.models_ready && settings.enable_asr {
                     let audio_range = if settings.max_audio_transcribe_secs == 0 {
                         0..duration
                     } else {
@@ -3049,17 +3124,18 @@ impl ServiceActor {
             AssetKind::Other => {}
         }
 
+        let ai_ready = compute_embeddings && toolbox.models_ready;
         let visual_enabled = (kind == AssetKind::Photo || kind == AssetKind::Video)
-            && compute_embeddings
+            && ai_ready
             && settings.enable_visual_embeddings;
         let ocr_enabled = (kind == AssetKind::Photo || kind == AssetKind::Video)
-            && compute_embeddings
+            && ai_ready
             && settings.enable_ocr;
         let faces_enabled = (kind == AssetKind::Photo || kind == AssetKind::Video)
-            && compute_embeddings
+            && ai_ready
             && settings.enable_face_detection;
         let asr_enabled = (kind == AssetKind::Video || kind == AssetKind::Audio)
-            && compute_embeddings
+            && ai_ready
             && settings.enable_asr;
         let scenes_enabled = kind == AssetKind::Video && settings.enable_scene_detection;
 
@@ -3074,6 +3150,9 @@ impl ServiceActor {
         };
         if preview_unavailable {
             stages.downgrade_failures_to_skipped("sem preview decodificável");
+        }
+        if !toolbox.models_ready {
+            stages.mark_ai_skipped("modelos de IA ausentes ou política estrita");
         }
 
         // Keep the legacy flags in sync with real success, never with configuration alone.
@@ -5308,6 +5387,40 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn production_requires_strict_manifest_while_tests_may_fallback() {
+        assert_eq!(
+            model_load_policy_for(false, false),
+            ModelLoadPolicy::StrictManifest
+        );
+        assert_eq!(
+            model_load_policy_for(true, false),
+            ModelLoadPolicy::DeterministicFallback
+        );
+        assert_eq!(
+            model_load_policy_for(false, true),
+            ModelLoadPolicy::DeterministicFallback
+        );
+    }
+
+    #[test]
+    fn missing_models_skip_ai_stages_without_touching_scenes() {
+        let mut stages = AssetStages {
+            scenes: StageProvenance::done(),
+            ..Default::default()
+        };
+        stages.mark_ai_skipped("modelos ausentes");
+        assert_eq!(stages.visual_embedding.status, StageStatus::Skipped);
+        assert_eq!(stages.caption.status, StageStatus::Skipped);
+        assert_eq!(stages.asr.status, StageStatus::Skipped);
+        assert!(stages.scenes.is_done());
+    }
 }
 
 #[cfg(test)]
