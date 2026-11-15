@@ -16,7 +16,7 @@
 | F2.10 | Testes de concorrência/corrupção: WAL, dois leitores + escritor, `busy_timeout`, fila com backpressure, crash no meio da escrita, `integrity_check` e restauração | S | pendente | — | — | — |
 | F2.11 | Modo sombra: gravar no DB e comparar contagens/consultas com o JSON; cortar o JSON só após N execuções com divergência zero | S | cancelado | — | — | Cancelada por D23: corte imediato após importação |
 | F2.12 | `DbWriterActor` + gravação incremental: não sincronizar o catálogo inteiro a cada persist; fila interativa/bulk, `busy_timeout` e testes | S | pendente | — | — | — |
-| F2.13 | Persistir `preview_unavailable` e `locked_person`; corrigir o mapeamento de `bbox` (largura/altura vs x2/y2) no importador/store; migração 0004 e testes | S | pendente | — | — | — |
+| F2.13 | Persistir `preview_unavailable` e `locked_person`; corrigir o mapeamento de `bbox` (largura/altura vs x2/y2) no importador/store; migração 0004 e testes | S | feito | 6c99111 | migração v4; round-trip preserva flags e bbox; `xtask ci` verde | DBs antigos precisam de reimportação para corrigir geometria |
 | F2.14 | Round-trip de cenas, OCR e transcrições no DB e no importador (repos de listagem) | S | pendente | — | — | — |
 
 ## Aceite (50k sintéticos, hardware D9)
