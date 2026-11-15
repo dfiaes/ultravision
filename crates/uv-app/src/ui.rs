@@ -1851,6 +1851,23 @@ impl UltraVisionGui {
                                 .color(Color32::from_rgb(250, 204, 21)),
                         );
                     }
+                    for (stage_name, stage) in asset.stages.failures() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{stage_name}: {}",
+                                stage.error.as_deref().unwrap_or("falhou")
+                            ))
+                            .small()
+                            .color(Color32::LIGHT_RED),
+                        );
+                    }
+                    if asset.stages.has_legacy() {
+                        ui.label(
+                            RichText::new("IA legada não verificada")
+                                .small()
+                                .color(Color32::from_rgb(250, 204, 21)),
+                        );
+                    }
                     ui.add_space(6.0);
 
                     // Primary actions

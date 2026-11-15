@@ -227,6 +227,168 @@ pub struct DependencyStatus {
     pub checked_at_unix_ms: i64,
 }
 
+/// Status of a single AI/indexing stage for one asset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageStatus {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Skipped,
+    LegacyUnverified,
+}
+
+/// Provenance and outcome of one AI/indexing stage.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StageProvenance {
+    pub status: StageStatus,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+}
+
+impl StageProvenance {
+    pub fn done() -> Self {
+        Self {
+            status: StageStatus::Done,
+            updated_at_ms: Some(now_ms()),
+            ..Default::default()
+        }
+    }
+
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self {
+            status: StageStatus::Failed,
+            error: Some(error.into()),
+            updated_at_ms: Some(now_ms()),
+            ..Default::default()
+        }
+    }
+
+    pub fn skipped(reason: impl Into<String>) -> Self {
+        Self {
+            status: StageStatus::Skipped,
+            error: Some(reason.into()),
+            updated_at_ms: Some(now_ms()),
+            ..Default::default()
+        }
+    }
+
+    pub fn legacy(error: impl Into<String>) -> Self {
+        Self {
+            status: StageStatus::LegacyUnverified,
+            error: Some(error.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.status == StageStatus::Done
+    }
+
+    /// A stage is usable when it finished successfully or was deliberately skipped (no model / disabled).
+    pub fn is_usable(&self) -> bool {
+        matches!(self.status, StageStatus::Done | StageStatus::Skipped)
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        self.status == StageStatus::LegacyUnverified
+    }
+}
+
+/// Per-stage indexing state for an asset.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AssetStages {
+    pub visual_embedding: StageProvenance,
+    pub caption: StageProvenance,
+    pub tags: StageProvenance,
+    pub ocr: StageProvenance,
+    pub faces: StageProvenance,
+    pub asr: StageProvenance,
+    pub scenes: StageProvenance,
+}
+
+impl AssetStages {
+    pub fn failures(&self) -> Vec<(&'static str, &StageProvenance)> {
+        [
+            ("Embedding visual", &self.visual_embedding),
+            ("Legenda", &self.caption),
+            ("Tags", &self.tags),
+            ("OCR", &self.ocr),
+            ("Rostos", &self.faces),
+            ("Fala", &self.asr),
+            ("Cenas", &self.scenes),
+        ]
+        .into_iter()
+        .filter(|(_, stage)| stage.status == StageStatus::Failed)
+        .collect()
+    }
+
+    pub fn has_legacy(&self) -> bool {
+        [
+            &self.visual_embedding,
+            &self.caption,
+            &self.tags,
+            &self.ocr,
+            &self.faces,
+            &self.asr,
+            &self.scenes,
+        ]
+        .into_iter()
+        .any(StageProvenance::is_legacy)
+    }
+
+    pub fn mark_skipped(&mut self, reason: &str) {
+        for stage in [
+            &mut self.visual_embedding,
+            &mut self.caption,
+            &mut self.tags,
+            &mut self.ocr,
+            &mut self.faces,
+            &mut self.asr,
+            &mut self.scenes,
+        ] {
+            if stage.status == StageStatus::Pending {
+                *stage = StageProvenance::skipped(reason);
+            }
+        }
+    }
+
+    pub fn downgrade_failures_to_skipped(&mut self, reason: &str) {
+        for stage in [
+            &mut self.visual_embedding,
+            &mut self.caption,
+            &mut self.tags,
+            &mut self.ocr,
+            &mut self.faces,
+            &mut self.asr,
+            &mut self.scenes,
+        ] {
+            if stage.status == StageStatus::Failed {
+                *stage = StageProvenance::skipped(reason);
+            }
+        }
+    }
+}
+
+fn stage_for(enabled: bool, ok: bool, what: &str) -> StageProvenance {
+    if !enabled {
+        StageProvenance::skipped("desabilitado")
+    } else if ok {
+        StageProvenance::done()
+    } else {
+        StageProvenance::failed(format!("{what}: etapa não produziu resultado"))
+    }
+}
+
 /// Serializable catalog entry maintained by `AppService`'s core actor (never exposed as SQL to views).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogAsset {
@@ -297,6 +459,9 @@ pub struct CatalogAsset {
     pub asr_done: bool,
     #[serde(default)]
     pub scenes_done: bool,
+    /// Per-stage status and provenance. Legacy assets start as `LegacyUnverified`.
+    #[serde(default)]
+    pub stages: AssetStages,
 }
 
 /// Alias for [`UiSnapshot`].
@@ -442,35 +607,46 @@ pub fn is_asset_fully_indexed(
         }
     }
 
-    // 3. When compute_embeddings is true, check enabled AI pipeline outputs
+    // 3. When compute_embeddings is true, check enabled AI pipeline stages.
     if compute_embeddings {
         if (asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video)
             && settings.enable_visual_embeddings
-            && (asset.visual_vec_f32.is_none() || (!asset.vlm_done && asset.ai_caption.is_none()))
         {
-            return false;
+            if !asset.stages.visual_embedding.is_usable()
+                || (asset.stages.visual_embedding.is_done() && asset.visual_vec_f32.is_none())
+            {
+                return false;
+            }
+            if !asset.stages.caption.is_usable()
+                || (asset.stages.caption.is_done() && asset.ai_caption.is_none())
+            {
+                return false;
+            }
+            if !asset.stages.tags.is_usable() {
+                return false;
+            }
         }
         if (asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video)
             && settings.enable_ocr
-            && !asset.ocr_done
+            && !asset.stages.ocr.is_usable()
         {
             return false;
         }
         if (asset.kind == AssetKind::Photo || asset.kind == AssetKind::Video)
             && settings.enable_face_detection
-            && !asset.faces_done
+            && !asset.stages.faces.is_usable()
         {
             return false;
         }
         if asset.kind == AssetKind::Video {
-            if settings.enable_scene_detection && (!asset.scenes_done && asset.scenes.is_empty()) {
+            if settings.enable_scene_detection && !asset.stages.scenes.is_usable() {
                 return false;
             }
-            if settings.enable_asr && !asset.asr_done {
+            if settings.enable_asr && !asset.stages.asr.is_usable() {
                 return false;
             }
         }
-        if asset.kind == AssetKind::Audio && settings.enable_asr && !asset.asr_done {
+        if asset.kind == AssetKind::Audio && settings.enable_asr && !asset.stages.asr.is_usable() {
             return false;
         }
     }
@@ -2466,12 +2642,13 @@ impl ServiceActor {
         let mut ocr_blocks = Vec::new();
         let mut scenes = Vec::new();
         let mut face_entries = Vec::new();
-        let mut vlm_done = false;
         let mut ocr_done = false;
         let mut faces_done = false;
         let mut asr_done = false;
         let mut scenes_done = false;
         let mut preview_unavailable = false;
+        let mut visual_done = false;
+        let mut caption_done = false;
 
         match kind {
             AssetKind::Photo => {
@@ -2538,9 +2715,10 @@ impl ServiceActor {
                             && let Ok(vec_f32) = first.full_f32.to_f32_vec()
                         {
                             visual_vec_f32 = Some(vec_f32);
+                            visual_done = true;
                         }
 
-                        extract_ocr_and_faces(
+                        let (ocr_ok, faces_ok) = extract_ocr_and_faces(
                             toolbox,
                             settings,
                             &rgba_input,
@@ -2548,19 +2726,13 @@ impl ServiceActor {
                             &mut ocr_blocks,
                             &mut face_entries,
                         );
+                        ocr_done = ocr_ok;
+                        faces_done = faces_ok;
 
                         if let Ok(cap_out) = toolbox.captioner.caption_image(&rgba_input) {
                             ai_caption = Some(cap_out.caption_pt);
                             ai_tags = cap_out.tags_pt;
-                        }
-                        if settings.enable_visual_embeddings {
-                            vlm_done = true;
-                        }
-                        if settings.enable_ocr {
-                            ocr_done = true;
-                        }
-                        if settings.enable_face_detection {
-                            faces_done = true;
+                            caption_done = true;
                         }
                     }
                 }
@@ -2573,7 +2745,6 @@ impl ServiceActor {
                 }
                 let duration = info.duration_ms.unwrap_or(5_000).max(500);
                 if settings.enable_scene_detection {
-                    scenes_done = true;
                     let cancel = CancelToken::new();
                     if let Ok(det) =
                         toolbox
@@ -2590,6 +2761,7 @@ impl ServiceActor {
                                 caption: None,
                             });
                         }
+                        scenes_done = true;
                     }
                 }
                 if scenes.is_empty() {
@@ -2712,8 +2884,9 @@ impl ServiceActor {
                             && let Ok(vec_f32) = first.full_f32.to_f32_vec()
                         {
                             visual_vec_f32 = Some(vec_f32);
+                            visual_done = true;
                         }
-                        extract_ocr_and_faces(
+                        let (ocr_ok, faces_ok) = extract_ocr_and_faces(
                             toolbox,
                             settings,
                             &rgba_input,
@@ -2721,18 +2894,12 @@ impl ServiceActor {
                             &mut ocr_blocks,
                             &mut face_entries,
                         );
+                        ocr_done = ocr_ok;
+                        faces_done = faces_ok;
                         if let Ok(cap_out) = toolbox.captioner.caption_image(&rgba_input) {
                             ai_caption = Some(cap_out.caption_pt);
                             ai_tags = cap_out.tags_pt;
-                        }
-                        if settings.enable_visual_embeddings {
-                            vlm_done = true;
-                        }
-                        if settings.enable_ocr {
-                            ocr_done = true;
-                        }
-                        if settings.enable_face_detection {
-                            faces_done = true;
+                            caption_done = true;
                         }
                     }
 
@@ -2836,7 +3003,6 @@ impl ServiceActor {
                 }
 
                 if compute_embeddings && settings.enable_asr {
-                    asr_done = true;
                     let audio_range = if settings.max_audio_transcribe_secs == 0 {
                         0..duration
                     } else {
@@ -2845,43 +3011,77 @@ impl ServiceActor {
                     let audio_samples = uv_media::FfmpegVideoDecoder::new()
                         .open(abs_path)
                         .and_then(|mut s| s.audio_samples(audio_range));
-                    if let Ok(audio) = audio_samples
-                        && !audio.samples.is_empty()
-                    {
-                        extract_speech_snippets(
+                    asr_done = match audio_samples {
+                        Ok(audio) if !audio.samples.is_empty() => extract_speech_snippets(
                             &toolbox.vad,
                             &toolbox.asr,
                             &audio,
                             &mut transcript_segments,
-                        );
-                    }
+                        ),
+                        Ok(_) => true,
+                        Err(_) => false,
+                    };
                 }
             }
             AssetKind::Audio => {
                 let duration = info.duration_ms.unwrap_or(5_000).max(500);
                 if compute_embeddings && settings.enable_asr {
-                    asr_done = true;
                     let audio_range = if settings.max_audio_transcribe_secs == 0 {
                         0..duration
                     } else {
                         0..duration.min((settings.max_audio_transcribe_secs as i64) * 1000)
                     };
-                    if let Ok(mut session) =
+                    let audio_samples =
                         uv_core::VideoDecoder::open(&uv_media::FfmpegVideoDecoder::new(), abs_path)
-                        && let Ok(audio) = session.audio_samples(audio_range)
-                        && !audio.samples.is_empty()
-                    {
-                        extract_speech_snippets(
+                            .and_then(|mut session| session.audio_samples(audio_range));
+                    asr_done = match audio_samples {
+                        Ok(audio) if !audio.samples.is_empty() => extract_speech_snippets(
                             &toolbox.vad,
                             &toolbox.asr,
                             &audio,
                             &mut transcript_segments,
-                        );
-                    }
+                        ),
+                        Ok(_) => true,
+                        Err(_) => false,
+                    };
                 }
             }
             AssetKind::Other => {}
         }
+
+        let visual_enabled = (kind == AssetKind::Photo || kind == AssetKind::Video)
+            && compute_embeddings
+            && settings.enable_visual_embeddings;
+        let ocr_enabled = (kind == AssetKind::Photo || kind == AssetKind::Video)
+            && compute_embeddings
+            && settings.enable_ocr;
+        let faces_enabled = (kind == AssetKind::Photo || kind == AssetKind::Video)
+            && compute_embeddings
+            && settings.enable_face_detection;
+        let asr_enabled = (kind == AssetKind::Video || kind == AssetKind::Audio)
+            && compute_embeddings
+            && settings.enable_asr;
+        let scenes_enabled = kind == AssetKind::Video && settings.enable_scene_detection;
+
+        let mut stages = AssetStages {
+            visual_embedding: stage_for(visual_enabled, visual_done, "embedding visual"),
+            caption: stage_for(visual_enabled, caption_done, "legenda"),
+            tags: stage_for(visual_enabled, caption_done, "tags"),
+            ocr: stage_for(ocr_enabled, ocr_done, "OCR"),
+            faces: stage_for(faces_enabled, faces_done, "rostos"),
+            asr: stage_for(asr_enabled, asr_done, "fala"),
+            scenes: stage_for(scenes_enabled, scenes_done, "cenas"),
+        };
+        if preview_unavailable {
+            stages.downgrade_failures_to_skipped("sem preview decodificável");
+        }
+
+        // Keep the legacy flags in sync with real success, never with configuration alone.
+        let vlm_done = stages.visual_embedding.is_done();
+        ocr_done = stages.ocr.is_done();
+        faces_done = stages.faces.is_done();
+        asr_done = stages.asr.is_done();
+        scenes_done = stages.scenes.is_done();
 
         let mut asset = CatalogAsset {
             id: 0,
@@ -2928,6 +3128,7 @@ impl ServiceActor {
             faces_done,
             asr_done,
             scenes_done,
+            stages,
         };
         asset.best_shot_score = compute_asset_quality_score(&asset);
         asset.text_blob = build_asset_text_blob(&asset, &HashMap::new(), &HashMap::new());
@@ -4136,45 +4337,57 @@ fn extract_ocr_and_faces(
     ts_ms: TsMs,
     ocr_blocks: &mut Vec<OcrSnippet>,
     face_entries: &mut Vec<FaceSnippet>,
-) {
-    if settings.enable_ocr
-        && let Ok(lines) = toolbox.ocr.recognize(rgba_input)
-    {
-        for line in lines {
-            let trimmed = line.text.trim();
-            if !trimmed.is_empty() {
-                let next_id = (ocr_blocks.len() + 1) as i64;
-                ocr_blocks.push(OcrSnippet {
-                    block_id: next_id,
-                    ts_ms,
-                    text: trimmed.to_owned(),
-                });
+) -> (bool, bool) {
+    let mut ocr_ok = false;
+    if settings.enable_ocr {
+        match toolbox.ocr.recognize(rgba_input) {
+            Ok(lines) => {
+                for line in lines {
+                    let trimmed = line.text.trim();
+                    if !trimmed.is_empty() {
+                        let next_id = (ocr_blocks.len() + 1) as i64;
+                        ocr_blocks.push(OcrSnippet {
+                            block_id: next_id,
+                            ts_ms,
+                            text: trimmed.to_owned(),
+                        });
+                    }
+                }
+                ocr_ok = true;
             }
+            Err(err) => tracing::warn!(error = %err, "OCR stage failed"),
         }
     }
 
-    if settings.enable_face_detection
-        && let Ok(boxes) = toolbox.face_detector.detect(rgba_input)
-    {
-        for fbox in boxes {
-            let emb = toolbox
-                .face_encoder
-                .embed_aligned_face(rgba_input, &fbox)
-                .ok()
-                .and_then(|e| e.to_f32_vec().ok())
-                .unwrap_or_default();
-            let bw = (fbox.bbox.x2 - fbox.bbox.x1).max(0.0);
-            let bh = (fbox.bbox.y2 - fbox.bbox.y1).max(0.0);
-            face_entries.push(FaceSnippet {
-                face_id: 0,
-                person_id: None,
-                bbox: [fbox.bbox.x1, fbox.bbox.y1, bw, bh],
-                confidence: fbox.confidence,
-                embedding: emb,
-                locked_person: false,
-            });
+    let mut faces_ok = false;
+    if settings.enable_face_detection {
+        match toolbox.face_detector.detect(rgba_input) {
+            Ok(boxes) => {
+                for fbox in boxes {
+                    let emb = toolbox
+                        .face_encoder
+                        .embed_aligned_face(rgba_input, &fbox)
+                        .ok()
+                        .and_then(|e| e.to_f32_vec().ok())
+                        .unwrap_or_default();
+                    let bw = (fbox.bbox.x2 - fbox.bbox.x1).max(0.0);
+                    let bh = (fbox.bbox.y2 - fbox.bbox.y1).max(0.0);
+                    face_entries.push(FaceSnippet {
+                        face_id: 0,
+                        person_id: None,
+                        bbox: [fbox.bbox.x1, fbox.bbox.y1, bw, bh],
+                        confidence: fbox.confidence,
+                        embedding: emb,
+                        locked_person: false,
+                    });
+                }
+                faces_ok = true;
+            }
+            Err(err) => tracing::warn!(error = %err, "face detection stage failed"),
         }
     }
+
+    (ocr_ok, faces_ok)
 }
 
 fn extract_speech_snippets(
@@ -4182,12 +4395,16 @@ fn extract_speech_snippets(
     asr: &ParakeetTranscriber,
     audio: &uv_core::AudioSamples,
     out: &mut Vec<TranscriptSnippet>,
-) {
-    let vad_segs = vad
-        .detect(audio, &VadOptions::default())
-        .unwrap_or_default();
+) -> bool {
+    let vad_segs = match vad.detect(audio, &VadOptions::default()) {
+        Ok(segs) => segs,
+        Err(err) => {
+            tracing::warn!(error = %err, "VAD stage failed");
+            return false;
+        }
+    };
     if vad_segs.is_empty() || audio.sample_rate_hz == 0 || audio.samples.is_empty() {
-        return;
+        return true;
     }
 
     // Merge nearby VAD segments (gap <= 1200ms) up to ~25s per chunk for coherent ASR decoding.
@@ -4210,6 +4427,7 @@ fn extract_speech_snippets(
     let cancel = CancelToken::new();
     let opts = TranscribeOptions::default();
 
+    let mut all_ok = true;
     for (chunk_start_ms, chunk_end_ms) in chunks {
         let s_idx = ((chunk_start_ms * sr) / 1_000).clamp(0, total_samples as i64) as usize;
         let e_idx =
@@ -4221,24 +4439,31 @@ fn extract_speech_snippets(
             sample_rate_hz: audio.sample_rate_hz,
             samples: audio.samples[s_idx..e_idx].to_vec(),
         };
-        if let Ok(tx) = asr.transcribe(&sub_audio, &opts, &|_| {}, &cancel) {
-            for seg in tx.segments {
-                let text = seg.text.trim();
-                if !text.is_empty() {
-                    let next_id = (out.len() + 1) as i64;
-                    let abs_start = chunk_start_ms + seg.start_ms.max(0);
-                    let abs_end = (chunk_start_ms + seg.end_ms.max(seg.start_ms))
-                        .min(chunk_end_ms.max(abs_start + 1));
-                    out.push(TranscriptSnippet {
-                        segment_id: next_id,
-                        start_ms: abs_start,
-                        end_ms: abs_end,
-                        text: text.to_owned(),
-                    });
+        match asr.transcribe(&sub_audio, &opts, &|_| {}, &cancel) {
+            Ok(tx) => {
+                for seg in tx.segments {
+                    let text = seg.text.trim();
+                    if !text.is_empty() {
+                        let next_id = (out.len() + 1) as i64;
+                        let abs_start = chunk_start_ms + seg.start_ms.max(0);
+                        let abs_end = (chunk_start_ms + seg.end_ms.max(seg.start_ms))
+                            .min(chunk_end_ms.max(abs_start + 1));
+                        out.push(TranscriptSnippet {
+                            segment_id: next_id,
+                            start_ms: abs_start,
+                            end_ms: abs_end,
+                            text: text.to_owned(),
+                        });
+                    }
                 }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "ASR stage failed for chunk");
+                all_ok = false;
             }
         }
     }
+    all_ok
 }
 
 fn l2_normalize_vec(v: &mut [f32]) {
@@ -4269,6 +4494,33 @@ fn prune_orphan_people(cat: &mut LibraryCatalog) -> bool {
 }
 
 fn infer_legacy_feature_flags(asset: &mut CatalogAsset) {
+    let legacy = |reason: &str| StageProvenance::legacy(reason);
+    if asset.visual_vec_f32.is_some()
+        && asset.stages.visual_embedding.status == StageStatus::Pending
+    {
+        asset.stages.visual_embedding = legacy("embedding legado sem proveniência");
+    }
+    if asset.ai_caption.is_some() && asset.stages.caption.status == StageStatus::Pending {
+        asset.stages.caption = legacy("legenda legada sem proveniência");
+    }
+    if !asset.ai_tags.is_empty() && asset.stages.tags.status == StageStatus::Pending {
+        asset.stages.tags = legacy("tags legadas sem proveniência");
+    }
+    if !asset.ocr_blocks.is_empty() && asset.stages.ocr.status == StageStatus::Pending {
+        asset.stages.ocr = legacy("OCR legado sem proveniência");
+    }
+    if (!asset.face_entries.is_empty() || !asset.faces.is_empty())
+        && asset.stages.faces.status == StageStatus::Pending
+    {
+        asset.stages.faces = legacy("rostos legados sem proveniência");
+    }
+    if !asset.transcript_segments.is_empty() && asset.stages.asr.status == StageStatus::Pending {
+        asset.stages.asr = legacy("transcrição legada sem proveniência");
+    }
+    if !asset.scenes.is_empty() && asset.stages.scenes.status == StageStatus::Pending {
+        asset.stages.scenes = legacy("cenas legadas sem proveniência");
+    }
+
     if !asset.vlm_done && (asset.ai_caption.is_some() || asset.visual_vec_f32.is_some()) {
         asset.vlm_done = true;
     }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use uv_app::service::{
     AppService, AppServiceConfig, CatalogAsset, FaceSnippet, LibraryCatalog, RuntimeSettings,
-    SceneSnippet, is_asset_fully_indexed,
+    SceneSnippet, StageProvenance, is_asset_fully_indexed,
 };
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetKind, PersonId, SearchMode, SearchRequest, SearchToken,
@@ -530,8 +530,17 @@ fn test_is_asset_fully_indexed_logic() {
         ..Default::default()
     };
 
+    asset.ai_caption = Some("teste de legenda".into());
+    asset.stages.visual_embedding = StageProvenance::done();
+    asset.stages.caption = StageProvenance::done();
+    asset.stages.tags = StageProvenance::done();
+    asset.stages.ocr = StageProvenance::done();
+    asset.stages.faces = StageProvenance::done();
+    asset.stages.asr = StageProvenance::done();
+    asset.stages.scenes = StageProvenance::done();
+
     let settings = RuntimeSettings::default();
-    // With compute_embeddings = true and all flags true:
+    // With compute_embeddings = true and all stages done:
     assert!(is_asset_fully_indexed(&asset, &settings, true, &cache_dir));
 
     // If visual vector is missing while visual embeddings enabled:
@@ -539,10 +548,14 @@ fn test_is_asset_fully_indexed_logic() {
     assert!(!is_asset_fully_indexed(&asset, &settings, true, &cache_dir));
     asset.visual_vec_f32 = Some(vec![0.1; 512]);
 
-    // If ocr_done is false while ocr enabled:
-    asset.ocr_done = false;
+    // A failed stage must be retried, a legacy artifact must not count as indexed:
+    asset.stages.ocr = StageProvenance::failed("OCR falhou");
     assert!(!is_asset_fully_indexed(&asset, &settings, true, &cache_dir));
-    asset.ocr_done = true;
+    asset.stages.ocr = StageProvenance::done();
+
+    asset.stages.visual_embedding = StageProvenance::legacy("artefato legado");
+    assert!(!is_asset_fully_indexed(&asset, &settings, true, &cache_dir));
+    asset.stages.visual_embedding = StageProvenance::done();
 
     // If thumb file is deleted:
     fs::remove_file(cache_dir.join(thumb256)).unwrap();
