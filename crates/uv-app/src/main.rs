@@ -67,6 +67,20 @@ fn main() {
         return;
     }
 
+    use uv_core::ShellIntegration;
+    use uv_platform::WindowsShellIntegration;
+
+    let shell = WindowsShellIntegration::new();
+    let _instance_guard = match shell.single_instance("ultravision-desktop") {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!(
+                "UltraVision já está em execução. Feche a outra instância antes de abrir uma nova. ({err})"
+            );
+            process::exit(1);
+        }
+    };
+
     if let Err(err) = uv_app::ui::run_desktop_app() {
         eprintln!("falha ao iniciar interface gráfica UltraVision: {err}");
         process::exit(1);

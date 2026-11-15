@@ -673,6 +673,20 @@ fn search_pause_resume_and_remove_root_behavior() {
 }
 
 #[test]
+fn single_instance_guard_blocks_a_second_app_holder() {
+    use uv_core::ShellIntegration;
+    use uv_platform::WindowsShellIntegration;
+
+    let shell = WindowsShellIntegration::new();
+    let id = format!("uv-app-single-instance-test-{}", std::process::id());
+    let first = shell.single_instance(&id).expect("first instance");
+    assert!(shell.single_instance(&id).is_err());
+    drop(first);
+    let second = shell.single_instance(&id).expect("guard released");
+    drop(second);
+}
+
+#[test]
 fn semantic_visual_search_matches_full_768d_vectors() {
     let ws = TempWorkspace::new("semantic_visual_768d");
     let lib_dir = ws.path.join("library");
