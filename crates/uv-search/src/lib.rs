@@ -6,7 +6,8 @@ pub mod parser;
 
 pub use normalizer::{fold_diacritics_char, normalize_ptbr, tokenize_ptbr};
 pub use orchestrator::{
-    SearchEmbedder, SearchOrchestrator, SearchOutput, parse_smart_folder_query,
+    CustomTagHit, CustomTagScore, SearchEmbedder, SearchOrchestrator, SearchOutput,
+    parse_smart_folder_query,
 };
 pub use parser::{DetailedQueryPlan, DeterministicQueryPlanner, days_from_civil};
 pub use uv_db::{PersonSummary, SmartFolderRecord};

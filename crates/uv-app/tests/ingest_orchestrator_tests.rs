@@ -74,6 +74,7 @@ fn empty_catalog(root: &Path, paused: bool) -> LibraryCatalog {
         tags: HashMap::new(),
         people: HashMap::new(),
         smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
     }
 }
 

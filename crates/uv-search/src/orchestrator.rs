@@ -80,6 +80,28 @@ pub struct SearchOutput {
     pub search_event_id: i64,
 }
 
+/// One asset above the custom-tag threshold, with the visual evidence behind its score (F3.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CustomTagHit {
+    pub asset: AssetId,
+    pub score: f32,
+    pub scene: Option<SceneId>,
+    pub ts_ms: Option<TsMs>,
+}
+
+/// Result of scoring a free-text custom tag against the visual space (F3.4).
+///
+/// `hits` are ordered by descending similarity and already truncated to the requested limit;
+/// `total` is how many distinct assets among the over-fetched neighbors were above the threshold
+/// before truncation and `vector_count` is how many assets had a usable visual vector for the
+/// model at all.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomTagScore {
+    pub hits: Vec<CustomTagHit>,
+    pub total: usize,
+    pub vector_count: usize,
+}
+
 /// Multimodal search orchestrator coordinating PT-BR query planning, kNN (`Visual`/`Audio`/`Text`),
 /// FTS5 lexical search, face/scene composite intersection, RRF fusion, optional Deep reranking,
 /// linear personalization, `Moment` grouping, and local search telemetry.
@@ -512,6 +534,120 @@ impl SearchOrchestrator {
             }
         }
         Ok(hits)
+    }
+
+    /// Scores a free-text custom tag against the visual vectors already in `library.db` (F3.4).
+    ///
+    /// The tag text is embedded with EmbeddingGemma 2 (`EMBED_GEMMA2_TEXT`) and compared with the
+    /// versioned visual space (`EMBED_GEMMA2_VISION`) using the same kNN path as search: a resident
+    /// F2.7 `fp16` matrix when available, otherwise the F2.15/F2.19 SQL fallback (including the
+    /// `f32[768]` rows the app writes). Nothing is written: this is a saved query, not a tag.
+    ///
+    /// `limit` caps the returned hits; `k` over-fetches to compensate for scene vectors that
+    /// repeat the same asset and for the threshold filtering.
+    pub fn score_custom_tag(
+        &self,
+        text: &str,
+        threshold: f32,
+        limit: usize,
+    ) -> Result<CustomTagScore, UvError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(CustomTagScore::default());
+        }
+        let threshold = threshold.clamp(0.0, 1.0);
+        let limit = limit.max(1);
+
+        let (q_bytes, q_dim, q_full) = self.embedder.embed_query(text)?;
+        if q_dim != EMBEDDING_SEARCH_DIM {
+            return Ok(CustomTagScore::default());
+        }
+
+        // The UI needs to distinguish "no visual vectors at all" (indexing/model issue) from
+        // "nothing crossed the threshold" (adjustable by the user).
+        let vector_count = self.index.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(DISTINCT asset_id) FROM vec_map WHERE space = ?1 AND model_id = ?2",
+                params![
+                    Space::Visual.as_str(),
+                    model_ids::EMBED_GEMMA2_VISION.as_str()
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_db()
+            .map(|count| usize::try_from(count.max(0)).unwrap_or(usize::MAX))
+        })?;
+        if vector_count == 0 {
+            return Ok(CustomTagScore {
+                hits: Vec::new(),
+                total: 0,
+                vector_count,
+            });
+        }
+
+        let k = limit.saturating_mul(4).clamp(200, 20_000);
+        let knn_query = uv_core::KnnQuery {
+            space: Space::Visual,
+            model: model_ids::EMBED_GEMMA2_VISION,
+            vector: &q_bytes,
+            dim: q_dim,
+            k,
+            filter: None,
+        };
+        let neighbors = self
+            .index
+            .knn_with_full_query(&knn_query, q_full.as_deref())?;
+        if neighbors.is_empty() {
+            return Ok(CustomTagScore {
+                hits: Vec::new(),
+                total: 0,
+                vector_count,
+            });
+        }
+
+        let rowids: Vec<i64> = neighbors.iter().map(|n| n.vec_rowid).collect();
+        let meta_map = self
+            .index
+            .with_conn(|conn| load_vec_map_rows(conn, Space::Visual, &rowids))?;
+
+        // Scene keyframes can produce several rows per asset; keep the best-scoring one.
+        let mut best: HashMap<AssetId, CustomTagHit> = HashMap::new();
+        for neighbor in neighbors {
+            let Some((asset_id, scene, ts_ms)) = meta_map.get(&neighbor.vec_rowid).copied() else {
+                continue;
+            };
+            let score = (1.0 - neighbor.distance).clamp(0.0, 1.0);
+            if score < threshold {
+                continue;
+            }
+            let hit = CustomTagHit {
+                asset: asset_id,
+                score,
+                scene,
+                ts_ms,
+            };
+            match best.get_mut(&asset_id) {
+                Some(existing) if score > existing.score => *existing = hit,
+                Some(_) => {}
+                None => {
+                    best.insert(asset_id, hit);
+                }
+            }
+        }
+
+        let mut hits: Vec<CustomTagHit> = best.into_values().collect();
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.asset.cmp(&b.asset))
+        });
+        let total = hits.len();
+        hits.truncate(limit);
+        Ok(CustomTagScore {
+            hits,
+            total,
+            vector_count,
+        })
     }
 
     /// Lists all configured smart folders ordered by name.

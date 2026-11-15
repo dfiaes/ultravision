@@ -6,17 +6,19 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use uv_app::service::{
-    AppService, AppServiceConfig, AssetStages, CatalogAsset, CatalogDbStore, DbWriterDiagnostics,
-    FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet, StageProvenance, StageStatus,
-    TranscriptSnippet,
+    AppService, AppServiceConfig, AssetStages, CatalogAsset, CatalogDbStore, CustomTag,
+    DbWriterDiagnostics, FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet, StageProvenance,
+    StageStatus, TranscriptSnippet,
 };
 use uv_core::{
-    AppCommand, AppEvent, AssetFilter, AssetKind, LibraryId, SearchMode, SearchRequest,
-    SearchToken, model_ids,
+    AppCommand, AppEvent, AssetFilter, AssetKind, LibraryId, Moment, SearchMode, SearchRequest,
+    SearchToken, TextRole, dequantize_i8, model_ids,
 };
+use uv_ml::{EmbeddingGemma2Embedder, ModelLoadPolicy, ModelManagerConfig, OrtModelManager};
 
 struct TempWorkspace {
     path: PathBuf,
@@ -170,6 +172,7 @@ fn sample_catalog(root: &Path) -> LibraryCatalog {
         tags,
         people,
         smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
     }
 }
 
@@ -447,6 +450,7 @@ fn media_catalog(root: &Path) -> LibraryCatalog {
         tags: HashMap::new(),
         people: HashMap::new(),
         smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
     }
 }
 
@@ -1209,6 +1213,7 @@ fn catalog_with_assets(root: &Path, count: i64) -> LibraryCatalog {
         tags,
         people: HashMap::new(),
         smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
     }
 }
 
@@ -1671,4 +1676,420 @@ fn shutdown_flushes_a_pending_json_backup() {
         3,
         "shutdown must flush the pending JSON backup"
     );
+}
+
+/// Deterministic EmbeddingGemma 2 query vectors used by the F3.4 tests.
+///
+/// The service and these tests run headless with `DeterministicFallback`, so both produce the same
+/// vectors for the same text without downloading model weights.
+fn deterministic_text_vectors(text: &str) -> (Vec<f32>, Vec<f32>) {
+    let manager = Arc::new(OrtModelManager::new(ModelManagerConfig {
+        load_policy: ModelLoadPolicy::DeterministicFallback,
+        ..ModelManagerConfig::default()
+    }));
+    let embedder = EmbeddingGemma2Embedder::new(manager);
+    let mat = embedder
+        .embed_text_with_title(text, TextRole::Query, None)
+        .expect("deterministic text embedding");
+    let full = mat.full_f32.to_f32_vec().expect("full f32 vector");
+    let search = dequantize_i8(
+        &mat.search_i8.to_i8_vec().expect("i8 search vector"),
+        mat.scale_i8,
+    );
+    (full, search)
+}
+
+/// Builds a `768d` visual vector whose first `EMBEDDING_SEARCH_DIM` components have exactly the
+/// requested cosine with `query_search`; the remaining components are zero so the DB fallback
+/// (which truncates to the query's `256d`) and the JSON path (same window) agree.
+fn visual_vector_at_cosine(query_search: &[f32], cosine: f32) -> Vec<f32> {
+    let dim = uv_core::EMBEDDING_SEARCH_DIM;
+    let query = &query_search[..dim];
+    let norm = query.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!(norm > 0.0, "query vector must be non-zero");
+    let query_unit: Vec<f32> = query.iter().map(|v| v / norm).collect();
+
+    let mut orthogonal = vec![0.0_f32; dim];
+    orthogonal[0] = 1.0;
+    let dot: f32 = orthogonal.iter().zip(&query_unit).map(|(a, b)| a * b).sum();
+    for (value, q) in orthogonal.iter_mut().zip(&query_unit) {
+        *value -= dot * q;
+    }
+    let orthogonal_norm = orthogonal.iter().map(|v| v * v).sum::<f32>().sqrt();
+    for value in &mut orthogonal {
+        *value /= orthogonal_norm;
+    }
+
+    let sine = (1.0 - cosine * cosine).max(0.0).sqrt();
+    let mut vector = vec![0.0_f32; uv_core::EMBEDDING_FULL_DIM];
+    for index in 0..dim {
+        vector[index] = cosine * query_unit[index] + sine * orthogonal[index];
+    }
+    vector
+}
+
+/// Catalog whose visual vectors sit at the requested cosines with the tag query (F3.4).
+///
+/// `None` leaves the asset without a verified visual vector, so the test can check `vector_count`
+/// and the "no vectors" path. No manual/AI tags are created: `asset_tags` must stay empty.
+fn custom_tag_catalog(
+    root: &Path,
+    query_search: &[f32],
+    cosines: &[Option<f32>],
+) -> LibraryCatalog {
+    let mut assets = Vec::new();
+    for (index, cosine) in cosines.iter().enumerate() {
+        let id = 10 + index as i64;
+        let mut stages = AssetStages::default();
+        let visual_vec_f32 = match cosine {
+            Some(cosine) => {
+                stages.visual_embedding = done_stage(model_ids::EMBED_GEMMA2_VISION.as_str());
+                Some(visual_vector_at_cosine(query_search, *cosine))
+            }
+            None => {
+                stages.visual_embedding = skipped_stage();
+                None
+            }
+        };
+        assets.push(CatalogAsset {
+            id,
+            path: root.join(format!("custom_{index}.jpg")),
+            rel_path: format!("custom_{index}.jpg"),
+            file_name: format!("custom_{index}.jpg"),
+            kind: AssetKind::Photo,
+            visual_vec_f32,
+            stages,
+            ..CatalogAsset::default()
+        });
+    }
+    LibraryCatalog {
+        library_id: LibraryId::new("lib-1"),
+        name: "Custom tags".to_owned(),
+        roots: vec![root.to_path_buf()],
+        paused: true,
+        next_asset_id: 10 + cosines.len() as i64,
+        next_tag_id: 1,
+        next_person_id: 1,
+        next_face_id: 1,
+        assets,
+        detached_assets: Vec::new(),
+        tags: HashMap::new(),
+        people: HashMap::new(),
+        smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
+    }
+}
+
+/// Runs `ScoreCustomTag` and returns `(items, total, vector_count, threshold, model_id)`.
+fn run_custom_tag(
+    service: &AppService,
+    tag: &str,
+    threshold: Option<f32>,
+    limit: usize,
+) -> (Vec<Moment>, usize, usize, f32, String) {
+    let library = service.snapshot().library_id.expect("open library");
+    service
+        .send(AppCommand::ScoreCustomTag {
+            library,
+            tag: tag.to_owned(),
+            threshold,
+            limit,
+        })
+        .expect("send custom tag score");
+    let events = collect_events_until(service, Duration::from_secs(10), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::CustomTagScored { .. }))
+    });
+    events
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::CustomTagScored {
+                items,
+                total,
+                vector_count,
+                threshold,
+                model_id,
+                ..
+            } => Some((
+                items.clone(),
+                *total,
+                *vector_count,
+                *threshold,
+                model_id.clone(),
+            )),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("CustomTagScored must be emitted: {events:?}"))
+}
+
+/// F3.4: custom tags round-trip through `library.db` metadata and through `library.json`.
+#[test]
+fn custom_tags_round_trip_through_library_db_and_json() {
+    let workspace = TempWorkspace::new("custom_tag_round_trip");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create lib dir");
+
+    let mut catalog = sample_catalog(&root);
+    catalog.custom_tags = vec![CustomTag {
+        id: "ctag.gotica".to_owned(),
+        name: "gótica".to_owned(),
+        threshold: 0.42,
+        created_at_ms: 1_700_000_000_123,
+    }];
+    let db_path = lib_dir.join("library.db");
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+    store.save(&catalog).expect("save catalog");
+
+    let loaded = store.load().expect("load catalog");
+    assert_eq!(loaded.custom_tags, catalog.custom_tags);
+
+    // Incremental metadata save (the custom-tag create/remove path).
+    let mut updated = loaded;
+    updated.custom_tags[0].threshold = 0.55;
+    store.save_meta(&updated).expect("save metadata only");
+    let reloaded = store.load().expect("reload catalog");
+    assert_eq!(reloaded.custom_tags[0].threshold, 0.55);
+    assert_eq!(
+        reloaded.assets.len(),
+        2,
+        "metadata save must not touch assets"
+    );
+
+    // JSON-only library: create, reopen, remove, reopen.
+    let json_dir = workspace.path.join("json_lib");
+    fs::create_dir_all(&json_dir).expect("create json lib dir");
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::CreateLibrary {
+            path: json_dir.clone(),
+            name: "JSON custom tags".to_owned(),
+        })
+        .expect("create json library");
+    collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    service
+        .save_custom_tag(CustomTag {
+            id: String::new(),
+            name: "surfista de camisa azul".to_owned(),
+            threshold: 0.31,
+            created_at_ms: 0,
+        })
+        .expect("save custom tag");
+    let saved = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::CustomTagSaved { .. }))
+    });
+    let saved_tag = saved
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::CustomTagSaved { tag, .. } => Some(tag.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("CustomTagSaved must be emitted: {saved:?}"));
+    assert_eq!(saved_tag.id, "ctag.surfista-de-camisa-azul");
+    assert_eq!(saved_tag.threshold, 0.31);
+    assert!(saved_tag.created_at_ms > 0);
+    service.shutdown().expect("shutdown json service");
+
+    let reopened = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    reopened
+        .send(AppCommand::OpenLibrary {
+            path: json_dir.clone(),
+        })
+        .expect("reopen json library");
+    collect_events_until(&reopened, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    let snapshot = reopened.snapshot();
+    assert_eq!(snapshot.custom_tags, vec![saved_tag.clone()]);
+    reopened
+        .remove_custom_tag(saved_tag.id.clone())
+        .expect("remove custom tag");
+    collect_events_until(&reopened, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::CustomTagRemoved { .. }))
+    });
+    reopened.shutdown().expect("shutdown reopened json service");
+
+    let reopened_again = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    reopened_again
+        .send(AppCommand::OpenLibrary { path: json_dir })
+        .expect("reopen json library after removal");
+    collect_events_until(&reopened_again, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    assert!(
+        reopened_again.snapshot().custom_tags.is_empty(),
+        "removed custom tag must not come back from library.json"
+    );
+    reopened_again.shutdown().expect("shutdown service");
+}
+
+/// F3.4: scoring uses the DB visual vectors, remaps row ids to catalog ids, honors the threshold
+/// and never writes `asset_tags`.
+#[test]
+fn score_custom_tag_uses_visual_vectors_and_never_writes_asset_tags() {
+    let workspace = TempWorkspace::new("custom_tag_score_db");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create lib dir");
+
+    let tag = "surfista de camisa azul";
+    let (_, query_search) = deterministic_text_vectors(tag);
+    let catalog = custom_tag_catalog(
+        &root,
+        &query_search,
+        &[Some(0.95), Some(0.60), Some(0.10), None],
+    );
+    let db_path = lib_dir.join("library.db");
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+    store.save(&catalog).expect("save catalog");
+
+    let asset_tags_before: i64 = {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db");
+        conn.query_row("SELECT COUNT(*) FROM asset_tags", [], |row| row.get(0))
+            .expect("count asset_tags")
+    };
+    assert_eq!(asset_tags_before, 0, "fixture must start without tags");
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("open db library");
+    collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+
+    // 0.5 keeps the 0.95 and 0.60 assets, ordered by descending score.
+    let (items, total, vector_count, threshold, model_id) =
+        run_custom_tag(&service, tag, Some(0.5), 100);
+    assert_eq!(threshold, 0.5);
+    assert_eq!(model_id, model_ids::EMBED_GEMMA2_VISION.as_str());
+    assert_eq!(vector_count, 3, "three assets carry a visual vector");
+    assert_eq!(total, 2);
+    assert_eq!(
+        items.iter().map(|moment| moment.asset).collect::<Vec<_>>(),
+        vec![10, 11],
+        "hits must be ordered by visual similarity"
+    );
+    assert!(
+        (items[0].score - 0.95).abs() < 1e-3,
+        "got {}",
+        items[0].score
+    );
+    assert!(
+        (items[1].score - 0.60).abs() < 1e-3,
+        "got {}",
+        items[1].score
+    );
+
+    // A higher threshold shrinks the set.
+    let (items, total, _, _, _) = run_custom_tag(&service, tag, Some(0.9), 100);
+    assert_eq!(total, 1);
+    assert_eq!(
+        items.iter().map(|moment| moment.asset).collect::<Vec<_>>(),
+        vec![10]
+    );
+
+    let (items, total, vector_count, _, _) = run_custom_tag(&service, tag, Some(0.99), 100);
+    assert!(items.is_empty(), "0.99 must exclude the 0.95 asset");
+    assert_eq!(total, 0);
+    assert_eq!(vector_count, 3, "vectors still exist even without hits");
+
+    // Scoring is a saved query: no tag row and no asset_tags link was created.
+    assert!(
+        !tag_exists(&db_path, tag),
+        "custom tags must never be persisted as real tags"
+    );
+    let asset_tags_after: i64 = {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db");
+        conn.query_row("SELECT COUNT(*) FROM asset_tags", [], |row| row.get(0))
+            .expect("count asset_tags")
+    };
+    assert_eq!(asset_tags_after, asset_tags_before);
+    service.shutdown().expect("shutdown service");
+}
+
+/// F3.4: JSON-only libraries score the in-memory `visual_vec_f32` vectors with the same threshold.
+#[test]
+fn score_custom_tag_json_mode_uses_in_memory_vectors() {
+    let workspace = TempWorkspace::new("custom_tag_score_json");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create lib dir");
+
+    let tag = "gótica";
+    let (_, query_search) = deterministic_text_vectors(tag);
+    let catalog = custom_tag_catalog(&root, &query_search, &[Some(0.90), Some(0.60), Some(-0.20)]);
+    fs::write(
+        lib_dir.join("library.json"),
+        serde_json::to_string(&catalog).expect("serialize json catalog"),
+    )
+    .expect("write library.json");
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("open json library");
+    collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+
+    let (items, total, vector_count, _, _) = run_custom_tag(&service, tag, Some(0.5), 100);
+    assert_eq!(vector_count, 3);
+    assert_eq!(total, 2);
+    assert_eq!(
+        items.iter().map(|moment| moment.asset).collect::<Vec<_>>(),
+        vec![10, 11]
+    );
+    assert!(
+        (items[0].score - 0.90).abs() < 1e-3,
+        "got {}",
+        items[0].score
+    );
+
+    let (items, total, _, _, _) = run_custom_tag(&service, tag, Some(0.95), 100);
+    assert!(items.is_empty());
+    assert_eq!(total, 0);
+
+    // The JSON library has no `library.db`, so nothing could have written `asset_tags`.
+    assert!(!lib_dir.join("library.db").is_file());
+    service.shutdown().expect("shutdown service");
 }

@@ -1105,6 +1105,7 @@ fn destructive_root_removal_keeps_thumbs_shared_with_other_roots() {
         tags: std::collections::HashMap::new(),
         people: std::collections::HashMap::new(),
         smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
     };
     fs::write(
         lib_dir.join("library.json"),

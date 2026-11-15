@@ -67,9 +67,9 @@ use uv_db::{
 };
 
 use super::{
-    AssetStages, CatalogAsset, FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet, SmartFolder,
-    StageProvenance, StageStatus, TranscriptSnippet, build_asset_text_blob, default_smart_folders,
-    hex_encode,
+    AssetStages, CatalogAsset, CustomTag, FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet,
+    SmartFolder, StageProvenance, StageStatus, TranscriptSnippet, build_asset_text_blob,
+    default_smart_folders, hex_encode,
 };
 
 /// Volume id prefix that carries the absolute root path (`root:E:\fotos`).
@@ -121,6 +121,9 @@ struct CatalogMeta {
     next_face_id: i64,
     #[serde(default)]
     smart_folders: Vec<SmartFolder>,
+    /// Free-text custom tags (F3.4). Saved queries, never `asset_tags` evidence.
+    #[serde(default)]
+    custom_tags: Vec<CustomTag>,
 }
 
 /// One asset loaded from the DB before the catalog-level maps are complete.
@@ -392,6 +395,7 @@ impl CatalogDbStore {
             } else {
                 meta.smart_folders
             },
+            custom_tags: meta.custom_tags,
         })
     }
 
@@ -571,6 +575,18 @@ impl CatalogDbStore {
         self.set_asset_id_map(asset_id_map);
         self.set_last_save_stats(stats);
         Ok(stats)
+    }
+
+    /// Persists only the library-level metadata (F3.4).
+    ///
+    /// Used by custom-tag create/remove: the tag list lives in the `settings` `CatalogMeta` row,
+    /// so it can be saved incrementally without rewriting a single asset. The full
+    /// [`CatalogDbStore::save`] still writes the same metadata as part of structural changes.
+    pub fn save_meta(&self, catalog: &LibraryCatalog) -> Result<(), UvError> {
+        let meta = catalog_meta(catalog);
+        self.db
+            .write_interactive(move |conn| write_meta(conn, &meta))?;
+        Ok(())
     }
 }
 
@@ -1607,6 +1623,7 @@ fn catalog_meta(catalog: &LibraryCatalog) -> CatalogMeta {
         next_person_id: catalog.next_person_id,
         next_face_id: catalog.next_face_id,
         smart_folders: catalog.smart_folders.clone(),
+        custom_tags: catalog.custom_tags.clone(),
     }
 }
 

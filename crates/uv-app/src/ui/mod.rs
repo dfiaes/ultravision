@@ -13,8 +13,8 @@ use eframe::egui::{
 };
 use flume::{Receiver, Sender};
 use uv_core::{
-    AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, Evidence, Moment, PersonId, SearchMode,
-    SearchRequest, SearchToken, TsMs,
+    AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD,
+    Evidence, Moment, PersonId, SearchMode, SearchRequest, SearchToken, TsMs,
 };
 
 use uv_ml::ExecutionProviderPreference;
@@ -88,6 +88,7 @@ pub enum SidebarSection {
     People,
     Duplicates,
     SmartFolders,
+    CustomTags,
     Volumes,
     Settings,
 }
@@ -378,6 +379,12 @@ pub struct UltraVisionGui {
     has_text_only: bool,
     active_person_filter: Option<PersonId>,
     active_smart_folder: Option<String>,
+    /// Name of the custom tag currently shown in the grid (F3.4); it is a saved query, not a tag.
+    active_custom_tag: Option<String>,
+    /// Number of assets with a usable visual vector in the last custom-tag score.
+    custom_tag_vector_count: usize,
+    /// Number of assets above the last custom-tag threshold before truncation.
+    custom_tag_total: usize,
 
     pub zoom_scale: ZoomScale,
     pub thumb_size_px: f32,
@@ -403,6 +410,8 @@ pub struct UltraVisionGui {
     person_rename_drafts: HashMap<PersonId, String>,
     people_search_filter: String,
     smart_folder_name_draft: String,
+    custom_tag_name_draft: String,
+    custom_tag_threshold_draft: f32,
 
     palette: CommandPalette,
     focus_search_requested: bool,
@@ -451,6 +460,9 @@ impl UltraVisionGui {
             has_text_only: false,
             active_person_filter: None,
             active_smart_folder: None,
+            active_custom_tag: None,
+            custom_tag_vector_count: 0,
+            custom_tag_total: 0,
             zoom_scale: ZoomScale::Day,
             thumb_size_px: 192.0,
             view_mode: ViewMode::SquareGrid,
@@ -472,6 +484,8 @@ impl UltraVisionGui {
             person_rename_drafts: HashMap::new(),
             people_search_filter: String::new(),
             smart_folder_name_draft: String::new(),
+            custom_tag_name_draft: String::new(),
+            custom_tag_threshold_draft: DEFAULT_CUSTOM_TAG_THRESHOLD,
             palette: CommandPalette::default(),
             focus_search_requested: false,
             player_modal: None,
@@ -515,6 +529,9 @@ impl UltraVisionGui {
                     self.confirmation = None;
                     self.active_person_filter = None;
                     self.active_smart_folder = None;
+                    self.active_custom_tag = None;
+                    self.custom_tag_vector_count = 0;
+                    self.custom_tag_total = 0;
                     self.search_query.clear();
                     self.last_dispatched_query.clear();
                     self.search_state = SearchResultsState::default();
@@ -579,6 +596,45 @@ impl UltraVisionGui {
                 AppEvent::AssetPageLoaded { .. } => {
                     need_snapshot = true;
                 }
+                AppEvent::CustomTagSaved { tag, .. } => {
+                    need_snapshot = true;
+                    self.set_toast(format!("Tag personalizada \"{}\" salva.", tag.name));
+                }
+                AppEvent::CustomTagRemoved { id, .. } => {
+                    let removed_name = self
+                        .snapshot
+                        .custom_tags
+                        .iter()
+                        .find(|saved| saved.id == id)
+                        .map(|saved| saved.name.clone());
+                    if removed_name.is_some() && self.active_custom_tag == removed_name {
+                        self.active_custom_tag = None;
+                        self.search_state = SearchResultsState::default();
+                        self.custom_tag_vector_count = 0;
+                        self.custom_tag_total = 0;
+                    }
+                    need_snapshot = true;
+                    self.set_toast("Tag personalizada removida.".to_owned());
+                }
+                AppEvent::CustomTagScored {
+                    tag,
+                    threshold,
+                    items,
+                    total,
+                    vector_count,
+                    ..
+                } => {
+                    if self.active_custom_tag.as_deref() == Some(tag.as_str()) {
+                        self.search_state.in_flight = false;
+                        self.search_state.took_ms = None;
+                        self.custom_tag_total = total;
+                        self.custom_tag_vector_count = vector_count;
+                        self.apply_search_moments(items);
+                        self.set_toast(format!(
+                            "Tag \"{tag}\": {total} resultado(s) acima de {threshold:.2}."
+                        ));
+                    }
+                }
                 AppEvent::VolumeStateChanged { .. } | AppEvent::ModelStateChanged { .. } => {
                     need_snapshot = true;
                 }
@@ -607,6 +663,10 @@ impl UltraVisionGui {
     fn trigger_search(&mut self) {
         self.search_pending_since = None;
         self.last_dispatched_query = self.search_query.clone();
+        // A real text search supersedes the custom-tag saved query (F3.4).
+        self.active_custom_tag = None;
+        self.custom_tag_vector_count = 0;
+        self.custom_tag_total = 0;
         let trimmed = self.search_query.trim();
         if trimmed.is_empty() && self.active_smart_folder.is_none() {
             self.search_state.active_token = None;
@@ -667,7 +727,10 @@ impl UltraVisionGui {
     }
 
     fn filtered_assets(&self) -> Vec<&CatalogAsset> {
-        let active_search = !self.search_query.trim().is_empty();
+        // A custom tag is rendered as an active query too: its hits live in `search_state`
+        // (ordered by visual score) but no real tag or filter was changed (F3.4).
+        let active_search =
+            !self.search_query.trim().is_empty() || self.active_custom_tag.is_some();
         // F2.5: in DB mode the grid is served by the keyset pages already loaded. An active
         // search still resolves against the full catalog (F2.6 will page search results too), so
         // it falls back to `assets`.
@@ -692,7 +755,11 @@ impl UltraVisionGui {
                 .iter()
                 .filter_map(|id| by_id.get(id).copied())
                 .collect()
-        } else if active_search && !self.search_state.in_flight {
+        } else if active_search
+            && (!self.search_state.in_flight || self.active_custom_tag.is_some())
+        {
+            // A custom tag starts empty (and shows its "scoring" state) instead of flashing the
+            // whole library while the visual score runs (F3.4).
             Vec::new()
         } else {
             source.iter().collect()
@@ -833,7 +900,7 @@ impl UltraVisionGui {
     /// Identity of the current grid filters; a change restarts paging from the first page.
     fn paged_filter_signature(&self) -> String {
         format!(
-            "{:?}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}",
+            "{:?}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
             self.section,
             self.search_query.trim(),
             self.min_rating_filter,
@@ -843,16 +910,16 @@ impl UltraVisionGui {
             self.active_person_filter,
             self.color_filter,
             self.active_smart_folder,
+            self.active_custom_tag,
         )
     }
-
     /// Clears and reloads the grid pages whenever the library/filter/search changes (F2.5).
     fn sync_paged_filter(&mut self) {
         if !self.snapshot.paging_active {
             return;
         }
         // An active search renders the full catalog until F2.6 pages search results.
-        if !self.search_query.trim().is_empty() {
+        if !self.search_query.trim().is_empty() || self.active_custom_tag.is_some() {
             return;
         }
         let signature = self.paged_filter_signature();
@@ -870,6 +937,7 @@ impl UltraVisionGui {
             || self.has_text_only
             || self.active_person_filter.is_some()
             || self.active_smart_folder.is_some()
+            || self.active_custom_tag.is_some()
     }
 
     fn clear_all_filters(&mut self) {
@@ -880,6 +948,9 @@ impl UltraVisionGui {
         self.has_text_only = false;
         self.active_person_filter = None;
         self.active_smart_folder = None;
+        self.active_custom_tag = None;
+        self.custom_tag_vector_count = 0;
+        self.custom_tag_total = 0;
         self.trigger_search();
     }
 
@@ -1706,6 +1777,21 @@ impl UltraVisionGui {
                 {
                     self.section = SidebarSection::SmartFolders;
                 }
+                if ui
+                    .selectable_label(
+                        self.section == SidebarSection::CustomTags,
+                        format!(
+                            "🏷 Tags personalizadas ({})",
+                            self.snapshot.custom_tags.len()
+                        ),
+                    )
+                    .on_hover_text(
+                        "Tags de texto livre pontuadas pelo modelo visual em toda a biblioteca, sem reindexar",
+                    )
+                    .clicked()
+                {
+                    self.section = SidebarSection::CustomTags;
+                }
 
                 ui.separator();
                 ui.label(
@@ -1768,6 +1854,26 @@ impl UltraVisionGui {
                         );
                         if ui.small_button("✖").clicked() {
                             self.active_person_filter = None;
+                        }
+                    });
+                }
+                if let Some(tag) = self.active_custom_tag.clone() {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Tag personalizada: {tag}"))
+                                .small()
+                                .color(Color32::LIGHT_GREEN),
+                        );
+                        if ui
+                            .small_button("✖")
+                            .on_hover_text("Sair da consulta da tag personalizada")
+                            .clicked()
+                        {
+                            self.active_custom_tag = None;
+                            self.search_state = SearchResultsState::default();
+                            self.custom_tag_vector_count = 0;
+                            self.custom_tag_total = 0;
                         }
                     });
                 }
@@ -2274,6 +2380,7 @@ impl UltraVisionGui {
                 SidebarSection::People => self.render_people_view(ui),
                 SidebarSection::Duplicates => self.render_duplicates_view(ui),
                 SidebarSection::SmartFolders => self.render_smart_folders_view(ui),
+                SidebarSection::CustomTags => self.render_custom_tags_view(ui),
                 SidebarSection::Volumes => self.render_volumes_view(ui),
                 SidebarSection::Settings => self.render_settings_view(ui),
             }
@@ -2298,16 +2405,60 @@ impl UltraVisionGui {
         }
 
         // Reserve a strip for the "Carregar mais" button so it never overlaps the grid.
-        let paging_footer = self.snapshot.paging_active && self.snapshot.page_has_more;
+        let paging_footer = self.snapshot.paging_active
+            && self.snapshot.page_has_more
+            && self.search_query.trim().is_empty()
+            && self.active_custom_tag.is_none();
         let footer_height = if paging_footer { 40.0 } else { 0.0 };
         let grid_height = (ui.available_height() - footer_height).max(80.0);
 
         let items: Vec<CatalogAsset> = self.filtered_assets().into_iter().cloned().collect();
         if items.is_empty() {
-            let active_search = !self.search_query.trim().is_empty();
+            let active_search =
+                !self.search_query.trim().is_empty() || self.active_custom_tag.is_some();
+            let custom_tag = self.active_custom_tag.clone();
             ui.vertical_centered(|ui| {
                 ui.add_space(90.0);
-                if active_search && self.search_state.in_flight {
+                if let Some(tag) = &custom_tag {
+                    if self.search_state.in_flight {
+                        ui.heading(
+                            RichText::new(format!("⏳ Pontuando a tag \"{tag}\"..."))
+                                .color(Color32::YELLOW),
+                        );
+                    } else if self.custom_tag_vector_count == 0 {
+                        ui.heading(
+                            RichText::new("Sem vetores visuais para pontuar esta tag")
+                                .color(Color32::GRAY),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            "Nenhuma mídia desta biblioteca tem embedding visual verificável. Indexe ou reprocesse as mídias com o modelo visual antes de usar tags personalizadas.",
+                        );
+                        ui.add_space(10.0);
+                        if ui.button("⚙ Abrir Configurações & Modelos").clicked() {
+                            self.section = SidebarSection::Settings;
+                            self.service.refresh_environment();
+                        }
+                    } else {
+                        ui.heading(
+                            RichText::new(format!("Nenhum resultado para a tag \"{tag}\""))
+                                .color(Color32::GRAY),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(format!(
+                            "Nenhuma das {} mídias com vetor visual passou do limiar da tag. Reduza o limiar na seção Tags personalizadas para ampliar o conjunto.",
+                            self.custom_tag_vector_count
+                        ));
+                        ui.add_space(10.0);
+                        if ui.button("🏷 Ajustar tag personalizada").clicked() {
+                            self.section = SidebarSection::CustomTags;
+                            self.active_custom_tag = None;
+                            self.search_state = SearchResultsState::default();
+                            self.custom_tag_vector_count = 0;
+                            self.custom_tag_total = 0;
+                        }
+                    }
+                } else if active_search && self.search_state.in_flight {
                     ui.heading(RichText::new("⏳ Buscando na biblioteca...").color(Color32::YELLOW));
                 } else if active_search || self.has_active_filters() {
                     ui.heading(
@@ -3385,6 +3536,125 @@ impl UltraVisionGui {
                 });
             }
         });
+    }
+
+    fn render_custom_tags_view(&mut self, ui: &mut egui::Ui) {
+        ui.heading("🏷 Tags personalizadas");
+        ui.label(
+            RichText::new(
+                "Tags de texto livre (ex.: \"surfista de camisa azul\", \"gótica\") pontuadas pelo modelo visual em toda a biblioteca, sem reindexar. São consultas salvas: nada é gravado como tag real nos arquivos.",
+            )
+            .small()
+            .color(Color32::GRAY),
+        );
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.custom_tag_name_draft)
+                    .hint_text("Texto da nova tag personalizada...")
+                    .desired_width(280.0),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.custom_tag_threshold_draft, 0.0..=1.0)
+                    .step_by(0.01)
+                    .text("Limiar"),
+            )
+            .on_hover_text(
+                "Similaridade mínima (cosseno) para um item entrar no resultado. Valores maiores trazem menos itens e mais precisão.",
+            );
+            if ui
+                .button("➕ Salvar tag")
+                .on_hover_text("Salva a consulta; não altera as tags reais das mídias")
+                .clicked()
+                && !self.custom_tag_name_draft.trim().is_empty()
+            {
+                let tag = CustomTag {
+                    id: String::new(),
+                    name: self.custom_tag_name_draft.trim().to_owned(),
+                    threshold: CustomTag::clamped_threshold(self.custom_tag_threshold_draft),
+                    created_at_ms: 0,
+                };
+                match self.service.save_custom_tag(tag) {
+                    Ok(()) => {
+                        self.custom_tag_name_draft.clear();
+                    }
+                    Err(error) => self.set_toast(format!("Falha ao salvar a tag: {error}")),
+                }
+            }
+        });
+        ui.label(
+            RichText::new(format!(
+                "Limiar padrão: {DEFAULT_CUSTOM_TAG_THRESHOLD:.2}. Ajuste por tag conforme os resultados."
+            ))
+            .small()
+            .color(Color32::GRAY),
+        );
+        ui.add_space(8.0);
+
+        if self.snapshot.custom_tags.is_empty() {
+            ui.label(
+                RichText::new(
+                    "Nenhuma tag personalizada ainda. Crie uma acima; o app pontua a biblioteca inteira com o modelo visual já indexado.",
+                )
+                .color(Color32::GRAY),
+            );
+            return;
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for tag in self.snapshot.custom_tags.clone() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&tag.name).strong());
+                        ui.label(
+                            RichText::new(format!("limiar {:.2}", tag.threshold))
+                                .small()
+                                .color(Color32::GRAY),
+                        );
+                        if ui
+                            .button("▶ Pontuar")
+                            .on_hover_text(
+                                "Compara o texto com os vetores visuais de toda a biblioteca e mostra os itens acima do limiar",
+                            )
+                            .clicked()
+                        {
+                            self.run_custom_tag(&tag);
+                        }
+                        if ui
+                            .button("🗑 Remover")
+                            .on_hover_text("Remove apenas a consulta salva; as mídias não mudam")
+                            .clicked()
+                            && let Err(error) = self.service.remove_custom_tag(tag.id.clone())
+                        {
+                            self.set_toast(format!("Falha ao remover a tag: {error}"));
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    /// Runs a saved custom tag as an active grid query (F3.4).
+    fn run_custom_tag(&mut self, tag: &CustomTag) {
+        self.section = SidebarSection::Library;
+        self.search_query.clear();
+        self.last_dispatched_query.clear();
+        self.active_smart_folder = None;
+        self.active_custom_tag = Some(tag.name.clone());
+        self.custom_tag_vector_count = 0;
+        self.custom_tag_total = 0;
+        self.search_state = SearchResultsState::default();
+        self.search_state.in_flight = true;
+        self.sort_by = SortBy::Relevance;
+        self.sort_order = SortOrder::Desc;
+        if let Err(error) =
+            self.service
+                .score_custom_tag(tag.name.clone(), Some(tag.threshold), 500)
+        {
+            self.search_state.in_flight = false;
+            self.active_custom_tag = None;
+            self.set_toast(format!("Falha ao pontuar a tag: {error}"));
+        }
     }
 
     fn render_volumes_view(&mut self, ui: &mut egui::Ui) {

@@ -14,14 +14,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flume::{Receiver, RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
+pub use uv_core::CustomTag;
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats, Evidence,
     FaceDetector, FileWatcher, LibraryCounts, LibraryId, MediaProbe, ModelState, Moment, Ocr,
-    PersonId, ProgressSink, QueryPlanner, Reranker, SceneDetector, SceneOptions, SearchMode,
-    SearchRequest, SearchToken, ShellIntegration, TagId, TextInput, TextRole, ThumbRequest,
-    ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions,
-    VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEventKind, WatchSession,
-    cosine_similarity_f32, model_ids,
+    PersonId, ProgressSink, QueryPlanner, Reranker, SceneDetector, SceneId, SceneOptions,
+    SearchMode, SearchRequest, SearchToken, ShellIntegration, TagId, TextInput, TextRole,
+    ThumbRequest, ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector,
+    VadOptions, VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEventKind,
+    WatchSession, cosine_similarity_f32, model_ids,
 };
 use uv_db::{DbHandle, DbWriterActor, WriterConfig, WriterQueueStats};
 use uv_index::SqliteVecIndex;
@@ -57,6 +58,9 @@ pub const ASSET_PAGE_SIZE: usize = 120;
 
 /// Hard ceiling for a single page request, so a client bug cannot ask for the whole library.
 const ASSET_PAGE_MAX: usize = 1_000;
+
+/// Hard ceiling for one custom-tag scoring request (F3.4).
+const CUSTOM_TAG_LIMIT_MAX: usize = 2_000;
 
 /// Quiet period before an incremental save exports the `library.json` backup (F2.18).
 ///
@@ -393,6 +397,8 @@ pub struct UiSnapshot {
     pub people: Vec<PersonClusterView>,
     pub duplicate_groups: Vec<DuplicateGroupView>,
     pub smart_folders: Vec<SmartFolder>,
+    /// Saved free-text tags (F3.4); they are queries, not real tags.
+    pub custom_tags: Vec<CustomTag>,
     pub volumes: Vec<VolumeInfo>,
     pub dependencies: DependencyStatus,
     pub runtime_settings: RuntimeSettings,
@@ -418,6 +424,11 @@ pub struct LibraryCatalog {
     pub people: HashMap<PersonId, String>,
     #[serde(default = "default_smart_folders")]
     pub smart_folders: Vec<SmartFolder>,
+    /// Free-text tags scored against the visual space at query time (F3.4).
+    ///
+    /// These are saved queries, not evidence: they never create `asset_tags` rows.
+    #[serde(default)]
+    pub custom_tags: Vec<CustomTag>,
 }
 
 fn default_one() -> i64 {
@@ -1048,6 +1059,47 @@ impl AppService {
         let _ = self
             .extra_tx
             .send(ServiceExtraCmd::RemoveSmartFolder(id.into()));
+    }
+
+    /// Creates or replaces a free-text custom tag in the active library (F3.4).
+    pub fn save_custom_tag(&self, tag: CustomTag) -> Result<(), UvError> {
+        let library = self.active_library_id()?;
+        self.send(AppCommand::SaveCustomTag { library, tag })
+    }
+
+    /// Removes a saved custom tag by id from the active library (F3.4).
+    pub fn remove_custom_tag(&self, id: impl Into<String>) -> Result<(), UvError> {
+        let library = self.active_library_id()?;
+        self.send(AppCommand::RemoveCustomTag {
+            library,
+            id: id.into(),
+        })
+    }
+
+    /// Scores a free-text tag across the whole library without reindexing (F3.4).
+    pub fn score_custom_tag(
+        &self,
+        tag: impl Into<String>,
+        threshold: Option<f32>,
+        limit: usize,
+    ) -> Result<(), UvError> {
+        let library = self.active_library_id()?;
+        self.send(AppCommand::ScoreCustomTag {
+            library,
+            tag: tag.into(),
+            threshold,
+            limit,
+        })
+    }
+
+    /// Library id of the currently open library, if any.
+    fn active_library_id(&self) -> Result<LibraryId, UvError> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .library_id
+            .clone()
+            .ok_or_else(|| UvError::InvalidInput("no library is currently open".to_owned()))
     }
 
     /// Updates and persists runtime hardware/pipeline settings.
@@ -2146,6 +2198,14 @@ impl ServiceActor {
             AppCommand::PauseIndexing { library, paused } => self.pause_indexing(library, paused),
             AppCommand::Search { request, token } => self.search(request, token),
             AppCommand::CancelSearch { token } => self.cancel_search(token),
+            AppCommand::ScoreCustomTag {
+                library,
+                tag,
+                threshold,
+                limit,
+            } => self.score_custom_tag(&library, &tag, threshold, limit),
+            AppCommand::SaveCustomTag { library, tag } => self.save_custom_tag(&library, tag),
+            AppCommand::RemoveCustomTag { library, id } => self.remove_custom_tag(&library, &id),
             AppCommand::LoadAssetPage {
                 library,
                 filter,
@@ -2313,6 +2373,7 @@ impl ServiceActor {
             snap.people = build_person_views(cat);
             snap.duplicate_groups = build_duplicate_views(cat);
             snap.smart_folders = cat.smart_folders.clone();
+            snap.custom_tags = cat.custom_tags.clone();
         } else {
             snap.detached_asset_count = 0;
             snap.unused_cache_bytes = 0;
@@ -2342,6 +2403,7 @@ impl ServiceActor {
             tags: HashMap::new(),
             people: HashMap::new(),
             smart_folders: default_smart_folders(),
+            custom_tags: Vec::new(),
         };
 
         self.active_library_dir = Some(path.to_path_buf());
@@ -2422,6 +2484,7 @@ impl ServiceActor {
                     tags: HashMap::new(),
                     people: HashMap::new(),
                     smart_folders: default_smart_folders(),
+                    custom_tags: Vec::new(),
                 },
             },
         };
@@ -4779,6 +4842,246 @@ impl ServiceActor {
         Ok(())
     }
 
+    /// Scores a free-text custom tag across the library (F3.4).
+    ///
+    /// The tag is a **saved query**, not evidence: the text is embedded with EmbeddingGemma 2 and
+    /// compared with the visual vectors that already exist, so scoring never writes `asset_tags`
+    /// and never needs a reindex. In DB mode the kNN runs inside `library.db` (F2.7 matrix when
+    /// resident, F2.15/F2.19 SQL fallback otherwise) and the DB row ids are mapped back to catalog
+    /// ids; JSON-only libraries score the in-memory `visual_vec_f32` vectors with cosine.
+    fn score_custom_tag(
+        &mut self,
+        library: &LibraryId,
+        tag: &str,
+        threshold: Option<f32>,
+        limit: usize,
+    ) -> Result<(), UvError> {
+        let Some(cat) = self.catalog.as_ref() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        if cat.library_id != *library {
+            return Err(UvError::InvalidInput(format!(
+                "unknown library id {library}"
+            )));
+        }
+        let tag = tag.trim().to_owned();
+        if tag.is_empty() {
+            return Err(UvError::InvalidInput(
+                "custom tag text cannot be empty".to_owned(),
+            ));
+        }
+        let saved_threshold = cat
+            .custom_tags
+            .iter()
+            .find(|saved| saved.name.eq_ignore_ascii_case(&tag))
+            .map(|saved| saved.threshold);
+        let threshold = CustomTag::clamped_threshold(
+            threshold
+                .or(saved_threshold)
+                .unwrap_or(uv_core::DEFAULT_CUSTOM_TAG_THRESHOLD),
+        );
+        let limit = limit.clamp(1, CUSTOM_TAG_LIMIT_MAX);
+
+        let (items, total, vector_count) = if let Some(orchestrator) = &self.search_orchestrator {
+            let score = orchestrator.score_custom_tag(&tag, threshold, limit)?;
+            // Search runs inside `library.db`; the UI keys assets by the catalog id restored from
+            // `uv.catalog.asset_ids`, so remap before building the Moments.
+            let catalog_ids = self
+                .catalog_db
+                .as_ref()
+                .map(CatalogDbStore::asset_id_map)
+                .unwrap_or_default();
+            let by_id: HashMap<AssetId, &CatalogAsset> = cat
+                .assets
+                .iter()
+                .chain(cat.detached_assets.iter())
+                .map(|asset| (asset.id, asset))
+                .collect();
+            let mut items = Vec::with_capacity(score.hits.len());
+            for hit in score.hits {
+                let catalog_id = catalog_ids.get(&hit.asset).copied().unwrap_or(hit.asset);
+                let Some(asset) = by_id.get(&catalog_id) else {
+                    continue;
+                };
+                items.push(custom_tag_moment(
+                    asset, catalog_id, &tag, hit.score, hit.scene, hit.ts_ms,
+                ));
+            }
+            (items, score.total, score.vector_count)
+        } else {
+            self.score_custom_tag_in_memory(&tag, threshold, limit)?
+        };
+
+        tracing::debug!(
+            tag = %tag,
+            threshold,
+            total,
+            vector_count,
+            model = model_ids::EMBED_GEMMA2_VISION.as_str(),
+            "custom tag scored without reindexing"
+        );
+        self.emit(AppEvent::CustomTagScored {
+            library: library.clone(),
+            tag,
+            threshold,
+            model_id: model_ids::EMBED_GEMMA2_VISION.to_string(),
+            text_model_id: model_ids::EMBED_GEMMA2_TEXT.to_string(),
+            items,
+            total,
+            vector_count,
+        });
+        Ok(())
+    }
+
+    /// JSON-only fallback: cosine over the catalog's in-memory visual vectors (F3.4).
+    fn score_custom_tag_in_memory(
+        &self,
+        tag: &str,
+        threshold: f32,
+        limit: usize,
+    ) -> Result<(Vec<Moment>, usize, usize), UvError> {
+        let Some(cat) = self.catalog.as_ref() else {
+            return Ok((Vec::new(), 0, 0));
+        };
+        let embeddings = self.toolbox.embedder.embed_text_matryoshka(&[TextInput {
+            text: tag.to_owned(),
+            role: TextRole::Query,
+        }])?;
+        let Some(first) = embeddings.into_iter().next() else {
+            return Ok((Vec::new(), 0, 0));
+        };
+        let full = first.full_f32.to_f32_vec()?;
+        let search = uv_core::dequantize_i8(&first.search_i8.to_i8_vec()?, first.scale_i8);
+
+        let mut scored: Vec<(&CatalogAsset, f32)> = Vec::new();
+        let mut vector_count = 0usize;
+        for asset in cat.assets.iter().chain(cat.detached_assets.iter()) {
+            // Only verified vectors: legacy/unverified artifacts never score (D14).
+            if !asset.stages.visual_embedding.is_done() {
+                continue;
+            }
+            let Some(vector) = asset.visual_vec_f32.as_deref() else {
+                continue;
+            };
+            if vector.is_empty() {
+                continue;
+            }
+            vector_count += 1;
+            let Some(score) = custom_tag_visual_score(&full, &search, vector) else {
+                continue;
+            };
+            if score >= threshold {
+                scored.push((asset, score));
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        let total = scored.len();
+        let items = scored
+            .into_iter()
+            .take(limit)
+            .map(|(asset, score)| custom_tag_moment(asset, asset.id, tag, score, None, None))
+            .collect();
+        Ok((items, total, vector_count))
+    }
+
+    /// Creates or replaces a saved custom tag and persists only the catalog metadata (F3.4).
+    fn save_custom_tag(&mut self, library: &LibraryId, mut tag: CustomTag) -> Result<(), UvError> {
+        let library = library.clone();
+        {
+            let Some(cat) = self.catalog.as_mut() else {
+                return Err(UvError::InvalidInput("no library open".to_owned()));
+            };
+            if cat.library_id != library {
+                return Err(UvError::InvalidInput(format!(
+                    "unknown library id {library}"
+                )));
+            }
+            let name = tag.name.trim().to_owned();
+            if name.is_empty() {
+                return Err(UvError::InvalidInput(
+                    "custom tag name cannot be empty".to_owned(),
+                ));
+            }
+            tag.name = name;
+            tag.threshold = CustomTag::clamped_threshold(tag.threshold);
+            if tag.id.trim().is_empty() {
+                // Saving the same free text again updates its threshold instead of creating a
+                // duplicate: the UI sends an empty id for every new/edited tag (F3.4).
+                tag.id = match cat
+                    .custom_tags
+                    .iter()
+                    .find(|saved| saved.name.eq_ignore_ascii_case(&tag.name))
+                {
+                    Some(existing) => existing.id.clone(),
+                    None => unique_custom_tag_id(&cat.custom_tags, &tag.name),
+                };
+            }
+            if let Some(existing) = cat.custom_tags.iter().find(|saved| saved.id == tag.id)
+                && tag.created_at_ms <= 0
+            {
+                tag.created_at_ms = existing.created_at_ms;
+            }
+            if tag.created_at_ms <= 0 {
+                tag.created_at_ms = now_ms();
+            }
+            match cat.custom_tags.iter_mut().find(|saved| saved.id == tag.id) {
+                Some(existing) => *existing = tag.clone(),
+                None => cat.custom_tags.push(tag.clone()),
+            }
+            cat.custom_tags.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        self.persist_custom_tags()?;
+        self.sync_snapshot();
+        self.emit(AppEvent::CustomTagSaved { library, tag });
+        Ok(())
+    }
+
+    /// Removes a saved custom tag; assets and `asset_tags` are untouched (F3.4).
+    fn remove_custom_tag(&mut self, library: &LibraryId, id: &str) -> Result<(), UvError> {
+        {
+            let Some(cat) = self.catalog.as_mut() else {
+                return Err(UvError::InvalidInput("no library open".to_owned()));
+            };
+            if cat.library_id != *library {
+                return Err(UvError::InvalidInput(format!(
+                    "unknown library id {library}"
+                )));
+            }
+            let before = cat.custom_tags.len();
+            cat.custom_tags.retain(|saved| saved.id != id);
+            if cat.custom_tags.len() == before {
+                return Ok(());
+            }
+        }
+        self.persist_custom_tags()?;
+        self.sync_snapshot();
+        self.emit(AppEvent::CustomTagRemoved {
+            library: library.clone(),
+            id: id.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// Persists only the custom-tag list (F3.4).
+    ///
+    /// DB mode writes the `settings` `CatalogMeta` row through the shared writer; the JSON backup
+    /// is debounced like every other incremental edit. JSON-only libraries rewrite the catalog.
+    fn persist_custom_tags(&mut self) -> Result<(), UvError> {
+        if self.catalog_db.is_some() {
+            if let (Some(store), Some(cat)) = (&self.catalog_db, &self.catalog) {
+                store.save_meta(cat)?;
+            }
+            self.mark_backup_dirty();
+            return Ok(());
+        }
+        self.persist_catalog()
+    }
+
     fn rename_person(&mut self, person: PersonId, name: &str) -> Result<(), UvError> {
         let Some(cat) = self.catalog.as_mut() else {
             return Err(UvError::InvalidInput("no library open".to_owned()));
@@ -6142,6 +6445,98 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Builds the `Moment` for one custom-tag hit (F3.4).
+///
+/// The `custom_tag` metadata chip makes it explicit in the inspector that the hit came from a
+/// saved query, not from a real tag.
+fn custom_tag_moment(
+    asset: &CatalogAsset,
+    catalog_id: AssetId,
+    tag: &str,
+    score: f32,
+    scene: Option<SceneId>,
+    ts_ms: Option<TsMs>,
+) -> Moment {
+    Moment {
+        asset: catalog_id,
+        kind: asset.kind,
+        start_ms: ts_ms,
+        end_ms: ts_ms,
+        score,
+        evidence: vec![
+            Evidence::Visual {
+                score,
+                scene,
+                ts_ms,
+            },
+            Evidence::Meta {
+                label: "custom_tag".to_owned(),
+                value: tag.to_owned(),
+            },
+        ],
+        thumbnail: asset.thumb_256_path.clone(),
+    }
+}
+
+/// Cosine between the tag text and one asset's visual vector in JSON mode (F3.4).
+///
+/// The `EMBEDDING_SEARCH_DIM` window is preferred whenever both sides have it, mirroring the DB
+/// fallback (which truncates stored `f32[768]` rows to the query's `256d`). Full vectors are only
+/// compared whole for short/legacy vectors.
+fn custom_tag_visual_score(query_full: &[f32], query_search: &[f32], asset: &[f32]) -> Option<f32> {
+    if query_full.is_empty() || query_search.is_empty() || asset.is_empty() {
+        return None;
+    }
+    let search_dim = uv_core::EMBEDDING_SEARCH_DIM;
+    let score = if asset.len() >= search_dim && query_search.len() >= search_dim {
+        cosine_similarity_f32(&query_search[..search_dim], &asset[..search_dim]).ok()?
+    } else if asset.len() == query_full.len() {
+        cosine_similarity_f32(query_full, asset).ok()?
+    } else if asset.len() == query_search.len() {
+        cosine_similarity_f32(query_search, asset).ok()?
+    } else if asset.len() <= query_full.len() {
+        cosine_similarity_f32(&query_full[..asset.len()], asset).ok()?
+    } else {
+        return None;
+    };
+    Some(score.clamp(-1.0, 1.0))
+}
+
+/// Stable id for a custom tag, derived from its name (F3.4).
+fn custom_tag_slug(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                slug.push(lower);
+            }
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        "tag".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Unique custom-tag id for `name`, suffixing `.2`, `.3`, ... on collisions.
+fn unique_custom_tag_id(existing: &[CustomTag], name: &str) -> String {
+    let base = format!("ctag.{}", custom_tag_slug(name));
+    if !existing.iter().any(|tag| tag.id == base) {
+        return base;
+    }
+    for suffix in 2..=9_999 {
+        let candidate = format!("{base}.{suffix}");
+        if !existing.iter().any(|tag| tag.id == candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}.{}", now_ms())
+}
+
 /// Returns the `.xmp` sidecar path for a media file (`photo.jpg` -> `photo.jpg.xmp`).
 pub fn sidecar_xmp_path(media_path: &Path) -> PathBuf {
     let mut os = media_path.as_os_str().to_os_string();
@@ -6442,6 +6837,7 @@ mod persistence_tests {
             tags: HashMap::new(),
             people: HashMap::new(),
             smart_folders: Vec::new(),
+            custom_tags: Vec::new(),
         }
     }
 

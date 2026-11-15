@@ -4,6 +4,43 @@ use crate::traits::platform::VolumeState;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Default cosine threshold for a free-text custom tag (F3.4).
+///
+/// Tags are scored by comparing the EmbeddingGemma 2 text embedding of the tag with each asset's
+/// visual vector. `0.25` keeps loose visual matches without flooding the grid; the user can raise
+/// it per tag (e.g. `0.40` for "surfista de camisa azul") to trade recall for precision.
+pub const DEFAULT_CUSTOM_TAG_THRESHOLD: f32 = 0.25;
+
+/// A user-created free-text tag scored against the visual space (F3.4).
+///
+/// Custom tags are **saved queries**, not evidence: scoring them never writes `asset_tags` and
+/// never changes the real tags of an asset. `threshold` is the cosine similarity cutoff applied to
+/// the versioned visual model ([`crate::ids::model_ids::EMBED_GEMMA2_VISION`]) at query time, so a
+/// model reindex only changes the scores, never this record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomTag {
+    /// Stable id used by the UI to run/remove the tag; empty means "derive from `name`".
+    pub id: String,
+    /// Free text in any language (PT-BR slang and adult terms included), e.g. "gótica".
+    pub name: String,
+    /// Inclusive cosine cutoff in `0.0..=1.0`.
+    pub threshold: f32,
+    /// Creation timestamp in UTC milliseconds.
+    pub created_at_ms: i64,
+}
+
+impl CustomTag {
+    /// Clamps a user-provided threshold into the valid cosine range.
+    #[must_use]
+    pub fn clamped_threshold(threshold: f32) -> f32 {
+        if threshold.is_finite() {
+            threshold.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_CUSTOM_TAG_THRESHOLD
+        }
+    }
+}
+
 /// Commands sent from the UI layer (`uv-app`) to the core `AppService`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AppCommand {
@@ -50,6 +87,30 @@ pub enum AppCommand {
     },
     CancelSearch {
         token: SearchToken,
+    },
+    /// Scores a free-text custom tag across the whole library without reindexing (F3.4).
+    ///
+    /// `tag` is embedded with EmbeddingGemma 2 and compared against the visual vectors already
+    /// stored for every asset. This is a **saved query**, not evidence: nothing is written to
+    /// `asset_tags`. `threshold: None` uses the tag's saved threshold when it exists, otherwise
+    /// [`DEFAULT_CUSTOM_TAG_THRESHOLD`].
+    ScoreCustomTag {
+        library: LibraryId,
+        tag: String,
+        threshold: Option<f32>,
+        limit: usize,
+    },
+    /// Creates or replaces a free-text custom tag in the open library (F3.4).
+    ///
+    /// An empty `tag.id` asks the service to derive a stable id from the name.
+    SaveCustomTag {
+        library: LibraryId,
+        tag: CustomTag,
+    },
+    /// Removes a saved custom tag by id (F3.4). Existing assets are untouched.
+    RemoveCustomTag {
+        library: LibraryId,
+        id: String,
     },
     /// Loads one keyset page of the grid in DB mode (F2.5).
     ///
@@ -167,6 +228,33 @@ pub enum AppEvent {
     },
     AssetUpdated {
         asset: AssetId,
+    },
+    /// A free-text custom tag was created or updated (F3.4).
+    CustomTagSaved {
+        library: LibraryId,
+        tag: CustomTag,
+    },
+    /// A free-text custom tag was removed (F3.4).
+    CustomTagRemoved {
+        library: LibraryId,
+        id: String,
+    },
+    /// A free-text custom tag finished scoring (F3.4).
+    ///
+    /// `items` are catalog assets above `threshold`, ordered by visual similarity. `total` is the
+    /// number of assets above the threshold before `limit` truncation and `vector_count` is how
+    /// many assets had a usable visual vector at all (so the UI can tell "no vectors" from "below
+    /// threshold"). `model_id` is the versioned visual-space model used for the scores and
+    /// `text_model_id` the model that embedded the tag text.
+    CustomTagScored {
+        library: LibraryId,
+        tag: String,
+        threshold: f32,
+        model_id: String,
+        text_model_id: String,
+        items: Vec<Moment>,
+        total: usize,
+        vector_count: usize,
     },
     /// One grid page finished loading (F2.5). `count` is the number of assets in this page.
     AssetPageLoaded {

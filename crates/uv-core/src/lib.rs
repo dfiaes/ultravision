@@ -28,8 +28,9 @@ pub use media::{
     SceneSpan, ThumbRequest, ThumbResult, ThumbVariant,
 };
 pub use service::{
-    AppCommand, AppEvent, AspectRatioFilter, AspectRatioKind, AssetFilter, ChannelStats, DateRange,
-    Evidence, LibraryCounts, ModelState, Moment, SearchMode, SearchRequest,
+    AppCommand, AppEvent, AspectRatioFilter, AspectRatioKind, AssetFilter, ChannelStats, CustomTag,
+    DEFAULT_CUSTOM_TAG_THRESHOLD, DateRange, Evidence, LibraryCounts, ModelState, Moment,
+    SearchMode, SearchRequest,
 };
 pub use traits::{
     AudioInput, Embedder, FaceBox, FaceDetector, FaceEncoder, FileWatcher, ImageInput, IndexStats,
