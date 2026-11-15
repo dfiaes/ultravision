@@ -1,0 +1,25 @@
+{
+  "env": {
+    "os": "windows",
+    "arch": "x86_64",
+    "build_profile": "release",
+    "git_commit": "d18c8d0",
+    "rust_edition": "2024",
+    "timestamp_unix_ms": 1794713730087
+  },
+  "library": "C:\\Users\\denis\\AppData\\Local\\UltraVision\\libraries\\default",
+  "synthetic": false,
+  "assets": 56,
+  "open_ms": 379.39230000000003,
+  "search_p50_ms": 0.8603999999999999,
+  "search_p95_ms": 1.1081,
+  "search_p99_ms": 1.5371,
+  "queries": 50,
+  "tag_coverage": 1.0,
+  "distinct_tags": 65,
+  "process_rss_mb": 27.9375,
+  "grid_item_count": 50000,
+  "grid_frame_p50_ms": 0.5175,
+  "grid_frame_p99_ms": 1.0258,
+  "grid_ram_mb": 286.4849853515625
+}

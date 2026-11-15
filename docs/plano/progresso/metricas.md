@@ -30,16 +30,17 @@
 >
 > **Limites:** tempos de quadro são do spike de grade, não da GUI real (F1.15); scan é do pipeline CLI, não do app JSON (F4.1).
 
-## Fase 1 — responsividade
+## Fase 1 — responsividade (release, 2026-11-15)
 
 | Métrica | Orçamento | Medido | Data | Observação |
 |---|---:|---:|---|---|
-| Quadro p95 | ≤ 33 ms | — | — | 10k |
-| Quadro p99 | ≤ 50 ms | — | — | 10k |
-| Pior quadro | ≤ 100 ms | — | — | 10k |
-| RAM 10k | ≤ 500 MB | — | — | — |
-| Busca — primeiro resultado p95 | ≤ 150 ms | — | — | — |
-| Clones de vetor no render | 0 | — | — | Revisão de código |
+| Abertura 10k | ≤ 2.000 ms | 1.013,2 ms | 2026-11-15 | Release |
+| Busca p95 10k | ≤ 150 ms | 27,5 ms | 2026-11-15 | Cache de tokens |
+| Quadro p95 (spike 50k) | ≤ 33 ms | 0,48 ms | 2026-11-15 | Proxy, não GUI real |
+| Quadro p99 (spike 50k) | ≤ 50 ms | 0,91 ms | 2026-11-15 | Proxy, não GUI real |
+| Pior quadro | ≤ 100 ms | — | — | GUI real não medida |
+| RAM 10k | ≤ 500 MB | 168,7 MB | 2026-11-15 | RSS headless |
+| Clones de vetor no render | 0 | pendente | — | F1.2/F1.3 |
 
 ## Fase 2 — SQLite
 

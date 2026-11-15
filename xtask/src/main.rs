@@ -21,6 +21,17 @@ enum Commands {
     Ci,
     /// Run hermetic checks for a local pre-push hook (no GPU or model weights).
     CiLocal,
+    /// Check an app benchmark JSON against F1.15 budgets.
+    BenchCheck {
+        #[arg(long, default_value = "docs/benchmarks/2026-11-15-f1-app-10k.json")]
+        json: PathBuf,
+        #[arg(long, default_value_t = 150.0)]
+        max_search_p95_ms: f64,
+        #[arg(long, default_value_t = 2000.0)]
+        max_open_ms: f64,
+        #[arg(long, default_value_t = 500.0)]
+        max_rss_mb: f64,
+    },
     /// Manage model manifest hashes and verification.
     Models {
         #[command(subcommand)]
@@ -110,6 +121,12 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Ci => run_ci(&root),
         Commands::CiLocal => run_ci_local(&root),
+        Commands::BenchCheck {
+            json,
+            max_search_p95_ms,
+            max_open_ms,
+            max_rss_mb,
+        } => run_bench_check(&root, &json, max_search_p95_ms, max_open_ms, max_rss_mb),
         Commands::Models { action } => match action {
             ModelsCommand::Pin { allow_missing } => run_models_pin(&root, allow_missing),
         },
@@ -156,14 +173,14 @@ fn run_ci(root: &Path) -> Result<()> {
 }
 
 fn run_ci_local(root: &Path) -> Result<()> {
-    println!("[xtask ci-local] 1/4 Checking architecture boundaries...");
+    println!("[xtask ci-local] 1/5 Checking architecture boundaries...");
     check_architecture_rules(root)?;
 
-    println!("[xtask ci-local] 2/4 Running cargo fmt --all -- --check...");
+    println!("[xtask ci-local] 2/5 Running cargo fmt --all -- --check...");
     run_cargo(root, &["fmt", "--all", "--", "--check"])?;
 
     println!(
-        "[xtask ci-local] 3/4 Running cargo clippy --workspace --all-targets -- -D warnings..."
+        "[xtask ci-local] 3/5 Running cargo clippy --workspace --all-targets -- -D warnings..."
     );
     run_cargo(
         root,
@@ -177,7 +194,7 @@ fn run_ci_local(root: &Path) -> Result<()> {
         ],
     )?;
 
-    println!("[xtask ci-local] 4/4 Running hermetic tests (skipping real_*)...");
+    println!("[xtask ci-local] 4/5 Running hermetic tests (skipping real_*)...");
     run_cargo(
         root,
         &[
@@ -191,7 +208,56 @@ fn run_ci_local(root: &Path) -> Result<()> {
         ],
     )?;
 
+    println!("[xtask ci-local] 5/5 Checking app benchmark budgets...");
+    let benchmark = PathBuf::from("docs/benchmarks/2026-11-15-f1-app-10k.json");
+    if root.join(&benchmark).is_file() {
+        run_bench_check(root, &benchmark, 150.0, 2000.0, 500.0)?;
+    } else {
+        println!("[xtask ci-local] benchmark JSON missing; skipping budget check.");
+    }
+
     println!("[xtask ci-local] All hermetic checks passed.");
+    Ok(())
+}
+
+fn run_bench_check(
+    root: &Path,
+    json: &Path,
+    max_search_p95_ms: f64,
+    max_open_ms: f64,
+    max_rss_mb: f64,
+) -> Result<()> {
+    let path = root.join(json);
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read benchmark JSON {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&raw).context("invalid benchmark JSON")?;
+
+    let p95 = value
+        .get("search_p95_ms")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(f64::INFINITY);
+    let open = value
+        .get("open_ms")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(f64::INFINITY);
+    let rss = value
+        .get("process_rss_mb")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(f64::INFINITY);
+
+    println!(
+        "[xtask bench-check] search_p95={p95:.1}ms open={open:.1}ms rss={rss:.1}MB (budgets: p95<={max_search_p95_ms}, open<={max_open_ms}, rss<={max_rss_mb})"
+    );
+
+    if p95 > max_search_p95_ms {
+        bail!("search p95 {p95:.1}ms exceeds budget {max_search_p95_ms}ms");
+    }
+    if open > max_open_ms {
+        bail!("open {open:.1}ms exceeds budget {max_open_ms}ms");
+    }
+    if rss > max_rss_mb {
+        bail!("rss {rss:.1}MB exceeds budget {max_rss_mb}MB");
+    }
     Ok(())
 }
 
