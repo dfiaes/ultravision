@@ -54,6 +54,12 @@ pub const ASSET_PAGE_SIZE: usize = 120;
 /// Hard ceiling for a single page request, so a client bug cannot ask for the whole library.
 const ASSET_PAGE_MAX: usize = 1_000;
 
+/// Quiet period before an incremental save exports the `library.json` backup (F2.18).
+///
+/// The DB write is durable as soon as it returns; the whole-catalog JSON export is only a
+/// backup/restore artifact, so a burst of edits collapses into one export.
+const JSON_BACKUP_DEBOUNCE: Duration = Duration::from_secs(5);
+
 /// Configuration options for spawning [`AppService`].
 #[derive(Clone, Debug)]
 pub struct AppServiceConfig {
@@ -869,6 +875,10 @@ enum ServiceExtraCmd {
     ClearThumbCache,
     RebuildSearchIndex,
     ReprocessAllAi,
+    /// F2.18: exports the deferred `library.json` backup and acks when the file is written.
+    FlushJsonBackup {
+        ack: Sender<()>,
+    },
     ScanAssetIngested {
         library_dir: PathBuf,
         generation: u64,
@@ -1020,6 +1030,23 @@ impl AppService {
     /// Re-extracts visual embeddings, OCR, speech transcripts, and faces on all indexed assets.
     pub fn reprocess_all_ai(&self) {
         let _ = self.extra_tx.send(ServiceExtraCmd::ReprocessAllAi);
+    }
+
+    /// Exports the `library.json` backup of a pending incremental save and waits for it (F2.18).
+    ///
+    /// Incremental edits (`SetRating`, `ToggleFavorite`, tags, faces) write straight to
+    /// `library.db`; the whole-catalog JSON export is debounced and flushed here on demand.
+    /// A no-op when no backup is pending.
+    pub fn flush_json_backup(&self) -> Result<(), UvError> {
+        let (ack_tx, ack_rx) = flume::bounded::<()>(1);
+        self.extra_tx
+            .send(ServiceExtraCmd::FlushJsonBackup { ack: ack_tx })
+            .map_err(|e| {
+                UvError::Platform(format!("AppService extra command channel closed: {e}"))
+            })?;
+        ack_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| UvError::Platform("timeout waiting for the JSON backup flush".to_owned()))
     }
 
     /// Triggers incremental indexing of new or modified media in the active library.
@@ -1351,6 +1378,11 @@ struct ServiceActor {
     /// Set once per library open when the background lease recovery/queue resume was started.
     db_resume_started: bool,
     dirty_since: Option<Instant>,
+    /// First incremental save whose `library.json` backup is still pending (F2.18).
+    ///
+    /// Separate from `dirty_since` (which triggers the full catalog save): this only debounces
+    /// the JSON export, since the DB write is already durable when `persist_assets` returns.
+    backup_dirty_since: Option<Instant>,
     last_volumes: Vec<VolumeInfo>,
     last_dependencies: DependencyStatus,
     runtime_settings: RuntimeSettings,
@@ -1418,6 +1450,7 @@ impl ServiceActor {
             db_ingest: None,
             db_resume_started: false,
             dirty_since: None,
+            backup_dirty_since: None,
             last_volumes,
             last_dependencies,
             runtime_settings,
@@ -1504,6 +1537,13 @@ impl ServiceActor {
                     self.persist_catalog_or_report();
                 }
             }
+            // F2.18: the debounced `library.json` backup is exported on its own tick, without a
+            // full catalog save (the DB already holds every incremental edit).
+            if let Some(since) = self.backup_dirty_since
+                && since.elapsed() >= JSON_BACKUP_DEBOUNCE
+            {
+                self.flush_json_backup();
+            }
             match cmd_rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(cmd) => {
                     let is_shutdown = matches!(cmd, AppCommand::Shutdown);
@@ -1573,6 +1613,8 @@ impl ServiceActor {
             cancel.cancel();
         }
         self.scan_generation = self.scan_generation.wrapping_add(1);
+        // F2.18: a pending debounced backup belongs to the library being left behind.
+        self.flush_json_backup();
         self.dirty_since = None;
         self.pending_watch_rescan = false;
         // F2.12: close the library's single writer before the next open creates a new one. The
@@ -1770,6 +1812,10 @@ impl ServiceActor {
                     self.persist_catalog_or_report();
                     self.sync_snapshot();
                 }
+            }
+            ServiceExtraCmd::FlushJsonBackup { ack } => {
+                self.flush_json_backup();
+                let _ = ack.send(());
             }
             ServiceExtraCmd::ReprocessAllAi => {
                 let lib_id = if let Some(cat) = self.catalog.as_mut() {
@@ -2004,7 +2050,7 @@ impl ServiceActor {
                     let _ = self.shell.set_tray(uv_core::TrayState::Idle);
                     self.recompute_unused_cache_bytes();
                     self.sync_snapshot();
-                    self.export_json_backup();
+                    self.export_json_backup_now();
                     if self.pending_watch_rescan {
                         self.pending_watch_rescan = false;
                         if let Some(cat) = self.catalog.as_ref() {
@@ -2092,6 +2138,9 @@ impl ServiceActor {
                 // F2.8/F2.12: after the scan worker is joined nothing else uses the DB writer, so
                 // persist first (it goes through the shared writer) and only then drain/join it.
                 let persisted = self.persist_catalog();
+                // F2.18: `persist_catalog` already exported the JSON in DB mode; this guarantees a
+                // deferred backup is never lost even when the full save was skipped.
+                self.flush_json_backup();
                 self.close_db_writer();
                 let _ = self.shell.set_tray(uv_core::TrayState::Idle);
                 persisted
@@ -5052,7 +5101,7 @@ impl ServiceActor {
         Ok(())
     }
 
-    fn persist_catalog(&self) -> Result<(), UvError> {
+    fn persist_catalog(&mut self) -> Result<(), UvError> {
         let (Some(dir), Some(cat)) = (&self.active_library_dir, &self.catalog) else {
             return Ok(());
         };
@@ -5062,7 +5111,9 @@ impl ServiceActor {
         if let Some(store) = &self.catalog_db {
             store.save(cat)?;
             self.record_db_save(store.last_save_stats());
-            self.export_json_backup();
+            // A structural save exports the whole catalog, so any pending F2.18 debounce is
+            // covered by this export.
+            self.export_json_backup_now();
             return Ok(());
         }
 
@@ -5087,7 +5138,11 @@ impl ServiceActor {
     /// [`ServiceActor::persist_catalog`] stays reserved for structural changes (roots, import,
     /// prune, end of scan). JSON-only libraries keep the atomic full write, since JSON has no
     /// incremental representation.
-    fn persist_assets(&self, ids: &[AssetId]) -> Result<(), UvError> {
+    ///
+    /// F2.18: the `library.json` backup is **not** rewritten here. The DB write is already
+    /// durable, so a burst of edits only marks the backup dirty and the actor exports it after
+    /// [`JSON_BACKUP_DEBOUNCE`], on shutdown or on an explicit `flush_json_backup`.
+    fn persist_assets(&mut self, ids: &[AssetId]) -> Result<(), UvError> {
         let (Some(_dir), Some(cat)) = (&self.active_library_dir, &self.catalog) else {
             return Ok(());
         };
@@ -5097,8 +5152,7 @@ impl ServiceActor {
 
         let stats = store.save_assets(cat, ids)?;
         self.record_db_save(stats);
-        // The JSON stays a backup/export; it is rewritten so a restore never loses the edit.
-        self.export_json_backup();
+        self.mark_backup_dirty();
         Ok(())
     }
 
@@ -5134,6 +5188,26 @@ impl ServiceActor {
         if self.dirty_since.is_none() {
             self.dirty_since = Some(Instant::now());
         }
+    }
+
+    /// Marks the `library.json` backup as pending, preserving the first timestamp (F2.18).
+    fn mark_backup_dirty(&mut self) {
+        if self.backup_dirty_since.is_none() {
+            self.backup_dirty_since = Some(Instant::now());
+        }
+    }
+
+    /// Exports the deferred `library.json` backup if an incremental save left it dirty (F2.18).
+    fn flush_json_backup(&mut self) {
+        if self.backup_dirty_since.take().is_some() {
+            self.export_json_backup();
+        }
+    }
+
+    /// Exports `library.json` now and clears any pending debounce (F2.18).
+    fn export_json_backup_now(&mut self) {
+        self.backup_dirty_since = None;
+        self.export_json_backup();
     }
 
     fn persist_catalog_or_report(&mut self) {

@@ -1208,3 +1208,163 @@ fn app_service_persists_edits_incrementally_through_the_shared_writer() {
 
     service.shutdown().expect("shutdown service");
 }
+
+// -------------------------------------------------------------------------------------------------
+// F2.18: the library.json backup is debounced on incremental saves
+// -------------------------------------------------------------------------------------------------
+
+/// `rel_path -> rating` of the `library.json` backup on disk.
+fn json_ratings(path: &Path) -> HashMap<String, i32> {
+    let raw = fs::read_to_string(path).expect("read library.json");
+    let catalog: LibraryCatalog = serde_json::from_str(&raw).expect("parse library.json");
+    catalog
+        .assets
+        .iter()
+        .map(|asset| (asset.rel_path.clone(), asset.rating))
+        .collect()
+}
+
+/// Seeds a 2-asset `library.db` and opens it through a headless service.
+fn open_db_library(workspace: &TempWorkspace) -> (AppService, PathBuf, PathBuf) {
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    let catalog = catalog_with_assets(&root, 2);
+    let db_path = lib_dir.join("library.db");
+    {
+        let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+        store.save(&catalog).expect("seed library.db");
+    }
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("send open library");
+    let opened = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    assert!(
+        opened
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. })),
+        "the DB library must open: {opened:?}"
+    );
+    (service, lib_dir, db_path)
+}
+
+/// F2.18: `SetRating` writes only the DB; the whole-catalog JSON export waits for the flush.
+#[test]
+fn incremental_edit_defers_the_json_backup_until_flush() {
+    let workspace = TempWorkspace::new("deferred_backup");
+    let (service, lib_dir, db_path) = open_db_library(&workspace);
+    let json_path = lib_dir.join("library.json");
+
+    // Opening is structural: it saves the catalog and exports the JSON backup.
+    assert!(
+        json_path.is_file(),
+        "opening a DB library must export the JSON backup"
+    );
+    let after_open = fs::read_to_string(&json_path).expect("read backup after open");
+    assert_eq!(json_ratings(&json_path)["a001.jpg"], 0);
+
+    service.drain_events();
+    service
+        .send(AppCommand::SetRating {
+            asset: 1,
+            rating: 5,
+        })
+        .expect("send set rating");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetUpdated { asset } if *asset == 1))
+    });
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetUpdated { asset } if *asset == 1)),
+        "SetRating must emit AssetUpdated: {events:?}"
+    );
+
+    // The DB is durable and reports a single written asset.
+    let stats = service
+        .last_db_save_stats()
+        .expect("SetRating must record its DB counters");
+    assert_eq!(
+        stats.assets_written, 1,
+        "a rating edit must write exactly one asset"
+    );
+    assert_eq!(asset_db_rows(&db_path)["a001.jpg"].0, 5);
+
+    // The JSON backup is untouched: no whole-catalog rewrite on the click.
+    let after_edit = fs::read_to_string(&json_path).expect("read backup after the edit");
+    assert_eq!(
+        after_edit, after_open,
+        "an incremental save must not rewrite library.json"
+    );
+    assert_eq!(json_ratings(&json_path)["a001.jpg"], 0);
+
+    // An explicit flush exports the pending backup.
+    service
+        .flush_json_backup()
+        .expect("flush the deferred backup");
+    assert_eq!(
+        json_ratings(&json_path)["a001.jpg"],
+        5,
+        "flush_json_backup must export the pending rating"
+    );
+    assert_eq!(json_ratings(&json_path)["a002.jpg"], 0);
+
+    service.shutdown().expect("shutdown service");
+}
+
+/// F2.18: `Shutdown` flushes a pending debounced backup before releasing the library.
+#[test]
+fn shutdown_flushes_a_pending_json_backup() {
+    let workspace = TempWorkspace::new("shutdown_backup");
+    let (service, lib_dir, db_path) = open_db_library(&workspace);
+    let json_path = lib_dir.join("library.json");
+    let after_open = fs::read_to_string(&json_path).expect("read backup after open");
+
+    service.drain_events();
+    service
+        .send(AppCommand::SetRating {
+            asset: 1,
+            rating: 3,
+        })
+        .expect("send set rating");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetUpdated { asset } if *asset == 1))
+    });
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetUpdated { asset } if *asset == 1)),
+        "SetRating must emit AssetUpdated: {events:?}"
+    );
+    assert_eq!(asset_db_rows(&db_path)["a001.jpg"].0, 3);
+    assert_eq!(
+        fs::read_to_string(&json_path).expect("read backup after the edit"),
+        after_open,
+        "the edit must not have rewritten library.json before shutdown"
+    );
+
+    service.shutdown().expect("shutdown service");
+
+    assert_eq!(
+        json_ratings(&json_path)["a001.jpg"],
+        3,
+        "shutdown must flush the pending JSON backup"
+    );
+}
