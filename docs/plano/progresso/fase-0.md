@@ -11,7 +11,7 @@
 | F0.5 | Status por etapa; `is_asset_fully_indexed` verifica artefato | S | pendente | — | — | — |
 | F0.6 | Produção usa `StrictManifest`; proibido sintético | S | pendente | — | — | — |
 | F0.7 | Persistência atômica, fsync, backup e erro visível | S | feito | 8077bc8 | `xtask ci` verde; retry 3x; `AppEvent::Error` na UI | Backup rotativo de 3; recuperação de `.tmp`/backup; `let _ =` removido |
-| F0.8 | Log rotativo, panic hook e “Abrir logs” | S | pendente | — | — | — |
+| F0.8 | Log rotativo, panic hook e “Abrir logs” | S | feito | 8d3fe0d | log diário criado; contexto GPU/provider; `xtask ci` verde | 14 arquivos; panic hook com backtrace; botão em Configurações |
 | F0.9 | HEIC/HEIF/AVIF via FFmpeg ou AVIF; sem preview se falhar | S | pendente | — | — | — |
 | F0.10 | Confirmação com escopo em ações destrutivas | H | feito | 39f73cd | modal com escopo/contagem; testes ok; `xtask ci` verde | Commit compartilhado com F0.4 por sobreposição em `ui.rs` |
 | F0.11 | `cargo fmt` no workspace | H | feito | d52cace | `fmt --check` ok; `cargo check --workspace --all-targets` ok | 19 arquivos `.rs`; diff só de formatação |
