@@ -19,7 +19,7 @@
 | F2.13 | Persistir `preview_unavailable` e `locked_person`; corrigir o mapeamento de `bbox` (largura/altura vs x2/y2) no importador/store; migração 0004 e testes | S | feito | 6c99111 | migração v4; round-trip preserva flags e bbox; `xtask ci` verde | DBs antigos precisam de reimportação para corrigir geometria |
 | F2.14 | Round-trip de cenas, OCR e transcrições no DB e no importador (repos de listagem) | S | pendente | — | — | — |
 | F2.15 | Corrigir o fallback SQL de vetores: `vec_visual` grava f32[768] mas o stage-1 compara `blob.len() == i8 dim`; decodificar por tamanho e cobrir com teste | S | pendente | — | — | — |
-| F2.16 | Gravar `asset_stage_status` no `IngestOrchestrator` (status/modelo/provider/modo por etapa) e recarregar vetores com proveniência `done`; teste de round-trip do scan DB | S | pendente | — | — | — |
+| F2.16 | Gravar `asset_stage_status` no `IngestOrchestrator` (status/modelo/provider/modo por etapa) e recarregar vetores com proveniência `done`; teste de round-trip do scan DB | S | feito | 8283a74 | estágios `running/done/skipped/failed`; vetor recarregado; 4 testes; `xtask ci` verde | `tags` via `embed_text`; tagger VLM pendente (F3.3) |
 
 ## Aceite (50k sintéticos, hardware D9)
 
