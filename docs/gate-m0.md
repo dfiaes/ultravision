@@ -1,5 +1,15 @@
 # Relatório do Gate M0 — UltraVision (Go / No-Go)
 
+> **Atualização 2026-11-15 (branch `ultravision-opencode`):**
+> - O gate atual é `cargo xtask ci` (arquitetura + fmt + clippy + testes) e está **verde**. O gate remoto foi adiado para F6.11; há `cargo xtask ci-local` + hook.
+> - **O Recall@10/nDCG@10 = 1,0 abaixo é inválido:** `fixtures/queries.jsonl` e `fixtures/golden.jsonl` são o mesmo conjunto e o nome do arquivo contém a consulta. A avaliação real será refeita em **F3.1**.
+> - O desktop usa `library.json`, não SQLite. `sqlite-vec` **não** é usado; os vetores são BLOBs com varredura linear.
+> - As flags `vlm_done`/`ocr_done`/`faces_done`/`asr_done` não são evidência de sucesso. O estado atual usa estágios com proveniência (`Done`/`Failed`/`Skipped`/`LegacyUnverified`).
+> - O player tem relógio A/V, mas **não tem saída de áudio**; “fullscreen” é janela maximizada.
+> - Contagem de testes, tamanho do catálogo e instaladores mudaram. Consulte [`IMPLEMENTATION-STATUS.md`](IMPLEMENTATION-STATUS.md) e [`benchmarks/2026-11-14-f0-baseline.md`](benchmarks/2026-11-14-f0-baseline.md).
+>
+> O conteúdo abaixo é histórico do gate M0 original e não deve ser lido como estado atual.
+
 > **Data:** 2026-11-12 / 2026-11-13 / 2026-11-14
 > **Workspace:** `e:\projetos\ultavision-max`
 > **Toolchain:** `rustc 1.100.0` / `cargo 1.100.0` (`stable-x86_64-pc-windows-msvc`)
