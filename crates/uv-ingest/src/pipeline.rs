@@ -103,6 +103,11 @@ pub struct IngestStats {
     pub ocr_frames_skipped_phash: usize,
     pub transcript_segments_written: usize,
     pub faces_detected: usize,
+    /// One `"{rel_path}: {error}"` entry per failed job attempt (F2.8).
+    ///
+    /// A failing asset never aborts the drain: the job is retried/failed by the queue and the run
+    /// continues. Callers that own a UI surface (the app) turn these into `AppEvent::JobFailed`.
+    pub failed_jobs: Vec<String>,
 }
 
 /// Converts a raw little-endian `f32` byte buffer into `Vec<f32>`.

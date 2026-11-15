@@ -134,6 +134,15 @@ impl CatalogDbStore {
         &self.db_path
     }
 
+    /// Ensures the `root:<path>` volume row exists (F2.8).
+    ///
+    /// The ingest orchestrator writes assets under the same `root:<path>` volume ids this store
+    /// uses, and `assets.volume_id` is a foreign key, so the row must exist before a scan starts.
+    pub fn ensure_root_volume(&self, root: &Path) -> Result<(), UvError> {
+        let conn = uv_db::open_rw(&self.db_path)?;
+        upsert_volume(&conn, root)
+    }
+
     /// Returns the `db asset id -> catalog asset id` map of the last load/save.
     ///
     /// An empty map means "ids are used as-is" (fresh library, nothing remapped yet).
@@ -426,7 +435,15 @@ impl CatalogDbStore {
         }
 
         let live: HashSet<AssetId> = live_ids.into_iter().collect();
-        for stale in existing_ids.into_iter().filter(|id| !live.contains(id)) {
+        // F2.8: only rows this store already owned may be deleted. The ingest orchestrator writes
+        // assets/jobs directly to `library.db`, so a save that runs while a scan is in flight
+        // would otherwise delete rows the scan just created (they are not in the in-memory
+        // projection yet). Rows created outside the store join the owned set on the next load.
+        let owned: HashSet<AssetId> = self.asset_id_map().into_keys().collect();
+        for stale in existing_ids
+            .into_iter()
+            .filter(|id| owned.contains(id) && !live.contains(id))
+        {
             AssetRepo::delete(&tx, stale)?;
         }
 
@@ -978,9 +995,19 @@ fn sync_visual_vector(
     asset: &CatalogAsset,
     now_ms: i64,
 ) -> Result<(), UvError> {
+    let stage = &asset.stages.visual_embedding;
+
+    // F2.8: `Pending`/`Running` means "no evidence yet", not "delete the vectors". The ingest
+    // orchestrator writes vectors straight into `vec_visual`/`vec_map` and does not stamp stage
+    // rows yet, so deleting on `Pending` would destroy the artifacts a scan just produced.
+    // Artifacts that must not survive (`legacy_unverified`, failed or skipped stages) are still
+    // removed, because the importer/stages stamp those explicitly.
+    if matches!(stage.status, StageStatus::Pending | StageStatus::Running) {
+        return Ok(());
+    }
+
     SearchRepo::delete_vectors_for_asset(conn, asset_id, Space::Visual)?;
 
-    let stage = &asset.stages.visual_embedding;
     if !stage.is_done() {
         return Ok(());
     }
@@ -1153,6 +1180,12 @@ fn upsert_fixed_volume(
 
 fn root_volume_id(root: &Path) -> String {
     format!("{VOLUME_ROOT_PREFIX}{}", path_to_db(root))
+}
+
+/// Volume id this store assigns to assets under `root` (`root:<path>`), shared with the ingest
+/// orchestrator so both write the same `(volume_id, rel_path)` rows (F2.8).
+pub(super) fn volume_id_for_root(root: &Path) -> String {
+    root_volume_id(root)
 }
 
 fn path_to_db(path: &Path) -> String {

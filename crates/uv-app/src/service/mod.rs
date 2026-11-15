@@ -17,14 +17,15 @@ use serde::{Deserialize, Serialize};
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats, Evidence,
     FaceDetector, FileWatcher, LibraryCounts, LibraryId, MediaProbe, ModelState, Moment, Ocr,
-    PersonId, QueryPlanner, Reranker, SceneDetector, SceneOptions, SearchMode, SearchRequest,
-    SearchToken, ShellIntegration, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant,
-    TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder,
-    VolumeInfo, VolumeProvider, VolumeState, WatchEventKind, WatchSession, cosine_similarity_f32,
-    model_ids,
+    PersonId, ProgressSink, QueryPlanner, Reranker, SceneDetector, SceneOptions, SearchMode,
+    SearchRequest, SearchToken, ShellIntegration, TagId, TextInput, TextRole, ThumbRequest,
+    ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions,
+    VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEventKind, WatchSession,
+    cosine_similarity_f32, model_ids,
 };
+use uv_db::{DbHandle, DbWriterActor, WriterConfig};
 use uv_index::SqliteVecIndex;
-use uv_ingest::scan_directory;
+use uv_ingest::{IngestConfig, IngestOrchestrator, IngestProfile, scan_directory};
 use uv_media::{
     DefaultMediaProbe, DefaultThumbnailer, FfmpegSceneDetector, content_addressed_rel_path,
     content_hash, hamming_distance_i64, phash_file,
@@ -896,6 +897,11 @@ enum ServiceExtraCmd {
         library_dir: PathBuf,
         generation: u64,
     },
+    /// F2.8: the background resume found no pending work; clears the scan slot without reloading.
+    ScanIdle {
+        library_dir: PathBuf,
+        generation: u64,
+    },
     ScanCompleted {
         library_dir: PathBuf,
         generation: u64,
@@ -1191,6 +1197,57 @@ impl IngestToolbox {
     }
 }
 
+/// DB-backed ingestion path (F2.8).
+///
+/// Owns the `uv-ingest` orchestrator that writes scan results straight into `library.db`
+/// (assets, derivatives, vectors, `jobs`), sharing the app's model manager so provider, thread
+/// budget and load policy are the same ones the rest of the app uses.
+struct DbIngestPipeline {
+    db: DbHandle,
+    orchestrator: Arc<IngestOrchestrator>,
+}
+
+impl DbIngestPipeline {
+    fn open(
+        db_path: &Path,
+        cache_dir: &Path,
+        manager: Arc<OrtModelManager>,
+        profile: IngestProfile,
+    ) -> Result<Self, UvError> {
+        let db = DbWriterActor::spawn(db_path, WriterConfig::default())?;
+        let vec_index = Arc::new(SqliteVecIndex::open(db_path)?);
+        let config = IngestConfig::with_profile(cache_dir, profile);
+        let orchestrator =
+            IngestOrchestrator::with_model_manager(db.clone(), vec_index, config, manager);
+        Ok(Self {
+            db,
+            orchestrator: Arc::new(orchestrator),
+        })
+    }
+}
+
+/// Forwards orchestrator progress to the actor as `ScanProgressTick` (F2.8).
+///
+/// The actor validates `library_dir` + `generation` before turning a tick into
+/// `AppEvent::ScanProgress`, so a scan from a library that was switched away is dropped.
+struct ScanProgressBridge {
+    extra_tx: Sender<ServiceExtraCmd>,
+    library_dir: PathBuf,
+    generation: u64,
+}
+
+impl ProgressSink for ScanProgressBridge {
+    fn report(&self, done: u64, total: u64, message: Option<&str>) {
+        let _ = self.extra_tx.send(ServiceExtraCmd::ScanProgressTick {
+            library_dir: self.library_dir.clone(),
+            generation: self.generation,
+            done,
+            total,
+            rel_path: message.map(str::to_owned),
+        });
+    }
+}
+
 struct SearchTokensCache {
     revision: u64,
     tokens: Arc<Vec<Vec<String>>>,
@@ -1233,6 +1290,10 @@ struct ServiceActor {
     active_scan_cancel: Option<CancelToken>,
     scan_worker: Option<JoinHandle<()>>,
     scan_generation: u64,
+    /// Lazily created DB ingestion path (F2.8); `None` for JSON-only libraries.
+    db_ingest: Option<Arc<DbIngestPipeline>>,
+    /// Set once per library open when the background lease recovery/queue resume was started.
+    db_resume_started: bool,
     dirty_since: Option<Instant>,
     last_volumes: Vec<VolumeInfo>,
     last_dependencies: DependencyStatus,
@@ -1294,6 +1355,8 @@ impl ServiceActor {
             active_scan_cancel: None,
             scan_worker: None,
             scan_generation: 0,
+            db_ingest: None,
+            db_resume_started: false,
             dirty_since: None,
             last_volumes,
             last_dependencies,
@@ -1413,6 +1476,9 @@ impl ServiceActor {
         self.dirty_since = None;
         self.pending_watch_rescan = false;
         self.catalog_db = None;
+        // F2.8: the DB pipeline belongs to the library that created it.
+        self.db_ingest = None;
+        self.db_resume_started = false;
         let _ = self.shell.set_tray(uv_core::TrayState::Idle);
 
         let mut searches = self
@@ -1502,6 +1568,9 @@ impl ServiceActor {
                         model_load_policy(self.config.headless),
                     ));
                     self.reranker = BgeReranker::new(Arc::clone(&self.toolbox.manager));
+                    // F2.8: the DB pipeline shares the model manager, so a rebuilt toolbox
+                    // invalidates it (the next scan recreates it lazily).
+                    self.db_ingest = None;
                 } else {
                     self.last_dependencies.cuda_restart_required = false;
                     self.last_dependencies.cuda_notice = Some(format!(
@@ -1543,6 +1612,8 @@ impl ServiceActor {
                     model_load_policy(self.config.headless),
                 ));
                 self.reranker = BgeReranker::new(Arc::clone(&self.toolbox.manager));
+                // F2.8: rebuild the DB ingestion pipeline against the new model manager.
+                self.db_ingest = None;
                 if watcher_changed {
                     self.refresh_active_watcher();
                 }
@@ -1803,6 +1874,17 @@ impl ServiceActor {
                 self.recompute_unused_cache_bytes();
                 self.sync_snapshot();
             }
+            ServiceExtraCmd::ScanIdle {
+                library_dir,
+                generation,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
+                    return;
+                }
+                self.active_scan_cancel = None;
+                self.scan_worker = None;
+                let _ = self.shell.set_tray(uv_core::TrayState::Idle);
+            }
             ServiceExtraCmd::ScanCompleted {
                 library_dir,
                 generation,
@@ -1813,6 +1895,26 @@ impl ServiceActor {
                 self.active_scan_cancel = None;
                 self.scan_worker = None;
                 self.dirty_since = None;
+
+                // F2.8: with `library.db` the orchestrator already wrote everything to the DB, so
+                // completion reloads the projection (catalog + first grid page) instead of
+                // persisting the stale in-memory copy back over the rows the scan just created.
+                if self.catalog_db.is_some() {
+                    self.reload_catalog_from_db();
+                    let _ = self.shell.set_tray(uv_core::TrayState::Idle);
+                    self.recompute_unused_cache_bytes();
+                    self.sync_snapshot();
+                    self.export_json_backup();
+                    if self.pending_watch_rescan {
+                        self.pending_watch_rescan = false;
+                        if let Some(cat) = self.catalog.as_ref() {
+                            let lib_id = cat.library_id.clone();
+                            let _ = self.scan_now_with_mode(lib_id, None, false);
+                        }
+                    }
+                    return;
+                }
+
                 if let Some(cat_mut) = self.catalog.as_mut() {
                     cluster_faces_in_catalog(cat_mut);
                     find_duplicates_and_best_shots(cat_mut);
@@ -1886,6 +1988,13 @@ impl ServiceActor {
                 }
                 if let Some(mut w) = self.active_watcher.take() {
                     let _ = w.stop();
+                }
+                // F2.8: after the scan worker is joined nothing else uses the DB writer, so it can
+                // be drained and its thread joined.
+                if let Some(pipeline) = self.db_ingest.take()
+                    && let Err(err) = pipeline.db.shutdown()
+                {
+                    tracing::warn!(error = %err, "failed to shut down the ingest db writer");
                 }
                 let _ = self.shell.set_tray(uv_core::TrayState::Idle);
                 self.persist_catalog()
@@ -2174,7 +2283,23 @@ impl ServiceActor {
         self.sync_snapshot();
         self.emit_model_loaded();
         self.emit_library_opened();
-        if should_auto_resume && let Some(lib_id) = lib_id_for_resume {
+        if self.catalog_db.is_some() {
+            // F2.8: opening a DB library always recovers leases left by a previous session. The
+            // recovery is a single UPDATE; the drain never runs on this thread.
+            if let Err(err) = self.recover_db_leases() {
+                tracing::warn!(error = %err, "failed to recover expired ingest leases");
+            }
+            if should_auto_resume && let Some(lib_id) = lib_id_for_resume {
+                if self.pending_db_jobs() > 0 {
+                    // Work is queued from a previous session: resume the drain instead of
+                    // walking the roots again. The open returns immediately either way.
+                    self.resume_db_ingest(lib_id);
+                } else {
+                    self.db_resume_started = true;
+                    let _ = self.scan_now(lib_id);
+                }
+            }
+        } else if should_auto_resume && let Some(lib_id) = lib_id_for_resume {
             let _ = self.scan_now(lib_id);
         }
         Ok(())
@@ -2408,7 +2533,7 @@ impl ServiceActor {
             }
         }
 
-        let (scan_roots, did_restore, known_active, known_detached) = {
+        let (scan_roots, did_restore) = {
             let cat = self.catalog.as_mut().unwrap();
             let scan_roots: Vec<PathBuf> = if let Some(target_root) = root {
                 let target_canon = target_root
@@ -2446,12 +2571,7 @@ impl ServiceActor {
                 }
             }
 
-            (
-                scan_roots,
-                did_restore,
-                cat.assets.clone(),
-                cat.detached_assets.clone(),
-            )
+            (scan_roots, did_restore)
         };
 
         if did_restore {
@@ -2459,6 +2579,24 @@ impl ServiceActor {
             self.recompute_unused_cache_bytes();
             self.sync_snapshot();
         }
+
+        // F2.8: a DB-backed library ingests through `uv-ingest` (scan -> `jobs` -> leases ->
+        // drain), writing straight to `library.db`. The legacy in-memory path below stays for
+        // JSON-only libraries (no `library.db`) and for `force_reprocess` until the remaining
+        // stages reach parity — TODO(F2.8 follow-up): caption/tags (SigLIP/Florence), the
+        // per-stage `enable_*` settings and StrictManifest gating are still owned by the legacy
+        // toolbox. User edits (rating/favorite/note) survive a DB re-ingest.
+        if self.catalog_db.is_some() && !force_reprocess {
+            let db_roots = self.db_scan_roots(&scan_roots);
+            return self.start_db_scan(lib_dir, db_roots);
+        }
+
+        // Legacy in-memory path: it matches discovered files against the whole catalog, so it
+        // needs a snapshot of it.
+        let (known_active, known_detached) = {
+            let cat = self.catalog.as_ref().unwrap();
+            (cat.assets.clone(), cat.detached_assets.clone())
+        };
 
         if let Some(prev_cancel) = self.active_scan_cancel.take() {
             prev_cancel.cancel();
@@ -2702,6 +2840,359 @@ impl ServiceActor {
 
         self.scan_worker = Some(handle);
         Ok(())
+    }
+
+    /// Resolves the requested scan roots to the exact strings registered in `catalog.roots`.
+    ///
+    /// F2.8: the DB volume id is `root:<path>` derived from that string, so the orchestrator and
+    /// `CatalogDbStore` must agree byte-for-byte. `add_root` stores a canonicalized path while the
+    /// command may carry the original one, so match through `canonicalize`.
+    fn db_scan_roots(&self, requested: &[PathBuf]) -> Vec<PathBuf> {
+        let Some(cat) = self.catalog.as_ref() else {
+            return requested.to_vec();
+        };
+        requested
+            .iter()
+            .map(|root| {
+                let canon = root.canonicalize().ok();
+                cat.roots
+                    .iter()
+                    .find(|registered| {
+                        *registered == root
+                            || (canon.is_some() && registered.canonicalize().ok() == canon)
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| root.clone())
+            })
+            .collect()
+    }
+
+    /// Lazily builds the DB ingestion pipeline for the open `library.db` library.
+    fn db_ingest_pipeline(&mut self) -> Result<Arc<DbIngestPipeline>, UvError> {
+        if let Some(pipeline) = &self.db_ingest {
+            return Ok(Arc::clone(pipeline));
+        }
+        let Some(store) = self.catalog_db.as_ref() else {
+            return Err(UvError::InvalidInput(
+                "this library has no library.db".to_owned(),
+            ));
+        };
+        let Some(lib_dir) = self.active_library_dir.clone() else {
+            return Err(UvError::InvalidInput(
+                "no library is currently open".to_owned(),
+            ));
+        };
+        // `compute_embeddings` mirrors the legacy gate: headless/test runs use the M0 baseline
+        // (probe/thumbnail/embedding, photo faces+OCR skipped), production runs the full pipeline.
+        // TODO(F2.8 follow-up): map `enable_ocr`/`enable_face_detection`/`enable_speech` per stage
+        // once the orchestrator exposes them.
+        let profile = if self.config.compute_embeddings {
+            IngestProfile::Full
+        } else {
+            IngestProfile::M0Default
+        };
+        let pipeline = DbIngestPipeline::open(
+            store.path(),
+            &lib_dir.join("cache"),
+            Arc::clone(&self.toolbox.manager),
+            profile,
+        )?;
+        let pipeline = Arc::new(pipeline);
+        self.db_ingest = Some(Arc::clone(&pipeline));
+        Ok(pipeline)
+    }
+
+    /// Registers the `root:<path>` volume row the orchestrator will write under.
+    fn ensure_db_volume(&self, root: &Path) -> Result<String, UvError> {
+        let Some(store) = self.catalog_db.as_ref() else {
+            return Err(UvError::InvalidInput(
+                "this library has no library.db".to_owned(),
+            ));
+        };
+        store.ensure_root_volume(root)?;
+        Ok(db_store::volume_id_for_root(root))
+    }
+
+    /// Starts the `uv-ingest` scan of `roots` on a worker thread (F2.8).
+    ///
+    /// Keeps the existing `active_scan_cancel`/`scan_generation` contract: a new scan cancels the
+    /// previous one, and every tick/completion is tagged with `generation` so events from a
+    /// library that was switched away are rejected by `is_current_scan_event`.
+    fn start_db_scan(&mut self, lib_dir: PathBuf, roots: Vec<PathBuf>) -> Result<(), UvError> {
+        if let Some(prev_cancel) = self.active_scan_cancel.take() {
+            prev_cancel.cancel();
+        }
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
+
+        let pipeline = self.db_ingest_pipeline()?;
+        let mut volumes = Vec::with_capacity(roots.len());
+        for root in &roots {
+            volumes.push((root.clone(), self.ensure_db_volume(root)?));
+        }
+
+        let cancel = CancelToken::new();
+        self.active_scan_cancel = Some(cancel.clone());
+
+        let extra_tx = self.extra_tx.clone();
+        let event_tx = self.event_tx.clone();
+        let library_dir = lib_dir.clone();
+        let handle = thread::Builder::new()
+            .name("uv-scan-worker-db".to_owned())
+            .spawn(move || {
+                for (root, volume_id) in volumes {
+                    if cancel.is_cancelled() {
+                        let _ = extra_tx.send(ServiceExtraCmd::ScanStopped {
+                            library_dir: library_dir.clone(),
+                            generation,
+                        });
+                        return;
+                    }
+                    let progress = ScanProgressBridge {
+                        extra_tx: extra_tx.clone(),
+                        library_dir: library_dir.clone(),
+                        generation,
+                    };
+                    match pipeline.orchestrator.ingest_root_on_volume(
+                        &root,
+                        &volume_id,
+                        &cancel,
+                        Some(&progress),
+                    ) {
+                        Ok(stats) => {
+                            // A failing asset never aborts the scan: report each failure and
+                            // keep going (F2.8).
+                            for failure in &stats.failed_jobs {
+                                let _ = event_tx.send(AppEvent::JobFailed {
+                                    asset: None,
+                                    kind: "ingest_job".to_owned(),
+                                    error: failure.clone(),
+                                });
+                            }
+                        }
+                        Err(UvError::Cancelled) => {
+                            let _ = extra_tx.send(ServiceExtraCmd::ScanStopped {
+                                library_dir: library_dir.clone(),
+                                generation,
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::JobFailed {
+                                asset: None,
+                                kind: "scan".to_owned(),
+                                error: format!("{}: {err}", root.display()),
+                            });
+                        }
+                    }
+                }
+                let _ = extra_tx.send(ServiceExtraCmd::ScanCompleted {
+                    library_dir: library_dir.clone(),
+                    generation,
+                });
+            })
+            .map_err(|e| UvError::Platform(format!("failed to spawn db scan worker: {e}")))?;
+
+        self.scan_worker = Some(handle);
+        Ok(())
+    }
+
+    /// Requeues `running` jobs whose worker lease expired (F2.8 open-time recovery).
+    fn recover_db_leases(&mut self) -> Result<usize, UvError> {
+        let pipeline = self.db_ingest_pipeline()?;
+        pipeline.orchestrator.recover_expired_leases()
+    }
+
+    /// Counts `queued`/`running` jobs for every root of the open DB library.
+    fn pending_db_jobs(&mut self) -> usize {
+        let roots = self
+            .catalog
+            .as_ref()
+            .map(|cat| cat.roots.clone())
+            .unwrap_or_default();
+        let pipeline = match self.db_ingest_pipeline() {
+            Ok(pipeline) => pipeline,
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot inspect the ingest queue");
+                return 0;
+            }
+        };
+        let mut total = 0;
+        for root in roots {
+            let volume_id = db_store::volume_id_for_root(&root);
+            match pipeline.orchestrator.pending_jobs_for_volume(&volume_id) {
+                Ok(count) => total += count,
+                Err(err) => tracing::warn!(error = %err, "failed to count pending ingest jobs"),
+            }
+        }
+        total
+    }
+
+    /// F2.8 resume: recovers expired leases and drains pending jobs once per library open.
+    ///
+    /// Never blocks the open: recovery, drain and the completion reload all run on the worker
+    /// thread. `db_resume_started` (reset per open) plus `active_scan_cancel` keep a second worker
+    /// from being spawned for the same open.
+    fn resume_db_ingest(&mut self, library: LibraryId) {
+        if self.db_resume_started || self.active_scan_cancel.is_some() {
+            return;
+        }
+        let Some(lib_dir) = self.active_library_dir.clone() else {
+            return;
+        };
+        let Some(cat) = self.catalog.as_ref() else {
+            return;
+        };
+        if cat.paused || cat.library_id != library || cat.roots.is_empty() {
+            return;
+        }
+        let roots = cat.roots.clone();
+
+        let pipeline = match self.db_ingest_pipeline() {
+            Ok(pipeline) => pipeline,
+            Err(err) => {
+                self.emit(AppEvent::Error {
+                    message: format!("Falha ao retomar a indexação: {err}"),
+                });
+                return;
+            }
+        };
+        let mut volumes = Vec::with_capacity(roots.len());
+        for root in roots {
+            match self.ensure_db_volume(&root) {
+                Ok(volume_id) => volumes.push((root, volume_id)),
+                Err(err) => {
+                    self.emit(AppEvent::Error {
+                        message: format!("Falha ao preparar a retomada: {err}"),
+                    });
+                    return;
+                }
+            }
+        }
+
+        self.db_resume_started = true;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
+        let cancel = CancelToken::new();
+        self.active_scan_cancel = Some(cancel.clone());
+
+        let extra_tx = self.extra_tx.clone();
+        let event_tx = self.event_tx.clone();
+        let library_dir = lib_dir.clone();
+        let handle = thread::Builder::new()
+            .name("uv-ingest-resume".to_owned())
+            .spawn(move || {
+                let mut resumed = false;
+                for (root, volume_id) in volumes {
+                    if cancel.is_cancelled() {
+                        let _ = extra_tx.send(ServiceExtraCmd::ScanStopped {
+                            library_dir: library_dir.clone(),
+                            generation,
+                        });
+                        return;
+                    }
+                    let progress = ScanProgressBridge {
+                        extra_tx: extra_tx.clone(),
+                        library_dir: library_dir.clone(),
+                        generation,
+                    };
+                    match pipeline.orchestrator.resume_pending_jobs(
+                        &root,
+                        &volume_id,
+                        &cancel,
+                        Some(&progress),
+                    ) {
+                        Ok(stats) => {
+                            resumed |= stats.jobs_executed > 0
+                                || stats.jobs_failed > 0
+                                || stats.jobs_skipped > 0
+                                || stats.leases_recovered > 0;
+                            for failure in &stats.failed_jobs {
+                                let _ = event_tx.send(AppEvent::JobFailed {
+                                    asset: None,
+                                    kind: "ingest_job".to_owned(),
+                                    error: failure.clone(),
+                                });
+                            }
+                        }
+                        Err(UvError::Cancelled) => {
+                            let _ = extra_tx.send(ServiceExtraCmd::ScanStopped {
+                                library_dir: library_dir.clone(),
+                                generation,
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::JobFailed {
+                                asset: None,
+                                kind: "resume".to_owned(),
+                                error: format!("{}: {err}", root.display()),
+                            });
+                        }
+                    }
+                }
+                if resumed {
+                    let _ = extra_tx.send(ServiceExtraCmd::ScanCompleted {
+                        library_dir,
+                        generation,
+                    });
+                } else {
+                    let _ = extra_tx.send(ServiceExtraCmd::ScanIdle {
+                        library_dir,
+                        generation,
+                    });
+                }
+            })
+            .map_err(|e| UvError::Platform(format!("failed to spawn resume worker: {e}")));
+
+        match handle {
+            Ok(handle) => self.scan_worker = Some(handle),
+            Err(err) => {
+                self.active_scan_cancel = None;
+                self.emit(AppEvent::Error {
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    /// Rebuilds the in-memory catalog and the first grid page from `library.db` (F2.8).
+    fn reload_catalog_from_db(&mut self) {
+        let Some(store) = self.catalog_db.as_ref() else {
+            return;
+        };
+        match store.load() {
+            Ok(catalog) => self.catalog = Some(catalog),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to reload the catalog from library.db");
+                self.emit(AppEvent::Error {
+                    message: format!("Falha ao recarregar o catálogo do banco: {err}"),
+                });
+                return;
+            }
+        }
+        let Some(library) = self.catalog.as_ref().map(|cat| cat.library_id.clone()) else {
+            return;
+        };
+        if let Err(err) =
+            self.load_asset_page(library, AssetFilter::default(), None, ASSET_PAGE_SIZE)
+        {
+            tracing::warn!(error = %err, "failed to reload the first asset page");
+        }
+    }
+
+    /// Best-effort `library.json` export in DB mode (the DB stays the source of truth).
+    fn export_json_backup(&self) {
+        let (Some(dir), Some(cat)) = (&self.active_library_dir, &self.catalog) else {
+            return;
+        };
+        if let Err(err) = write_catalog_atomic(dir, cat) {
+            tracing::warn!(
+                error = %err,
+                path = %dir.display(),
+                "failed to export the library.json backup after a database scan"
+            );
+        }
     }
 
     fn ingest_single_file_with_tools(

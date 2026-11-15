@@ -76,11 +76,25 @@ pub struct IngestOrchestrator {
 }
 
 impl IngestOrchestrator {
-    /// Creates an orchestrator backed by `db` and `vec_index`.
+    /// Creates an orchestrator backed by `db` and `vec_index` with a default model manager.
     pub fn new(db: DbHandle, vec_index: Arc<SqliteVecIndex>, config: IngestConfig) -> Self {
         let manager = Arc::new(uv_ml::OrtModelManager::from_default_models(
             uv_ml::ModelManagerConfig::default(),
         ));
+        Self::with_model_manager(db, vec_index, config, manager)
+    }
+
+    /// Creates an orchestrator that shares `manager` with its caller.
+    ///
+    /// F2.8: the app already owns a configured [`uv_ml::OrtModelManager`] (provider, thread budget,
+    /// load policy). Reusing it keeps ingestion under the same policy as the rest of the app instead
+    /// of silently falling back to the default `DeterministicFallback` manager.
+    pub fn with_model_manager(
+        db: DbHandle,
+        vec_index: Arc<SqliteVecIndex>,
+        config: IngestConfig,
+        manager: Arc<uv_ml::OrtModelManager>,
+    ) -> Self {
         Self {
             db,
             vec_index,
@@ -175,6 +189,23 @@ impl IngestOrchestrator {
         cancel: &CancelToken,
         progress: Option<&dyn ProgressSink>,
     ) -> Result<IngestStats, UvError> {
+        let volume_id = self.ensure_volume_for_root(root)?;
+        self.ingest_root_on_volume(root, &volume_id, cancel, progress)
+    }
+
+    /// Same pipeline as [`Self::ingest_root`] against a caller-registered `volume_id`.
+    ///
+    /// F2.8: the app addresses assets by `root:<path>` volume ids (the same ids its `library.db`
+    /// store writes), so both writers must agree on the volume instead of the orchestrator
+    /// registering an OS volume (`win-vol-*`) and creating a second row for the same file. The
+    /// caller is responsible for the `volumes` row existing (see `CatalogDbStore`).
+    pub fn ingest_root_on_volume(
+        &self,
+        root: &Path,
+        volume_id: &str,
+        cancel: &CancelToken,
+        progress: Option<&dyn ProgressSink>,
+    ) -> Result<IngestStats, UvError> {
         cancel.check()?;
         std::fs::create_dir_all(&self.config.cache_dir)?;
 
@@ -183,7 +214,7 @@ impl IngestOrchestrator {
             ..IngestStats::default()
         };
 
-        let volume_id = self.ensure_volume_for_root(root)?;
+        let volume_id = volume_id.to_owned();
         let discovered = scan_directory(root, cancel)?;
         stats.scanned = discovered.len();
 
@@ -272,6 +303,8 @@ impl IngestOrchestrator {
                     &chash,
                     AssetStatus::Pending,
                 )?;
+                // The upsert writes defaults; a content change must not discard the user's edits.
+                self.preserve_user_fields(asset_id, &rec)?;
                 let enq = self.enqueue_stages_for_asset(
                     asset_id,
                     &volume_id,
@@ -478,7 +511,7 @@ impl IngestOrchestrator {
                         AssetRepo::get_by_path(&conn, &volume_id, &rel_path)?
                     };
 
-                    if let Some(rec) = existing {
+                    if let Some(rec) = existing.as_ref() {
                         if rec.content_hash.as_deref() == Some(chash.as_slice())
                             && rec.status == AssetStatus::Ready
                         {
@@ -504,6 +537,9 @@ impl IngestOrchestrator {
                         &chash,
                         AssetStatus::Pending,
                     )?;
+                    if let Some(rec) = existing.as_ref() {
+                        self.preserve_user_fields(asset_id, rec)?;
+                    }
                     stats.jobs_enqueued += self.enqueue_stages_for_asset(
                         asset_id,
                         &volume_id,
@@ -639,15 +675,10 @@ impl IngestOrchestrator {
                 continue;
             };
 
-            let abs_path = known_paths.get(&asset_id).cloned().unwrap_or_else(|| {
-                let mut p = root.to_path_buf();
-                for part in asset.rel_path.split('/') {
-                    if !part.is_empty() {
-                        p.push(part);
-                    }
-                }
-                p
-            });
+            let abs_path = known_paths
+                .get(&asset_id)
+                .cloned()
+                .unwrap_or_else(|| asset_abs_path(root, &asset.rel_path));
 
             if !abs_path.exists() {
                 let ts = now_unix_ms();
@@ -693,6 +724,7 @@ impl IngestOrchestrator {
                 }
                 Err(err) => {
                     let msg = err.to_string();
+                    stats.failed_jobs.push(format!("{}: {msg}", asset.rel_path));
                     let msg_clone = msg.clone();
                     let disp = self.db.write_bulk(move |conn| {
                         JobQueue::mark_failed(conn, job.id, &msg_clone, finish_ms, 0)
@@ -714,6 +746,56 @@ impl IngestOrchestrator {
         }
 
         Ok(())
+    }
+
+    /// Number of `queued`/`running` jobs belonging to assets of `volume_id`.
+    pub fn pending_jobs_for_volume(&self, volume_id: &str) -> Result<usize, UvError> {
+        let conn = self.db.read_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM jobs j JOIN assets a ON a.id = j.asset_id
+                 WHERE a.volume_id = ?1 AND j.state IN ('queued', 'running')",
+                rusqlite::params![volume_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    /// Crash-recovery resume for `volume_id` (F2.8): recovers expired leases, then drains whatever
+    /// is still `queued` for the volume without rescanning the directory.
+    ///
+    /// Used when a library is opened with pending work from a previous session. Returns
+    /// immediately with `leases_recovered = 0` and nothing executed when the queue is empty.
+    pub fn resume_pending_jobs(
+        &self,
+        root: &Path,
+        volume_id: &str,
+        cancel: &CancelToken,
+        progress: Option<&dyn ProgressSink>,
+    ) -> Result<IngestStats, UvError> {
+        cancel.check()?;
+        std::fs::create_dir_all(&self.config.cache_dir)?;
+
+        let mut stats = IngestStats {
+            leases_recovered: self.recover_expired_leases()?,
+            ..IngestStats::default()
+        };
+        if self.pending_jobs_for_volume(volume_id)? == 0 {
+            return Ok(stats);
+        }
+
+        let mut path_map: HashMap<AssetId, PathBuf> = HashMap::new();
+        for record in self.load_assets_for_volume(volume_id)? {
+            path_map.insert(record.id, asset_abs_path(root, &record.rel_path));
+        }
+
+        self.drain_queue_for_root(root, &path_map, cancel, progress, &mut stats)?;
+        if self.config.profile == IngestProfile::Full && stats.jobs_executed > 0 {
+            self.organize_library()?;
+        }
+        Ok(stats)
     }
 
     fn execute_job(
@@ -1966,6 +2048,32 @@ impl IngestOrchestrator {
             .write_bulk(move |conn| AssetRepo::upsert(conn, &new_asset))
     }
 
+    /// Restores the fields the user owns after an `assets` upsert rewrote the row.
+    ///
+    /// `AssetRepo::upsert` replaces `rating`/`favorite`/`note` with the values of the incoming
+    /// [`NewAsset`]; a re-ingest triggered by a content change must not discard them (F2.8).
+    fn preserve_user_fields(
+        &self,
+        asset_id: AssetId,
+        previous: &AssetRecord,
+    ) -> Result<(), UvError> {
+        if previous.rating == 0 && !previous.favorite && previous.note.is_none() {
+            return Ok(());
+        }
+        let rating = previous.rating;
+        let favorite = previous.favorite;
+        let note = previous.note.clone();
+        let now_ms = now_unix_ms();
+        self.db.write_bulk(move |conn| {
+            conn.execute(
+                "UPDATE assets SET rating = ?2, favorite = ?3, note = ?4, updated_at = ?5 WHERE id = ?1",
+                rusqlite::params![asset_id, rating, i64::from(favorite), note, now_ms],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            Ok(())
+        })
+    }
+
     fn update_asset_stat_metadata(
         &self,
         asset_id: AssetId,
@@ -2158,6 +2266,17 @@ fn to_hash16(bytes: &[u8]) -> [u8; 16] {
 
 fn rel_to_slash(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// Joins a stored `/`-separated `rel_path` back onto `root`.
+fn asset_abs_path(root: &Path, rel_path: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for part in rel_path.split('/') {
+        if !part.is_empty() {
+            path.push(part);
+        }
+    }
+    path
 }
 
 fn frame_ref_to_rgba(frame: &FrameRef<'_>) -> Result<RgbaImage, UvError> {
