@@ -99,7 +99,7 @@ cargo run -p uv-cli -- bench app --library "%LOCALAPPDATA%\UltraVision\libraries
 - A busca vetorial é varredura linear sobre BLOBs; não há ANN (F6.8).
 - Artefatos de IA legados estão em quarentena e exigem reindexação para voltar à busca.
 - Player sem saída de áudio; fullscreen é janela maximizada.
-- `service.rs`/`ui.rs` ainda são monólitos (F1.1 pendente).
+- `service.rs`/`ui.rs` estão em processo de modularização: `theme`, `thumb_pool`, `stages` e `persistence` já foram extraídos; actor/scan/search e views ainda estão nos monólitos (F1.1 em andamento).
 - Fases 2–5 não implementadas nesta execução; o plano e o progresso registram o que falta.
 
 ## Documentação

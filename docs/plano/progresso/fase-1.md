@@ -4,7 +4,7 @@
 
 | ID | Tarefa | M | Estado | Commit | Verificação | Observações |
 |---|---|---|---|---|---|---|
-| F1.1 | Modularizar `service.rs` e `ui.rs` sem mudar comportamento | S | pendente | — | — | Dois commits: service, depois UI |
+| F1.1 | Modularizar `service.rs` e `ui.rs` sem mudar comportamento | S | em andamento | f446648, f52be16 | `theme`/`thumb_pool`/`stages`/`persistence` extraídos; actor/scan/search e views pendentes | D13: split pragmático |
 | F1.2 | Separar `AssetSummary` de detalhes pesados | S | pendente | — | — | UI nunca recebe vetores |
 | F1.3 | Snapshot como `Arc`, 10–20 Hz | S | pendente | — | — | — |
 | F1.4 | Cache de IDs filtrados/ordenados | S | pendente | — | — | Invalidar em metadados |

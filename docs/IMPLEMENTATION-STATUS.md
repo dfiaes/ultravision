@@ -61,7 +61,7 @@ Pendentes:
 
 | ID | Tarefa | Observação |
 |---|---|---|
-| F1.1 | Modularizar `service.rs`/`ui.rs` | Refatoração estrutural; não iniciada |
+| F1.1 | Modularizar `service.rs`/`ui.rs` | Em andamento: `theme`, `thumb_pool`, `stages` e `persistence` extraídos; faltam actor/scan/search e views |
 | F1.2 | Separar `AssetSummary` de detalhes pesados | Depende de F1.1 |
 | F1.3 | Snapshot publicado como `Arc` | Depende de F1.2 |
 | F1.4 | Cache de IDs filtrados/ordenados | Depende de F1.3 |
