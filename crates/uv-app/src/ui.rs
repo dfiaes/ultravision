@@ -549,6 +549,7 @@ pub struct UltraVisionGui {
     pub view_mode: ViewMode,
     pub sort_by: SortBy,
     pub sort_order: SortOrder,
+    sort_before_search: Option<(SortBy, SortOrder)>,
     pub sidebar_collapsed: bool,
     pub inspector_collapsed: bool,
     pub selected_people: HashSet<PersonId>,
@@ -617,6 +618,7 @@ impl UltraVisionGui {
             view_mode: ViewMode::SquareGrid,
             sort_by: SortBy::CaptureDate,
             sort_order: SortOrder::Desc,
+            sort_before_search: None,
             sidebar_collapsed: false,
             inspector_collapsed: false,
             selected_people: HashSet::new(),
@@ -768,7 +770,20 @@ impl UltraVisionGui {
             self.search_state.ordered_ids.clear();
             self.search_state.took_ms = None;
             self.search_state.in_flight = false;
+            if let Some((sort_by, sort_order)) = self.sort_before_search.take()
+                && self.sort_by == SortBy::Relevance
+            {
+                self.sort_by = sort_by;
+                self.sort_order = sort_order;
+            }
             return;
+        }
+        // An active query defaults to relevance; restoring the previous sort happens
+        // when the query is cleared (unless the user chose another sort meanwhile).
+        if self.sort_before_search.is_none() && self.sort_by != SortBy::Relevance {
+            self.sort_before_search = Some((self.sort_by, self.sort_order));
+            self.sort_by = SortBy::Relevance;
+            self.sort_order = SortOrder::Desc;
         }
         if let Some(prev) = self.search_state.active_token {
             let _ = self.service.send(AppCommand::CancelSearch { token: prev });
