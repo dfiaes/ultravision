@@ -16,3 +16,4 @@
 | A9 | 2026-11-15 | Fallback SQL de vetores compara BLOB f32[768] com dimensão i8 e devolve zero candidatos; a matriz f16 funciona | `uv-index` stage-1 | Busca vetorial por linha quebrada fora do fast path | `F2.15` |
 | A10 | 2026-11-15 | `IngestOrchestrator` não grava `asset_stage_status`; após reload do scan DB os estágios ficam `Pending` e o vetor não volta ao catálogo em memória | `uv-ingest` não usa `StageStatusRepo` | Proveniência ausente viola a regra “nada como real sem evidência” | Resolvido em `F2.16` |
 | A11 | 2026-11-15 | Scan DB não recalcula duplicatas/best-shot; watcher ainda dispara varredura completa e `force_reprocess` segue no caminho legado | `uv-app` scan DB | UI sem grupos atualizados no modo DB | `F4.5`/`F5.12` |
+| A12 | 2026-11-15 | `write_bulk` responde ao produtor antes do `COMMIT` do micro-lote; falha de commit não chega ao chamador | `DbWriterActor` | Contrato “resposta = durável” não vale para bulk | `F2.17` |
