@@ -44,7 +44,10 @@ mod db_store;
 mod persistence;
 mod stages;
 
-pub use db_store::{CatalogAssetPage, CatalogDbStore, SaveStats};
+pub use db_store::{
+    ASR_MODEL_FALLBACK, CatalogAssetPage, CatalogDbStore, OCR_MODEL_FALLBACK,
+    SCENE_DETECTOR_FALLBACK, SaveStats,
+};
 use persistence::*;
 pub use stages::*;
 

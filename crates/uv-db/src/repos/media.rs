@@ -284,6 +284,14 @@ impl SceneRepo {
         Ok(rows)
     }
 
+    /// Deletes every scene of one asset (F2.14), so a re-save can replace them without leaving
+    /// stale `seq` rows behind. Rows that reference a scene (`frames`, `ocr_blocks`,
+    /// `transcript_segments`) keep their `scene_id` set to NULL by the FK.
+    pub fn delete_for_asset(conn: &Connection, asset_id: AssetId) -> Result<usize, UvError> {
+        conn.execute("DELETE FROM scenes WHERE asset_id = ?1", params![asset_id])
+            .map_db()
+    }
+
     pub fn find_scene_at(
         conn: &Connection,
         asset_id: AssetId,

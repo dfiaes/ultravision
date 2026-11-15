@@ -46,6 +46,37 @@ pub struct NewOcrBlock {
     pub created_at: i64,
 }
 
+/// One stored OCR text block, as read back for a catalog asset (F2.14).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrBlockRecord {
+    pub id: OcrBlockId,
+    pub asset_id: AssetId,
+    pub ts_ms: TsMs,
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub text: String,
+    pub confidence: Option<f64>,
+    pub lang: Option<String>,
+    pub model_id: String,
+}
+
+/// One stored ASR transcript segment, as read back for a catalog asset (F2.14).
+///
+/// `transcript_words` is not part of the record: the app snippet has no word field, so the store
+/// never reconstructs the per-word timing it cannot represent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptSegmentRecord {
+    pub id: SegmentId,
+    pub asset_id: AssetId,
+    pub start_ms: TsMs,
+    pub end_ms: TsMs,
+    pub text: String,
+    pub lang: Option<String>,
+    pub model_id: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssetFtsHit {
     pub asset_id: AssetId,
@@ -136,6 +167,160 @@ impl SearchRepo {
         conn: &Connection,
         seg: &NewTranscriptSegment,
     ) -> Result<SegmentId, UvError> {
+        Self::insert_transcript_segment_impl(conn, seg, true)
+    }
+
+    /// Inserts or updates a transcript segment **without** touching `transcript_fts` (F2.14).
+    ///
+    /// Used for artifacts that are stored but must stay out of search/ranking, such as legacy rows
+    /// imported with `legacy_unverified` provenance.
+    pub fn insert_transcript_segment_quarantined(
+        conn: &Connection,
+        seg: &NewTranscriptSegment,
+    ) -> Result<SegmentId, UvError> {
+        Self::insert_transcript_segment_impl(conn, seg, false)
+    }
+
+    /// Lists the transcript segments of one asset ordered by `start_ms, id` (F2.14).
+    pub fn list_transcript_segments_for_asset(
+        conn: &Connection,
+        asset_id: AssetId,
+    ) -> Result<Vec<TranscriptSegmentRecord>, UvError> {
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT id, asset_id, start_ms, end_ms, text, lang, model_id
+                FROM transcript_segments WHERE asset_id = ?1 ORDER BY start_ms, id
+                ",
+            )
+            .map_db()?;
+        let rows = stmt
+            .query_map(params![asset_id], |r| {
+                Ok(TranscriptSegmentRecord {
+                    id: r.get(0)?,
+                    asset_id: r.get(1)?,
+                    start_ms: r.get(2)?,
+                    end_ms: r.get(3)?,
+                    text: r.get(4)?,
+                    lang: r.get(5)?,
+                    model_id: r.get(6)?,
+                })
+            })
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?;
+        Ok(rows)
+    }
+
+    /// Deletes every transcript segment of one asset, its words and its `transcript_fts` rows.
+    ///
+    /// The FTS table has no foreign key, so it must be cleared explicitly before the segment rows
+    /// go away (rowids are reused by SQLite). Returns the number of deleted segments.
+    pub fn delete_transcript_segments_for_asset(
+        conn: &Connection,
+        asset_id: AssetId,
+    ) -> Result<usize, UvError> {
+        with_savepoint(conn, "transcript_delete_asset", || {
+            conn.execute(
+                "DELETE FROM transcript_fts
+                 WHERE rowid IN (SELECT id FROM transcript_segments WHERE asset_id = ?1)",
+                params![asset_id],
+            )
+            .map_db()?;
+            conn.execute(
+                "DELETE FROM transcript_words
+                 WHERE segment_id IN (SELECT id FROM transcript_segments WHERE asset_id = ?1)",
+                params![asset_id],
+            )
+            .map_db()?;
+            conn.execute(
+                "DELETE FROM transcript_segments WHERE asset_id = ?1",
+                params![asset_id],
+            )
+            .map_db()
+        })
+    }
+
+    /// Inserts an OCR block (with optional `scene_id` FK) and syncs `ocr_fts` atomically.
+    pub fn insert_ocr_block(conn: &Connection, block: &NewOcrBlock) -> Result<OcrBlockId, UvError> {
+        Self::insert_ocr_block_impl(conn, block, true)
+    }
+
+    /// Inserts an OCR block **without** touching `ocr_fts` (F2.14).
+    ///
+    /// `ocr_blocks` has no natural unique key, so callers that re-import or re-save an asset must
+    /// call [`SearchRepo::delete_ocr_blocks_for_asset`] first; this function only inserts.
+    pub fn insert_ocr_block_quarantined(
+        conn: &Connection,
+        block: &NewOcrBlock,
+    ) -> Result<OcrBlockId, UvError> {
+        Self::insert_ocr_block_impl(conn, block, false)
+    }
+
+    /// Lists the OCR blocks of one asset ordered by `ts_ms, id` (F2.14).
+    pub fn list_ocr_blocks_for_asset(
+        conn: &Connection,
+        asset_id: AssetId,
+    ) -> Result<Vec<OcrBlockRecord>, UvError> {
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT id, asset_id, ts_ms, x1, y1, x2, y2, text, confidence, lang, model_id
+                FROM ocr_blocks WHERE asset_id = ?1 ORDER BY ts_ms, id
+                ",
+            )
+            .map_db()?;
+        let rows = stmt
+            .query_map(params![asset_id], |r| {
+                Ok(OcrBlockRecord {
+                    id: r.get(0)?,
+                    asset_id: r.get(1)?,
+                    ts_ms: r.get(2)?,
+                    x1: r.get(3)?,
+                    y1: r.get(4)?,
+                    x2: r.get(5)?,
+                    y2: r.get(6)?,
+                    text: r.get(7)?,
+                    confidence: r.get(8)?,
+                    lang: r.get(9)?,
+                    model_id: r.get(10)?,
+                })
+            })
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?;
+        Ok(rows)
+    }
+
+    /// Deletes every OCR block of one asset and its `ocr_fts` rows (F2.14).
+    ///
+    /// `ocr_fts` is a plain FTS5 table keyed by block id, so it must be cleared before the rows are
+    /// removed; otherwise a reused rowid would make an old text searchable. Returns the number of
+    /// deleted blocks.
+    pub fn delete_ocr_blocks_for_asset(
+        conn: &Connection,
+        asset_id: AssetId,
+    ) -> Result<usize, UvError> {
+        with_savepoint(conn, "ocr_delete_asset", || {
+            conn.execute(
+                "DELETE FROM ocr_fts
+                 WHERE rowid IN (SELECT id FROM ocr_blocks WHERE asset_id = ?1)",
+                params![asset_id],
+            )
+            .map_db()?;
+            conn.execute(
+                "DELETE FROM ocr_blocks WHERE asset_id = ?1",
+                params![asset_id],
+            )
+            .map_db()
+        })
+    }
+
+    fn insert_transcript_segment_impl(
+        conn: &Connection,
+        seg: &NewTranscriptSegment,
+        with_fts: bool,
+    ) -> Result<SegmentId, UvError> {
         with_savepoint(conn, "transcript_insert", || {
             conn.execute(
                 "
@@ -193,23 +378,30 @@ impl SearchRepo {
                 .map_db()?;
             }
 
+            // A quarantined segment must not be searchable, and a reused rowid could inherit an
+            // older row's text, so the FTS row is always cleared first.
             conn.execute(
                 "DELETE FROM transcript_fts WHERE rowid = ?1",
                 params![seg_id],
             )
             .map_db()?;
-            conn.execute(
-                "INSERT INTO transcript_fts (rowid, text) VALUES (?1, ?2)",
-                params![seg_id, seg.text],
-            )
-            .map_db()?;
+            if with_fts {
+                conn.execute(
+                    "INSERT INTO transcript_fts (rowid, text) VALUES (?1, ?2)",
+                    params![seg_id, seg.text],
+                )
+                .map_db()?;
+            }
 
             Ok(seg_id)
         })
     }
 
-    /// Inserts an OCR block (with optional `scene_id` FK) and syncs `ocr_fts` atomically.
-    pub fn insert_ocr_block(conn: &Connection, block: &NewOcrBlock) -> Result<OcrBlockId, UvError> {
+    fn insert_ocr_block_impl(
+        conn: &Connection,
+        block: &NewOcrBlock,
+        with_fts: bool,
+    ) -> Result<OcrBlockId, UvError> {
         with_savepoint(conn, "ocr_insert", || {
             conn.execute(
                 "
@@ -236,11 +428,13 @@ impl SearchRepo {
             .map_db()?;
 
             let block_id = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO ocr_fts (rowid, text) VALUES (?1, ?2)",
-                params![block_id, block.text],
-            )
-            .map_db()?;
+            if with_fts {
+                conn.execute(
+                    "INSERT INTO ocr_fts (rowid, text) VALUES (?1, ?2)",
+                    params![block_id, block.text],
+                )
+                .map_db()?;
+            }
 
             Ok(block_id)
         })

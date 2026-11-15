@@ -9,9 +9,13 @@
 //! - `CatalogAsset.visual_vec_f32` is not imported: the JSON has no model provenance,
 //!   so storing it as a real embedding would violate D14. The `visual_embedding`
 //!   stage is recorded as `legacy_unverified` when a vector exists.
-//! - OCR blocks, transcript segments and scene keyframes are not imported: the
-//!   minimal F2.3 scope covers user metadata plus captions/tags/faces/derivatives.
-//!   Their stage status is still recorded so the app knows they need reindexing.
+//! - Scenes, OCR blocks and transcript segments are imported (F2.14) so the evidence survives the
+//!   JSON cut. They keep the stage model id when there is provenance and a documented fallback
+//!   otherwise; only a `done` stage enters `ocr_fts`/`transcript_fts`, so a legacy row is stored
+//!   with `legacy_unverified` provenance but stays out of search/ranking. The conversion mirrors
+//!   `CatalogDbStore`: scenes use the snippet index as `seq` and `rep_ts_ms` (or `start_ms`) as
+//!   `keyframe_ts_ms`, OCR uses a full-frame bbox (`0,0,1,1`) with NULL confidence/lang, and
+//!   transcript rows have NULL `lang` and no `transcript_words` (the snippet has no word timing).
 //! - `locked_person` is stored both as `faces.locked_person` and as a
 //!   `face_feedback(action = 'assign')` row, so the flag survives either read path.
 //! - `FaceSnippet.bbox` is `[x1, y1, largura, altura]`; the importer converts it to the
@@ -27,12 +31,15 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use uv_app::service::{AssetStages, CatalogAsset, LibraryCatalog, StageProvenance, StageStatus};
+use uv_app::service::{
+    ASR_MODEL_FALLBACK, AssetStages, CatalogAsset, LibraryCatalog, OCR_MODEL_FALLBACK,
+    SCENE_DETECTOR_FALLBACK, StageProvenance, StageStatus,
+};
 use uv_core::{FaceId, PersonId, RefKind, Space, UvError, VolumeKind, VolumeState, model_ids};
 use uv_db::{
     AssetRepo, AssetStatus, DerivativeKind, DerivativeRepo, NewAsset, NewDerivative, NewFace,
-    NewVectorEntry, PersonFaceRepo, SearchRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo,
-    VolumeRecord, VolumeRepo,
+    NewOcrBlock, NewScene, NewTranscriptSegment, NewVectorEntry, PersonFaceRepo, SceneRepo,
+    SearchRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
 };
 
 use crate::cli::ImportJsonArgs;
@@ -74,6 +81,12 @@ pub struct ImportJsonOut {
     pub derivatives: usize,
     pub stages_recorded: usize,
     pub stages_legacy: usize,
+    /// Scene rows written from `asset.scenes` (F2.14).
+    pub scenes_imported: usize,
+    /// OCR block rows written from `asset.ocr_blocks` (F2.14).
+    pub ocr_blocks_imported: usize,
+    /// Transcript segment rows written from `asset.transcript_segments` (F2.14).
+    pub transcript_segments_imported: usize,
     pub errors: Vec<String>,
 }
 
@@ -228,6 +241,10 @@ fn import_asset(
     import_caption(conn, asset, asset_id)?;
     import_derivatives(conn, asset, asset_id, now_ms, out)?;
     import_faces(conn, asset, asset_id, people_map, now_ms, out)?;
+    // F2.14: scenes before OCR/transcript, matching the store's write order.
+    import_scenes(conn, asset, asset_id, out)?;
+    import_ocr_blocks(conn, asset, asset_id, now_ms, out)?;
+    import_transcript(conn, asset, asset_id, now_ms, out)?;
     import_stages(conn, asset, asset_id, now_ms, out)?;
 
     Ok(())
@@ -538,6 +555,145 @@ fn import_faces(
         out.faces_imported += 1;
     }
 
+    Ok(())
+}
+
+/// Writes the asset's scenes, replacing whatever a previous run left behind (F2.14).
+///
+/// Mirrors `CatalogDbStore::sync_scenes`: the snippet index is the `seq`, `rep_ts_ms` (or
+/// `start_ms`) is the `keyframe_ts_ms`, and `threshold`/`avg_motion`/`quality` stay NULL.
+fn import_scenes(
+    conn: &Connection,
+    asset: &CatalogAsset,
+    asset_id: i64,
+    out: &mut ImportJsonOut,
+) -> Result<(), UvError> {
+    if asset.scenes.is_empty() {
+        return Ok(());
+    }
+    SceneRepo::delete_for_asset(conn, asset_id)?;
+
+    let detector = asset
+        .stages
+        .scenes
+        .model_id
+        .as_deref()
+        .unwrap_or(SCENE_DETECTOR_FALLBACK)
+        .to_owned();
+    let scenes: Vec<NewScene> = asset
+        .scenes
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| NewScene {
+            seq: i32::try_from(index).unwrap_or(i32::MAX),
+            start_ms: scene.start_ms,
+            end_ms: scene.end_ms,
+            keyframe_ts_ms: scene.rep_ts_ms.unwrap_or(scene.start_ms),
+            detector: detector.clone(),
+            threshold: None,
+            avg_motion: None,
+            quality: None,
+        })
+        .collect();
+    out.scenes_imported += SceneRepo::upsert_batch(conn, asset_id, &scenes)?.len();
+    Ok(())
+}
+
+/// Writes the asset's OCR blocks, replacing a previous run (F2.14).
+///
+/// The snippet has no geometry/confidence/lang: the row gets the whole-frame bbox (`0,0,1,1`) and
+/// NULL `confidence`/`lang`, exactly like the store. Only a `done` stage enters `ocr_fts`; a legacy
+/// row is stored but quarantined from search/ranking.
+fn import_ocr_blocks(
+    conn: &Connection,
+    asset: &CatalogAsset,
+    asset_id: i64,
+    now_ms: i64,
+    out: &mut ImportJsonOut,
+) -> Result<(), UvError> {
+    if asset.ocr_blocks.is_empty() {
+        return Ok(());
+    }
+    SearchRepo::delete_ocr_blocks_for_asset(conn, asset_id)?;
+
+    let stage = &asset.stages.ocr;
+    let searchable = stage.status == StageStatus::Done;
+    let model_id = stage.model_id.as_deref().unwrap_or(OCR_MODEL_FALLBACK);
+    for block in &asset.ocr_blocks {
+        let text = block.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let new_block = NewOcrBlock {
+            asset_id,
+            scene_id: None,
+            frame_id: None,
+            ts_ms: block.ts_ms,
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 1.0,
+            text: text.to_owned(),
+            confidence: None,
+            lang: None,
+            model_id: model_id.to_owned(),
+            created_at: now_ms,
+        };
+        if searchable {
+            SearchRepo::insert_ocr_block(conn, &new_block)?;
+        } else {
+            SearchRepo::insert_ocr_block_quarantined(conn, &new_block)?;
+        }
+        out.ocr_blocks_imported += 1;
+    }
+    Ok(())
+}
+
+/// Writes the asset's transcript segments, replacing a previous run (F2.14).
+///
+/// `lang` is NULL and `transcript_words` is empty (the snippet has no word timing). Only a `done`
+/// stage enters `transcript_fts`; legacy segments are stored but quarantined.
+fn import_transcript(
+    conn: &Connection,
+    asset: &CatalogAsset,
+    asset_id: i64,
+    now_ms: i64,
+    out: &mut ImportJsonOut,
+) -> Result<(), UvError> {
+    if asset.transcript_segments.is_empty() {
+        return Ok(());
+    }
+    SearchRepo::delete_transcript_segments_for_asset(conn, asset_id)?;
+
+    let stage = &asset.stages.asr;
+    let searchable = stage.status == StageStatus::Done;
+    let model_id = stage.model_id.as_deref().unwrap_or(ASR_MODEL_FALLBACK);
+    for segment in &asset.transcript_segments {
+        let text = segment.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let new_segment = NewTranscriptSegment {
+            asset_id,
+            scene_id: None,
+            start_ms: segment.start_ms,
+            end_ms: segment.end_ms,
+            text: text.to_owned(),
+            lang: None,
+            speaker_label: None,
+            avg_logprob: None,
+            no_speech_prob: None,
+            model_id: model_id.to_owned(),
+            created_at: now_ms,
+            words: Vec::new(),
+        };
+        if searchable {
+            SearchRepo::insert_transcript_segment(conn, &new_segment)?;
+        } else {
+            SearchRepo::insert_transcript_segment_quarantined(conn, &new_segment)?;
+        }
+        out.transcript_segments_imported += 1;
+    }
     Ok(())
 }
 

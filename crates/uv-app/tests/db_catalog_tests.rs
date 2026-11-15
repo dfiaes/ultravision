@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use uv_app::service::{
     AppService, AppServiceConfig, AssetStages, CatalogAsset, CatalogDbStore, DbWriterDiagnostics,
-    FaceSnippet, LibraryCatalog, StageProvenance, StageStatus,
+    FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet, StageProvenance, StageStatus,
+    TranscriptSnippet,
 };
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetKind, LibraryId, SearchMode, SearchRequest,
@@ -358,6 +359,226 @@ fn catalog_round_trips_through_library_db() {
             .map(|asset| asset.id)
             .collect::<Vec<_>>(),
         vec![1, 2]
+    );
+}
+
+/// One video with two scenes, two OCR blocks and two transcript segments, all with `done` stage
+/// provenance (F2.14).
+fn media_catalog(root: &Path) -> LibraryCatalog {
+    let asset = CatalogAsset {
+        id: 1,
+        path: root.join("clipe.mp4"),
+        rel_path: "clipe.mp4".to_owned(),
+        file_name: "clipe.mp4".to_owned(),
+        kind: AssetKind::Video,
+        file_size_bytes: 4096,
+        modified_at_ms: 1_700_000_000_000,
+        duration_ms: Some(6_000),
+        scenes: vec![
+            SceneSnippet {
+                start_ms: 0,
+                end_ms: 3_000,
+                rep_ts_ms: Some(1_500),
+                visual_vec_f32: Vec::new(),
+                caption: None,
+            },
+            SceneSnippet {
+                start_ms: 3_000,
+                end_ms: 6_000,
+                rep_ts_ms: Some(4_500),
+                visual_vec_f32: Vec::new(),
+                caption: None,
+            },
+        ],
+        ocr_blocks: vec![
+            OcrSnippet {
+                block_id: 1,
+                ts_ms: 500,
+                text: "PRAIA CENTRAL".to_owned(),
+            },
+            OcrSnippet {
+                block_id: 2,
+                ts_ms: 3_500,
+                text: "SAIDA".to_owned(),
+            },
+        ],
+        transcript_segments: vec![
+            TranscriptSnippet {
+                segment_id: 1,
+                start_ms: 0,
+                end_ms: 2_000,
+                text: "bom dia".to_owned(),
+            },
+            TranscriptSnippet {
+                segment_id: 2,
+                start_ms: 3_000,
+                end_ms: 5_000,
+                text: "até logo".to_owned(),
+            },
+        ],
+        stages: AssetStages {
+            scenes: done_stage("ffmpeg_scdet"),
+            ocr: done_stage(model_ids::OCR_PPOCRV6_SMALL.as_str()),
+            asr: done_stage(model_ids::ASR_PARAKEET_V3.as_str()),
+            ..AssetStages::default()
+        },
+        ..CatalogAsset::default()
+    };
+
+    LibraryCatalog {
+        library_id: LibraryId::new("lib-media"),
+        name: "Mídia".to_owned(),
+        roots: vec![root.to_path_buf()],
+        paused: true,
+        next_asset_id: 2,
+        next_tag_id: 1,
+        next_person_id: 1,
+        next_face_id: 1,
+        assets: vec![asset],
+        detached_assets: Vec::new(),
+        tags: HashMap::new(),
+        people: HashMap::new(),
+        smart_folders: Vec::new(),
+    }
+}
+
+fn media_row_counts(db_path: &Path) -> (i64, i64, i64, i64, i64) {
+    let conn = uv_db::open_rw(db_path).expect("open library.db");
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .expect("count rows")
+    };
+    (
+        count("scenes"),
+        count("ocr_blocks"),
+        count("transcript_segments"),
+        count("ocr_fts"),
+        count("transcript_fts"),
+    )
+}
+
+#[test]
+fn scenes_ocr_and_transcript_round_trip_through_library_db() {
+    let workspace = TempWorkspace::new("media_round_trip");
+    let root = workspace.path.join("fotos");
+    fs::create_dir_all(&root).expect("create root");
+
+    let catalog = media_catalog(&root);
+    let db_path = workspace.path.join("library.db");
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+    store.save(&catalog).expect("save media catalog");
+
+    // F2.14: every artifact reached its table (and the FTS index, since the stages are `done`).
+    assert_eq!(media_row_counts(&db_path), (2, 2, 2, 2, 2));
+
+    let loaded = store.load().expect("load media catalog");
+    let asset = loaded.assets.first().expect("loaded video");
+    assert_eq!(asset.scenes.len(), 2);
+    assert_eq!(
+        (asset.scenes[0].start_ms, asset.scenes[0].end_ms),
+        (0, 3_000)
+    );
+    assert_eq!(asset.scenes[0].rep_ts_ms, Some(1_500));
+    assert!(
+        asset.scenes[0].visual_vec_f32.is_empty(),
+        "scene vectors have no column and must not be invented"
+    );
+    assert_eq!(
+        (asset.scenes[1].start_ms, asset.scenes[1].end_ms),
+        (3_000, 6_000)
+    );
+    assert_eq!(asset.scenes[1].rep_ts_ms, Some(4_500));
+
+    let ocr_texts: Vec<&str> = asset
+        .ocr_blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect();
+    assert_eq!(ocr_texts, vec!["PRAIA CENTRAL", "SAIDA"]);
+    assert_eq!(
+        asset
+            .ocr_blocks
+            .iter()
+            .map(|block| block.ts_ms)
+            .collect::<Vec<_>>(),
+        vec![500, 3_500]
+    );
+
+    let segments: Vec<(&str, i64, i64)> = asset
+        .transcript_segments
+        .iter()
+        .map(|segment| (segment.text.as_str(), segment.start_ms, segment.end_ms))
+        .collect();
+    assert_eq!(
+        segments,
+        vec![("bom dia", 0, 2_000), ("até logo", 3_000, 5_000)]
+    );
+
+    // The documented conversion: `rep_ts_ms` -> `keyframe_ts_ms`, snippet index -> `seq`, the
+    // stage model id -> `detector`, and the whole-frame bbox for OCR (the snippet has none).
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db for verification");
+        let (seq, keyframe, detector): (i64, i64, String) = conn
+            .query_row(
+                "SELECT seq, keyframe_ts_ms, detector FROM scenes ORDER BY seq",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read scene row");
+        assert_eq!((seq, keyframe), (0, 1_500));
+        assert_eq!(detector, "ffmpeg_scdet");
+        let (x1, y1, x2, y2): (f64, f64, f64, f64) = conn
+            .query_row(
+                "SELECT x1, y1, x2, y2 FROM ocr_blocks WHERE text = 'PRAIA CENTRAL'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read OCR bbox");
+        assert_eq!((x1, y1, x2, y2), (0.0, 0.0, 1.0, 1.0));
+        assert!(
+            !uv_db::SearchRepo::search_ocr_fts(&conn, "praia", 10)
+                .expect("search OCR")
+                .is_empty(),
+            "a `done` OCR stage must be searchable"
+        );
+        assert!(
+            !uv_db::SearchRepo::search_transcript_fts(&conn, "logo", 10)
+                .expect("search transcript")
+                .is_empty(),
+            "a `done` ASR stage must be searchable"
+        );
+    }
+
+    // A second full save replaces the rows instead of appending them.
+    store.save(&loaded).expect("re-save loaded catalog");
+    assert_eq!(media_row_counts(&db_path), (2, 2, 2, 2, 2));
+
+    // The incremental path (used by user edits) also mirrors the snippets.
+    store
+        .save_assets(&loaded, &[1])
+        .expect("incremental save of the video");
+    assert_eq!(media_row_counts(&db_path), (2, 2, 2, 2, 2));
+
+    let reloaded = store.load().expect("reload after incremental save");
+    let asset = reloaded.assets.first().expect("reloaded video");
+    assert_eq!(asset.scenes.len(), 2);
+    assert_eq!(
+        asset
+            .ocr_blocks
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["PRAIA CENTRAL", "SAIDA"]
+    );
+    assert_eq!(
+        asset
+            .transcript_segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["bom dia", "até logo"]
     );
 }
 

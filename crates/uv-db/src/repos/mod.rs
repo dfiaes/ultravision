@@ -21,8 +21,8 @@ pub use model::{ModelRecord, ModelRepo};
 pub use person_face::{FaceRecord, NewFace, PersonFaceRepo, PersonRecord, PersonSummary};
 pub use search::{
     AssetFtsHit, NewOcrBlock, NewSearchEvent, NewSearchImpression, NewTranscriptSegment,
-    NewTranscriptWord, NewVectorEntry, OcrFtsHit, SearchRepo, StoredVectorRow, TranscriptFtsHit,
-    sanitize_fts5_query,
+    NewTranscriptWord, NewVectorEntry, OcrBlockRecord, OcrFtsHit, SearchRepo, StoredVectorRow,
+    TranscriptFtsHit, TranscriptSegmentRecord, sanitize_fts5_query,
 };
 pub use stage::{StageStatusRecord, StageStatusRepo};
 pub use tag_album::{AlbumRecord, NewPlace, SmartFolderRecord, TagAlbumRepo, TagRecord};

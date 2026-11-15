@@ -14,10 +14,18 @@
 //! `uv-app/src/service/**`. No UI module talks to SQLite.
 //!
 //! Scope notes (deliberate, documented instead of inventing data):
-//! - Scenes, OCR blocks and transcript segments are **not** reconstructed yet: `uv-db` has no
-//!   listing repo for them. Their stage status is preserved, so a reindex knows what is missing.
-//!   A save never deletes those rows either; it only owns assets, tags, people, faces, stages,
-//!   derivatives and vectors. TODO(F2.5/F3.10): round-trip `scenes`/`ocr_blocks`/`transcript_segments`.
+//! - Scenes, OCR blocks and transcript segments round-trip through `library.db` (F2.14). The
+//!   catalog snippets carry only what the app model has: scenes lose `seq`/`detector`/`threshold`
+//!   and keep `rep_ts_ms` = `scenes.keyframe_ts_ms`; OCR keeps `ts_ms`/`text` and re-writes a
+//!   full-frame bbox (`0,0,1,1`) with `confidence`/`lang` NULL; transcript keeps
+//!   `start_ms`/`end_ms`/`text` and re-writes `lang` NULL and the stage model id. Per-word timing
+//!   (`transcript_words`) and the `scene_id` links are not reconstructed because the snippets have
+//!   no field for them; the next reindex (F3.10) repopulates both.
+//! - Rows of `scenes`/`ocr_blocks`/`transcript_segments` are replaced when their stage is terminal
+//!   (`done`, `skipped`, `failed`, `legacy_unverified`) and left untouched while it is
+//!   `pending`/`running`, mirroring the vector rule: an in-flight ingest must not lose what it just
+//!   wrote. Only `done` rows enter `ocr_fts`/`transcript_fts`; quarantined rows are stored but stay
+//!   out of search.
 //! - Visual vectors are only loaded when the `visual_embedding` stage is `done` (provenance rule,
 //!   D14). Legacy vectors stay out of the DB instead of being imported as if they were real.
 //! - `visual_vec_f32`/face embeddings are only written when their stage is `done`; the model id
@@ -53,14 +61,15 @@ use uv_core::{
 use uv_db::rusqlite::Connection;
 use uv_db::{
     AssetRecord, AssetRepo, AssetStatus, DbHandle, DbWriterActor, DerivativeKind, DerivativeRepo,
-    FaceRecord, NewAsset, NewDerivative, NewFace, NewVectorEntry, PersonFaceRepo, SearchRepo,
-    StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord, VolumeRepo, WriterConfig,
-    with_savepoint,
+    FaceRecord, NewAsset, NewDerivative, NewFace, NewOcrBlock, NewScene, NewTranscriptSegment,
+    NewVectorEntry, PersonFaceRepo, SceneRepo, SearchRepo, StageStatusRecord, StageStatusRepo,
+    TagAlbumRepo, VolumeRecord, VolumeRepo, WriterConfig, with_savepoint,
 };
 
 use super::{
-    AssetStages, CatalogAsset, FaceSnippet, LibraryCatalog, SmartFolder, StageProvenance,
-    StageStatus, build_asset_text_blob, default_smart_folders, hex_encode,
+    AssetStages, CatalogAsset, FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet, SmartFolder,
+    StageProvenance, StageStatus, TranscriptSnippet, build_asset_text_blob, default_smart_folders,
+    hex_encode,
 };
 
 /// Volume id prefix that carries the absolute root path (`root:E:\fotos`).
@@ -73,6 +82,12 @@ const VOLUME_UNROOTED: &str = "vol-unrooted";
 const META_KEY: &str = "uv.catalog.meta";
 /// `settings` key holding the `db asset id -> catalog asset id` map.
 const ASSET_ID_MAP_KEY: &str = "uv.catalog.asset_ids";
+/// `scenes.detector` used when the `scenes` stage has no model provenance (F2.14).
+pub const SCENE_DETECTOR_FALLBACK: &str = "ffmpeg.scene-detect";
+/// `ocr_blocks.model_id` used when the `ocr` stage has no model provenance (F2.14).
+pub const OCR_MODEL_FALLBACK: &str = "ocr.unknown";
+/// `transcript_segments.model_id` used when the `asr` stage has no model provenance (F2.14).
+pub const ASR_MODEL_FALLBACK: &str = "asr.unknown";
 
 /// Stage keys persisted in `asset_stage_status`, matching `AssetStages` field names.
 const STAGE_KEYS: [&str; 7] = [
@@ -118,6 +133,9 @@ struct LoadedAsset {
     faces: Vec<FaceRecord>,
     thumb_256_path: Option<String>,
     thumb_1024_path: Option<String>,
+    scenes: Vec<SceneSnippet>,
+    ocr_blocks: Vec<OcrSnippet>,
+    transcript_segments: Vec<TranscriptSnippet>,
 }
 
 /// One keyset page of the grid: the assets plus the cursor of the following page (`None` = last).
@@ -440,9 +458,9 @@ impl CatalogDbStore {
 
     /// Writes the whole catalog to `library.db` in a single transaction (structural save).
     ///
-    /// Rows that are no longer part of the catalog are removed; rows that were never owned by this
-    /// store (scenes/OCR/transcript of an existing asset) are left untouched. Orphan people and
-    /// unused tags are pruned here and only here.
+    /// Rows that are no longer part of the catalog are removed. Every asset's scenes, OCR blocks
+    /// and transcript segments are replaced from its snippets (F2.14), except while their stage is
+    /// `pending`/`running`. Orphan people and unused tags are pruned here and only here.
     ///
     /// F2.12: the transaction runs inside the shared writer actor (`write_bulk`), so a scan and a
     /// structural save never race two connections. Cost: the closure must be `Send + 'static`, so
@@ -737,6 +755,11 @@ fn sync_asset(
     sync_derivatives(conn, asset_id, asset, now_ms)?;
     let faces_written = sync_faces(conn, asset_id, asset, people_map, now_ms)?;
     sync_visual_vector(conn, asset_id, asset, now_ms)?;
+    // F2.14: scenes must be written before the OCR/transcript rows that could reference them; the
+    // snippets carry no `scene_id`, so the order only matters for the delete/replace cycle.
+    sync_scenes(conn, asset_id, asset)?;
+    sync_ocr_blocks(conn, asset_id, asset, now_ms)?;
+    sync_transcript(conn, asset_id, asset, now_ms)?;
     let stages_written = sync_stages(conn, asset_id, asset, now_ms)?;
 
     Ok(SaveStats {
@@ -877,10 +900,9 @@ fn build_catalog_asset(
         tags: item.manual_tag_ids.clone(),
         people: asset_people,
         faces: Vec::new(),
-        // TODO(F2.5/F3.10): transcript segments, OCR blocks and scenes have no listing repo.
-        transcript_segments: Vec::new(),
-        ocr_blocks: Vec::new(),
-        scenes: Vec::new(),
+        transcript_segments: item.transcript_segments.clone(),
+        ocr_blocks: item.ocr_blocks.clone(),
+        scenes: item.scenes.clone(),
         face_entries,
         duplicate_group: None,
         best_shot_score: 0.0,
@@ -945,6 +967,40 @@ fn load_loaded_asset(
         }
     }
 
+    // F2.14: scenes/OCR/transcript are reconstructed from their tables. They are loaded for every
+    // stage status (an imported `legacy_unverified` row is still evidence the inspector shows), and
+    // a re-save mirrors exactly what was loaded.
+    let scenes: Vec<SceneSnippet> = SceneRepo::list_for_asset(conn, record.id)?
+        .into_iter()
+        .map(|scene| SceneSnippet {
+            start_ms: scene.start_ms,
+            end_ms: scene.end_ms,
+            rep_ts_ms: Some(scene.keyframe_ts_ms),
+            // Scene vectors have no column in the DB (the `scenes` table has no embedding).
+            visual_vec_f32: Vec::new(),
+            // Captioning per scene is not persisted either (F3.10).
+            caption: None,
+        })
+        .collect();
+    let ocr_blocks: Vec<OcrSnippet> = SearchRepo::list_ocr_blocks_for_asset(conn, record.id)?
+        .into_iter()
+        .map(|block| OcrSnippet {
+            block_id: block.id,
+            ts_ms: block.ts_ms,
+            text: block.text,
+        })
+        .collect();
+    let transcript_segments: Vec<TranscriptSnippet> =
+        SearchRepo::list_transcript_segments_for_asset(conn, record.id)?
+            .into_iter()
+            .map(|segment| TranscriptSnippet {
+                segment_id: segment.id,
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms,
+                text: segment.text,
+            })
+            .collect();
+
     Ok(LoadedAsset {
         record,
         catalog_id,
@@ -954,6 +1010,9 @@ fn load_loaded_asset(
         faces,
         thumb_256_path,
         thumb_1024_path,
+        scenes,
+        ocr_blocks,
+        transcript_segments,
     })
 }
 
@@ -1297,6 +1356,153 @@ fn sync_visual_vector(
     )?;
 
     Ok(())
+}
+
+/// Replaces the asset's `scenes` rows with the catalog snippets (F2.14).
+///
+/// `seq` is the snippet position (the snippet has no seq), `detector` comes from the `scenes`
+/// stage model id, `keyframe_ts_ms` from `rep_ts_ms` (falling back to `start_ms` because the column
+/// is NOT NULL), and `threshold`/`avg_motion`/`quality` stay NULL: the app snippet never had them.
+fn sync_scenes(
+    conn: &Connection,
+    asset_id: AssetId,
+    asset: &CatalogAsset,
+) -> Result<usize, UvError> {
+    let stage = &asset.stages.scenes;
+    if matches!(stage.status, StageStatus::Pending | StageStatus::Running) {
+        // An in-flight ingest owns these rows; the in-memory projection has no evidence yet.
+        return Ok(0);
+    }
+
+    SceneRepo::delete_for_asset(conn, asset_id)?;
+
+    let detector = stage
+        .model_id
+        .as_deref()
+        .unwrap_or(SCENE_DETECTOR_FALLBACK)
+        .to_owned();
+    let scenes: Vec<NewScene> = asset
+        .scenes
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| NewScene {
+            seq: i32::try_from(index).unwrap_or(i32::MAX),
+            start_ms: scene.start_ms,
+            end_ms: scene.end_ms,
+            keyframe_ts_ms: scene.rep_ts_ms.unwrap_or(scene.start_ms),
+            detector: detector.clone(),
+            threshold: None,
+            avg_motion: None,
+            quality: None,
+        })
+        .collect();
+
+    if scenes.is_empty() {
+        return Ok(0);
+    }
+    SceneRepo::upsert_batch(conn, asset_id, &scenes).map(|ids| ids.len())
+}
+
+/// Replaces the asset's `ocr_blocks` rows with the catalog snippets (F2.14).
+///
+/// The snippet only carries `ts_ms`/`text`, so every row gets a full-frame bbox (`0,0,1,1`) and
+/// NULL `confidence`/`lang`; `model_id` comes from the `ocr` stage. Only a `done` stage syncs
+/// `ocr_fts` — anything else is stored but quarantined from search/ranking.
+fn sync_ocr_blocks(
+    conn: &Connection,
+    asset_id: AssetId,
+    asset: &CatalogAsset,
+    now_ms: i64,
+) -> Result<usize, UvError> {
+    let stage = &asset.stages.ocr;
+    if matches!(stage.status, StageStatus::Pending | StageStatus::Running) {
+        return Ok(0);
+    }
+
+    SearchRepo::delete_ocr_blocks_for_asset(conn, asset_id)?;
+
+    let model_id = stage.model_id.as_deref().unwrap_or(OCR_MODEL_FALLBACK);
+    let searchable = stage.is_done();
+    let mut written = 0;
+    for block in &asset.ocr_blocks {
+        let text = block.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let new_block = NewOcrBlock {
+            asset_id,
+            scene_id: None,
+            frame_id: None,
+            ts_ms: block.ts_ms,
+            // The catalog snippet has no geometry (F2.14): use the whole frame instead of
+            // inventing a region.
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 1.0,
+            text: text.to_owned(),
+            confidence: None,
+            lang: None,
+            model_id: model_id.to_owned(),
+            created_at: now_ms,
+        };
+        if searchable {
+            SearchRepo::insert_ocr_block(conn, &new_block)?;
+        } else {
+            SearchRepo::insert_ocr_block_quarantined(conn, &new_block)?;
+        }
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// Replaces the asset's `transcript_segments` rows with the catalog snippets (F2.14).
+///
+/// `lang` is NULL and the model id comes from the `asr` stage; `transcript_words` is not written
+/// because the snippet has no word timing. Only a `done` stage syncs `transcript_fts`.
+fn sync_transcript(
+    conn: &Connection,
+    asset_id: AssetId,
+    asset: &CatalogAsset,
+    now_ms: i64,
+) -> Result<usize, UvError> {
+    let stage = &asset.stages.asr;
+    if matches!(stage.status, StageStatus::Pending | StageStatus::Running) {
+        return Ok(0);
+    }
+
+    SearchRepo::delete_transcript_segments_for_asset(conn, asset_id)?;
+
+    let model_id = stage.model_id.as_deref().unwrap_or(ASR_MODEL_FALLBACK);
+    let searchable = stage.is_done();
+    let mut written = 0;
+    for segment in &asset.transcript_segments {
+        let text = segment.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let new_segment = NewTranscriptSegment {
+            asset_id,
+            scene_id: None,
+            start_ms: segment.start_ms,
+            end_ms: segment.end_ms,
+            text: text.to_owned(),
+            lang: None,
+            speaker_label: None,
+            avg_logprob: None,
+            no_speech_prob: None,
+            model_id: model_id.to_owned(),
+            created_at: now_ms,
+            words: Vec::new(),
+        };
+        if searchable {
+            SearchRepo::insert_transcript_segment(conn, &new_segment)?;
+        } else {
+            SearchRepo::insert_transcript_segment_quarantined(conn, &new_segment)?;
+        }
+        written += 1;
+    }
+    Ok(written)
 }
 
 fn sync_stages(

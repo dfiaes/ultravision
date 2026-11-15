@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
-use uv_app::service::{CatalogAsset, FaceSnippet, LibraryCatalog, StageProvenance, StageStatus};
+use uv_app::service::{
+    CatalogAsset, FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet, StageProvenance,
+    StageStatus, TranscriptSnippet,
+};
 use uv_cli::{
     BenchIngestArgs, BenchSearchArgs, BenchThumbsArgs, CliSearchMode, DbBackupArgs, DbCheckArgs,
     DbRestoreArgs, DuplicatesArgs, EvalArgs, ExportJsonArgs, ImportJsonArgs, IndexArgs,
@@ -770,6 +773,216 @@ fn import_json_preserves_user_data_and_quarantines_legacy_ai() {
     assert_eq!(parsed["assets_imported"].as_u64(), Some(2));
     assert_eq!(parsed["stages_legacy"].as_u64(), Some(3));
     assert!(bin_db.is_file());
+}
+
+/// Fills `asset` with two scenes, two OCR blocks and two transcript segments (F2.14).
+fn with_media_artifacts(mut asset: CatalogAsset) -> CatalogAsset {
+    asset.kind = AssetKind::Video;
+    asset.duration_ms = Some(6_000);
+    asset.scenes = vec![
+        SceneSnippet {
+            start_ms: 0,
+            end_ms: 3_000,
+            rep_ts_ms: Some(1_500),
+            visual_vec_f32: Vec::new(),
+            caption: None,
+        },
+        SceneSnippet {
+            start_ms: 3_000,
+            end_ms: 6_000,
+            rep_ts_ms: Some(4_500),
+            visual_vec_f32: Vec::new(),
+            caption: None,
+        },
+    ];
+    asset.ocr_blocks = vec![
+        OcrSnippet {
+            block_id: 1,
+            ts_ms: 500,
+            text: "PRAIA CENTRAL".to_owned(),
+        },
+        OcrSnippet {
+            block_id: 2,
+            ts_ms: 3_500,
+            text: "SAIDA".to_owned(),
+        },
+    ];
+    asset.transcript_segments = vec![
+        TranscriptSnippet {
+            segment_id: 1,
+            start_ms: 0,
+            end_ms: 2_000,
+            text: "bom dia".to_owned(),
+        },
+        TranscriptSnippet {
+            segment_id: 2,
+            start_ms: 3_000,
+            end_ms: 5_000,
+            text: "até logo".to_owned(),
+        },
+    ];
+    asset
+}
+
+#[test]
+fn import_json_round_trips_scenes_ocr_and_transcript() {
+    let tmp = TempDirGuard::new("import-media");
+    let lib_dir = tmp.path().join("legacy-media");
+    fs::create_dir_all(&lib_dir).unwrap();
+
+    // Asset 1: real provenance, so the rows are also searchable.
+    let mut verified = with_media_artifacts(catalog_asset("2024/clipe.mp4"));
+    verified.id = 1;
+    verified.stages.scenes = StageProvenance {
+        status: StageStatus::Done,
+        model_id: Some("ffmpeg_scdet".to_owned()),
+        ..StageProvenance::default()
+    };
+    verified.stages.ocr = StageProvenance {
+        status: StageStatus::Done,
+        model_id: Some("ocr.ppocrv6".to_owned()),
+        ..StageProvenance::default()
+    };
+    verified.stages.asr = StageProvenance {
+        status: StageStatus::Done,
+        model_id: Some("asr.parakeet".to_owned()),
+        ..StageProvenance::default()
+    };
+
+    // Asset 2: legacy artifacts with no provenance, stored but quarantined from FTS/ranking.
+    let mut legacy = with_media_artifacts(catalog_asset("old/clipe.mp4"));
+    legacy.id = 2;
+    legacy.ocr_blocks[0].text = "LEGADOTEXTO".to_owned();
+    legacy.transcript_segments[0].text = "fala legada".to_owned();
+
+    let catalog = LibraryCatalog {
+        library_id: LibraryId::new("lib-media"),
+        name: "Mídia importada".to_owned(),
+        roots: vec![PathBuf::from("E:\\Fotos")],
+        paused: true,
+        next_asset_id: 3,
+        next_tag_id: 1,
+        next_person_id: 1,
+        next_face_id: 1,
+        assets: vec![verified, legacy],
+        detached_assets: Vec::new(),
+        tags: HashMap::new(),
+        people: HashMap::new(),
+        smart_folders: Vec::new(),
+    };
+    fs::write(
+        lib_dir.join("library.json"),
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
+
+    let db_path = tmp.path().join("library.db");
+    let args = || ImportJsonArgs {
+        json: lib_dir.clone(),
+        db: db_path.clone(),
+        dry_run: false,
+        json_output: true,
+    };
+
+    let first = run_import_json(&args()).unwrap();
+    assert_eq!(first.assets_imported, 2);
+    assert_eq!(first.scenes_imported, 4);
+    assert_eq!(first.ocr_blocks_imported, 4);
+    assert_eq!(first.transcript_segments_imported, 4);
+    assert_eq!(first.stages_legacy, 3);
+    assert!(first.errors.is_empty(), "errors={:?}", first.errors);
+
+    let conn = uv_db::open_rw(&db_path).unwrap();
+    assert_eq!(scalar_count(&conn, "scenes"), 4);
+    assert_eq!(scalar_count(&conn, "ocr_blocks"), 4);
+    assert_eq!(scalar_count(&conn, "transcript_segments"), 4);
+    // Only the verified (done) rows enter the FTS indexes.
+    assert_eq!(scalar_count(&conn, "ocr_fts"), 2);
+    assert_eq!(scalar_count(&conn, "transcript_fts"), 2);
+
+    let verified_asset = uv_db::AssetRepo::get_by_path(&conn, "vol-import", "2024/clipe.mp4")
+        .unwrap()
+        .expect("verified asset");
+    let legacy_asset = uv_db::AssetRepo::get_by_path(&conn, "vol-import", "old/clipe.mp4")
+        .unwrap()
+        .expect("legacy asset");
+
+    let scenes = uv_db::SceneRepo::list_for_asset(&conn, verified_asset.id).unwrap();
+    assert_eq!(scenes.len(), 2);
+    assert_eq!(
+        (scenes[0].seq, scenes[0].start_ms, scenes[0].end_ms),
+        (0, 0, 3_000)
+    );
+    assert_eq!(scenes[0].keyframe_ts_ms, 1_500);
+    assert_eq!(scenes[0].detector, "ffmpeg_scdet");
+    assert_eq!(scenes[1].keyframe_ts_ms, 4_500);
+    let legacy_scenes = uv_db::SceneRepo::list_for_asset(&conn, legacy_asset.id).unwrap();
+    assert_eq!(legacy_scenes.len(), 2);
+    // No provenance: the documented fallback detector is used.
+    assert_eq!(legacy_scenes[0].detector, "ffmpeg.scene-detect");
+
+    let ocr = uv_db::SearchRepo::list_ocr_blocks_for_asset(&conn, verified_asset.id).unwrap();
+    assert_eq!(
+        ocr.iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["PRAIA CENTRAL", "SAIDA"]
+    );
+    assert_eq!(ocr[0].ts_ms, 500);
+    assert_eq!(ocr[0].model_id, "ocr.ppocrv6");
+    assert_eq!(
+        (ocr[0].x1, ocr[0].y1, ocr[0].x2, ocr[0].y2),
+        (0.0, 0.0, 1.0, 1.0)
+    );
+    let legacy_ocr = uv_db::SearchRepo::list_ocr_blocks_for_asset(&conn, legacy_asset.id).unwrap();
+    assert_eq!(legacy_ocr[0].model_id, "ocr.unknown");
+
+    let segments =
+        uv_db::SearchRepo::list_transcript_segments_for_asset(&conn, verified_asset.id).unwrap();
+    assert_eq!(
+        segments
+            .iter()
+            .map(|segment| (segment.text.as_str(), segment.start_ms, segment.end_ms))
+            .collect::<Vec<_>>(),
+        vec![("bom dia", 0, 2_000), ("até logo", 3_000, 5_000)]
+    );
+    assert_eq!(segments[0].model_id, "asr.parakeet");
+    let legacy_segments =
+        uv_db::SearchRepo::list_transcript_segments_for_asset(&conn, legacy_asset.id).unwrap();
+    assert_eq!(legacy_segments[0].model_id, "asr.unknown");
+
+    // Legacy artifacts keep their rows but stay out of search/ranking.
+    let ocr_stage = uv_db::StageStatusRepo::get(&conn, legacy_asset.id, "ocr")
+        .unwrap()
+        .expect("legacy ocr stage");
+    assert_eq!(ocr_stage.status, "legacy_unverified");
+    assert!(
+        uv_db::SearchRepo::search_ocr_fts(&conn, "legadotexto", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        uv_db::SearchRepo::search_transcript_fts(&conn, "legada", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !uv_db::SearchRepo::search_ocr_fts(&conn, "praia", 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // A second run replaces the rows instead of duplicating them.
+    let second = run_import_json(&args()).unwrap();
+    assert_eq!(second.scenes_imported, 4);
+    assert_eq!(second.ocr_blocks_imported, 4);
+    assert_eq!(second.transcript_segments_imported, 4);
+    assert!(second.errors.is_empty(), "errors={:?}", second.errors);
+    assert_eq!(scalar_count(&conn, "scenes"), 4);
+    assert_eq!(scalar_count(&conn, "ocr_blocks"), 4);
+    assert_eq!(scalar_count(&conn, "transcript_segments"), 4);
+    assert_eq!(scalar_count(&conn, "ocr_fts"), 2);
+    assert_eq!(scalar_count(&conn, "transcript_fts"), 2);
 }
 
 /// Builds a two-asset catalog: one verified asset with caption/AI tags/manual tag/stage and one

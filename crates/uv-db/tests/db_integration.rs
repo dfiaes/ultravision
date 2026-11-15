@@ -938,3 +938,194 @@ fn db_writer_actor_prioritizes_interactive_over_bulk_and_allows_ro_reads() {
         "shutdown must drain the interactive queue"
     );
 }
+
+/// F2.14: the catalog store needs listing/deleting repos for scenes, OCR and transcript, and
+/// quarantined inserts that never reach the FTS indexes.
+#[test]
+fn media_artifacts_list_delete_and_quarantine_from_fts() {
+    let conn = open_in_memory().unwrap();
+    seed_volume(&conn, "vol-1");
+    let asset_id = AssetRepo::upsert(
+        &conn,
+        &make_new_asset("vol-1", "clipe.mp4", "clipe.mp4", AssetKind::Video),
+    )
+    .unwrap();
+
+    let scene_ids = SceneRepo::upsert_batch(
+        &conn,
+        asset_id,
+        &[
+            NewScene {
+                seq: 0,
+                start_ms: 0,
+                end_ms: 3_000,
+                keyframe_ts_ms: 1_500,
+                detector: "ffmpeg_scdet".to_owned(),
+                threshold: None,
+                avg_motion: None,
+                quality: None,
+            },
+            NewScene {
+                seq: 1,
+                start_ms: 3_000,
+                end_ms: 6_000,
+                keyframe_ts_ms: 4_500,
+                detector: "ffmpeg_scdet".to_owned(),
+                threshold: None,
+                avg_motion: None,
+                quality: None,
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(scene_ids.len(), 2);
+
+    // Insert out of order: the listing must sort by `ts_ms, id` / `start_ms, id`.
+    SearchRepo::insert_ocr_block(
+        &conn,
+        &NewOcrBlock {
+            asset_id,
+            scene_id: None,
+            frame_id: None,
+            ts_ms: 3_500,
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 1.0,
+            text: "SAIDA".to_owned(),
+            confidence: None,
+            lang: None,
+            model_id: "ocr.ppocrv6".to_owned(),
+            created_at: 1_700_000_006_000,
+        },
+    )
+    .unwrap();
+    SearchRepo::insert_ocr_block_quarantined(
+        &conn,
+        &NewOcrBlock {
+            asset_id,
+            scene_id: None,
+            frame_id: None,
+            ts_ms: 500,
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 1.0,
+            text: "PRAIA CENTRAL".to_owned(),
+            confidence: None,
+            lang: None,
+            model_id: "ocr.unknown".to_owned(),
+            created_at: 1_700_000_006_000,
+        },
+    )
+    .unwrap();
+
+    let ocr = SearchRepo::list_ocr_blocks_for_asset(&conn, asset_id).unwrap();
+    assert_eq!(
+        ocr.iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["PRAIA CENTRAL", "SAIDA"]
+    );
+    assert_eq!(ocr[0].ts_ms, 500);
+    assert_eq!(ocr[0].model_id, "ocr.unknown");
+    assert!(
+        SearchRepo::search_ocr_fts(&conn, "praia", 10)
+            .unwrap()
+            .is_empty(),
+        "a quarantined block must not be searchable"
+    );
+    assert!(
+        !SearchRepo::search_ocr_fts(&conn, "saida", 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    SearchRepo::insert_transcript_segment(
+        &conn,
+        &NewTranscriptSegment {
+            asset_id,
+            scene_id: Some(scene_ids[0]),
+            start_ms: 0,
+            end_ms: 2_000,
+            text: "bom dia".to_owned(),
+            lang: None,
+            speaker_label: None,
+            avg_logprob: None,
+            no_speech_prob: None,
+            model_id: "asr.parakeet".to_owned(),
+            created_at: 1_700_000_006_000,
+            words: Vec::new(),
+        },
+    )
+    .unwrap();
+    SearchRepo::insert_transcript_segment_quarantined(
+        &conn,
+        &NewTranscriptSegment {
+            asset_id,
+            scene_id: None,
+            start_ms: 3_000,
+            end_ms: 5_000,
+            text: "fala legada".to_owned(),
+            lang: None,
+            speaker_label: None,
+            avg_logprob: None,
+            no_speech_prob: None,
+            model_id: "asr.unknown".to_owned(),
+            created_at: 1_700_000_006_000,
+            words: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let segments = SearchRepo::list_transcript_segments_for_asset(&conn, asset_id).unwrap();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].start_ms, 0);
+    assert_eq!(segments[1].model_id, "asr.unknown");
+    assert!(
+        SearchRepo::search_transcript_fts(&conn, "legada", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !SearchRepo::search_transcript_fts(&conn, "bom", 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Replacing clears the old rows and their FTS entries (no orphan text, no duplicates).
+    assert_eq!(
+        SearchRepo::delete_ocr_blocks_for_asset(&conn, asset_id).unwrap(),
+        2
+    );
+    assert_eq!(
+        SearchRepo::delete_transcript_segments_for_asset(&conn, asset_id).unwrap(),
+        2
+    );
+    assert_eq!(SceneRepo::delete_for_asset(&conn, asset_id).unwrap(), 2);
+    assert!(
+        SearchRepo::search_ocr_fts(&conn, "saida", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        SearchRepo::search_transcript_fts(&conn, "bom", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        SearchRepo::list_ocr_blocks_for_asset(&conn, asset_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        SearchRepo::list_transcript_segments_for_asset(&conn, asset_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        SceneRepo::list_for_asset(&conn, asset_id)
+            .unwrap()
+            .is_empty()
+    );
+}
