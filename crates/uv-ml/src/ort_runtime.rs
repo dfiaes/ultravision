@@ -11,12 +11,6 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use uv_core::UvError;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// `(shape, data)` pairs returned by multi-output ONNX runs.
 pub type OutputTensors = Vec<(Vec<i64>, Vec<f32>)>;
 
@@ -84,8 +78,7 @@ pub fn detect_nvidia_cuda_hardware() -> NvidiaHardwareProbe {
             "--query-gpu=name,memory.total,driver_version",
             "--format=csv,noheader",
         ]);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        uv_platform::configure_no_window(&mut cmd);
 
         if let Ok(out) = cmd.output()
             && out.status.success()
@@ -269,25 +262,8 @@ pub fn inspect_cuda_runtime(models_dir: Option<&Path>) -> CudaRuntimeStatus {
         .unwrap_or_default()
 }
 
-#[cfg(windows)]
-fn set_windows_dll_directory(dir: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    unsafe extern "system" {
-        fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
-    }
-    let wide: Vec<u16> = dir
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let _ = SetDllDirectoryW(wide.as_ptr());
-    }
-}
-
 fn preload_cuda_and_cudnn(cuda_dir: &Path) {
-    #[cfg(windows)]
-    set_windows_dll_directory(cuda_dir);
+    uv_platform::set_dll_directory(cuda_dir);
 
     let dirs = system_cuda_search_dirs(Some(cuda_dir));
     let cuda_root =

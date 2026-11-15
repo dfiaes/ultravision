@@ -2004,23 +2004,13 @@ impl ServiceActor {
     fn eject_volume(&mut self, mount_path: &Path) -> Result<(), UvError> {
         let mount_str = mount_path.to_string_lossy().replace('\'', "''");
         let drive_letter = mount_str.trim().trim_end_matches(['\\', '/']).to_owned();
-        if drive_letter.len() == 2 && drive_letter.ends_with(':') {
-            #[cfg(target_os = "windows")]
-            {
-                let script = format!(
-                    "$shell = New-Object -ComObject Shell.Application; \
-                     $item = $shell.Namespace(17).ParseName('{drive_letter}\\'); \
-                     if ($item) {{ $item.InvokeVerb('Eject') }}"
-                );
-                let status = Command::new("powershell")
-                    .args(["-NoProfile", "-Command", &script])
-                    .output();
-                if let Err(err) = status {
-                    return Err(UvError::Platform(format!(
-                        "Falha ao ejetar volume {drive_letter}: {err}"
-                    )));
-                }
-            }
+        if drive_letter.len() == 2
+            && drive_letter.ends_with(':')
+            && let Err(err) = uv_platform::eject_drive(&drive_letter)
+        {
+            return Err(UvError::Platform(format!(
+                "Falha ao ejetar volume {drive_letter}: {err}"
+            )));
         }
         let mount_canon = mount_path
             .canonicalize()

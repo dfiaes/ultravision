@@ -792,14 +792,9 @@ fn probe_windows_media_ocr() -> bool {
         "[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null; ",
         "if ([Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() -ne $null) { 'OK' }"
     );
-    #[allow(unused_mut)]
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    uv_platform::configure_no_window(&mut cmd);
     cmd.output().is_ok_and(|out| {
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("OK")
     })
@@ -871,14 +866,9 @@ if ($items.Count -eq 0) {{ '[]' }} else {{ ConvertTo-Json -InputObject @($items)
 "#
     );
 
-    #[allow(unused_mut)]
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    uv_platform::configure_no_window(&mut cmd);
     let out = cmd
         .output()
         .map_err(|e| UvError::Inference(format!("failed to spawn Windows.Media.Ocr: {e}")))?;
