@@ -664,6 +664,178 @@ fn app_search_runs_through_the_db_orchestrator() {
     service.shutdown().expect("shutdown service");
 }
 
+/// F2.5: the DB-backed grid is served by keyset pages; `LoadAssetPage` appends without duplicating.
+#[test]
+fn service_pages_the_grid_and_appends_keyset_pages() {
+    let workspace = TempWorkspace::new("paging");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    // Five photos with distinct capture dates, cloned from the round-trip template.
+    let mut catalog = sample_catalog(&root);
+    let template = catalog.assets[0].clone();
+    let mut assets = Vec::new();
+    for index in 0..5_i64 {
+        let mut asset = template.clone();
+        asset.id = 10 + index;
+        asset.file_name = format!("page_{index}.jpg");
+        asset.rel_path = asset.file_name.clone();
+        asset.path = root.join(&asset.file_name);
+        // Oldest to newest: page order must be 14, 13, 12, 11, 10.
+        asset.captured_at_ms = Some(1_600_000_000_000 + index * 1_000);
+        asset.content_hash = String::new();
+        assets.push(asset);
+    }
+    catalog.assets = assets;
+    catalog.next_asset_id = 20;
+
+    let store = CatalogDbStore::new(lib_dir.join("library.db"));
+    store.save(&catalog).expect("save catalog to library.db");
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("send open library");
+    let _ = collect_events_until(&service, Duration::from_secs(10), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+
+    // Opening a DB library loads the first page and activates paging.
+    let snapshot = service.snapshot();
+    assert!(snapshot.paging_active, "DB libraries must page the grid");
+    assert_eq!(
+        snapshot.paged_assets.len(),
+        5,
+        "the default page covers the whole (small) library"
+    );
+    assert!(!snapshot.page_has_more);
+    assert!(snapshot.page_cursor.is_none());
+    assert_eq!(
+        snapshot.assets.len(),
+        5,
+        "the full catalog stays available while F1.2/F1.3 are pending"
+    );
+
+    let library = snapshot.library_id.clone().expect("library id");
+
+    // Restart paging with an explicit small limit: 2 + 2 + 1.
+    service
+        .send(AppCommand::LoadAssetPage {
+            library: library.clone(),
+            filter: AssetFilter::default(),
+            cursor: None,
+            limit: 2,
+        })
+        .expect("load first page");
+    wait_for_paged_assets(&service, 2);
+    let snapshot = service.snapshot();
+    assert_eq!(
+        snapshot
+            .paged_assets
+            .iter()
+            .map(|asset| asset.id)
+            .collect::<Vec<_>>(),
+        vec![14, 13],
+        "the first page must be the newest capture first"
+    );
+    assert!(snapshot.page_has_more);
+    let cursor = snapshot.page_cursor.expect("cursor of the second page");
+
+    service
+        .send(AppCommand::LoadAssetPage {
+            library: library.clone(),
+            filter: AssetFilter::default(),
+            cursor: Some(cursor),
+            limit: 2,
+        })
+        .expect("load second page");
+    wait_for_paged_assets(&service, 4);
+    let snapshot = service.snapshot();
+    assert_eq!(
+        snapshot
+            .paged_assets
+            .iter()
+            .map(|asset| asset.id)
+            .collect::<Vec<_>>(),
+        vec![14, 13, 12, 11],
+        "the second page must be appended in keyset order"
+    );
+    assert!(snapshot.page_has_more);
+    let cursor = snapshot.page_cursor.expect("cursor of the third page");
+
+    service
+        .send(AppCommand::LoadAssetPage {
+            library,
+            filter: AssetFilter::default(),
+            cursor: Some(cursor),
+            limit: 2,
+        })
+        .expect("load third page");
+    wait_for_paged_assets(&service, 5);
+    let snapshot = service.snapshot();
+    let ids: Vec<i64> = snapshot.paged_assets.iter().map(|asset| asset.id).collect();
+    assert_eq!(ids, vec![14, 13, 12, 11, 10]);
+    assert!(
+        !snapshot.page_has_more,
+        "the last page must clear `has_more`"
+    );
+    assert!(snapshot.page_cursor.is_none());
+    let mut unique = ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), 5, "no asset may repeat across pages");
+    // The paged assets keep the metadata the grid needs (thumbnail + rating).
+    assert!(
+        snapshot
+            .paged_assets
+            .iter()
+            .all(|asset| asset.thumb_256_path.is_some() && asset.rating == 4 && asset.favorite)
+    );
+
+    // Each page emits `AssetPageLoaded` and the last one reports no more pages.
+    let events: Vec<AppEvent> = std::iter::from_fn(|| service.events().try_recv().ok()).collect();
+    let page_events: Vec<(usize, bool)> = events
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::AssetPageLoaded {
+                count, has_more, ..
+            } => Some((*count, *has_more)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        page_events,
+        vec![(2, true), (2, true), (1, false)],
+        "every load must emit its page size and whether more pages exist: {events:?}"
+    );
+
+    service.shutdown().expect("shutdown service");
+}
+
+/// Waits until the snapshot publishes exactly `expected` paged assets.
+fn wait_for_paged_assets(service: &AppService, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if service.snapshot().paged_assets.len() == expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "timed out waiting for {expected} paged assets (got {})",
+        service.snapshot().paged_assets.len()
+    );
+}
+
 #[test]
 fn saving_a_pruned_catalog_removes_rows_from_the_database() {
     let workspace = TempWorkspace::new("prune");

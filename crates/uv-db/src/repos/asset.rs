@@ -168,7 +168,22 @@ pub struct AssetRecord {
     pub updated_at: i64,
 }
 
+/// One keyset page of assets (F2.5), ordered by capture time descending, id descending.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetPage {
+    pub records: Vec<AssetRecord>,
+    /// Cursor of the next page: `(capture sort key, id)` of the last record in this page.
+    ///
+    /// `None` means the page is the last one. The sort key is `COALESCE(captured_at,
+    /// created_at)` — the exact expression used by the `ORDER BY` — so the keyset stays total and
+    /// stable even for assets without `captured_at`.
+    pub next_cursor: Option<(i64, i64)>,
+}
+
 pub struct AssetRepo;
+
+/// Sort key of a page cursor: the same expression as the `ORDER BY` in [`AssetRepo::list_page`].
+const ASSET_PAGE_SORT_KEY: &str = "COALESCE(a.captured_at, a.created_at)";
 
 const ASSET_SELECT_COLS: &str = "
   id, volume_id, rel_path, file_name, ext, kind, mime, size_bytes, mtime_ns, ctime_ns,
@@ -606,6 +621,80 @@ impl AssetRepo {
             .collect::<Result<Vec<_>, _>>()
             .map_db()?;
         Ok(rows)
+    }
+
+    /// Lists one page of assets matching an [`AssetFilter`] using a keyset cursor instead of
+    /// `OFFSET` (F2.5): `ORDER BY COALESCE(captured_at, created_at) DESC, id DESC` with
+    /// `WHERE (sort_key, id) < (?, ?)`.
+    ///
+    /// `cursor` is the `next_cursor` returned by the previous call; `None` starts at the first
+    /// page. `limit` is the maximum number of records in the page.
+    pub fn list_page(
+        conn: &Connection,
+        filter: &AssetFilter,
+        cursor: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<AssetPage, UvError> {
+        let limit = limit.max(1);
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+
+        append_asset_filter_clauses(filter, &mut clauses, &mut args);
+
+        if let Some((sort_key, id)) = cursor {
+            args.push(Value::Integer(sort_key));
+            let key_idx = args.len();
+            args.push(Value::Integer(id));
+            let id_idx = args.len();
+            // Expanded row comparison: `(sort_key, id) < (?, ?)` with a total order.
+            clauses.push(format!(
+                "({ASSET_PAGE_SORT_KEY} < ?{key_idx} OR ({ASSET_PAGE_SORT_KEY} = ?{key_idx} AND a.id < ?{id_idx}))"
+            ));
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        // Fetch one extra row to know whether another page exists without a second query.
+        args.push(Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1),
+        ));
+        let limit_idx = args.len();
+
+        let sql = format!(
+            "
+            SELECT {ASSET_SELECT_COLS}
+            FROM assets a
+            {where_sql}
+            ORDER BY {ASSET_PAGE_SORT_KEY} DESC, a.id DESC
+            LIMIT ?{limit_idx}
+            "
+        );
+
+        let mut stmt = conn.prepare(&sql).map_db()?;
+        let mut records = stmt
+            .query_map(rusqlite::params_from_iter(args), row_to_asset)
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?;
+
+        let has_more = records.len() > limit;
+        records.truncate(limit);
+        let next_cursor = if has_more {
+            records
+                .last()
+                .map(|record| (record.captured_at.unwrap_or(record.created_at), record.id))
+        } else {
+            None
+        };
+
+        Ok(AssetPage {
+            records,
+            next_cursor,
+        })
     }
 
     pub fn counts(conn: &Connection) -> Result<LibraryCounts, UvError> {

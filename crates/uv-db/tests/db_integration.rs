@@ -784,6 +784,90 @@ fn all_repos_crud_fts5_ptbr_and_cascade_delete() {
 }
 
 #[test]
+fn asset_list_page_walks_keyset_pages_without_duplicates_or_gaps() {
+    let conn = open_in_memory().expect("open_in_memory");
+    seed_volume(&conn, "vol-page");
+
+    // Five assets with distinct capture times; insert them out of order on purpose.
+    let captured = [5_000_i64, 1_000, 4_000, 2_000, 3_000];
+    let mut expected: Vec<(i64, i64)> = Vec::new();
+    for (index, captured_at) in captured.iter().enumerate() {
+        let mut row = make_new_asset(
+            "vol-page",
+            &format!("page/img_{index}.jpg"),
+            &format!("img_{index}.jpg"),
+            AssetKind::Photo,
+        );
+        row.captured_at = Some(*captured_at);
+        let id = AssetRepo::upsert(&conn, &row).expect("insert asset");
+        expected.push((*captured_at, id));
+    }
+    // Newest first, exactly like the page order.
+    expected.sort_by(|a, b| b.cmp(a));
+
+    let filter = AssetFilter::default();
+    let mut cursor = None;
+    let mut seen: Vec<(i64, i64)> = Vec::new();
+    let mut pages: Vec<usize> = Vec::new();
+    loop {
+        let page = AssetRepo::list_page(&conn, &filter, cursor, 2).expect("list_page");
+        pages.push(page.records.len());
+        for record in &page.records {
+            seen.push((record.captured_at.unwrap_or(record.created_at), record.id));
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+
+    assert_eq!(pages, vec![2, 2, 1], "page sizes must be 2/2/1");
+    assert_eq!(seen, expected, "keyset order must match capture time desc");
+    let distinct: std::collections::HashSet<i64> = seen.iter().map(|(_, id)| *id).collect();
+    assert_eq!(distinct.len(), 5, "no asset may be duplicated across pages");
+}
+
+#[test]
+fn asset_list_page_applies_filters_and_handles_empty_results() {
+    let conn = open_in_memory().expect("open_in_memory");
+    seed_volume(&conn, "vol-page-filter");
+
+    for index in 0..3_i32 {
+        let mut row = make_new_asset(
+            "vol-page-filter",
+            &format!("f/img_{index}.jpg"),
+            &format!("img_{index}.jpg"),
+            AssetKind::Photo,
+        );
+        row.captured_at = Some(1_000 + i64::from(index));
+        row.rating = index;
+        AssetRepo::upsert(&conn, &row).expect("insert asset");
+    }
+
+    let filter = AssetFilter {
+        min_rating: Some(1),
+        ..Default::default()
+    };
+    let page = AssetRepo::list_page(&conn, &filter, None, 10).expect("filtered page");
+    assert_eq!(page.records.len(), 2);
+    assert!(page.records.iter().all(|record| record.rating >= 1));
+    assert!(page.next_cursor.is_none(), "a short page is the last one");
+
+    let empty = AssetRepo::list_page(
+        &conn,
+        &AssetFilter {
+            min_rating: Some(5),
+            ..Default::default()
+        },
+        None,
+        10,
+    )
+    .expect("empty page");
+    assert!(empty.records.is_empty());
+    assert!(empty.next_cursor.is_none());
+}
+
+#[test]
 fn db_writer_actor_prioritizes_interactive_over_bulk_and_allows_ro_reads() {
     let tmp = TempDbDir::new("actor");
     let handle = DbWriterActor::spawn(tmp.db_path(), WriterConfig::default()).unwrap();

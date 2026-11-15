@@ -37,8 +37,8 @@ use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 use uv_core::{
-    AssetId, FaceId, LibraryId, PersonId, RefKind, Space, TagId, UvError, VolumeKind, VolumeState,
-    model_ids,
+    AssetFilter, AssetId, FaceId, LibraryId, PersonId, RefKind, Space, TagId, UvError, VolumeKind,
+    VolumeState, model_ids,
 };
 use uv_db::rusqlite::Connection;
 use uv_db::{
@@ -109,6 +109,9 @@ struct LoadedAsset {
     thumb_1024_path: Option<String>,
 }
 
+/// One keyset page of the grid: the assets plus the cursor of the following page (`None` = last).
+pub type CatalogAssetPage = (Vec<CatalogAsset>, Option<(i64, i64)>);
+
 /// Durable `library.db` store for the app catalog.
 pub struct CatalogDbStore {
     db_path: std::path::PathBuf,
@@ -175,54 +178,14 @@ impl CatalogDbStore {
 
         for record in AssetRepo::list_all(&conn)? {
             let catalog_id = id_map.get(&record.id).copied().unwrap_or(record.id);
-            let stages = load_stages(&conn, record.id)?;
-
-            let mut manual_tag_ids = Vec::new();
-            let mut ai_tags = Vec::new();
-            for tag in TagAlbumRepo::list_tags_for_asset(&conn, record.id)? {
-                if tag.kind == "manual" {
-                    tags.entry(tag.id).or_insert(tag.name);
-                    manual_tag_ids.push(tag.id);
-                } else {
-                    ai_tags.push(tag.name);
-                }
-            }
-
-            if stages.visual_embedding.is_done()
-                && let Some(model_id) = &stages.visual_embedding.model_id
-            {
-                visual_models.insert(model_id.clone());
-            }
-
-            let faces = PersonFaceRepo::list_faces_for_asset(&conn, record.id)?;
-            for face in &faces {
-                face_models.insert(face.embedding_model.clone());
-            }
-
-            let mut thumb_256_path = None;
-            let mut thumb_1024_path = None;
-            for derivative in DerivativeRepo::list_for_asset(&conn, record.id)? {
-                match derivative.kind {
-                    DerivativeKind::Thumb256 => {
-                        thumb_256_path.get_or_insert(derivative.rel_path);
-                    }
-                    DerivativeKind::Thumb1024 => {
-                        thumb_1024_path.get_or_insert(derivative.rel_path);
-                    }
-                    _ => {}
-                }
-            }
-
-            loaded.push(LoadedAsset {
+            loaded.push(load_loaded_asset(
+                &conn,
                 record,
                 catalog_id,
-                stages,
-                manual_tag_ids,
-                ai_tags,
-                faces,
-                thumb_256_path,
-                thumb_1024_path,
-            });
+                &mut tags,
+                &mut visual_models,
+                &mut face_models,
+            )?);
         }
 
         // Vectors are loaded once per model id (never mixing models) and joined in memory.
@@ -328,6 +291,67 @@ impl CatalogDbStore {
                 meta.smart_folders
             },
         })
+    }
+
+    /// Loads one keyset page of the grid from `library.db` (F2.5).
+    ///
+    /// A page carries the same per-asset metadata the full load exposes (stages, manual/AI tags,
+    /// faces, derivatives, rating, favorite, thumbnails), but **not** the vectors: those are only
+    /// needed by search and by the F1.2 on-demand detail path, and cloning them per page would
+    /// defeat the point of paging. `cursor` is the cursor returned by the previous call; `None`
+    /// restarts at the first page.
+    pub fn load_page(
+        &self,
+        cursor: Option<(i64, i64)>,
+        limit: usize,
+        filter: &AssetFilter,
+    ) -> Result<CatalogAssetPage, UvError> {
+        let conn = uv_db::open_rw(&self.db_path)?;
+        let id_map = self.asset_id_map();
+
+        let volume_map: HashMap<String, VolumeRecord> = VolumeRepo::list(&conn)?
+            .into_iter()
+            .map(|volume| (volume.id.clone(), volume))
+            .collect();
+
+        let people: HashMap<PersonId, String> = PersonFaceRepo::list_people(&conn)?
+            .into_iter()
+            .map(|person| (person.id, person.name))
+            .collect();
+
+        let page = AssetRepo::list_page(&conn, filter, cursor, limit)?;
+
+        let mut tags: HashMap<TagId, String> = HashMap::new();
+        let mut visual_models: HashSet<String> = HashSet::new();
+        let mut face_models: HashSet<String> = HashSet::new();
+        let no_visual_vectors: HashMap<AssetId, Vec<f32>> = HashMap::new();
+        let no_face_vectors: HashMap<FaceId, Vec<f32>> = HashMap::new();
+
+        let mut assets = Vec::with_capacity(page.records.len());
+        for record in page.records {
+            let catalog_id = id_map.get(&record.id).copied().unwrap_or(record.id);
+            let (path, rel_path, _detached) = location_for(&record, &volume_map);
+            let item = load_loaded_asset(
+                &conn,
+                record,
+                catalog_id,
+                &mut tags,
+                &mut visual_models,
+                &mut face_models,
+            )?;
+            let mut asset = build_catalog_asset(
+                &item,
+                path,
+                rel_path,
+                &people,
+                &no_visual_vectors,
+                &no_face_vectors,
+            );
+            asset.text_blob = build_asset_text_blob(&asset, &tags, &people);
+            assets.push(asset);
+        }
+
+        Ok((assets, page.next_cursor))
     }
 
     /// Writes the whole catalog to `library.db` in a single transaction.
@@ -596,6 +620,66 @@ fn build_catalog_asset(
         scenes_done: stages.scenes.is_done(),
         stages: item.stages.clone(),
     }
+}
+
+/// Loads everything the catalog needs for one asset except the vectors (stages, tags, faces and
+/// thumbnails), filling the tag and model-id accumulators used by the full [`CatalogDbStore::load`].
+fn load_loaded_asset(
+    conn: &Connection,
+    record: AssetRecord,
+    catalog_id: AssetId,
+    tags: &mut HashMap<TagId, String>,
+    visual_models: &mut HashSet<String>,
+    face_models: &mut HashSet<String>,
+) -> Result<LoadedAsset, UvError> {
+    let stages = load_stages(conn, record.id)?;
+
+    let mut manual_tag_ids = Vec::new();
+    let mut ai_tags = Vec::new();
+    for tag in TagAlbumRepo::list_tags_for_asset(conn, record.id)? {
+        if tag.kind == "manual" {
+            tags.entry(tag.id).or_insert(tag.name);
+            manual_tag_ids.push(tag.id);
+        } else {
+            ai_tags.push(tag.name);
+        }
+    }
+
+    if stages.visual_embedding.is_done()
+        && let Some(model_id) = &stages.visual_embedding.model_id
+    {
+        visual_models.insert(model_id.clone());
+    }
+
+    let faces = PersonFaceRepo::list_faces_for_asset(conn, record.id)?;
+    for face in &faces {
+        face_models.insert(face.embedding_model.clone());
+    }
+
+    let mut thumb_256_path = None;
+    let mut thumb_1024_path = None;
+    for derivative in DerivativeRepo::list_for_asset(conn, record.id)? {
+        match derivative.kind {
+            DerivativeKind::Thumb256 => {
+                thumb_256_path.get_or_insert(derivative.rel_path);
+            }
+            DerivativeKind::Thumb1024 => {
+                thumb_1024_path.get_or_insert(derivative.rel_path);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(LoadedAsset {
+        record,
+        catalog_id,
+        stages,
+        manual_tag_ids,
+        ai_tags,
+        faces,
+        thumb_256_path,
+        thumb_1024_path,
+    })
 }
 
 fn load_stages(conn: &Connection, asset_id: AssetId) -> Result<AssetStages, UvError> {

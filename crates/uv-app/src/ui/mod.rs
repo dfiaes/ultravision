@@ -25,8 +25,8 @@ use crate::grid::{
 };
 use crate::player::{MomentMarker, VideoPlayerController};
 use crate::service::{
-    AppService, AppServiceConfig, CatalogAsset, RuntimeSettings, SmartFolder, UiSnapshot,
-    default_app_data_dir, resolve_startup_library_dir,
+    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, RuntimeSettings, SmartFolder,
+    UiSnapshot, default_app_data_dir, resolve_startup_library_dir,
 };
 
 mod theme;
@@ -413,6 +413,8 @@ pub struct UltraVisionGui {
     settings_draft: Option<RuntimeSettings>,
     show_search_help: bool,
     confirmation: Option<PendingConfirmation>,
+    /// Signature of the filters the current keyset pages were loaded with (F2.5).
+    paged_signature: Option<String>,
 }
 
 impl UltraVisionGui {
@@ -479,6 +481,7 @@ impl UltraVisionGui {
             settings_draft: None,
             show_search_help: false,
             confirmation: None,
+            paged_signature: None,
         }
     }
 
@@ -518,6 +521,7 @@ impl UltraVisionGui {
                     self.tag_draft.clear();
                     self.people_search_filter.clear();
                     self.settings_draft = None;
+                    self.paged_signature = None;
                     self.scan_done = 0;
                     self.scan_total = 0;
                     self.scan_current = None;
@@ -570,6 +574,9 @@ impl UltraVisionGui {
                     }
                 }
                 AppEvent::AssetUpdated { .. } => {
+                    need_snapshot = true;
+                }
+                AppEvent::AssetPageLoaded { .. } => {
                     need_snapshot = true;
                 }
                 AppEvent::VolumeStateChanged { .. } | AppEvent::ModelStateChanged { .. } => {
@@ -661,8 +668,20 @@ impl UltraVisionGui {
 
     fn filtered_assets(&self) -> Vec<&CatalogAsset> {
         let active_search = !self.search_query.trim().is_empty();
+        // F2.5: in DB mode the grid is served by the keyset pages already loaded. An active
+        // search still resolves against the full catalog (F2.6 will page search results too), so
+        // it falls back to `assets`.
+        let source: &[CatalogAsset] = if self.snapshot.paging_active
+            && !self.snapshot.paged_assets.is_empty()
+            && !active_search
+        {
+            &self.snapshot.paged_assets
+        } else {
+            &self.snapshot.assets
+        };
+
         let mut by_id: HashMap<AssetId, &CatalogAsset> = HashMap::new();
-        for a in &self.snapshot.assets {
+        for a in source {
             by_id.insert(a.id, a);
         }
 
@@ -676,7 +695,7 @@ impl UltraVisionGui {
         } else if active_search && !self.search_state.in_flight {
             Vec::new()
         } else {
-            self.snapshot.assets.iter().collect()
+            source.iter().collect()
         };
 
         let mut filtered: Vec<&CatalogAsset> = base
@@ -740,6 +759,107 @@ impl UltraVisionGui {
         });
 
         filtered
+    }
+
+    /// "Carregar mais" footer (F2.5): requests the next keyset page when pressed.
+    fn render_paging_footer(&self, ui: &mut egui::Ui) {
+        let loaded = self.snapshot.paged_assets.len();
+        let total = usize::try_from(self.snapshot.counts.total_assets).unwrap_or(loaded);
+        let label = if total > loaded {
+            format!("⬇ Carregar mais ({loaded}/{total})")
+        } else {
+            format!("⬇ Carregar mais ({loaded})")
+        };
+        let cursor = self.snapshot.page_cursor;
+        if ui
+            .button(label)
+            .on_hover_text(
+                "Carrega a próxima página direto do banco, sem trazer a biblioteca inteira",
+            )
+            .clicked()
+        {
+            self.request_asset_page(cursor);
+        }
+    }
+
+    /// Reads the selected asset from the paged grid first, then from the full catalog.
+    fn find_asset(&self, id: AssetId) -> Option<&CatalogAsset> {
+        self.snapshot
+            .paged_assets
+            .iter()
+            .find(|asset| asset.id == id)
+            .or_else(|| self.snapshot.assets.iter().find(|asset| asset.id == id))
+    }
+
+    /// DB-side filter pushed into the keyset page (F2.5).
+    ///
+    /// Only constraints the database evaluates exactly are pushed down: kinds, minimum rating,
+    /// favorites and people. Color, speech/text, date and aspect ratio stay client-side until
+    /// F1.7 unifies both predicates (`db_store` does not load transcripts/OCR yet, so pushing
+    /// `has_speech`/`has_text` down would empty the grid).
+    fn current_db_filter(&self) -> AssetFilter {
+        let mut filter = AssetFilter::default();
+        match self.section {
+            SidebarSection::Photos => filter.kinds = Some(vec![AssetKind::Photo]),
+            SidebarSection::Videos => filter.kinds = Some(vec![AssetKind::Video]),
+            SidebarSection::Audios => filter.kinds = Some(vec![AssetKind::Audio]),
+            _ => {}
+        }
+        if self.min_rating_filter > 0 {
+            filter.min_rating = Some(self.min_rating_filter);
+        }
+        if self.favorite_only {
+            filter.favorite_only = true;
+        }
+        if let Some(person) = self.active_person_filter {
+            filter.people.push(person);
+        }
+        filter
+    }
+
+    /// Asks the actor for the first page (`cursor: None`) or the page after `cursor`.
+    fn request_asset_page(&self, cursor: Option<(i64, i64)>) {
+        let Some(library) = self.snapshot.library_id.clone() else {
+            return;
+        };
+        let _ = self.service.send(AppCommand::LoadAssetPage {
+            library,
+            filter: self.current_db_filter(),
+            cursor,
+            limit: ASSET_PAGE_SIZE,
+        });
+    }
+
+    /// Identity of the current grid filters; a change restarts paging from the first page.
+    fn paged_filter_signature(&self) -> String {
+        format!(
+            "{:?}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}",
+            self.section,
+            self.search_query.trim(),
+            self.min_rating_filter,
+            self.favorite_only,
+            self.has_speech_only,
+            self.has_text_only,
+            self.active_person_filter,
+            self.color_filter,
+            self.active_smart_folder,
+        )
+    }
+
+    /// Clears and reloads the grid pages whenever the library/filter/search changes (F2.5).
+    fn sync_paged_filter(&mut self) {
+        if !self.snapshot.paging_active {
+            return;
+        }
+        // An active search renders the full catalog until F2.6 pages search results.
+        if !self.search_query.trim().is_empty() {
+            return;
+        }
+        let signature = self.paged_filter_signature();
+        if self.paged_signature.as_ref() != Some(&signature) {
+            self.paged_signature = Some(signature);
+            self.request_asset_page(None);
+        }
     }
 
     fn has_active_filters(&self) -> bool {
@@ -1685,8 +1805,7 @@ impl UltraVisionGui {
                     return;
                 };
 
-                let Some(asset) = self.snapshot.assets.iter().find(|a| a.id == sel_id).cloned()
-                else {
+                let Some(asset) = self.find_asset(sel_id).cloned() else {
                     return;
                 };
 
@@ -2162,6 +2281,9 @@ impl UltraVisionGui {
     }
 
     fn render_virtual_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        // F2.5: a library/filter/search change restarts the keyset paging.
+        self.sync_paged_filter();
+
         // Continuous zoom via Ctrl + Mouse Wheel over the grid
         let (ctrl_down, scroll_dy) = ctx.input(|i| (i.modifiers.ctrl, i.raw_scroll_delta.y));
         if ctrl_down && scroll_dy.abs() > 0.0 {
@@ -2174,6 +2296,11 @@ impl UltraVisionGui {
                 self.zoom_scale = ZoomScale::Year;
             }
         }
+
+        // Reserve a strip for the "Carregar mais" button so it never overlaps the grid.
+        let paging_footer = self.snapshot.paging_active && self.snapshot.page_has_more;
+        let footer_height = if paging_footer { 40.0 } else { 0.0 };
+        let grid_height = (ui.available_height() - footer_height).max(80.0);
 
         let items: Vec<CatalogAsset> = self.filtered_assets().into_iter().cloned().collect();
         if items.is_empty() {
@@ -2218,6 +2345,11 @@ impl UltraVisionGui {
                         self.pick_and_add_folder();
                     }
                 }
+                // A filtered page may be empty while later pages still have matches.
+                if paging_footer {
+                    ui.add_space(12.0);
+                    self.render_paging_footer(ui);
+                }
             });
             return;
         }
@@ -2229,6 +2361,7 @@ impl UltraVisionGui {
                 let row_height = 54.0f32;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .max_height(grid_height)
                     .show_rows(ui, row_height, items.len(), |ui, row_range| {
                         for idx in row_range {
                             let asset = &items[idx];
@@ -2446,6 +2579,7 @@ impl UltraVisionGui {
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .max_height(grid_height)
                     .show_rows(ui, row_height, total_rows, |ui, row_range| {
                         for row in row_range {
                             ui.horizontal(|ui| {
@@ -2654,6 +2788,7 @@ impl UltraVisionGui {
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .max_height(grid_height)
                     .show_rows(ui, row_height, total_rows, |ui, row_range| {
                         for row in row_range {
                             ui.horizontal(|ui| {
@@ -2829,6 +2964,13 @@ impl UltraVisionGui {
                         }
                     });
             }
+        }
+
+        if paging_footer {
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                self.render_paging_footer(ui);
+            });
         }
 
         if let Some((asset, jump)) = open_modal_for {

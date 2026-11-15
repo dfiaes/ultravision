@@ -51,6 +51,18 @@ pub enum AppCommand {
     CancelSearch {
         token: SearchToken,
     },
+    /// Loads one keyset page of the grid in DB mode (F2.5).
+    ///
+    /// `cursor: None` restarts paging with a fresh first page (used when the library, filter or
+    /// search changes); `Some(cursor)` appends the page that follows `cursor` to the already
+    /// loaded assets. In the JSON path this command is a no-op.
+    LoadAssetPage {
+        library: LibraryId,
+        filter: AssetFilter,
+        /// `(capture sort key, asset id)` of the last item already shown; `None` starts over.
+        cursor: Option<(i64, i64)>,
+        limit: usize,
+    },
     OpenAsset {
         asset: AssetId,
         ts_ms: Option<TsMs>,
@@ -155,6 +167,12 @@ pub enum AppEvent {
     },
     AssetUpdated {
         asset: AssetId,
+    },
+    /// One grid page finished loading (F2.5). `count` is the number of assets in this page.
+    AssetPageLoaded {
+        library: LibraryId,
+        count: usize,
+        has_more: bool,
     },
     VolumeStateChanged {
         volume: String,

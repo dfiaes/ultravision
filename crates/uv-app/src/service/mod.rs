@@ -15,12 +15,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use flume::{Receiver, RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
 use uv_core::{
-    AppCommand, AppEvent, AssetId, AssetKind, CancelToken, ChannelStats, Evidence, FaceDetector,
-    FileWatcher, LibraryCounts, LibraryId, MediaProbe, ModelState, Moment, Ocr, PersonId,
-    QueryPlanner, Reranker, SceneDetector, SceneOptions, SearchMode, SearchRequest, SearchToken,
-    ShellIntegration, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions,
-    Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider,
-    VolumeState, WatchEventKind, WatchSession, cosine_similarity_f32, model_ids,
+    AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats, Evidence,
+    FaceDetector, FileWatcher, LibraryCounts, LibraryId, MediaProbe, ModelState, Moment, Ocr,
+    PersonId, QueryPlanner, Reranker, SceneDetector, SceneOptions, SearchMode, SearchRequest,
+    SearchToken, ShellIntegration, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant,
+    TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder,
+    VolumeInfo, VolumeProvider, VolumeState, WatchEventKind, WatchSession, cosine_similarity_f32,
+    model_ids,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::scan_directory;
@@ -42,9 +43,15 @@ mod db_store;
 mod persistence;
 mod stages;
 
-pub use db_store::CatalogDbStore;
+pub use db_store::{CatalogAssetPage, CatalogDbStore};
 use persistence::*;
 pub use stages::*;
+
+/// Default number of grid assets loaded per keyset page (F2.5).
+pub const ASSET_PAGE_SIZE: usize = 120;
+
+/// Hard ceiling for a single page request, so a client bug cannot ask for the whole library.
+const ASSET_PAGE_MAX: usize = 1_000;
 
 /// Configuration options for spawning [`AppService`].
 #[derive(Clone, Debug)]
@@ -325,6 +332,13 @@ pub struct UiSnapshot {
     pub paused: bool,
     pub counts: LibraryCounts,
     pub assets: Vec<CatalogAsset>,
+    /// Grid pages loaded through the keyset query (F2.5). Empty when paging is not active.
+    pub paged_assets: Vec<CatalogAsset>,
+    /// Cursor of the next page: `(capture sort key, asset id)`; `None` when nothing is left.
+    pub page_cursor: Option<(i64, i64)>,
+    pub page_has_more: bool,
+    /// True when the open library runs on `library.db` and the grid is served by pages.
+    pub paging_active: bool,
     pub detached_asset_count: usize,
     pub unused_cache_bytes: u64,
     pub tags: HashMap<TagId, String>,
@@ -1408,6 +1422,16 @@ impl ServiceActor {
         for (_, token) in searches.drain() {
             token.cancel();
         }
+        drop(searches);
+        // F2.5: pages belong to the library that loaded them; a switch drops them.
+        let mut snap = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snap.paged_assets.clear();
+        snap.page_cursor = None;
+        snap.page_has_more = false;
+        snap.paging_active = false;
     }
 
     fn handle_extra(&mut self, extra: ServiceExtraCmd) {
@@ -1834,6 +1858,12 @@ impl ServiceActor {
             AppCommand::PauseIndexing { library, paused } => self.pause_indexing(library, paused),
             AppCommand::Search { request, token } => self.search(request, token),
             AppCommand::CancelSearch { token } => self.cancel_search(token),
+            AppCommand::LoadAssetPage {
+                library,
+                filter,
+                cursor,
+                limit,
+            } => self.load_asset_page(library, filter, cursor, limit),
             AppCommand::OpenAsset { asset, ts_ms } => self.open_asset(asset, ts_ms),
             AppCommand::SetRating { asset, rating } => self.set_rating(asset, rating),
             AppCommand::ToggleFavorite { asset } => self.toggle_favorite(asset),
@@ -1863,12 +1893,115 @@ impl ServiceActor {
         }
     }
 
+    /// Keeps the paged grid entries in sync after a user mutation (F2.5).
+    ///
+    /// The grid renders `paged_assets`, which are copies of the catalog rows; edits only touch
+    /// `catalog.assets`, so the affected page entries are replaced from the catalog. `only: None`
+    /// refreshes every page entry (people/tag renames change many rows at once).
+    fn refresh_paged_assets(&self, only: Option<&[AssetId]>) {
+        let Some(cat) = self.catalog.as_ref() else {
+            return;
+        };
+        let mut snap = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if snap.paged_assets.is_empty() {
+            return;
+        }
+        let wanted: Option<HashSet<AssetId>> =
+            only.map(|ids| ids.iter().copied().collect::<HashSet<AssetId>>());
+        if let Some(wanted) = &wanted
+            && wanted.is_empty()
+        {
+            return;
+        }
+        let index: HashMap<AssetId, &CatalogAsset> =
+            cat.assets.iter().map(|asset| (asset.id, asset)).collect();
+        for target in &mut snap.paged_assets {
+            if let Some(wanted) = &wanted
+                && !wanted.contains(&target.id)
+            {
+                continue;
+            }
+            if let Some(source) = index.get(&target.id) {
+                *target = (*source).clone();
+            }
+        }
+        drop(snap);
+        self.catalog_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Loads one keyset page of the grid from `library.db` (F2.5).
+    ///
+    /// `cursor: None` restarts paging (library/filter/search changed); `Some(cursor)` appends the
+    /// next page. Assets already present are skipped, so a duplicated or replayed request can
+    /// never show the same thumbnail twice. In the JSON path there is nothing to page (the whole
+    /// catalog is already in the snapshot), so the command is a no-op.
+    fn load_asset_page(
+        &self,
+        library: LibraryId,
+        filter: AssetFilter,
+        cursor: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<(), UvError> {
+        let Some(cat) = self.catalog.as_ref() else {
+            return Err(UvError::InvalidInput(
+                "no library is currently open".to_owned(),
+            ));
+        };
+        if cat.library_id != library {
+            return Err(UvError::InvalidInput(format!(
+                "unknown library id {library}"
+            )));
+        }
+        let Some(store) = self.catalog_db.as_ref() else {
+            return Ok(());
+        };
+
+        let limit = limit.clamp(1, ASSET_PAGE_MAX);
+        let (page, next_cursor) = store.load_page(cursor, limit, &filter)?;
+        let count = page.len();
+        let has_more = next_cursor.is_some();
+
+        {
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cursor.is_none() {
+                snap.paged_assets.clear();
+            }
+            let mut seen: HashSet<AssetId> =
+                snap.paged_assets.iter().map(|asset| asset.id).collect();
+            for asset in page {
+                if seen.insert(asset.id) {
+                    snap.paged_assets.push(asset);
+                }
+            }
+            snap.page_cursor = next_cursor;
+            snap.page_has_more = has_more;
+            snap.paging_active = true;
+        }
+        self.catalog_revision.fetch_add(1, Ordering::Relaxed);
+
+        self.emit(AppEvent::AssetPageLoaded {
+            library,
+            count,
+            has_more,
+        });
+        Ok(())
+    }
+
     fn sync_snapshot(&self) {
         self.catalog_revision.fetch_add(1, Ordering::Relaxed);
         let mut snap = self
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // F2.5: `paged_assets`/`page_cursor`/`page_has_more`/`paging_active` are owned by
+        // `load_asset_page` and deliberately preserved here: the grid keeps the pages the user
+        // already loaded while `assets` (the full catalog, F1.2/F1.3 pending) is refreshed.
         if let Some(cat) = &self.catalog {
             snap.library_id = Some(cat.library_id.clone());
             snap.library_name = cat.name.clone();
@@ -2010,6 +2143,19 @@ impl ServiceActor {
         self.active_library_dir = Some(lib_dir.clone());
         self.catalog = Some(catalog);
         self.catalog_db = catalog_store;
+        // F2.5: a DB-backed library serves the grid from keyset pages, starting with the first
+        // one. The full `assets` list is still published (F1.2/F1.3 pending), so the UI can fall
+        // back to it whenever paging is not available. JSON libraries keep paging inactive.
+        if self.catalog_db.is_some()
+            && let Some(library) = self.catalog.as_ref().map(|cat| cat.library_id.clone())
+            && let Err(error) =
+                self.load_asset_page(library, AssetFilter::default(), None, ASSET_PAGE_SIZE)
+        {
+            tracing::warn!(error = %error, "failed to load the first asset page");
+            self.emit(AppEvent::Error {
+                message: format!("Falha ao carregar a primeira página da grade: {error}"),
+            });
+        }
         self.recompute_unused_cache_bytes();
         if !self.config.headless {
             persist_last_library_dir(&lib_dir);
@@ -3851,6 +3997,7 @@ impl ServiceActor {
             return Err(UvError::StaleAsset(format!("asset {asset} not found")));
         };
         entry.rating = rating.clamp(0, 5);
+        self.refresh_paged_assets(Some(&[asset]));
         self.persist_catalog()?;
         self.sync_snapshot();
         self.emit(AppEvent::AssetUpdated { asset });
@@ -3865,6 +4012,7 @@ impl ServiceActor {
             return Err(UvError::StaleAsset(format!("asset {asset} not found")));
         };
         entry.favorite = !entry.favorite;
+        self.refresh_paged_assets(Some(&[asset]));
         self.persist_catalog()?;
         self.sync_snapshot();
         self.emit(AppEvent::AssetUpdated { asset });
@@ -3908,6 +4056,7 @@ impl ServiceActor {
             }
         }
         self.persist_catalog()?;
+        self.refresh_paged_assets(Some(&updated));
         self.sync_snapshot();
         for aid in updated {
             self.emit(AppEvent::AssetUpdated { asset: aid });
@@ -3946,6 +4095,7 @@ impl ServiceActor {
             }
         }
         self.persist_catalog()?;
+        self.refresh_paged_assets(None);
         self.sync_snapshot();
         Ok(())
     }
@@ -4001,6 +4151,7 @@ impl ServiceActor {
         }
 
         self.persist_catalog()?;
+        self.refresh_paged_assets(Some(&updated_assets));
         self.sync_snapshot();
         for aid in updated_assets {
             self.emit(AppEvent::AssetUpdated { asset: aid });
@@ -4057,6 +4208,7 @@ impl ServiceActor {
                 rebuild_text_blob(asset, &cat.tags, &cat.people);
             }
             self.persist_catalog()?;
+            self.refresh_paged_assets(Some(&[aid]));
             self.sync_snapshot();
             self.emit(AppEvent::AssetUpdated { asset: aid });
         }
@@ -4086,6 +4238,7 @@ impl ServiceActor {
             }
         }
         self.persist_catalog()?;
+        self.refresh_paged_assets(Some(&updated));
         self.sync_snapshot();
         for aid in updated {
             self.emit(AppEvent::AssetUpdated { asset: aid });

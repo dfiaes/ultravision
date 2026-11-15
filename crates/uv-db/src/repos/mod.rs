@@ -9,7 +9,8 @@ pub mod tag_album;
 pub mod volume;
 
 pub use asset::{
-    AssetRecord, AssetRepo, AssetStatus, CapturedSrc, NewAsset, append_asset_filter_clauses,
+    AssetPage, AssetRecord, AssetRepo, AssetStatus, CapturedSrc, NewAsset,
+    append_asset_filter_clauses,
 };
 pub use job::{JobRecord, JobRepo, JobState, NewJob};
 pub use media::{
