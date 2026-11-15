@@ -14,7 +14,7 @@
 | F2.8 | Unificar ingestão no `IngestOrchestrator` com fila `jobs`, leases e retomada | S | pendente | — | — | — |
 | F2.9 | Exportar/importar biblioteca e backup do banco; verificação de integridade | H | pendente | — | — | — |
 | F2.10 | Testes de concorrência/corrupção: WAL, dois leitores + escritor, `busy_timeout`, fila com backpressure, crash no meio da escrita, `integrity_check` e restauração | S | pendente | — | — | — |
-| F2.11 | Modo sombra: gravar no DB e comparar contagens/consultas com o JSON; cortar o JSON só após N execuções com divergência zero | S | pendente | — | — | — |
+| F2.11 | Modo sombra: gravar no DB e comparar contagens/consultas com o JSON; cortar o JSON só após N execuções com divergência zero | S | cancelado | — | — | Cancelada por D23: corte imediato após importação |
 
 ## Aceite (50k sintéticos, hardware D9)
 

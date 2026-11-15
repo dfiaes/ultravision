@@ -11,6 +11,18 @@
 | D11 | 2026-11-14 | Fases 0–5 são o compromisso; F6 é backlog condicional | Decisão do usuário: F6 só entra se sobrar item diretamente ligado | Escopo de entrega e fechamento |
 | D12 | 2026-11-14 | Rotulagem da avaliação: manual no app + dinâmica por IA, sem vocabulário fixo e sem censura, com termos adultos, gírias PT-BR e inglês | Decisão do usuário; os rótulos dele são indispensáveis para a F3.1 | Altera F3.1, F3.3 e F3.4 |
 | O4 | 2026-11-15 | `F1.5` mantém a busca no ator, com debounce de 250 ms, cancelamento e cache de tokens/IDF; a thread própria fica para depois | Evita refatorar o compartilhamento do catálogo antes de `F1.3`; p95 de 65,8 ms em 10k já atende ≤ 150 ms | Worker dedicado entra em `F2.6`, com o `SearchOrchestrator` |
+| D13 | 2026-11-15 | `F1.1` adota split pragmático: `service/` (actor, catalog, scan, search, persistence, stages) e `ui/` (grid, inspector, viewer, settings, theme, thumb_pool) | Decisão do usuário; libera a F2 com menos risco que o split completo | Dois commits: service, depois UI |
+| D14 | 2026-11-15 | D2: importar o catálogo atual, manter metadados do usuário e colocar IA legada em `legacy_unverified`; reindexar na F3 | Decisão do usuário; integridade sem perder anotações | F2.3, F3.10 |
+| D15 | 2026-11-15 | D1: meta de 50k, teto de projeto 200k | Decisão do usuário | Fases 2–4 |
+| D16 | 2026-11-15 | D9: máquina atual (Ryzen 7 5800H, 31,4 GB, RTX 3060 6 GB) como referência, com perfil 16 GB documentado | Decisão do usuário | Benchmarks |
+| D17 | 2026-11-15 | D3/D8: SigLIP 2 + zero-shot + Florence-2 + BGE; um modelo pesado por vez; instaladores offline com modelos e variante online | Decisão do usuário | F3.2, F3.3, F3.5, F4.8 |
+| D18 | 2026-11-15 | F3.1: rotulagem por IA com revisão rápida do usuário; conjunto de teste congelado; amostra revisada vale como ground truth | Decisão do usuário (não rotulagem manual integral) | F3.1 |
+| D19 | 2026-11-15 | F3.3: híbrido zero-shot SigLIP + tags livres de VLM, sem vocabulário fixo e sem censura; PT-BR, gírias e inglês | Decisão do usuário | F3.3, F3.4 |
+| D20 | 2026-11-15 | F3.8: score adulto local persistido; filtro `adulto:` opcional e desligado por padrão; consulta livre sem censura | Decisão do usuário | F3.8 |
+| D21 | 2026-11-15 | F5.11: saída de áudio real com `cpal`/`rodio`, sincronizada por PTS | Decisão do usuário | F5.11 |
+| D22 | 2026-11-15 | CI remoto continua `ci-local` + hook; instaladores v1.0.0 não assinados, com aviso de SmartScreen documentado | Decisão do usuário; sem certificado de assinatura | F0.17, entrega |
+| D23 | 2026-11-15 | F2: corte imediato para o SQLite após a importação; `F2.11` (modo sombra) cancelada | Decisão do usuário | F2.4, F2.11 |
+| D24 | 2026-11-15 | F4.5: watcher incremental com debounce para add/modify/rename/delete | Decisão do usuário | F4.5 |
 
 ## Pendentes
 
