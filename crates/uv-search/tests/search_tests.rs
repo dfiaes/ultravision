@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uv_core::{
     AppEvent, AspectRatioFilter, AspectRatioKind, AssetFilter, AssetId, AssetKind, CancelToken,
-    DateRange, Evidence, PlannerContext, RefKind, SceneId, SearchMode, SearchRequest, SearchToken,
-    Space, TextRole, TsMs, UvError, VectorItem, model_ids,
+    DateRange, Evidence, ModelId, PlannerContext, RefKind, Reranker, SceneId, SearchMode,
+    SearchRequest, SearchToken, Space, TextRole, TsMs, UvError, VectorItem, model_ids,
 };
 use uv_db::{
     AssetRepo, AssetStatus, CapturedSrc, DerivativeKind, DerivativeRepo, NewAsset, NewDerivative,
@@ -1073,5 +1073,338 @@ fn descriptive_words_preserved_without_filter_stripping_and_zero_censorship() {
     assert!(
         sem5.contains("cachorro"),
         "cachorro must remain in query: {sem5}"
+    );
+}
+
+/// F3.6: OCR-only and transcript-only queries reach the fused result through their own channels.
+#[test]
+fn ocr_and_transcript_only_queries_reach_the_result_through_their_channels() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    let ts = days_from_civil(2024, 5, 1) * MS_PER_DAY;
+    let (photo, video) = index
+        .with_conn(|conn| {
+            let photo = seed_asset(
+                conn,
+                "vol-o",
+                "quadro_sem_texto.jpg",
+                AssetKind::Photo,
+                ts,
+                0,
+                false,
+                None,
+            );
+            SearchRepo::insert_ocr_block(
+                conn,
+                &NewOcrBlock {
+                    asset_id: photo,
+                    scene_id: None,
+                    frame_id: None,
+                    ts_ms: 0,
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 0.8,
+                    y2: 0.2,
+                    text: "MUSEU IMPERIAL".to_owned(),
+                    confidence: Some(0.92),
+                    lang: Some("pt".to_owned()),
+                    model_id: model_ids::OCR_PPOCRV6_SMALL.to_string(),
+                    created_at: 1000,
+                },
+            )
+            .unwrap();
+
+            let video = seed_asset(
+                conn,
+                "vol-o",
+                "clipe_sem_fala.mp4",
+                AssetKind::Video,
+                ts + 1000,
+                0,
+                false,
+                Some(30_000),
+            );
+            SearchRepo::insert_transcript_segment(
+                conn,
+                &NewTranscriptSegment {
+                    asset_id: video,
+                    scene_id: None,
+                    start_ms: 1000,
+                    end_ms: 2000,
+                    text: "conversamos sobre astronomia".to_owned(),
+                    lang: Some("pt".to_owned()),
+                    speaker_label: None,
+                    avg_logprob: Some(-0.2),
+                    no_speech_prob: Some(0.05),
+                    model_id: model_ids::ASR_PARAKEET_V3.to_string(),
+                    created_at: 1000,
+                    words: Vec::new(),
+                },
+            )
+            .unwrap();
+            Ok((photo, video))
+        })
+        .unwrap();
+
+    let ocr_out = orchestrator
+        .search_sync(&SearchRequest {
+            query: "imperial".to_owned(),
+            ..SearchRequest::default()
+        })
+        .unwrap();
+    assert_eq!(ocr_out.len(), 1, "only the OCR photo matches: {ocr_out:?}");
+    assert_eq!(ocr_out[0].asset, photo);
+    assert!(
+        ocr_out[0]
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Ocr { text, .. } if text.contains("IMPERIAL"))),
+        "OCR evidence must be attached: {:?}",
+        ocr_out[0].evidence
+    );
+    assert!(
+        ocr_out[0]
+            .evidence
+            .iter()
+            .all(|e| !matches!(e, Evidence::Speech { .. })),
+        "the OCR query must not borrow the speech channel"
+    );
+
+    let speech_out = orchestrator
+        .search_sync(&SearchRequest {
+            query: "astronomia".to_owned(),
+            ..SearchRequest::default()
+        })
+        .unwrap();
+    assert_eq!(
+        speech_out.len(),
+        1,
+        "only the transcript video matches: {speech_out:?}"
+    );
+    assert_eq!(speech_out[0].asset, video);
+    assert!(
+        speech_out[0]
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Speech { text, .. } if text.contains("astronomia"))),
+        "speech evidence must be attached: {:?}",
+        speech_out[0].evidence
+    );
+    assert!(
+        speech_out[0]
+            .evidence
+            .iter()
+            .all(|e| !matches!(e, Evidence::Ocr { .. })),
+        "the speech query must not borrow the OCR channel"
+    );
+}
+
+/// Reranker test double that records every document the orchestrator sends to the cross-encoder.
+struct CapturingReranker {
+    docs: Arc<Mutex<Vec<String>>>,
+}
+
+impl Reranker for CapturingReranker {
+    fn model_id(&self) -> ModelId {
+        ModelId("test-capturing-reranker")
+    }
+
+    fn rerank(
+        &self,
+        _query: &str,
+        docs: &[&str],
+        top_k: usize,
+    ) -> Result<Vec<(usize, f32)>, UvError> {
+        self.docs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(docs.iter().map(|doc| (*doc).to_owned()));
+        Ok(docs
+            .iter()
+            .enumerate()
+            .take(top_k)
+            .map(|(idx, _)| (idx, 0.5))
+            .collect())
+    }
+}
+
+/// F3.6: the cross-encoder only receives candidates that carry textual evidence.
+#[test]
+fn reranker_only_receives_candidates_with_textual_evidence() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let reranker = Arc::new(CapturingReranker {
+        docs: Arc::clone(&captured),
+    });
+    let orchestrator =
+        SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), Some(reranker));
+
+    let ts = days_from_civil(2024, 6, 1) * MS_PER_DAY;
+    let (visual_only, textual) = index
+        .with_conn(|conn| {
+            let visual_only = seed_asset(
+                conn,
+                "vol-r",
+                "visual_sem_texto.jpg",
+                AssetKind::Photo,
+                ts,
+                0,
+                false,
+                None,
+            );
+            let textual = seed_asset(
+                conn,
+                "vol-r",
+                "com_legenda.jpg",
+                AssetKind::Photo,
+                ts + 1000,
+                0,
+                false,
+                None,
+            );
+            AssetRepo::set_ai_caption(conn, textual, Some("praia dourada ao amanhecer")).unwrap();
+            Ok((visual_only, textual))
+        })
+        .unwrap();
+
+    // Both assets have a visual vector, so the visual channel returns both.
+    upsert_visual_vec(&index, &embedder, visual_only, None, None, "praia dourada");
+    upsert_visual_vec(&index, &embedder, textual, None, None, "praia dourada");
+
+    let out = orchestrator
+        .search(
+            &SearchRequest {
+                query: "praia dourada".to_owned(),
+                mode: SearchMode::Deep,
+                ..SearchRequest::default()
+            },
+            SearchToken(7),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+
+    assert!(
+        out.moments.iter().any(|m| m.asset == visual_only),
+        "the purely visual candidate must still be fused into the result"
+    );
+    assert!(
+        out.moments.iter().any(|m| m.asset == textual),
+        "the caption candidate must be in the result"
+    );
+
+    let docs = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(docs.len(), 1, "only one candidate has text: {docs:?}");
+    assert!(
+        docs[0].contains("com_legenda.jpg"),
+        "the textual candidate must be reranked: {docs:?}"
+    );
+    assert!(
+        docs.iter().all(|doc| !doc.contains("visual_sem_texto.jpg")),
+        "a purely visual candidate must never reach the cross-encoder: {docs:?}"
+    );
+    assert_eq!(out.channels.reranked, 1);
+}
+
+/// F3.6: the face channel reports the stored detector confidence and never invents one.
+#[test]
+fn face_channel_reports_real_confidence() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    let ts = days_from_civil(2024, 7, 1) * MS_PER_DAY;
+    let (confident, unknown, ana) = index
+        .with_conn(|conn| {
+            let ana = PersonFaceRepo::create_person(conn, "Ana", 1000).unwrap();
+            let confident = seed_asset(
+                conn,
+                "vol-f",
+                "rosto_confiante.jpg",
+                AssetKind::Photo,
+                ts,
+                0,
+                false,
+                None,
+            );
+            let unknown = seed_asset(
+                conn,
+                "vol-f",
+                "rosto_sem_confianca.jpg",
+                AssetKind::Photo,
+                ts + 1000,
+                0,
+                false,
+                None,
+            );
+            for (asset, det_confidence) in [(confident, Some(0.83)), (unknown, None)] {
+                PersonFaceRepo::insert_face(
+                    conn,
+                    &NewFace {
+                        asset_id: asset,
+                        scene_id: None,
+                        frame_id: None,
+                        ts_ms: None,
+                        x1: 0.1,
+                        y1: 0.1,
+                        x2: 0.4,
+                        y2: 0.5,
+                        det_confidence,
+                        quality: Some(0.9),
+                        blur_score: None,
+                        pose_yaw: None,
+                        pose_pitch: None,
+                        embedding_model: model_ids::FACE_ARCFACE_R100.to_string(),
+                        person_id: Some(ana),
+                        cluster_id: None,
+                        cluster_conf: None,
+                        created_at: 1000,
+                    },
+                )
+                .unwrap();
+            }
+            Ok((confident, unknown, ana))
+        })
+        .unwrap();
+
+    let out = orchestrator
+        .search(
+            &SearchRequest {
+                filters: AssetFilter {
+                    people: vec![ana],
+                    ..AssetFilter::default()
+                },
+                ..SearchRequest::default()
+            },
+            SearchToken(8),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+
+    assert_eq!(out.channels.face_hits, 2);
+    let score_of = |asset: AssetId| {
+        out.moments
+            .iter()
+            .find(|m| m.asset == asset)
+            .and_then(|m| {
+                m.evidence.iter().find_map(|e| match e {
+                    Evidence::Person { score, .. } => Some(*score),
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| panic!("missing person evidence for asset {asset}"))
+    };
+    assert!((score_of(confident) - 0.83).abs() < 1e-6);
+    assert_eq!(
+        score_of(unknown),
+        0.0,
+        "a face without a stored confidence must not be given a fabricated score"
     );
 }

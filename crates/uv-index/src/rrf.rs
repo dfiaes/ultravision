@@ -7,8 +7,25 @@ pub enum RrfChannel {
     Visual,
     Audio,
     Text,
+    /// Lexical FTS5 over asset fields: file name, note, tags, people and place (`asset_fts`).
     FtsLexical,
+    /// Lexical FTS5 over the verified AI caption (`assets.ai_caption` in `asset_fts`).
+    Caption,
+    /// Lexical FTS5 over recognized frame text (`ocr_fts`).
+    Ocr,
+    /// Lexical FTS5 over spoken ASR segments (`transcript_fts`).
+    Speech,
     Face,
+}
+
+impl RrfChannel {
+    /// True for every FTS5-backed channel (asset fields, caption, OCR and speech).
+    pub fn is_lexical(self) -> bool {
+        matches!(
+            self,
+            Self::FtsLexical | Self::Caption | Self::Ocr | Self::Speech
+        )
+    }
 }
 
 /// Single ranked hit produced by one retrieval channel.
@@ -34,13 +51,33 @@ pub struct AssetMetadataHint {
 }
 
 /// Configuration for Reciprocal Rank Fusion (`k = 60` default) and composite boosts.
+///
+/// Defaults are documented starting points, not tuned values: F3.1 owns the dev-set sweep that
+/// calibrates them against the frozen evaluation set.
 #[derive(Clone, Debug)]
 pub struct RrfConfig {
     pub k: f32,
     pub visual_weight: f32,
     pub audio_weight: f32,
     pub text_weight: f32,
+    /// Weight of the asset-field FTS channel (file name, note, tags, people, place).
     pub fts_weight: f32,
+    /// Weight of the verified-caption FTS channel.
+    ///
+    /// Starts equal to [`RrfConfig::fts_weight`]: both are FTS5 `bm25`-ranked exact-text
+    /// evidence, and at F3.6 there is no calibrated dev-set signal to justify a different
+    /// weight. F3.1 tunes it.
+    pub caption_weight: f32,
+    /// Weight of the OCR FTS channel.
+    ///
+    /// Starts equal to [`RrfConfig::fts_weight`] for the same reason as
+    /// [`RrfConfig::caption_weight`]: recognized text is exact lexical evidence.
+    pub ocr_weight: f32,
+    /// Weight of the speech/ASR FTS channel.
+    ///
+    /// Starts equal to [`RrfConfig::fts_weight`] for the same reason as
+    /// [`RrfConfig::caption_weight`]: spoken text is exact lexical evidence.
+    pub speech_weight: f32,
     pub face_weight: f32,
     /// Boost when >= 2 distinct channels agree on the same `(asset_id, scene_id)`.
     pub scene_intersection_boost: f32,
@@ -48,7 +85,7 @@ pub struct RrfConfig {
     pub temporal_window_ms: TsMs,
     /// Boost when >= 2 distinct channels fall within `temporal_window_ms` on the same asset.
     pub temporal_intersection_boost: f32,
-    /// Boost when a hit matches a rare lexical FTS5 term.
+    /// Boost when a hit matches a rare term in any lexical FTS5 channel.
     pub rare_fts_boost: f32,
     /// Boost applied to favorited assets.
     pub favorite_boost: f32,
@@ -64,6 +101,9 @@ impl Default for RrfConfig {
             audio_weight: 0.9,
             text_weight: 1.0,
             fts_weight: 1.15,
+            caption_weight: 1.15,
+            ocr_weight: 1.15,
+            speech_weight: 1.15,
             face_weight: 1.1,
             scene_intersection_boost: 0.025,
             temporal_window_ms: 5_000,
@@ -76,12 +116,16 @@ impl Default for RrfConfig {
 }
 
 impl RrfConfig {
-    fn weight_for(&self, channel: RrfChannel) -> f32 {
+    /// Weight applied to one channel's reciprocal-rank contribution.
+    pub fn weight_for(&self, channel: RrfChannel) -> f32 {
         match channel {
             RrfChannel::Visual => self.visual_weight,
             RrfChannel::Audio => self.audio_weight,
             RrfChannel::Text => self.text_weight,
             RrfChannel::FtsLexical => self.fts_weight,
+            RrfChannel::Caption => self.caption_weight,
+            RrfChannel::Ocr => self.ocr_weight,
+            RrfChannel::Speech => self.speech_weight,
             RrfChannel::Face => self.face_weight,
         }
     }
@@ -93,9 +137,29 @@ pub struct ChannelBreakdown {
     pub audio_score: f32,
     pub text_score: f32,
     pub fts_score: f32,
+    pub caption_score: f32,
+    pub ocr_score: f32,
+    pub speech_score: f32,
     pub face_score: f32,
     pub scene_intersection: bool,
     pub temporal_intersection: bool,
+}
+
+impl ChannelBreakdown {
+    /// Best exact-text score across every lexical FTS5 channel.
+    pub fn lexical_score(&self) -> f32 {
+        self.fts_score
+            .max(self.caption_score)
+            .max(self.ocr_score)
+            .max(self.speech_score)
+    }
+
+    /// True when the candidate was matched by a channel that carries text.
+    ///
+    /// Used to keep purely visual/audio candidates out of cross-encoder reranking.
+    pub fn has_textual_evidence(&self) -> bool {
+        self.lexical_score() > 0.0 || self.text_score > 0.0
+    }
 }
 
 /// Fused candidate produced by [`fuse_rrf`].
@@ -122,7 +186,11 @@ struct AssetAccum {
 }
 
 /// Fuses multi-channel ranked lists via Reciprocal Rank Fusion (`k = 60`) with composite
-/// scene/temporal intersection boosts, rare FTS boosts, and favorite/rating priors.
+/// scene/temporal intersection boosts, rare lexical boosts, and favorite/rating priors.
+///
+/// Channels with no hits contribute nothing, so a missing channel never changes the relative
+/// order of the candidates that are present. Output is fully deterministic: equal scores are
+/// broken by `asset_id` ascending, and scene intersections by the lowest `scene_id`.
 pub fn fuse_rrf(
     hits: &[ChannelHit],
     metadata: &HashMap<AssetId, AssetMetadataHint>,
@@ -169,6 +237,15 @@ pub fn fuse_rrf(
             RrfChannel::FtsLexical => {
                 acc.breakdown.fts_score = acc.breakdown.fts_score.max(hit.raw_score);
             }
+            RrfChannel::Caption => {
+                acc.breakdown.caption_score = acc.breakdown.caption_score.max(hit.raw_score);
+            }
+            RrfChannel::Ocr => {
+                acc.breakdown.ocr_score = acc.breakdown.ocr_score.max(hit.raw_score);
+            }
+            RrfChannel::Speech => {
+                acc.breakdown.speech_score = acc.breakdown.speech_score.max(hit.raw_score);
+            }
             RrfChannel::Face => {
                 acc.breakdown.face_score = acc.breakdown.face_score.max(hit.raw_score);
             }
@@ -183,7 +260,7 @@ pub fn fuse_rrf(
         if let Some(ts_ms) = hit.ts_ms {
             acc.ts_points.push((hit.channel, ts_ms));
         }
-        if hit.is_rare_fts_term && hit.channel == RrfChannel::FtsLexical {
+        if hit.is_rare_fts_term && hit.channel.is_lexical() {
             acc.has_rare_fts = true;
         }
         if let Some(ev) = &hit.evidence {
@@ -196,13 +273,18 @@ pub fn fuse_rrf(
         let mut score = acc.rrf_base;
 
         // Check exact `scene_id` intersection across >= 2 distinct channels (e.g. Face + Visual).
+        // Ties are broken by the lowest `scene_id` so the result never depends on `HashMap` order.
         let intersecting_scene = acc
             .scene_channels
             .iter()
             .filter(|(_, channels)| channels.len() >= 2)
-            .map(|(scene_id, channels)| (*scene_id, channels.len()))
-            .max_by_key(|(_, count)| *count)
-            .map(|(scene_id, _)| scene_id);
+            .max_by(|(scene_a, channels_a), (scene_b, channels_b)| {
+                channels_a
+                    .len()
+                    .cmp(&channels_b.len())
+                    .then_with(|| scene_b.cmp(scene_a))
+            })
+            .map(|(scene_id, _)| *scene_id);
 
         if let Some(scene_id) = intersecting_scene {
             acc.breakdown.scene_intersection = true;

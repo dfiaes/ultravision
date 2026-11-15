@@ -1600,3 +1600,160 @@ fn fallback_skips_rows_with_incompatible_blob_len() {
     assert_eq!(from_matrix.len(), 1);
     assert_eq!(from_matrix[0].vec_rowid, 1);
 }
+
+fn rrf_hit(channel: RrfChannel, asset_id: AssetId, rank: usize, raw_score: f32) -> ChannelHit {
+    ChannelHit {
+        channel,
+        asset_id,
+        scene_id: None,
+        ts_ms: None,
+        rank,
+        raw_score,
+        evidence: None,
+        is_rare_fts_term: false,
+    }
+}
+
+/// F3.6: caption, OCR and speech start at the same default weight as the asset-field FTS.
+#[test]
+fn rrf_text_channels_default_to_the_fts_weight() {
+    let cfg = RrfConfig::default();
+    assert_eq!(cfg.caption_weight, cfg.fts_weight);
+    assert_eq!(cfg.ocr_weight, cfg.fts_weight);
+    assert_eq!(cfg.speech_weight, cfg.fts_weight);
+    assert_eq!(cfg.weight_for(RrfChannel::Caption), cfg.fts_weight);
+    assert_eq!(cfg.weight_for(RrfChannel::Ocr), cfg.fts_weight);
+    assert_eq!(cfg.weight_for(RrfChannel::Speech), cfg.fts_weight);
+
+    assert!(RrfChannel::Caption.is_lexical());
+    assert!(RrfChannel::Ocr.is_lexical());
+    assert!(RrfChannel::Speech.is_lexical());
+    assert!(RrfChannel::FtsLexical.is_lexical());
+    assert!(!RrfChannel::Visual.is_lexical());
+    assert!(!RrfChannel::Face.is_lexical());
+}
+
+/// F3.6: each lexical source gets its own breakdown field and feeds `lexical_score`.
+#[test]
+fn rrf_breakdown_tracks_caption_ocr_and_speech() {
+    let hits = vec![
+        rrf_hit(RrfChannel::Caption, 1, 0, 0.90),
+        rrf_hit(RrfChannel::Ocr, 1, 0, 0.80),
+        rrf_hit(RrfChannel::Speech, 1, 1, 0.70),
+        rrf_hit(RrfChannel::Visual, 2, 0, 0.95),
+    ];
+    let fused = fuse_rrf(&hits, &HashMap::new(), &RrfConfig::default());
+    let textual = fused.iter().find(|c| c.asset_id == 1).unwrap();
+    assert_eq!(textual.breakdown.caption_score, 0.90);
+    assert_eq!(textual.breakdown.ocr_score, 0.80);
+    assert_eq!(textual.breakdown.speech_score, 0.70);
+    assert_eq!(textual.breakdown.fts_score, 0.0);
+    assert_eq!(textual.breakdown.lexical_score(), 0.90);
+    assert!(textual.breakdown.has_textual_evidence());
+
+    let visual = fused.iter().find(|c| c.asset_id == 2).unwrap();
+    assert_eq!(visual.breakdown.lexical_score(), 0.0);
+    assert!(!visual.breakdown.has_textual_evidence());
+}
+
+/// F3.6: a single hit's channel weight decides the order; weights are configurable per channel.
+#[test]
+fn rrf_channel_weights_reorder_single_channel_hits() {
+    let hits = vec![
+        rrf_hit(RrfChannel::Caption, 1, 0, 0.9),
+        rrf_hit(RrfChannel::Visual, 2, 0, 0.9),
+    ];
+
+    let default_order = fuse_rrf(&hits, &HashMap::new(), &RrfConfig::default());
+    assert_eq!(
+        default_order[0].asset_id, 1,
+        "caption weight 1.15 > visual 1.0"
+    );
+
+    let cfg = RrfConfig {
+        caption_weight: 0.5,
+        ..RrfConfig::default()
+    };
+    let flipped = fuse_rrf(&hits, &HashMap::new(), &cfg);
+    assert_eq!(
+        flipped[0].asset_id, 2,
+        "lowering caption weight flips order"
+    );
+}
+
+/// F3.6: weights of channels that produced no hits never affect the fused order.
+#[test]
+fn rrf_absent_channels_do_not_change_order() {
+    let hits = vec![
+        rrf_hit(RrfChannel::Visual, 30, 0, 0.9),
+        rrf_hit(RrfChannel::Visual, 10, 1, 0.8),
+        rrf_hit(RrfChannel::Visual, 20, 2, 0.7),
+    ];
+    let baseline = fuse_rrf(&hits, &HashMap::new(), &RrfConfig::default());
+
+    let cfg = RrfConfig {
+        caption_weight: 100.0,
+        ocr_weight: 100.0,
+        speech_weight: 100.0,
+        ..RrfConfig::default()
+    };
+    let with_absent_weights = fuse_rrf(&hits, &HashMap::new(), &cfg);
+
+    let order = |fused: &[uv_index::FusedCandidate]| {
+        fused
+            .iter()
+            .map(|c| (c.asset_id, c.rrf_score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&baseline), order(&with_absent_weights));
+}
+
+/// F3.6: repeated fusion is deterministic, including equal scores and scene-intersection ties.
+#[test]
+fn rrf_is_deterministic_with_stable_tie_breaks() {
+    let equal_hits = vec![
+        rrf_hit(RrfChannel::Caption, 9, 0, 0.8),
+        rrf_hit(RrfChannel::Caption, 3, 0, 0.8),
+        rrf_hit(RrfChannel::Caption, 7, 0, 0.8),
+    ];
+
+    let expected: Vec<AssetId> = vec![3, 7, 9];
+    for _ in 0..20 {
+        let fused = fuse_rrf(&equal_hits, &HashMap::new(), &RrfConfig::default());
+        let ids: Vec<AssetId> = fused.iter().map(|c| c.asset_id).collect();
+        assert_eq!(ids, expected, "equal scores must tie-break by asset id");
+    }
+
+    // Two scenes tie on channel count: the lowest `scene_id` must win every run.
+    let mut scene_hits = Vec::new();
+    for scene in [9, 3] {
+        for channel in [RrfChannel::Visual, RrfChannel::Face] {
+            let mut hit = rrf_hit(channel, 42, 0, 0.8);
+            hit.scene_id = Some(scene);
+            hit.ts_ms = Some(scene * 100);
+            scene_hits.push(hit);
+        }
+    }
+    for _ in 0..20 {
+        let fused = fuse_rrf(&scene_hits, &HashMap::new(), &RrfConfig::default());
+        assert!(fused[0].breakdown.scene_intersection);
+        assert_eq!(fused[0].scene_id, Some(3));
+    }
+}
+
+/// F3.6: the rare-term boost applies to every lexical channel, not only `FtsLexical`.
+#[test]
+fn rrf_rare_term_boost_applies_to_caption_ocr_and_speech() {
+    for channel in [RrfChannel::Caption, RrfChannel::Ocr, RrfChannel::Speech] {
+        let mut hit = rrf_hit(channel, 5, 0, 0.7);
+        hit.is_rare_fts_term = true;
+        let boosted = fuse_rrf(&[hit.clone()], &HashMap::new(), &RrfConfig::default());
+        hit.is_rare_fts_term = false;
+        let plain = fuse_rrf(&[hit], &HashMap::new(), &RrfConfig::default());
+        let delta = boosted[0].rrf_score - plain[0].rrf_score;
+        assert!(
+            (delta - RrfConfig::default().rare_fts_boost).abs() < 1e-6,
+            "{channel:?} rare boost delta was {delta}"
+        );
+    }
+}

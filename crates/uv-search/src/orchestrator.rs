@@ -35,6 +35,8 @@ type CatalogMaps = (
 );
 type VecRowTarget = (AssetId, Option<SceneId>, Option<TsMs>);
 type MomentWindowEntry = ((Option<SceneId>, Option<TsMs>), Vec<Evidence>);
+/// Best face per asset: `(confidence, scene, ts, person, name)`.
+type FaceCandidate = (f32, Option<SceneId>, Option<TsMs>, PersonId, String);
 
 /// Abstracts either [`EmbeddingGemma2Embedder`] (providing both `256d i8` and `768d f32` for
 /// Stage-2 re-ranking) or any generic [`uv_core::Embedder`] trait object.
@@ -224,7 +226,8 @@ impl SearchOrchestrator {
 
         cancel.check()?;
 
-        // 2d. FTS5 Lexical (asset_fts, transcript_fts, ocr_fts) + 2e. Faces
+        // 2d. Lexical channels: asset fields (`FtsLexical`), caption, speech and OCR.
+        // 2e. Face channel when the request filters by person.
         let fts_query = if detailed_plan.plan.lexical_terms.is_empty() {
             if has_any_filter(&merged_filter) && detailed_plan.plan.semantic_text.is_none() {
                 String::new()
@@ -241,6 +244,8 @@ impl SearchOrchestrator {
             let faces = run_face_channel(conn, &merged_filter.people, allowed_assets.as_ref())?;
             Ok((fts, faces))
         })?;
+        // `ChannelStats` has no per-source field for caption/OCR/speech yet, so `fts_hits`
+        // aggregates every lexical FTS5 hit.
         stats.fts_hits = fts_hits.len();
         stats.face_hits = face_hits.len();
         channel_hits.extend(fts_hits);
@@ -316,24 +321,35 @@ impl SearchOrchestrator {
 
         cancel.check()?;
 
-        // 4. Optional Deep mode cross-encoder Reranker on Top-50
+        // 4. Optional Deep mode cross-encoder Reranker on Top-50 candidates with textual evidence.
+        //
+        // A cross-encoder compares the query against a document made of text. Purely visual (or
+        // audio) candidates have no text to compare, so they are never sent to it; reranking them
+        // would only add an untrained prior.
         let mut rerank_bonuses: HashMap<AssetId, f32> = HashMap::new();
         if effective_mode == SearchMode::Deep
             && let Some(reranker) = &self.reranker
             && !fused.is_empty()
             && !request.query.trim().is_empty()
         {
-            let top_n = fused.len().min(50);
-            let docs: Vec<String> = fused[..top_n]
+            let textual: Vec<(usize, &FusedCandidate)> = fused
                 .iter()
-                .map(|c| build_rerank_doc(c.asset_id, &asset_ctx, &c.evidence))
+                .enumerate()
+                .filter(|(_, cand)| cand.breakdown.has_textual_evidence())
+                .take(50)
                 .collect();
-            let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
-            let ranked = reranker.rerank(&request.query, &doc_refs, top_n)?;
-            stats.reranked = ranked.len();
-            for (idx, score) in ranked {
-                if let Some(cand) = fused.get(idx) {
-                    rerank_bonuses.insert(cand.asset_id, score * 0.25);
+            if !textual.is_empty() {
+                let docs: Vec<String> = textual
+                    .iter()
+                    .map(|(_, c)| build_rerank_doc(c.asset_id, &asset_ctx, &c.evidence))
+                    .collect();
+                let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+                let ranked = reranker.rerank(&request.query, &doc_refs, textual.len())?;
+                stats.reranked = ranked.len();
+                for (doc_idx, score) in ranked {
+                    if let Some((_, cand)) = textual.get(doc_idx) {
+                        rerank_bonuses.insert(cand.asset_id, score * 0.25);
+                    }
                 }
             }
         }
@@ -773,6 +789,25 @@ fn load_vec_map_rows(
     Ok(map)
 }
 
+/// `asset_fts` columns that make up the asset-field lexical channel. The `caption` column is
+/// deliberately excluded: captions are fused as their own [`RrfChannel::Caption`] channel.
+const ASSET_LEXICAL_COLUMNS: &str = "{file_name note tags people place}";
+
+/// Scopes a sanitized FTS5 query to one column set, repeating the filter per term.
+///
+/// `sanitize_fts5_query` returns `"term1"* "term2"*` (implicit AND), which is rewritten to
+/// `colset : "term1"* colset : "term2"*` so every term must match inside `columns`.
+fn scoped_fts_query(columns: &str, raw_query: &str) -> Option<String> {
+    let sanitized = uv_db::sanitize_fts5_query(raw_query)?;
+    let scoped: Vec<String> = sanitized
+        .split_whitespace()
+        .map(|term| format!("{columns} : {term}"))
+        .collect();
+    (!scoped.is_empty()).then(|| scoped.join(" "))
+}
+
+/// Emits one channel per lexical source instead of collapsing them into `FtsLexical`:
+/// asset fields (file name, note, tags, people, place), verified caption, speech and OCR.
 fn run_fts_channels(
     conn: &Connection,
     query: &str,
@@ -785,28 +820,104 @@ fn run_fts_channels(
 
     let mut hits = Vec::new();
 
-    let asset_hits = SearchRepo::search_asset_fts(conn, query, limit)?;
-    let rare_asset_fts = asset_hits.len() <= 5;
-    for (rank, h) in asset_hits
-        .into_iter()
-        .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
-        .enumerate()
-    {
-        hits.push(ChannelHit {
-            channel: RrfChannel::FtsLexical,
-            asset_id: h.asset_id,
-            scene_id: None,
-            ts_ms: None,
-            rank,
-            raw_score: bm25_to_score(h.bm25_rank),
-            evidence: Some(Evidence::Meta {
-                label: "match".to_owned(),
-                value: h.file_name,
-            }),
-            is_rare_fts_term: rare_asset_fts,
-        });
+    // Asset fields -> `FtsLexical` (tags, note, people, place and the explicit file-name bonus).
+    if let Some(fts_query) = scoped_fts_query(ASSET_LEXICAL_COLUMNS, query) {
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT af.rowid, bm25(asset_fts) AS rank, a.file_name
+                FROM asset_fts af
+                JOIN assets a ON a.id = af.rowid
+                WHERE asset_fts MATCH ?1
+                ORDER BY rank ASC, af.rowid ASC
+                LIMIT ?2
+                ",
+            )
+            .map_db()?;
+        let rows = stmt
+            .query_map(params![fts_query, limit as i64], |r| {
+                Ok((
+                    r.get::<_, AssetId>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?;
+        let rare = rows.len() <= 5;
+        for (rank, (asset_id, bm25_rank, file_name)) in rows
+            .into_iter()
+            .filter(|(asset_id, _, _)| allowed.is_none_or(|set| set.contains(asset_id)))
+            .enumerate()
+        {
+            hits.push(ChannelHit {
+                channel: RrfChannel::FtsLexical,
+                asset_id,
+                scene_id: None,
+                ts_ms: None,
+                rank,
+                raw_score: bm25_to_score(bm25_rank),
+                evidence: Some(Evidence::Meta {
+                    label: "match".to_owned(),
+                    value: file_name,
+                }),
+                is_rare_fts_term: rare,
+            });
+        }
     }
 
+    // Verified AI caption -> `Caption`.
+    if let Some(fts_query) = scoped_fts_query("caption", query) {
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT af.rowid, bm25(asset_fts) AS rank, COALESCE(a.ai_caption, '')
+                FROM asset_fts af
+                JOIN assets a ON a.id = af.rowid
+                WHERE asset_fts MATCH ?1
+                ORDER BY rank ASC, af.rowid ASC
+                LIMIT ?2
+                ",
+            )
+            .map_db()?;
+        let rows = stmt
+            .query_map(params![fts_query, limit as i64], |r| {
+                Ok((
+                    r.get::<_, AssetId>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?;
+        let rare = rows.len() <= 5;
+        for (rank, (asset_id, bm25_rank, caption)) in rows
+            .into_iter()
+            .filter(|(asset_id, _, _)| allowed.is_none_or(|set| set.contains(asset_id)))
+            .enumerate()
+        {
+            if caption.trim().is_empty() {
+                continue;
+            }
+            hits.push(ChannelHit {
+                channel: RrfChannel::Caption,
+                asset_id,
+                scene_id: None,
+                ts_ms: None,
+                rank,
+                raw_score: bm25_to_score(bm25_rank),
+                evidence: Some(Evidence::Meta {
+                    label: "caption".to_owned(),
+                    value: caption,
+                }),
+                is_rare_fts_term: rare,
+            });
+        }
+    }
+
+    // Spoken ASR text -> `Speech`.
     let speech_hits = SearchRepo::search_transcript_fts(conn, query, limit)?;
     let rare_speech = speech_hits.len() <= 5;
     for (rank, h) in speech_hits
@@ -815,7 +926,7 @@ fn run_fts_channels(
         .enumerate()
     {
         hits.push(ChannelHit {
-            channel: RrfChannel::FtsLexical,
+            channel: RrfChannel::Speech,
             asset_id: h.asset_id,
             scene_id: h.scene_id,
             ts_ms: Some(h.start_ms),
@@ -831,6 +942,7 @@ fn run_fts_channels(
         });
     }
 
+    // Recognized frame text -> `Ocr`.
     let ocr_hits = SearchRepo::search_ocr_fts(conn, query, limit)?;
     let rare_ocr = ocr_hits.len() <= 5;
     for (rank, h) in ocr_hits
@@ -839,7 +951,7 @@ fn run_fts_channels(
         .enumerate()
     {
         hits.push(ChannelHit {
-            channel: RrfChannel::FtsLexical,
+            channel: RrfChannel::Ocr,
             asset_id: h.asset_id,
             scene_id: h.scene_id,
             ts_ms: Some(h.ts_ms),
@@ -863,6 +975,10 @@ fn bm25_to_score(bm25_rank: f64) -> f32 {
     0.5 + 0.5 * (mag / (1.0 + mag))
 }
 
+/// Emits one [`RrfChannel::Face`] hit per asset that has a face of one of the requested people.
+///
+/// The score is the detector confidence stored on the face (`faces.det_confidence`); it is never
+/// invented. Assets are ranked by their best confidence, with `asset_id` as a stable tie-break.
 fn run_face_channel(
     conn: &Connection,
     people: &[PersonId],
@@ -883,11 +999,11 @@ fn run_face_channel(
 
     let sql = format!(
         "
-        SELECT f.asset_id, f.scene_id, f.ts_ms, f.person_id, p.name, COALESCE(f.det_confidence, 0.9)
+        SELECT f.asset_id, f.scene_id, f.ts_ms, f.person_id, p.name, f.det_confidence
         FROM faces f
         JOIN people p ON p.id = f.person_id
         WHERE f.person_id IN ({})
-        ORDER BY COALESCE(f.det_confidence, 0.9) DESC, f.id ASC
+        ORDER BY f.det_confidence IS NULL, f.det_confidence DESC, f.id ASC
         ",
         placeholders.join(", ")
     );
@@ -901,37 +1017,56 @@ fn run_face_channel(
                 r.get::<_, Option<TsMs>>(2)?,
                 r.get::<_, PersonId>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, f64>(5)?,
+                r.get::<_, Option<f64>>(5)?,
             ))
         })
         .map_db()?;
 
-    let mut hits = Vec::new();
-    let mut rank = 0usize;
+    // Best face per asset: `(score, scene, ts, person, name)`.
+    let mut best: HashMap<AssetId, FaceCandidate> = HashMap::new();
     for row in rows {
         let (asset_id, scene_id, ts_ms, person_id, name, conf) = row.map_db()?;
         if allowed.is_some_and(|set| !set.contains(&asset_id)) {
             continue;
         }
-        let score = conf as f32;
-        hits.push(ChannelHit {
-            channel: RrfChannel::Face,
-            asset_id,
-            scene_id,
-            ts_ms,
-            rank,
-            raw_score: score,
-            evidence: Some(Evidence::Person {
-                person: person_id,
-                name,
-                score,
-            }),
-            is_rare_fts_term: false,
-        });
-        rank += 1;
+        // A face without a stored detector score has unknown confidence; rank it as `0.0`
+        // instead of fabricating a value.
+        let score = conf.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        match best.get(&asset_id) {
+            Some((current, ..)) if *current >= score => {}
+            _ => {
+                best.insert(asset_id, (score, scene_id, ts_ms, person_id, name));
+            }
+        }
     }
 
-    Ok(hits)
+    let mut entries: Vec<_> = best.into_iter().collect();
+    entries.sort_by(|(asset_a, (score_a, ..)), (asset_b, (score_b, ..))| {
+        score_b
+            .total_cmp(score_a)
+            .then_with(|| asset_a.cmp(asset_b))
+    });
+
+    Ok(entries
+        .into_iter()
+        .enumerate()
+        .map(
+            |(rank, (asset_id, (score, scene_id, ts_ms, person_id, name)))| ChannelHit {
+                channel: RrfChannel::Face,
+                asset_id,
+                scene_id,
+                ts_ms,
+                rank,
+                raw_score: score,
+                evidence: Some(Evidence::Person {
+                    person: person_id,
+                    name,
+                    score,
+                }),
+                is_rare_fts_term: false,
+            },
+        )
+        .collect())
 }
 
 fn load_asset_context(
@@ -1053,7 +1188,9 @@ fn build_candidate_features(
         text_score: breakdown.text_score,
         audio_score: breakdown.audio_score,
         person_match: breakdown.face_score,
-        exact_match: breakdown.fts_score,
+        // Any exact-text channel counts as an exact match, so caption/OCR/speech hits keep the
+        // same personalizer prior they had when they were all fused as `FtsLexical`.
+        exact_match: breakdown.lexical_score(),
         rating,
         favorite,
         click_boost: 0.0,
@@ -1202,8 +1339,193 @@ fn primary_channel_label(evidence: &[Evidence]) -> &'static str {
             Evidence::Speech { .. } => return "speech",
             Evidence::Ocr { .. } => return "ocr",
             Evidence::Place { .. } => return "place",
+            Evidence::Meta { label, .. } if label == "caption" => return "caption",
             Evidence::Meta { .. } => {}
         }
     }
     "hybrid"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uv_db::{
+        AssetStatus, CapturedSrc, NewAsset, NewOcrBlock, NewTranscriptSegment, VolumeRecord,
+        VolumeRepo,
+    };
+
+    fn seed_test_asset(conn: &Connection, file_name: &str, note: Option<&str>) -> AssetId {
+        let volume_id = "vol-test";
+        VolumeRepo::upsert(
+            conn,
+            &VolumeRecord {
+                id: volume_id.to_owned(),
+                label: "Test".to_owned(),
+                kind: uv_core::VolumeKind::Fixed,
+                serial: None,
+                mount_path: None,
+                fs: None,
+                total_bytes: None,
+                free_bytes: None,
+                last_seen_at: None,
+                state: uv_core::VolumeState::Online,
+            },
+        )
+        .unwrap();
+        AssetRepo::upsert(
+            conn,
+            &NewAsset {
+                volume_id: volume_id.to_owned(),
+                rel_path: file_name.to_owned(),
+                file_name: file_name.to_owned(),
+                ext: Some("jpg".to_owned()),
+                kind: AssetKind::Photo,
+                mime: Some("image/jpeg".to_owned()),
+                size_bytes: 2048,
+                mtime_ns: 1000,
+                ctime_ns: None,
+                content_hash: None,
+                quick_hash: None,
+                phash: None,
+                dominant_color: None,
+                aspect_ratio: None,
+                burst_group_id: None,
+                width: Some(1920),
+                height: Some(1080),
+                duration_ms: None,
+                orientation: None,
+                rotation: None,
+                has_audio: Some(false),
+                captured_at: Some(1000),
+                captured_src: Some(CapturedSrc::Exif),
+                gps_lat: None,
+                gps_lon: None,
+                gps_alt: None,
+                camera_make: None,
+                camera_model: None,
+                lens: None,
+                iso: None,
+                f_number: None,
+                exposure: None,
+                focal_len: None,
+                codec_video: None,
+                codec_audio: None,
+                fps: None,
+                bitrate_bps: None,
+                color_primaries: None,
+                hdr: None,
+                rating: 0,
+                favorite: false,
+                note: note.map(str::to_owned),
+                status: AssetStatus::Ready,
+                error: None,
+                indexed_at: Some(1000),
+                now_ms: 1000,
+            },
+        )
+        .unwrap()
+    }
+
+    fn channels_for(index: &SqliteVecIndex, query: &str) -> Vec<(RrfChannel, AssetId)> {
+        index
+            .with_conn(|conn| run_fts_channels(conn, query, 10, None))
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.channel, hit.asset_id))
+            .collect()
+    }
+
+    /// F3.6: caption, OCR and speech are distinct channels; asset fields stay in `FtsLexical`.
+    #[test]
+    fn lexical_channels_are_emitted_separately() {
+        let index = SqliteVecIndex::in_memory().unwrap();
+        let asset = index
+            .with_conn(|conn| {
+                let asset = seed_test_asset(conn, "arquivo_neutro.jpg", Some("anotacao girassol"));
+                AssetRepo::set_ai_caption(conn, asset, Some("girafa amarela azul no zologico"))?;
+                SearchRepo::insert_ocr_block(
+                    conn,
+                    &NewOcrBlock {
+                        asset_id: asset,
+                        scene_id: None,
+                        frame_id: None,
+                        ts_ms: 500,
+                        x1: 0.0,
+                        y1: 0.0,
+                        x2: 0.5,
+                        y2: 0.5,
+                        text: "BILHETE AZUL".to_owned(),
+                        confidence: Some(0.9),
+                        lang: Some("pt".to_owned()),
+                        model_id: model_ids::OCR_PPOCRV6_SMALL.to_string(),
+                        created_at: 1000,
+                    },
+                )?;
+                SearchRepo::insert_transcript_segment(
+                    conn,
+                    &NewTranscriptSegment {
+                        asset_id: asset,
+                        scene_id: None,
+                        start_ms: 0,
+                        end_ms: 1000,
+                        text: "falamos de bicicleta".to_owned(),
+                        lang: Some("pt".to_owned()),
+                        speaker_label: None,
+                        avg_logprob: None,
+                        no_speech_prob: None,
+                        model_id: model_ids::ASR_PARAKEET_V3.to_string(),
+                        created_at: 1000,
+                        words: Vec::new(),
+                    },
+                )?;
+                Ok(asset)
+            })
+            .unwrap();
+
+        assert_eq!(
+            channels_for(&index, "girafa"),
+            vec![(RrfChannel::Caption, asset)]
+        );
+        assert_eq!(
+            channels_for(&index, "girassol"),
+            vec![(RrfChannel::FtsLexical, asset)]
+        );
+        assert_eq!(
+            channels_for(&index, "bilhete"),
+            vec![(RrfChannel::Ocr, asset)]
+        );
+        assert_eq!(
+            channels_for(&index, "bicicleta"),
+            vec![(RrfChannel::Speech, asset)]
+        );
+
+        // A term present in two text sources fans out into one hit per channel.
+        assert_eq!(
+            channels_for(&index, "azul"),
+            vec![(RrfChannel::Caption, asset), (RrfChannel::Ocr, asset)]
+        );
+    }
+
+    /// F3.6: the caption channel carries the caption text as evidence, not the file name.
+    #[test]
+    fn caption_channel_evidence_is_the_caption_text() {
+        let index = SqliteVecIndex::in_memory().unwrap();
+        let hits = index
+            .with_conn(|conn| {
+                let asset = seed_test_asset(conn, "nome_que_nao_casa.jpg", None);
+                AssetRepo::set_ai_caption(conn, asset, Some("um cavalo branco na neve"))?;
+                run_fts_channels(conn, "cavalo", 10, None)
+            })
+            .unwrap();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].channel, RrfChannel::Caption);
+        match hits[0].evidence.as_ref() {
+            Some(Evidence::Meta { label, value }) => {
+                assert_eq!(label, "caption");
+                assert_eq!(value, "um cavalo branco na neve");
+            }
+            other => panic!("expected caption evidence, got {other:?}"),
+        }
+    }
 }
