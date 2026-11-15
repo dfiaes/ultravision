@@ -402,6 +402,12 @@ fn stage_for(enabled: bool, ok: bool, what: &str) -> StageProvenance {
     }
 }
 
+fn stamp_stage(stage: &mut StageProvenance, model: &str, provider: Option<&str>, mode: &str) {
+    stage.model_id = Some(model.to_owned());
+    stage.provider = provider.map(str::to_owned);
+    stage.mode = Some(mode.to_owned());
+}
+
 /// Serializable catalog entry maintained by `AppService`'s core actor (never exposed as SQL to views).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogAsset {
@@ -3155,6 +3161,52 @@ impl ServiceActor {
             stages.mark_ai_skipped("modelos de IA ausentes ou política estrita");
         }
 
+        let ort_provider = loaded_ort_flavor().map(|flavor| format!("{flavor:?}"));
+        let mode = if toolbox.models_ready {
+            "real"
+        } else {
+            "deterministic"
+        };
+        stamp_stage(
+            &mut stages.visual_embedding,
+            &model_ids::EMBED_GEMMA2_VISION.to_string(),
+            ort_provider.as_deref(),
+            mode,
+        );
+        stamp_stage(
+            &mut stages.caption,
+            &model_ids::VLM_FLORENCE2_BASE.to_string(),
+            ort_provider.as_deref(),
+            mode,
+        );
+        stamp_stage(
+            &mut stages.tags,
+            &model_ids::VLM_FLORENCE2_BASE.to_string(),
+            ort_provider.as_deref(),
+            mode,
+        );
+        stamp_stage(
+            &mut stages.ocr,
+            &model_ids::OCR_PPOCRV6_SMALL.to_string(),
+            ort_provider.as_deref(),
+            mode,
+        );
+        stamp_stage(
+            &mut stages.faces,
+            &model_ids::FACE_SCRFD_2_5G.to_string(),
+            ort_provider.as_deref(),
+            mode,
+        );
+        stamp_stage(
+            &mut stages.asr,
+            &model_ids::ASR_PARAKEET_V3.to_string(),
+            ort_provider.as_deref(),
+            mode,
+        );
+        stages.scenes.model_id = Some("ffmpeg.scene-detect".to_owned());
+        stages.scenes.provider = Some("ffmpeg".to_owned());
+        stages.scenes.mode = Some("real".to_owned());
+
         // Keep the legacy flags in sync with real success, never with configuration alone.
         let vlm_done = stages.visual_embedding.is_done();
         ocr_done = stages.ocr.is_done();
@@ -3650,9 +3702,10 @@ impl ServiceActor {
                 if !matches_filters(asset, &request.filters, &plan.filters) {
                     continue;
                 }
+                let visual_verified = asset.stages.visual_embedding.is_done();
 
                 // 1) Asset-level visual cosine
-                let asset_sim = if let Some(vis) = &asset.visual_vec_f32 {
+                let asset_sim = if visual_verified && let Some(vis) = &asset.visual_vec_f32 {
                     if vis.len() == q_full.len() {
                         cosine_similarity_f32(&q_full, vis).unwrap_or(0.0)
                     } else if let Some(qs) = q_search.as_deref()
@@ -3670,7 +3723,7 @@ impl ServiceActor {
                 let mut best_scene: Option<&SceneSnippet> = None;
                 let mut best_scene_sim = 0.0_f32;
                 for scene in &asset.scenes {
-                    if !scene.visual_vec_f32.is_empty() {
+                    if visual_verified && !scene.visual_vec_f32.is_empty() {
                         let s_sim = if scene.visual_vec_f32.len() == q_full.len() {
                             cosine_similarity_f32(&q_full, &scene.visual_vec_f32).unwrap_or(0.0)
                         } else if let Some(qs) = q_search.as_deref()
@@ -4619,8 +4672,13 @@ fn infer_legacy_feature_flags(asset: &mut CatalogAsset) {
 
 fn sanitize_legacy_catalog_artifacts(cat: &mut LibraryCatalog) {
     let mut stripped_assets = 0usize;
+    let mut legacy_changed = false;
     for asset in &mut cat.assets {
+        let had_legacy = asset.stages.has_legacy();
         infer_legacy_feature_flags(asset);
+        if !had_legacy && asset.stages.has_legacy() {
+            legacy_changed = true;
+        }
         if (asset.file_size_bytes == 0 || asset.modified_at_ms == 0)
             && asset.path.is_file()
             && let Ok(meta) = fs::metadata(&asset.path)
@@ -4650,7 +4708,7 @@ fn sanitize_legacy_catalog_artifacts(cat: &mut LibraryCatalog) {
         infer_legacy_feature_flags(asset);
     }
     let pruned = prune_orphan_people(cat);
-    if stripped_assets > 0 || pruned {
+    if stripped_assets > 0 || pruned || legacy_changed {
         for asset in &mut cat.assets {
             rebuild_text_blob(asset, &cat.tags, &cat.people);
         }
@@ -5188,10 +5246,14 @@ fn build_asset_text_blob(
     people: &HashMap<PersonId, String>,
 ) -> String {
     let mut parts = vec![asset.file_name.clone(), asset.rel_path.clone()];
-    if let Some(cap) = &asset.ai_caption {
+    if asset.stages.caption.is_done()
+        && let Some(cap) = &asset.ai_caption
+    {
         parts.push(cap.clone());
     }
-    parts.extend(asset.ai_tags.iter().cloned());
+    if asset.stages.tags.is_done() {
+        parts.extend(asset.ai_tags.iter().cloned());
+    }
     if let Some(make) = &asset.camera_make {
         parts.push(make.clone());
     }
@@ -5208,16 +5270,22 @@ fn build_asset_text_blob(
             parts.push(p.clone());
         }
     }
-    for sc in &asset.scenes {
-        if let Some(c) = &sc.caption {
-            parts.push(c.clone());
+    if asset.stages.scenes.is_done() {
+        for sc in &asset.scenes {
+            if let Some(c) = &sc.caption {
+                parts.push(c.clone());
+            }
         }
     }
-    for seg in &asset.transcript_segments {
-        parts.push(seg.text.clone());
+    if asset.stages.asr.is_done() {
+        for seg in &asset.transcript_segments {
+            parts.push(seg.text.clone());
+        }
     }
-    for blk in &asset.ocr_blocks {
-        parts.push(blk.text.clone());
+    if asset.stages.ocr.is_done() {
+        for blk in &asset.ocr_blocks {
+            parts.push(blk.text.clone());
+        }
     }
     normalize_ptbr(&parts.join(" "))
 }
@@ -5407,6 +5475,48 @@ mod policy_tests {
             model_load_policy_for(false, true),
             ModelLoadPolicy::DeterministicFallback
         );
+    }
+
+    #[test]
+    fn text_blob_excludes_legacy_and_unverified_artifacts() {
+        let mut asset = CatalogAsset {
+            ai_caption: Some("legado azul".into()),
+            ai_tags: vec!["praia".into()],
+            ocr_blocks: vec![OcrSnippet {
+                block_id: 1,
+                ts_ms: 0,
+                text: "placa vermelha".into(),
+            }],
+            transcript_segments: vec![TranscriptSnippet {
+                segment_id: 1,
+                start_ms: 0,
+                end_ms: 1,
+                text: "fala antiga".into(),
+            }],
+            ..Default::default()
+        };
+        asset.stages.caption = StageProvenance::legacy("legado");
+        asset.stages.tags = StageProvenance::legacy("legado");
+        asset.stages.ocr = StageProvenance::legacy("legado");
+        asset.stages.asr = StageProvenance::legacy("legado");
+
+        let tags = HashMap::new();
+        let people = HashMap::new();
+        let blob = build_asset_text_blob(&asset, &tags, &people);
+        assert!(!blob.contains("legado azul"));
+        assert!(!blob.contains("praia"));
+        assert!(!blob.contains("placa vermelha"));
+        assert!(!blob.contains("fala antiga"));
+
+        asset.stages.caption = StageProvenance::done();
+        asset.stages.tags = StageProvenance::done();
+        asset.stages.ocr = StageProvenance::done();
+        asset.stages.asr = StageProvenance::done();
+        let blob = build_asset_text_blob(&asset, &tags, &people);
+        assert!(blob.contains("legado azul"));
+        assert!(blob.contains("praia"));
+        assert!(blob.contains("placa vermelha"));
+        assert!(blob.contains("fala antiga"));
     }
 
     #[test]

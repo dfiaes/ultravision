@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use uv_app::service::{
-    AppService, AppServiceConfig, CatalogAsset, FaceSnippet, LibraryCatalog, RuntimeSettings,
-    SceneSnippet, StageProvenance, is_asset_fully_indexed,
+    AppService, AppServiceConfig, AssetStages, CatalogAsset, FaceSnippet, LibraryCatalog,
+    RuntimeSettings, SceneSnippet, StageProvenance, is_asset_fully_indexed,
 };
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetKind, PersonId, SearchMode, SearchRequest, SearchToken,
@@ -344,6 +344,13 @@ fn test_bm25_word_boundary_phrase_match_and_suggestions() {
         text_blob: "gato_sala.mp4 Um belo gato brincando na sala de estar gato brincando sala gato saltando no sofá".into(),
         visual_vec_f32: Some(vec![0.1; 768]),
         xmp_exported: false,
+        stages: AssetStages {
+            visual_embedding: StageProvenance::done(),
+            caption: StageProvenance::done(),
+            tags: StageProvenance::done(),
+            scenes: StageProvenance::done(),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
