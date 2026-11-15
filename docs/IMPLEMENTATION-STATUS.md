@@ -9,7 +9,7 @@
 | Fase | Estado | Tarefas feitas |
 |---|---|---:|
 | F0 — Integridade e gate | **concluída** | 19/19 |
-| F1 — Responsividade sobre JSON | parcial | 7/15 |
+| F1 — Responsividade sobre JSON | parcial | 8/15 |
 | F2 — SQLite como armazenamento único | pendente | 0/11 |
 | F3 — Qualidade de busca/tags | pendente | 0/10 |
 | F4 — Throughput | pendente | 0/8 |
@@ -55,6 +55,7 @@ Feitas:
 | F1.12 | JSON compacto e persistência a cada 30 s | `2978785` |
 | F1.13 | Scan com índices de caminho/tamanho e hash sob demanda | `add5c72` |
 | F1.14 | Nome de arquivo fora do blob semântico | `ef86d93` |
+| F1.15 | Benchmark de regressão e `bench-check` no `ci-local` | `7e73265` |
 
 Pendentes:
 
@@ -67,7 +68,7 @@ Pendentes:
 | F1.7 | Filtros unificados (data, cor, proporção, pessoa, lugar, volume) | Parcial: parser e UI divergem; lugar/volume exigem schema |
 | F1.10 | Visualizador com `thumb_1024` imediata e decode do original em worker | Pendente |
 | F1.11 | Player reutiliza textura; aviso sem FFmpeg | Pendente (áudio real não existe) |
-| F1.15 | Benchmark de regressão com orçamento no CI | Medição disponível via `uv-cli bench app`; falha automática pendente |
+
 
 ## Fases 2–5 — pendentes
 
