@@ -108,6 +108,42 @@ impl TagAlbumRepo {
         })
     }
 
+    /// Adds an AI tag without ever overwriting a manual one (F3.3).
+    ///
+    /// `asset_tags` holds one row per `(asset_id, tag_id)` and the user owns `source = 'manual'`.
+    /// This method inserts a new `source = 'ai'` row, refreshes `confidence`/`model_id` only when
+    /// the existing row is already AI-produced, and leaves manual tags untouched. Returns `true`
+    /// when a row was inserted or refreshed.
+    pub fn tag_asset_ai(
+        conn: &Connection,
+        asset_id: AssetId,
+        tag_id: TagId,
+        confidence: Option<f64>,
+        model_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, UvError> {
+        with_savepoint(conn, "tag_asset_ai", || {
+            let changed = conn
+                .execute(
+                    "
+                    INSERT INTO asset_tags
+                      (asset_id, tag_id, source, confidence, model_id, created_at)
+                    VALUES (?1, ?2, 'ai', ?3, ?4, ?5)
+                    ON CONFLICT(asset_id, tag_id) DO UPDATE SET
+                      confidence = excluded.confidence,
+                      model_id = excluded.model_id
+                    WHERE asset_tags.source = 'ai'
+                    ",
+                    params![asset_id, tag_id, confidence, model_id, now_ms],
+                )
+                .map_db()?;
+            if changed > 0 {
+                AssetRepo::refresh_fts(conn, asset_id)?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
     pub fn untag_asset(conn: &Connection, asset_id: AssetId, tag_id: TagId) -> Result<(), UvError> {
         with_savepoint(conn, "untag_asset", || {
             conn.execute(

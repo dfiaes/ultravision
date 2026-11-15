@@ -57,4 +57,7 @@ pub use siglip::{
     sigmoid,
 };
 pub use vad::SileroVadDetector;
-pub use vlm::{TagScore, UncensoredCaptioner, VisualCaptionOutput};
+pub use vlm::{
+    HYBRID_DEFAULT_TOP_K, TagEvidence, TagScore, TagThresholdOverrides, UncensoredCaptioner,
+    VLM_FREE_TAG_WEIGHT, VisualCaptionOutput, display_tag, normalize_tag_key,
+};

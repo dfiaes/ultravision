@@ -296,6 +296,101 @@ fn stage_status_tag_model_and_caption_are_persisted() {
     assert_eq!(db_check(&conn).unwrap().schema_version, 4);
 }
 
+/// F3.3: AI tags are versioned by `model_id` and never overwrite a tag the user owns.
+#[test]
+fn ai_tagging_never_overwrites_manual_tags() {
+    let conn = open_in_memory().expect("open_in_memory");
+    seed_volume(&conn, "vol-ai-tags");
+    let asset = make_new_asset(
+        "vol-ai-tags",
+        "fotos/praia.jpg",
+        "praia.jpg",
+        AssetKind::Photo,
+    );
+    let asset_id = AssetRepo::upsert(&conn, &asset).expect("insert asset");
+
+    let manual_id =
+        TagAlbumRepo::create_tag(&conn, "praia", "manual", None, 1).expect("manual tag");
+    TagAlbumRepo::tag_asset(&conn, asset_id, manual_id, "manual", Some(1.0), 1)
+        .expect("manual link");
+
+    // The tagger tries to claim the same tag name: the manual row must survive untouched.
+    let same_name = TagAlbumRepo::create_tag(&conn, "praia", "auto", None, 2).expect("same tag id");
+    assert_eq!(
+        same_name, manual_id,
+        "tag names are unique (COLLATE NOCASE)"
+    );
+    let changed = TagAlbumRepo::tag_asset_ai(
+        &conn,
+        asset_id,
+        manual_id,
+        Some(0.81),
+        "siglip2-base-224@1.1@fp16",
+        2,
+    )
+    .expect("ai link on manual tag");
+    assert!(!changed, "a manual tag must not be overwritten");
+    let (source, model, confidence): (String, Option<String>, Option<f64>) = conn
+        .query_row(
+            "SELECT source, model_id, confidence FROM asset_tags
+             WHERE asset_id = ?1 AND tag_id = ?2",
+            params![asset_id, manual_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read manual link");
+    assert_eq!(source, "manual");
+    assert_eq!(model, None);
+    assert_eq!(confidence, Some(1.0));
+
+    // A brand-new AI tag is inserted with its versioned model id.
+    let ai_id = TagAlbumRepo::create_tag(&conn, "céu azul", "auto", None, 3).expect("ai tag");
+    assert!(
+        TagAlbumRepo::tag_asset_ai(
+            &conn,
+            asset_id,
+            ai_id,
+            Some(0.77),
+            "siglip2-base-224@1.1@fp16",
+            3,
+        )
+        .expect("ai link")
+    );
+    let (source, model): (String, Option<String>) = conn
+        .query_row(
+            "SELECT source, model_id FROM asset_tags WHERE asset_id = ?1 AND tag_id = ?2",
+            params![asset_id, ai_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read ai link");
+    assert_eq!(source, "ai");
+    assert_eq!(model.as_deref(), Some("siglip2-base-224@1.1@fp16"));
+
+    // Re-running the tagger refreshes the AI row (new calibration version) but keeps it AI.
+    assert!(
+        TagAlbumRepo::tag_asset_ai(
+            &conn,
+            asset_id,
+            ai_id,
+            Some(0.79),
+            "siglip2-base-224@1.2@fp16",
+            4,
+        )
+        .expect("ai refresh")
+    );
+    let (source, model, confidence): (String, Option<String>, Option<f64>) = conn
+        .query_row(
+            "SELECT source, model_id, confidence FROM asset_tags
+             WHERE asset_id = ?1 AND tag_id = ?2",
+            params![asset_id, ai_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read refreshed link");
+    assert_eq!(source, "ai");
+    assert_eq!(model.as_deref(), Some("siglip2-base-224@1.2@fp16"));
+    assert_eq!(confidence, Some(0.79));
+    assert_eq!(db_check(&conn).unwrap().schema_version, 4);
+}
+
 #[test]
 fn all_repos_crud_fts5_ptbr_and_cascade_delete() {
     let conn = open_in_memory().expect("open_in_memory");

@@ -103,6 +103,8 @@ pub struct IngestStats {
     pub ocr_frames_skipped_phash: usize,
     pub transcript_segments_written: usize,
     pub faces_detected: usize,
+    /// AI tag links inserted or refreshed by the hybrid tagger (F3.3).
+    pub tags_written: usize,
     /// One `"{rel_path}: {error}"` entry per failed job attempt (F2.8).
     ///
     /// A failing asset never aborts the drain: the job is retried/failed by the queue and the run

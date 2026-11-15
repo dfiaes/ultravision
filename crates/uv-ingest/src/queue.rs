@@ -37,6 +37,10 @@ pub mod job_kinds {
     pub const EMBED_VISUAL: &str = "embed_visual";
     pub const EMBED_AUDIO: &str = "embed_audio";
     pub const EMBED_TEXT: &str = "embed_text";
+    /// Real Florence-2 caption for the photo / representative video frame (F3.5).
+    pub const CAPTION: &str = "caption";
+    /// Hybrid open-vocabulary tagging (F3.3).
+    pub const TAG: &str = "tag";
     pub const CLUSTER_FACES: &str = "cluster_faces";
     pub const FIND_DUPLICATES: &str = "find_duplicates";
     pub const SELECT_BEST_SHOTS: &str = "select_best_shots";

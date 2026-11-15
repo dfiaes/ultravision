@@ -19,10 +19,11 @@ use uv_ml::{
     ManifestError, ManifestFile, ManifestModel, ModelCalibration, ModelLoadPolicy,
     ModelManagerConfig, ModelManifest, ModelVariant, OrtModelManager, ParakeetTranscriber,
     PpOcrRecognizer, ProvisionAction, ProvisionOptions, SIGLIP2_CALIBRATION_VERSION,
-    ScrfdFaceDetector, SiglipVariant, SileroVadDetector, UncensoredCaptioner, caption_confidence,
-    compute_file_digests, detect_nvidia_cuda_hardware, download_file_resumable,
-    ensure_models_provisioned, extract_matching_dlls_from_zip, format_gemma2_prompt,
-    inspect_cuda_runtime, loaded_ort_flavor,
+    ScrfdFaceDetector, SiglipVariant, SileroVadDetector, TagEvidence, TagScore,
+    UncensoredCaptioner, VLM_FREE_TAG_WEIGHT, caption_confidence, compute_file_digests,
+    detect_nvidia_cuda_hardware, download_file_resumable, ensure_models_provisioned,
+    extract_matching_dlls_from_zip, format_gemma2_prompt, inspect_cuda_runtime, loaded_ort_flavor,
+    normalize_tag_key,
     ort_runtime::{ep_fallback_chain, inspect_cuda_runtime_in_dir},
     render_ascii_text_rgba, siglip_model_id, siglip_score,
 };
@@ -73,6 +74,20 @@ fn dummy_rgba(width: u32, height: u32, r: u8, g: u8, b: u8) -> RgbaImage {
         height,
         data,
     }
+}
+
+/// Captioner backed by the deterministic offline backend (no manifest, no weights on disk).
+///
+/// Keeps the F3.3 tagger contract tests hermetic: they exercise tag fusion, dedup and the
+/// open-vocabulary path without requiring a GPU or model files.
+fn deterministic_captioner() -> UncensoredCaptioner {
+    let config = ModelManagerConfig {
+        load_policy: ModelLoadPolicy::DeterministicFallback,
+        ..Default::default()
+    };
+    let manager = Arc::new(OrtModelManager::new(config));
+    let embedder = Arc::new(EmbeddingGemma2Embedder::new(manager.clone()));
+    UncensoredCaptioner::new(manager, embedder)
 }
 
 #[test]
@@ -1810,4 +1825,80 @@ fn real_bge_reranker_cuda_batching() {
     assert_eq!(scores.len(), 3);
     assert!(scores[0] > scores[1]);
     assert!(scores[0] > scores[2]);
+}
+
+/// F3.3: the hybrid tagger works without any fixed vocabulary and without any model weights.
+#[test]
+fn hybrid_tagger_dedups_folds_and_keeps_out_of_vocabulary_tags() {
+    let captioner = deterministic_captioner();
+    let image = dummy_rgba(64, 64, 120, 60, 200);
+
+    let free = vec![
+        "Pôr do sol".to_owned(),
+        "sunset".to_owned(),
+        "Surfando".to_owned(),
+        "gostosa".to_owned(),
+    ];
+    let tags = captioner
+        .tag_image_hybrid(&image, &free)
+        .expect("hybrid tags");
+
+    // "Pôr do sol", "sunset" and the seeded "pôr do sol" collapse into one canonical entry.
+    let sunset: Vec<&TagScore> = tags
+        .iter()
+        .filter(|tag| normalize_tag_key(&tag.tag_pt) == "por do sol")
+        .collect();
+    assert_eq!(sunset.len(), 1, "sunset variants must dedup: {tags:?}");
+    assert_eq!(sunset[0].tag_pt, "pôr do sol");
+    assert_eq!(sunset[0].tag_en, "sunset");
+    assert_eq!(sunset[0].score, VLM_FREE_TAG_WEIGHT);
+    assert!(matches!(
+        sunset[0].evidence,
+        TagEvidence::Vlm | TagEvidence::VlmSiglip
+    ));
+
+    // Slang outside the seed vocabulary is scored and kept, with the original spelling.
+    let surf = tags
+        .iter()
+        .find(|tag| tag.tag_pt == "Surfando")
+        .expect("out-of-vocabulary tag must be kept");
+    assert_eq!(surf.evidence, TagEvidence::Vlm);
+    assert_eq!(surf.score, VLM_FREE_TAG_WEIGHT);
+    assert!(surf.tag_en.is_empty());
+
+    // Adult terms are not censored.
+    assert!(
+        tags.iter().any(|tag| tag.tag_pt == "gostosa"),
+        "adult slang must not be filtered"
+    );
+
+    // Every entry is unique by normalized key and ordered by fused score.
+    let mut keys: Vec<String> = tags
+        .iter()
+        .map(|tag| normalize_tag_key(&tag.tag_pt))
+        .collect();
+    let unique = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), unique, "no duplicate normalized keys");
+    assert!(tags.windows(2).all(|pair| pair[0].score >= pair[1].score));
+}
+
+/// F3.3: the hybrid tagger caps the result at the configured top-k.
+#[test]
+fn hybrid_tagger_respects_the_top_k_limit() {
+    let captioner = deterministic_captioner().with_hybrid_top_k(3);
+    let image = dummy_rgba(48, 48, 10, 220, 40);
+    let free = vec![
+        "praia".to_owned(),
+        "surfando".to_owned(),
+        "pôr do sol".to_owned(),
+        "gostosa".to_owned(),
+        "beach".to_owned(),
+    ];
+    let tags = captioner
+        .tag_image_hybrid(&image, &free)
+        .expect("hybrid tags");
+    assert_eq!(tags.len(), 3, "top-k must cap the hybrid output");
+    assert!(tags.iter().all(|tag| tag.score == VLM_FREE_TAG_WEIGHT));
 }

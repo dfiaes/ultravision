@@ -1344,14 +1344,32 @@ fn stage_provenance_is_persisted_for_done_stages() {
         Some(model_ids::OCR_PPOCRV6_SMALL.as_str())
     );
 
-    let tags = find("tags").expect("embed_text must stamp the tags stage");
-    assert_eq!(tags.status, "done");
-    assert_eq!(
-        tags.model_id.as_deref(),
-        Some(model_ids::EMBED_GEMMA2_TEXT.as_str())
-    );
+    let tags = find("tags").expect("the tag job must stamp the tags stage");
+    if tags.status == "done" {
+        assert!(
+            tags.model_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("siglip2-base-224@")),
+            "the tag stage must name the calibrated SigLIP scorer, got {:?}",
+            tags.model_id
+        );
+    } else {
+        assert_eq!(tags.status, "skipped");
+        assert!(
+            matches!(
+                tags.error.as_deref(),
+                Some("tagger_model_unavailable" | "no_new_tags" | "no_representative_frame")
+            ),
+            "unexpected tag skip reason {:?}",
+            tags.error
+        );
+        assert!(
+            tags.model_id.is_none(),
+            "a skipped stage carries no model evidence"
+        );
+    }
 
-    // No stage is invented for probe/thumb/vad/embed_audio or the photo's absent scene stage.
+    // No stage is invented for probe/thumb/vad/embed_audio/embed_text or the photo's absent scenes.
     for unmapped in ["probe", "thumb", "vad", "embed_audio", "scenes"] {
         assert!(
             find(unmapped).is_none(),
@@ -1408,6 +1426,185 @@ fn stage_provenance_keeps_the_skip_reason() {
     assert!(visual.model_id.is_some());
 
     drop(conn);
+    db.shutdown().expect("shutdown");
+}
+
+/// F3.3: without real weights the `tag` job must skip honestly instead of inventing tags.
+#[test]
+fn tag_job_skips_honestly_without_real_models() {
+    let temp = TempDir::new("tag_skip");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    write_unique_png(&root.join("praia.png"), 21, 0);
+
+    let (orch, db, _vec_index) = orchestrator_without_models(&temp, IngestProfile::Full);
+    let cancel = CancelToken::new();
+    let stats = orch.ingest_root(&root, &cancel, None).expect("ingest");
+    assert_eq!(stats.added, 1);
+    assert_eq!(stats.tags_written, 0, "no real tagger means no tags");
+
+    let conn = db.read_conn().expect("read");
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let asset = AssetRepo::get_by_path(&conn, &vol, "praia.png")
+        .expect("get asset")
+        .expect("asset exists");
+
+    let stages = StageStatusRepo::list_for_asset(&conn, asset.id).expect("list stages");
+    let tags = stages
+        .iter()
+        .find(|record| record.stage == "tags")
+        .expect("tags stage must be recorded");
+    assert_eq!(tags.status, "skipped");
+    assert_eq!(
+        tags.error.as_deref(),
+        Some("tagger_model_unavailable"),
+        "the skip reason must be honest"
+    );
+    assert!(tags.model_id.is_none());
+
+    let tag_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM asset_tags WHERE asset_id = ?1",
+            rusqlite::params![asset.id],
+            |r| r.get(0),
+        )
+        .expect("count tags");
+    assert_eq!(tag_rows, 0, "no tag may be written without real evidence");
+    drop(conn);
+
+    db.shutdown().expect("shutdown");
+}
+
+fn workspace_models_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root")
+        .join("models")
+}
+
+/// Spawns the DB/vector index for `temp` and wraps `manager` in an orchestrator.
+fn orchestrator_with_manager(
+    temp: &TempDir,
+    profile: IngestProfile,
+    manager: Arc<uv_ml::OrtModelManager>,
+) -> (IngestOrchestrator, uv_db::DbHandle, Arc<SqliteVecIndex>) {
+    let db_path = temp.path.join("library.db");
+    let cache_dir = temp.path.join("cache");
+    let db = DbWriterActor::spawn(&db_path, WriterConfig::default()).expect("spawn db writer");
+    let vec_index = Arc::new(SqliteVecIndex::open(&db_path).expect("open vec index"));
+    let config = IngestConfig::with_profile(cache_dir, profile);
+    let orch =
+        IngestOrchestrator::with_model_manager(db.clone(), Arc::clone(&vec_index), config, manager);
+    (orch, db, vec_index)
+}
+
+/// Orchestrator whose model manager can never load weights: the deterministic offline backend.
+///
+/// `IngestOrchestrator::new` resolves `%LOCALAPPDATA%\UltraVision\models`, which may contain real
+/// weights on a developer machine; this keeps the "no real model" contract tests hermetic.
+fn orchestrator_without_models(
+    temp: &TempDir,
+    profile: IngestProfile,
+) -> (IngestOrchestrator, uv_db::DbHandle, Arc<SqliteVecIndex>) {
+    let manager = Arc::new(uv_ml::OrtModelManager::new(uv_ml::ModelManagerConfig {
+        models_dir: Some(temp.path.join("missing-models")),
+        manifest: None,
+        load_policy: uv_ml::ModelLoadPolicy::DeterministicFallback,
+        ..Default::default()
+    }));
+    orchestrator_with_manager(temp, profile, manager)
+}
+
+/// Builds an orchestrator over the workspace SigLIP weights with `StrictManifest`, or `None` when
+/// they are not installed (CI stays hermetic).
+fn real_tagger_orchestrator(
+    temp: &TempDir,
+) -> Option<(IngestOrchestrator, uv_db::DbHandle, Arc<SqliteVecIndex>)> {
+    let models_dir = workspace_models_dir();
+    for file in ["manifest.json", "vision/model.onnx", "text/model.onnx"] {
+        if !models_dir.join(file).is_file() {
+            return None;
+        }
+    }
+    let manifest = uv_ml::ModelManifest::load(&models_dir.join("manifest.json")).ok()?;
+    let manager = Arc::new(uv_ml::OrtModelManager::new(uv_ml::ModelManagerConfig {
+        models_dir: Some(models_dir),
+        manifest: Some(manifest),
+        load_policy: uv_ml::ModelLoadPolicy::StrictManifest,
+        ..Default::default()
+    }));
+    Some(orchestrator_with_manager(
+        temp,
+        IngestProfile::Full,
+        manager,
+    ))
+}
+
+/// F3.3 end to end with the real SigLIP weights: the `tag` job stores AI tags carrying the
+/// versioned scorer id and never writes a manual tag.
+#[test]
+fn real_tag_job_writes_versioned_asset_tags() {
+    let temp = TempDir::new("real_tag");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    write_unique_png(&root.join("praia.png"), 31, 0);
+
+    let Some((orch, db, _vec_index)) = real_tagger_orchestrator(&temp) else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    let stats = orch.ingest_root(&root, &cancel, None).expect("real ingest");
+    assert!(stats.tags_written >= 1, "the tagger must store AI tags");
+
+    let conn = db.read_conn().expect("read");
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let asset = AssetRepo::get_by_path(&conn, &vol, "praia.png")
+        .expect("get asset")
+        .expect("asset exists");
+
+    let stages = StageStatusRepo::list_for_asset(&conn, asset.id).expect("list stages");
+    let tag_stage = stages
+        .iter()
+        .find(|record| record.stage == "tags")
+        .expect("tags stage");
+    assert_eq!(tag_stage.status, "done");
+    assert!(
+        tag_stage
+            .model_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("siglip2-base-224@")),
+        "unexpected tag provenance {:?}",
+        tag_stage.model_id
+    );
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.name, at.source, at.model_id
+             FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+             WHERE at.asset_id = ?1 ORDER BY t.name",
+        )
+        .expect("prepare tags");
+    let rows: Vec<(String, String, Option<String>)> = stmt
+        .query_map(rusqlite::params![asset.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .expect("query tags")
+        .collect::<Result<_, _>>()
+        .expect("collect tags");
+    assert!(!rows.is_empty(), "the tag job must write asset_tags");
+    for (name, source, model_id) in &rows {
+        assert_eq!(source, "ai", "tag {name:?} must be AI-sourced");
+        let model_id = model_id.as_deref().unwrap_or_default();
+        assert!(
+            model_id.starts_with("siglip2-base-224@"),
+            "tag {name:?} must carry the versioned scorer id, got {model_id:?}"
+        );
+    }
+    drop(stmt);
+    drop(conn);
+
     db.shutdown().expect("shutdown");
 }
 
