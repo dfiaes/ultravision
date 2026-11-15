@@ -12,7 +12,10 @@ use uv_app::service::{
     AppService, AppServiceConfig, AssetStages, CatalogAsset, CatalogDbStore, FaceSnippet,
     LibraryCatalog, StageProvenance, StageStatus,
 };
-use uv_core::{AppCommand, AppEvent, AssetKind, LibraryId, model_ids};
+use uv_core::{
+    AppCommand, AppEvent, AssetFilter, AssetKind, LibraryId, SearchMode, SearchRequest,
+    SearchToken, model_ids,
+};
 
 struct TempWorkspace {
     path: PathBuf,
@@ -458,6 +461,207 @@ fn app_service_opens_a_database_backed_library_without_json() {
         |asset| asset.file_name == "praia.jpg" && asset.ai_tags == vec!["oceano", "pôr do sol"]
     ));
     reopened.shutdown().expect("shutdown reopened service");
+}
+
+/// Runs one search and drains events until its `SearchFinished`.
+fn run_search(service: &AppService, token: SearchToken, query: &str) -> Vec<AppEvent> {
+    service
+        .send(AppCommand::Search {
+            token,
+            request: SearchRequest {
+                query: query.to_owned(),
+                mode: SearchMode::Fast,
+                filters: AssetFilter::default(),
+                limit: 20,
+                group_into_moments: false,
+            },
+        })
+        .expect("send search");
+    collect_events_until(service, Duration::from_secs(10), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::SearchFinished { token: t, .. } if *t == token))
+    })
+}
+
+/// F2.6: with `library.db` present the app search must run through the `SearchOrchestrator`
+/// (DB FTS5) instead of the in-memory BM25/text blob pipeline.
+#[test]
+fn app_search_runs_through_the_db_orchestrator() {
+    let workspace = TempWorkspace::new("search_orchestrator");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    let mut catalog = sample_catalog(&root);
+    // Catalog ids deliberately differ from the DB row ids, exactly like an F2.3 `library.json`
+    // import: search runs in the DB, so the app must map results back to catalog ids.
+    catalog.assets[0].id = 101;
+    catalog.assets[1].id = 202;
+    catalog.next_asset_id = 203;
+    let db_path = lib_dir.join("library.db");
+    let store = CatalogDbStore::new(&db_path);
+    store.save(&catalog).expect("save catalog to library.db");
+    assert!(
+        !lib_dir.join("library.json").is_file(),
+        "the search test must not depend on library.json"
+    );
+
+    // A note lives only in `library.db`: `CatalogAsset` has no note field and `text_blob` is
+    // rebuilt without it. Finding this word therefore proves the result came from the DB FTS
+    // and not from the in-memory blob/BM25 fallback.
+    let photo_db_id: i64 = {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db");
+        let photo_id = conn
+            .query_row(
+                "SELECT id FROM assets WHERE rel_path = 'praia.jpg'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("photo row id");
+        uv_db::AssetRepo::set_note(
+            &conn,
+            photo_id,
+            Some("girassol dourado no campo"),
+            uv_db::now_unix_ms(),
+        )
+        .expect("write note");
+        photo_id
+    };
+    assert_ne!(
+        photo_db_id, 101,
+        "the DB row id must differ from the catalog id for the remap to be exercised"
+    );
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        // The DB orchestrator embeds with the deterministic offline fallback; no real model needed.
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("send open library");
+    let opened = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    assert!(
+        opened
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. })),
+        "library must open from the DB: {opened:?}"
+    );
+
+    // 1. A word from the verified caption ("uma praia ao pôr do sol") must match asset 1.
+    let token = SearchToken(301);
+    let events = run_search(&service, token, "praia");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::SearchStarted { token: t } if *t == token)),
+        "SearchStarted must be forwarded: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::SearchPartial { token: t, .. } if *t == token)),
+        "SearchPartial must be forwarded: {events:?}"
+    );
+    let finished = events
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::SearchFinished {
+                token: t,
+                items,
+                channels,
+                ..
+            } if *t == token => Some((items.clone(), *channels)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("SearchFinished must be forwarded: {events:?}"));
+    assert_eq!(finished.0.len(), 1, "caption word must match one asset");
+    assert_eq!(
+        finished.0[0].asset, 101,
+        "caption match must be the photo, remapped to its catalog id"
+    );
+    assert_eq!(finished.0[0].kind, AssetKind::Photo);
+    assert!(
+        finished.1.fts_hits >= 1,
+        "the FTS5 channel must be the source of the hit: {:?}",
+        finished.1
+    );
+
+    // 2. A query with no correspondence must come back empty.
+    let token = SearchToken(302);
+    let events = run_search(&service, token, "zebra hipopotamo quasar");
+    let empty = events.iter().find_map(|event| match event {
+        AppEvent::SearchFinished {
+            token: t, items, ..
+        } if *t == token => Some(items.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        empty.as_deref(),
+        Some(&[][..]),
+        "a query without matches must finish with an empty list"
+    );
+
+    // 3. The note-only word proves the orchestrator path (the in-memory blob never saw it).
+    let token = SearchToken(303);
+    let events = run_search(&service, token, "girassol");
+    let note_hit = events.iter().find_map(|event| match event {
+        AppEvent::SearchFinished {
+            token: t, items, ..
+        } if *t == token => Some(items.clone()),
+        _ => None,
+    });
+    let note_hit = note_hit.unwrap_or_else(|| panic!("SearchFinished missing: {events:?}"));
+    assert_eq!(
+        note_hit.len(),
+        1,
+        "DB note word must match exactly one asset"
+    );
+    assert_eq!(
+        note_hit[0].asset, 101,
+        "DB row id {photo_db_id} must be mapped back to the catalog id 101"
+    );
+
+    // The orchestrator also records local search telemetry, which the in-memory path never does.
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db for telemetry");
+        let logged: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM search_events WHERE query = 'girassol'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read search_events");
+        assert_eq!(logged, 1, "the orchestrator must log the search event");
+    }
+
+    // A stray cancel must not disturb the actor: the next search still works.
+    service
+        .send(AppCommand::CancelSearch {
+            token: SearchToken(999),
+        })
+        .expect("cancel unknown token");
+    let token = SearchToken(304);
+    let events = run_search(&service, token, "praia");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AppEvent::SearchFinished { token: t, items, .. } if *t == token && items.len() == 1
+        )),
+        "the service must stay healthy after a stray cancel: {events:?}"
+    );
+    let snapshot = service.snapshot();
+    assert_eq!(snapshot.assets.len(), 2);
+
+    service.shutdown().expect("shutdown service");
 }
 
 #[test]

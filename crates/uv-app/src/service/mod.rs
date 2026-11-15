@@ -1183,6 +1183,22 @@ struct SearchTokensCache {
     avgdl: f32,
 }
 
+/// Keeps `active_searches` honest: the token is removed on every exit path of `search`
+/// (success, cancellation, early return or error), so the UI can never cancel a stale token.
+struct ActiveSearchGuard {
+    searches: Arc<Mutex<HashMap<SearchToken, CancelToken>>>,
+    token: SearchToken,
+}
+
+impl Drop for ActiveSearchGuard {
+    fn drop(&mut self) {
+        self.searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.token);
+    }
+}
+
 struct ServiceActor {
     config: AppServiceConfig,
     event_tx: Sender<AppEvent>,
@@ -3218,6 +3234,71 @@ impl ServiceActor {
         doc
     }
 
+    /// Runs the DB-backed [`SearchOrchestrator`] and guarantees a terminal event.
+    ///
+    /// The orchestrator already emits `SearchStarted`, `SearchPartial` and (on success)
+    /// `SearchFinished`. Errors and cancellations can abort it in the middle, so this wrapper
+    /// forwards whatever came through and closes the token with `SearchFinished` if the
+    /// orchestrator did not. A cancelled search is a normal outcome, not an error for the UI.
+    fn search_through_orchestrator(
+        &self,
+        orchestrator: &SearchOrchestrator,
+        request: &SearchRequest,
+        token: SearchToken,
+        cancel: &CancelToken,
+        started: Instant,
+    ) -> Result<(), UvError> {
+        let event_tx = self.event_tx.clone();
+        // Search runs inside `library.db`, so `Moment.asset` carries the DB row id. The UI keys
+        // assets by the catalog id restored from `uv.catalog.asset_ids`, so remap before emitting.
+        let catalog_ids = self
+            .catalog_db
+            .as_ref()
+            .map(CatalogDbStore::asset_id_map)
+            .unwrap_or_default();
+        let mut saw_started = false;
+        let mut saw_finished = false;
+        let mut last_items: Vec<Moment> = Vec::new();
+        let result = {
+            let mut forward = |mut event: AppEvent| {
+                let is_finished = matches!(event, AppEvent::SearchFinished { .. });
+                match &mut event {
+                    AppEvent::SearchStarted { .. } => saw_started = true,
+                    AppEvent::SearchPartial { items, .. }
+                    | AppEvent::SearchFinished { items, .. } => {
+                        saw_finished = saw_finished || is_finished;
+                        for moment in items.iter_mut() {
+                            if let Some(catalog_id) = catalog_ids.get(&moment.asset) {
+                                moment.asset = *catalog_id;
+                            }
+                        }
+                        last_items.clone_from(items);
+                    }
+                    _ => {}
+                }
+                let _ = event_tx.send(event);
+            };
+            orchestrator.search(request, token, cancel, &mut forward)
+        };
+
+        if !saw_started {
+            let _ = event_tx.send(AppEvent::SearchStarted { token });
+        }
+        if !saw_finished {
+            let _ = event_tx.send(AppEvent::SearchFinished {
+                token,
+                items: last_items,
+                took_ms: started.elapsed().as_millis() as u64,
+                channels: ChannelStats::default(),
+            });
+        }
+
+        match result {
+            Ok(_) | Err(UvError::Cancelled) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn search(&mut self, request: SearchRequest, token: SearchToken) -> Result<(), UvError> {
         let started = Instant::now();
         let cancel = CancelToken::new();
@@ -3225,19 +3306,17 @@ impl ServiceActor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(token, cancel.clone());
+        // The token leaves `active_searches` on every exit path, including `?`/early returns.
+        let _registration = ActiveSearchGuard {
+            searches: Arc::clone(&self.active_searches),
+            token,
+        };
 
-        if let Some(orch) = &self.search_orchestrator
-            && self.catalog.as_ref().is_none_or(|c| c.assets.is_empty())
-        {
-            let mut forward = |ev: AppEvent| {
-                let _ = self.event_tx.send(ev);
-            };
-            let res = orch.search(&request, token, &cancel, &mut forward);
-            self.active_searches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&token);
-            return res.map(|_| ());
+        // F2.6: whenever `library.db` exists the DB `SearchOrchestrator` is the single search
+        // path (FTS5 + vectors + RRF + telemetry). The legacy in-memory BM25/visual pipeline
+        // below is only a fallback for JSON-only libraries without a database.
+        if let Some(orch) = &self.search_orchestrator {
+            return self.search_through_orchestrator(orch, &request, token, &cancel, started);
         }
 
         self.emit(AppEvent::SearchStarted { token });
@@ -3539,10 +3618,6 @@ impl ServiceActor {
         });
 
         if cancel.is_cancelled() {
-            self.active_searches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&token);
             self.emit(AppEvent::SearchFinished {
                 token,
                 items: partial_moments,
@@ -3732,11 +3807,6 @@ impl ServiceActor {
             }
         }
         final_items.truncate(request.limit.max(1));
-
-        self.active_searches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&token);
 
         self.emit(AppEvent::SearchFinished {
             token,

@@ -33,6 +33,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 use uv_core::{
@@ -111,12 +112,17 @@ struct LoadedAsset {
 /// Durable `library.db` store for the app catalog.
 pub struct CatalogDbStore {
     db_path: std::path::PathBuf,
+    /// `db asset id -> catalog asset id` as last written by [`CatalogDbStore::save`] or read by
+    /// [`CatalogDbStore::load`]. Search runs inside the DB and returns row ids, while the app and
+    /// the UI key assets by the catalog id that survived the JSON -> DB import (F2.3/F2.6).
+    asset_ids: RwLock<HashMap<AssetId, AssetId>>,
 }
 
 impl CatalogDbStore {
     pub fn new(db_path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             db_path: db_path.into(),
+            asset_ids: RwLock::new(HashMap::new()),
         }
     }
 
@@ -125,11 +131,30 @@ impl CatalogDbStore {
         &self.db_path
     }
 
+    /// Returns the `db asset id -> catalog asset id` map of the last load/save.
+    ///
+    /// An empty map means "ids are used as-is" (fresh library, nothing remapped yet).
+    #[must_use]
+    pub fn asset_id_map(&self) -> HashMap<AssetId, AssetId> {
+        self.asset_ids
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_asset_id_map(&self, map: HashMap<AssetId, AssetId>) {
+        *self
+            .asset_ids
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = map;
+    }
+
     /// Rebuilds the in-memory catalog from `library.db`.
     pub fn load(&self) -> Result<LibraryCatalog, UvError> {
         let conn = uv_db::open_rw(&self.db_path)?;
         let meta = read_meta(&conn);
         let id_map = read_asset_id_map(&conn);
+        self.set_asset_id_map(id_map.clone());
 
         let mut volumes: Vec<VolumeRecord> = VolumeRepo::list(&conn)?;
         volumes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -389,6 +414,7 @@ impl CatalogDbStore {
         write_asset_id_map(&tx, &asset_id_map)?;
 
         tx.commit().map_err(db_err)?;
+        self.set_asset_id_map(asset_id_map);
         Ok(())
     }
 }
