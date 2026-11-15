@@ -33,6 +33,41 @@ fn display_clean_path(path: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
 }
 
+fn caption_preview(caption: &str) -> String {
+    if caption.chars().count() > 40 {
+        let truncated: String = caption.chars().take(38).collect();
+        format!("\"{truncated}…\"")
+    } else {
+        format!("\"{caption}\"")
+    }
+}
+
+fn confirm_reindex_message(total: usize, root: Option<&Path>) -> String {
+    match root {
+        Some(root) => format!(
+            "Reindexar do zero {total} mídia(s) em {}? Estrelas, favoritos e tags manuais são preservados.",
+            display_clean_path(root)
+        ),
+        None => format!(
+            "Reindexar do zero {total} mídia(s) da biblioteca? Estrelas, favoritos e tags manuais são preservados."
+        ),
+    }
+}
+
+fn confirm_remove_root_message(path: &Path, indexed: usize, remove_assets: bool) -> String {
+    if remove_assets {
+        format!(
+            "Remover {} da biblioteca e apagar {indexed} item(ns) indexado(s) (miniaturas e entradas do catálogo)? Os arquivos originais no disco NÃO são apagados.",
+            display_clean_path(path)
+        )
+    } else {
+        format!(
+            "Ejetar {} da biblioteca? {indexed} item(ns) indexado(s) e o cache são mantidos. Os arquivos originais no disco NÃO são apagados.",
+            display_clean_path(path)
+        )
+    }
+}
+
 /// Active left-sidebar view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarSection {
@@ -462,6 +497,36 @@ impl Default for SearchResultsState {
 }
 
 /// Interactive desktop GUI controller implementing `eframe::App`.
+/// Destructive action waiting for explicit user confirmation.
+#[derive(Clone, Debug)]
+struct PendingConfirmation {
+    title: String,
+    message: String,
+    confirm_label: String,
+    action: ConfirmAction,
+}
+
+#[derive(Clone, Debug)]
+enum ConfirmAction {
+    Reindex {
+        library: uv_core::LibraryId,
+        root: Option<PathBuf>,
+    },
+    RemoveRoot {
+        library: uv_core::LibraryId,
+        path: PathBuf,
+        remove_assets: bool,
+    },
+    ReprocessAi,
+    PurgeUnusedCache {
+        library: uv_core::LibraryId,
+    },
+    ClearThumbCache,
+    EjectVolume {
+        mount_path: PathBuf,
+    },
+}
+
 pub struct UltraVisionGui {
     service: AppService,
     snapshot: UiSnapshot,
@@ -511,6 +576,7 @@ pub struct UltraVisionGui {
     remove_root_delete_assets: bool,
     settings_draft: Option<RuntimeSettings>,
     show_search_help: bool,
+    confirmation: Option<PendingConfirmation>,
 }
 
 impl UltraVisionGui {
@@ -574,6 +640,7 @@ impl UltraVisionGui {
             remove_root_delete_assets: true,
             settings_draft: None,
             show_search_help: false,
+            confirmation: None,
         }
     }
 
@@ -1445,11 +1512,15 @@ impl UltraVisionGui {
                         .clicked()
                         && let Some(lib) = self.snapshot.library_id.clone()
                     {
-                        let _ = self.service.send(AppCommand::ReindexLibrary {
-                            library: lib,
-                            root: None,
+                        self.request_confirmation(PendingConfirmation {
+                            title: "Reindexar tudo".into(),
+                            message: confirm_reindex_message(self.snapshot.assets.len(), None),
+                            confirm_label: "Reindexar".into(),
+                            action: ConfirmAction::Reindex {
+                                library: lib,
+                                root: None,
+                            },
                         });
-                        self.set_toast("Reindexando biblioteca completa do zero...");
                     }
                 });
 
@@ -1491,14 +1562,18 @@ impl UltraVisionGui {
                                 .clicked()
                                 && let Some(lib) = self.snapshot.library_id.clone()
                             {
-                                let _ = self.service.send(AppCommand::ReindexLibrary {
-                                    library: lib,
-                                    root: Some(root.clone()),
+                                self.request_confirmation(PendingConfirmation {
+                                    title: "Reindexar pasta".into(),
+                                    message: confirm_reindex_message(
+                                        self.count_assets_under(&root),
+                                        Some(&root),
+                                    ),
+                                    confirm_label: "Reindexar".into(),
+                                    action: ConfirmAction::Reindex {
+                                        library: lib,
+                                        root: Some(root.clone()),
+                                    },
                                 });
-                                self.set_toast(format!(
-                                    "Reindexando do zero: {}",
-                                    display_clean_path(&root)
-                                ));
                             }
                             if ui
                                 .small_button("⏏")
@@ -1508,15 +1583,20 @@ impl UltraVisionGui {
                                 .clicked()
                                 && let Some(lib) = self.snapshot.library_id.clone()
                             {
-                                let _ = self.service.send(AppCommand::RemoveRoot {
-                                    library: lib,
-                                    path: root.clone(),
-                                    remove_assets: false,
+                                self.request_confirmation(PendingConfirmation {
+                                    title: "Ejetar pasta".into(),
+                                    message: confirm_remove_root_message(
+                                        &root,
+                                        self.count_assets_under(&root),
+                                        false,
+                                    ),
+                                    confirm_label: "Ejetar".into(),
+                                    action: ConfirmAction::RemoveRoot {
+                                        library: lib,
+                                        path: root.clone(),
+                                        remove_assets: false,
+                                    },
                                 });
-                                self.set_toast(format!(
-                                    "Pasta ejetada da biblioteca (cache mantido): {}",
-                                    display_clean_path(&root)
-                                ));
                             }
                         });
                     }
@@ -1532,8 +1612,15 @@ impl UltraVisionGui {
                     )
                     .clicked()
                 {
-                    self.service.reprocess_all_ai();
-                    self.set_toast("Reprocessando IA em todas as mídias...");
+                    self.request_confirmation(PendingConfirmation {
+                        title: "Reprocessar IA".into(),
+                        message: format!(
+                            "Reprocessar IA em {} mídia(s)? OCR, fala, embeddings e rostos serão recalculados; estrelas, favoritos e tags são preservados.",
+                            self.snapshot.assets.len()
+                        ),
+                        confirm_label: "Reprocessar".into(),
+                        action: ConfirmAction::ReprocessAi,
+                    });
                 }
 
                 if self.scan_total > 0 && self.scan_done < self.scan_total {
@@ -2387,11 +2474,7 @@ impl UltraVisionGui {
                                                     );
                                                 }
                                                 if let Some(caption) = &asset.ai_caption {
-                                                    let preview = if caption.len() > 40 {
-                                                        format!("\"{}…\"", &caption[..38])
-                                                    } else {
-                                                        format!("\"{caption}\"")
-                                                    };
+                                                    let preview = caption_preview(caption);
                                                     ui.label(
                                                         RichText::new(preview)
                                                             .italics()
@@ -3321,14 +3404,18 @@ impl UltraVisionGui {
                         .clicked()
                         && let Some(lib) = self.snapshot.library_id.clone()
                     {
-                        let _ = self.service.send(AppCommand::ReindexLibrary {
-                            library: lib,
-                            root: Some(root.clone()),
+                        self.request_confirmation(PendingConfirmation {
+                            title: "Reindexar pasta".into(),
+                            message: confirm_reindex_message(
+                                self.count_assets_under(&root),
+                                Some(&root),
+                            ),
+                            confirm_label: "Reindexar".into(),
+                            action: ConfirmAction::Reindex {
+                                library: lib,
+                                root: Some(root.clone()),
+                            },
                         });
-                        self.set_toast(format!(
-                            "Reindexando do zero: {}",
-                            display_clean_path(&root)
-                        ));
                     }
                     if ui
                         .small_button("⏏")
@@ -3338,23 +3425,26 @@ impl UltraVisionGui {
                         .clicked()
                         && let Some(lib) = self.snapshot.library_id.clone()
                     {
-                        let _ = self.service.send(AppCommand::RemoveRoot {
-                            library: lib,
-                            path: root.clone(),
-                            remove_assets: self.remove_root_delete_assets,
+                        let remove_assets = self.remove_root_delete_assets;
+                        self.request_confirmation(PendingConfirmation {
+                            title: if remove_assets {
+                                "Remover pasta da biblioteca"
+                            } else {
+                                "Ejetar pasta"
+                            }
+                            .into(),
+                            message: confirm_remove_root_message(
+                                &root,
+                                self.count_assets_under(&root),
+                                remove_assets,
+                            ),
+                            confirm_label: if remove_assets { "Remover" } else { "Ejetar" }.into(),
+                            action: ConfirmAction::RemoveRoot {
+                                library: lib,
+                                path: root.clone(),
+                                remove_assets,
+                            },
                         });
-                        let msg = if self.remove_root_delete_assets {
-                            format!(
-                                "Pasta removida da biblioteca: {}",
-                                display_clean_path(&root)
-                            )
-                        } else {
-                            format!(
-                                "Pasta ejetada da biblioteca (cache mantido): {}",
-                                display_clean_path(&root)
-                            )
-                        };
-                        self.set_toast(msg);
                     }
                 });
             }
@@ -3384,10 +3474,17 @@ impl UltraVisionGui {
                                 .on_hover_text("Solicitar ejeção segura deste volume no Windows (as mídias indexadas e o cache são preservados na biblioteca)")
                                 .clicked()
                         {
-                            let _ = self.service.send(AppCommand::EjectVolume {
-                                mount_path: m.clone(),
+                            self.request_confirmation(PendingConfirmation {
+                                title: "Ejetar volume".into(),
+                                message: format!(
+                                    "Solicitar a ejeção segura de {} ({})? A biblioteca e o cache são preservados.",
+                                    vol.label, vol.id
+                                ),
+                                confirm_label: "Ejetar".into(),
+                                action: ConfirmAction::EjectVolume {
+                                    mount_path: m.clone(),
+                                },
                             });
-                            self.set_toast(format!("Ejeção solicitada para {}", display_clean_path(m)));
                         }
                     }
                 });
@@ -3668,11 +3765,15 @@ impl UltraVisionGui {
                         .clicked()
                         && let Some(lib) = self.snapshot.library_id.clone()
                     {
-                        let _ = self.service.send(AppCommand::ReindexLibrary {
-                            library: lib,
-                            root: None,
+                        self.request_confirmation(PendingConfirmation {
+                            title: "Reindexar biblioteca completa".into(),
+                            message: confirm_reindex_message(self.snapshot.assets.len(), None),
+                            confirm_label: "Reindexar".into(),
+                            action: ConfirmAction::Reindex {
+                                library: lib,
+                                root: None,
+                            },
                         });
-                        self.set_toast("Reindexação completa da biblioteca iniciada.");
                     }
                 });
 
@@ -3704,10 +3805,16 @@ impl UltraVisionGui {
                     .clicked()
                     && let Some(lib) = self.snapshot.library_id.clone()
                 {
-                    let _ = self.service.send(AppCommand::PurgeUnusedIndexCache { library: lib });
-                    self.snapshot.detached_asset_count = 0;
-                    self.snapshot.unused_cache_bytes = 0;
-                    self.set_toast("Arquivos de indexação não utilizados limpos com sucesso.");
+                    self.request_confirmation(PendingConfirmation {
+                        title: "Limpar indexação não utilizada".into(),
+                        message: format!(
+                            "Excluir {} registro(s) desanexado(s) e apagar miniaturas órfãs ({} em cache)? Os arquivos originais não são tocados.",
+                            self.snapshot.detached_asset_count,
+                            format_file_size(self.snapshot.unused_cache_bytes)
+                        ),
+                        confirm_label: "Limpar".into(),
+                        action: ConfirmAction::PurgeUnusedCache { library: lib },
+                    });
                 }
             });
 
@@ -3758,9 +3865,12 @@ impl UltraVisionGui {
                         .on_hover_text("Remove miniaturas em disco; serão regeneradas na próxima reindexação")
                         .clicked()
                     {
-                        self.service.clear_thumb_cache();
-                        self.thumb_pool.clear();
-                        self.set_toast("Cache de miniaturas limpo.");
+                        self.request_confirmation(PendingConfirmation {
+                            title: "Limpar cache de miniaturas".into(),
+                            message: "Apagar as miniaturas em disco? Elas serão regeneradas na próxima indexação; nada da biblioteca é perdido.".into(),
+                            confirm_label: "Limpar".into(),
+                            action: ConfirmAction::ClearThumbCache,
+                        });
                     }
                     if ui
                         .button("🔁 Reconstruir Índices de Busca")
@@ -3775,8 +3885,15 @@ impl UltraVisionGui {
                         .on_hover_text("Reextrai OCR, fala, embeddings e rostos de toda a biblioteca usando os modelos ONNX ativos")
                         .clicked()
                     {
-                        self.service.reprocess_all_ai();
-                        self.set_toast("Reprocessando IA em todas as mídias...");
+                        self.request_confirmation(PendingConfirmation {
+                            title: "Reprocessar IA".into(),
+                            message: format!(
+                                "Reprocessar IA em {} mídia(s)? OCR, fala, embeddings e rostos serão recalculados; estrelas, favoritos e tags são preservados.",
+                                self.snapshot.assets.len()
+                            ),
+                            confirm_label: "Reprocessar".into(),
+                            action: ConfirmAction::ReprocessAi,
+                        });
                     }
                 });
             });
@@ -4344,6 +4461,117 @@ impl UltraVisionGui {
     }
 }
 
+impl UltraVisionGui {
+    fn request_confirmation(&mut self, confirmation: PendingConfirmation) {
+        self.confirmation = Some(confirmation);
+    }
+
+    fn count_assets_under(&self, root: &Path) -> usize {
+        self.snapshot
+            .assets
+            .iter()
+            .filter(|asset| asset.path.starts_with(root))
+            .count()
+    }
+
+    fn execute_confirmed(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::Reindex { library, root } => {
+                let _ = self.service.send(AppCommand::ReindexLibrary {
+                    library,
+                    root: root.clone(),
+                });
+                self.set_toast(match root {
+                    Some(root) => format!("Reindexando do zero: {}", display_clean_path(&root)),
+                    None => "Reindexando biblioteca completa do zero...".to_owned(),
+                });
+            }
+            ConfirmAction::RemoveRoot {
+                library,
+                path,
+                remove_assets,
+            } => {
+                let _ = self.service.send(AppCommand::RemoveRoot {
+                    library,
+                    path: path.clone(),
+                    remove_assets,
+                });
+                self.set_toast(if remove_assets {
+                    format!(
+                        "Pasta removida da biblioteca: {}",
+                        display_clean_path(&path)
+                    )
+                } else {
+                    format!(
+                        "Pasta ejetada da biblioteca (cache mantido): {}",
+                        display_clean_path(&path)
+                    )
+                });
+            }
+            ConfirmAction::ReprocessAi => {
+                self.service.reprocess_all_ai();
+                self.set_toast("Reprocessando IA em todas as mídias...");
+            }
+            ConfirmAction::PurgeUnusedCache { library } => {
+                let _ = self
+                    .service
+                    .send(AppCommand::PurgeUnusedIndexCache { library });
+                self.snapshot.detached_asset_count = 0;
+                self.snapshot.unused_cache_bytes = 0;
+                self.set_toast("Arquivos de indexação não utilizados limpos com sucesso.");
+            }
+            ConfirmAction::ClearThumbCache => {
+                self.service.clear_thumb_cache();
+                self.thumb_pool.clear();
+                self.set_toast("Cache de miniaturas limpo.");
+            }
+            ConfirmAction::EjectVolume { mount_path } => {
+                let _ = self.service.send(AppCommand::EjectVolume {
+                    mount_path: mount_path.clone(),
+                });
+                self.set_toast(format!(
+                    "Ejeção solicitada para {}",
+                    display_clean_path(&mount_path)
+                ));
+            }
+        }
+    }
+
+    fn render_confirmation_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.confirmation.clone() else {
+            return;
+        };
+
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let modal = egui::Modal::new(egui::Id::new("uv-confirmation-modal")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading(&pending.title);
+            ui.add_space(6.0);
+            ui.label(&pending.message);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancelar").clicked() {
+                    cancelled = true;
+                }
+                if ui
+                    .button(RichText::new(&pending.confirm_label).strong())
+                    .clicked()
+                {
+                    confirmed = true;
+                }
+            });
+        });
+
+        if confirmed {
+            self.confirmation = None;
+            self.execute_confirmed(pending.action);
+        } else if cancelled || modal.should_close() {
+            self.confirmation = None;
+        }
+    }
+}
+
 impl eframe::App for UltraVisionGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_service_events();
@@ -4357,6 +4585,7 @@ impl eframe::App for UltraVisionGui {
         self.render_central(ctx);
         self.render_player_modal(ctx);
         self.render_command_palette(ctx);
+        self.render_confirmation_modal(ctx);
 
         if self.scan_done < self.scan_total || self.search_state.in_flight {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -4377,6 +4606,34 @@ mod tests {
         assert_eq!(format_file_size(1536), "1.5 KB");
         assert_eq!(format_file_size(1024 * 1024), "1.0 MB");
         assert_eq!(format_file_size(1024 * 1024 * 1024 * 3), "3.0 GB");
+    }
+
+    #[test]
+    fn caption_preview_is_utf8_safe() {
+        let accents = "á".repeat(39);
+        assert_eq!(caption_preview(&accents), format!("\"{accents}\""));
+
+        let long = "Ação rápida com coração e emoji 😀😀😀😀😀😀😀😀😀😀😀😀";
+        let preview = caption_preview(long);
+        assert!(preview.starts_with('"'));
+        assert!(preview.ends_with("…\""));
+        assert_eq!(preview.chars().count(), 41);
+    }
+
+    #[test]
+    fn confirmation_messages_include_scope_and_preservation() {
+        let msg = confirm_reindex_message(1234, None);
+        assert!(msg.contains("1234"));
+        assert!(msg.contains("preservados"));
+
+        let path = PathBuf::from(r"C:\Fotos\2023");
+        let remove = confirm_remove_root_message(&path, 42, true);
+        assert!(remove.contains("42"));
+        assert!(remove.contains("NÃO são apagados"));
+
+        let eject = confirm_remove_root_message(&path, 7, false);
+        assert!(eject.contains("7"));
+        assert!(eject.contains("cache são mantidos"));
     }
 
     #[test]
