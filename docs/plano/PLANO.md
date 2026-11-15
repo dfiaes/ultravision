@@ -282,9 +282,9 @@ Legenda: **M** = modelo (`H` Haiku, `S` Sonnet). **Dep** = dependências.
 
 | ID | Tarefa | Arquivos | M | Dep |
 |---|---|---|---|---|
-| F3.1 | **Conjunto de avaliação real e sem vazamento:** 200–300 mídias do usuário, ~50 consultas (incluindo adultos e negativas), relevância graduada, conjunto congelado, nomes de arquivo neutros, split dev/test; `uv-cli eval` e o app usam o mesmo caminho; linha de base registrada | `uv-cli`, `uv-app` | S | F2.6 |
+| F3.1 | **Conjunto de avaliação real e sem vazamento:** 200–300 mídias do usuário, ~50 consultas (incluindo adultos, gírias PT-BR, inglês e negativas), relevância graduada, conjunto congelado, nomes de arquivo neutros, split dev/test; rótulos manuais do usuário no app + rotulagem dinâmica por IA; `uv-cli eval` e o app usam o mesmo caminho; linha de base registrada | `uv-cli`, `uv-app` | S | F2.6 |
 | F3.2 | SigLIP 2 em fp16, redução com antialias, score por sigmoid com `logit_scale`/`bias`; testar provider real (CUDA/DirectML/CPU); bump de `model_id` e reindexação por versão | `uv-ml`, `models/manifest.json` | S | F3.1 |
-| F3.3 | Tagger de vocabulário amplo primeiro por zero-shot SigLIP (milhares de tags, incluindo adultas/explicitas), calibração por tag no dev set, dicionário PT-BR com termo original; modelo dedicado só se recall/precisão não bastarem; eliminar confiança fixa `0.92` | `uv-ml`, `uv-ingest` | S | F3.1 |
+| F3.3 | Tagger dinâmico por zero-shot SigLIP, sem vocabulário fixo e sem censura (termos adultos, gírias PT-BR e inglês), calibração por tag no dev set, dicionário PT-BR com termo original; modelo dedicado só se recall/precisão não bastarem; eliminar confiança fixa `0.92` | `uv-ml`, `uv-ingest` | S | F3.1 |
 | F3.4 | Tags personalizadas: texto livre pontuado pelo SigLIP em toda a biblioteca, sem reindexar | `uv-search`, `uv-app` | S | F3.2 |
 | F3.5 | Legenda real: usar o decoder do Florence-2 que já está no manifest (`encoder_model`, `embed_tokens`, `decoder_model_merged`) ou VLM pequeno; rodar em GPU; guardar `model_id`; proibido legenda sintetizada por tags | `uv-ml` | S | F3.1 |
 | F3.6 | Fusão por RRF entre visual, legenda, FTS, OCR, fala e rosto; pesos ajustados no dev; reranker só para candidatos com evidência textual e só quando fizer sentido; remover a fusão própria do app | `uv-search`, `uv-index` | S | F2.6, F3.2 |
@@ -367,6 +367,8 @@ Legenda: **M** = modelo (`H` Haiku, `S` Sonnet). **Dep** = dependências.
 | F6.10 | Crash reporting e telemetria opt-in, desligados por padrão |
 
 > Se D7 impedir o CI remoto, ele volta para cá como F6.11, sem bloquear a Fase 0.
+>
+> **D11:** a Fase 6 é backlog condicional. O compromisso de entrega são as Fases 0–5; itens da F6 só entram se sobrar algo diretamente ligado a eles.
 
 ---
 
@@ -384,6 +386,8 @@ Legenda: **M** = modelo (`H` Haiku, `S` Sonnet). **Dep** = dependências.
 | D8 | Distribuição e licença dos modelos | Download sob demanda com SHA-256/BLAKE3; bundle offline opcional; revisar licenças antes de shipped | F3.2, F3.5 |
 | D9 | Hardware de referência das metas | Windows 11, 16 GB RAM, RTX 3060 6 GB ou equivalente DirectML, SSD NVMe; metas CPU-only separadas | Fases 1–4 |
 | D10 | Conteúdo adulto | Score local, filtro opcional desligado por padrão, sem censura e sem telemetria | F3.8 |
+| D11 | Escopo das fases | Fases 0–5 são o compromisso; F6 é backlog e só entra item diretamente ligado ao que sobrar | Fechamento |
+| D12 | Rotulagem da avaliação | Rótulos do usuário no app + rotulagem dinâmica por IA, sem vocabulário fixo, sem censura, com termos adultos, gírias PT-BR e inglês | F3.1, F3.3, F3.4 |
 
 Sem resposta, o orquestrador segue a recomendação e registra em `progresso/decisoes.md`.
 
