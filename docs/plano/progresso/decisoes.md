@@ -5,7 +5,7 @@
 
 | # | Data | Decisão | Motivo | Impacto |
 |---|---|---|---|---|
-| — | — | — | — | — |
+| O1 | 2026-11-14 | Estender `F0.12` de `uv-ml` para o workspace inteiro | Erros em `uv-app`/`uv-cli` só apareceram depois que `uv-ml` compilou; o aceite da fase exige clippy limpo | Correções mecânicas em 4 crates; nenhuma renuneração |
 
 ## Pendentes
 

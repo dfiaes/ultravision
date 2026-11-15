@@ -15,7 +15,7 @@
 | F0.9 | HEIC/HEIF/AVIF via FFmpeg ou AVIF; sem preview se falhar | S | pendente | — | — | — |
 | F0.10 | Confirmação com escopo em ações destrutivas | H | pendente | — | — | — |
 | F0.11 | `cargo fmt` no workspace | H | feito | d52cace | `fmt --check` ok; `cargo check --workspace --all-targets` ok | 19 arquivos `.rs`; diff só de formatação |
-| F0.12 | Corrigir 12 erros de clippy; investigar ocr/vad | S | pendente | — | — | — |
+| F0.12 | Corrigir 12 erros de clippy; investigar ocr/vad | S | feito | 9158496 | `clippy --workspace -D warnings` ok; 2 testes unitários novos; `check`/`fmt` ok | Escopo estendido ao workspace (~30 erros extras em uv-app/uv-cli); ocr/vad cobertos por testes |
 | F0.13 | Corrigir 8 violações de `cfg` + ADR do ORT | S | pendente | — | — | — |
 | F0.14 | Fixar toolchain | H | feito | c788fcc | `rustc 1.100.0`; override ativo; `fmt`/`check` ok | Toolchain exato instalado |
 | F0.15 | README e gate-m0 refletem o estado real | H | pendente | — | — | — |
