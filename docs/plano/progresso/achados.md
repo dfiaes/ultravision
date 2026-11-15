@@ -10,3 +10,6 @@
 | A3 | 2026-11-15 | `preview_unavailable` não é persistido no DB; o marcador “sem preview” da F0.9 reseta ao abrir em modo DB | `CatalogDbStore` não tem coluna | Reindexação de HEIC/AVIF pode voltar | Resolvido em `F2.13` |
 | A4 | 2026-11-15 | `locked_person` não é reconstruído ao carregar do DB | `faces` não tem flag; `face_feedback('assign')` não é lido | Fusões/atribuições fixadas podem se perder | Resolvido em `F2.13` |
 | A5 | 2026-11-15 | Cenas, OCR e transcrições não fazem round-trip no DB (sem repos de listagem) | `db_store.rs` TODO | Perda de evidências ao cortar o JSON | `F2.14` |
+| A6 | 2026-11-15 | Assets “detached” aparecem nas páginas do DB, mas não em `snapshot.assets` | `AssetRepo::list_page` não filtra status/detached | Grade e inspetor podem divergir | `F1.2`/`F2.5` follow-up |
+| A7 | 2026-11-15 | Com busca ativa, a grade volta ao catálogo completo; resultados não são paginados | `filtered_assets` usa `assets` quando há query | Busca em 50k ainda não é paginada | `F2.6` follow-up |
+| A8 | 2026-11-15 | Páginas não carregam vetores/embeddings nem OCR/transcrição/cenas; detalhes sob demanda pendentes | `CatalogDbStore::load_page` | Inspetor limitado no modo DB | `F1.2` |
