@@ -921,7 +921,10 @@ fn color_aspect_ratio_smart_folders_people_and_duplicates_work_end_to_end() {
 
     // 1. PT-BR parser extracts dominant_color and aspect_ratio cleanly
     let planner = DeterministicQueryPlanner::new();
-    let plan = planner.parse_detailed("fotos cor:azul verticais", &PlannerContext::default());
+    let plan = planner.parse_detailed(
+        "fotos cor:azul formato:verticais",
+        &PlannerContext::default(),
+    );
     assert_eq!(plan.plan.filters.dominant_color.as_deref(), Some("azul"));
     assert_eq!(
         plan.plan.filters.aspect_ratio.as_ref().and_then(|a| a.kind),
@@ -932,7 +935,7 @@ fn color_aspect_ratio_smart_folders_people_and_duplicates_work_end_to_end() {
     // 2. Search using parsed color + aspect filter hits only the blue portrait assets
     let blue_hits = orchestrator
         .search_sync(&SearchRequest {
-            query: "fotos cor:azul vertical".to_owned(),
+            query: "fotos cor:azul formato:vertical".to_owned(),
             ..Default::default()
         })
         .unwrap();
@@ -1018,6 +1021,47 @@ fn descriptive_words_preserved_without_filter_stripping_and_zero_censorship() {
         sem4.contains("lingerie"),
         "lingerie must remain in query: {sem4}"
     );
+
+    // 5. Ambiguous filters require an explicit prefix.
+    let bare_year = planner.parse_detailed("2023", &ctx);
+    assert!(bare_year.plan.filters.date.is_none());
+    let prefixed_year = planner.parse_detailed("ano:2023", &ctx);
+    assert!(prefixed_year.plan.filters.date.is_some());
+
+    let bare_tag = planner.parse_detailed("paisagem", &ctx);
+    assert!(bare_tag.plan.filters.tags.is_empty());
+    assert!(
+        bare_tag
+            .plan
+            .semantic_text
+            .as_deref()
+            .is_some_and(|text| text.contains("paisagem"))
+    );
+
+    let implicit_person = planner.parse_detailed("Carlos", &ctx);
+    assert_eq!(implicit_person.plan.filters.people, vec![201]);
+    assert!(
+        implicit_person
+            .plan
+            .lexical_terms
+            .iter()
+            .any(|term| term == "carlos")
+    );
+
+    let bare_deep = planner.parse_detailed("deep", &ctx);
+    assert_eq!(bare_deep.plan.mode, SearchMode::Fast);
+    let prefixed_deep = planner.parse_detailed("modo:deep", &ctx);
+    assert_eq!(prefixed_deep.plan.mode, SearchMode::Deep);
+
+    let bare_ocr = planner.parse_detailed("ocr", &ctx);
+    assert!(bare_ocr.plan.filters.has_text.is_none());
+    let prefixed_ocr = planner.parse_detailed("texto:ocr", &ctx);
+    assert_eq!(prefixed_ocr.plan.filters.has_text, Some(true));
+
+    let bare_vertical = planner.parse_detailed("vertical", &ctx);
+    assert!(bare_vertical.plan.filters.aspect_ratio.is_none());
+    let prefixed_vertical = planner.parse_detailed("formato:vertical", &ctx);
+    assert!(prefixed_vertical.plan.filters.aspect_ratio.is_some());
 
     // 5. "tipo:video" or "kind:photo" sets kind filter
     let p5 = planner.parse_detailed("tipo:video cachorro correndo", &ctx);

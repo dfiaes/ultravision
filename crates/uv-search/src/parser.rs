@@ -64,11 +64,17 @@ impl DeterministicQueryPlanner {
         let mut matched_place_names = Vec::new();
         let mut matched_tag_names = Vec::new();
 
-        // 1. Deep mode hints
-        if contains_phrase(&remaining, "busca profunda") || contains_phrase(&remaining, "deep") {
+        // 1. Deep mode hints (the bare word "deep" is ordinary free text).
+        if contains_phrase(&remaining, "busca profunda")
+            || contains_phrase(&remaining, "modo:deep")
+            || contains_phrase(&remaining, "mode:deep")
+            || contains_phrase(&remaining, "deep:sim")
+        {
             mode = SearchMode::Deep;
             remaining = remove_phrase(&remaining, "busca profunda");
-            remaining = remove_phrase(&remaining, "deep");
+            remaining = remove_phrase(&remaining, "modo:deep");
+            remaining = remove_phrase(&remaining, "mode:deep");
+            remaining = remove_phrase(&remaining, "deep:sim");
         }
 
         // 2. Media kinds (prefixed and keywords)
@@ -131,10 +137,16 @@ impl DeterministicQueryPlanner {
             remaining = remove_phrase(&remaining, "com fala");
             remaining = remove_phrase(&remaining, "transcricao");
         }
-        if contains_phrase(&remaining, "com texto") || contains_phrase(&remaining, "ocr") {
+        if contains_phrase(&remaining, "com texto")
+            || contains_phrase(&remaining, "texto:ocr")
+            || contains_phrase(&remaining, "ocr:sim")
+            || contains_phrase(&remaining, "has:ocr")
+        {
             filters.has_text = Some(true);
             remaining = remove_phrase(&remaining, "com texto");
-            remaining = remove_phrase(&remaining, "ocr");
+            remaining = remove_phrase(&remaining, "texto:ocr");
+            remaining = remove_phrase(&remaining, "ocr:sim");
+            remaining = remove_phrase(&remaining, "has:ocr");
         }
 
         if let Some((rating, matched_expr)) = extract_min_rating(&remaining) {
@@ -200,12 +212,9 @@ impl DeterministicQueryPlanner {
             filters.date = Some(month_range_ms(now_year, now_month));
             remaining = remove_phrase(&remaining, "este mes");
             remaining = remove_phrase(&remaining, "esse mes");
-        } else if let Some(year) = extract_explicit_year(&remaining) {
+        } else if let Some((year, matched_expr)) = extract_explicit_year(&remaining) {
             filters.date = Some(year_range_ms(year));
-            let yr_str = year.to_string();
-            remaining = remove_phrase(&remaining, &format!("em {yr_str}"));
-            remaining = remove_phrase(&remaining, &format!("de {yr_str}"));
-            remaining = remove_phrase(&remaining, &yr_str);
+            remaining = remove_phrase(&remaining, &matched_expr);
         }
 
         // 5. Known people (match longer names first)
@@ -238,10 +247,9 @@ impl DeterministicQueryPlanner {
                 if has_explicit {
                     remaining = remove_phrase(&remaining, &prefix_pessoa);
                     remaining = remove_phrase(&remaining, &prefix_person);
-                } else {
-                    remaining = remove_phrase(&remaining, &format!("com {p_norm}"));
-                    remaining = remove_phrase(&remaining, &p_norm);
                 }
+                // An implicit person name is a ranking reinforcement, not a filter-only
+                // token: keep it in the free-text query.
             }
         }
 
@@ -301,22 +309,16 @@ impl DeterministicQueryPlanner {
             let prefix_hash = format!("#{t_norm}");
             let has_explicit = contains_phrase(&remaining, &prefix_tag)
                 || contains_phrase(&remaining, &prefix_hash);
-            let has_implicit =
-                !is_descriptive_word(&t_norm) && contains_phrase(&remaining, &t_norm);
 
-            if has_explicit || has_implicit {
+            if has_explicit {
                 matched_tag_names.push(tag.clone());
                 if let Some(&tid) = self.tag_ids.get(&t_norm)
                     && !filters.tags.contains(&tid)
                 {
                     filters.tags.push(tid);
                 }
-                if has_explicit {
-                    remaining = remove_phrase(&remaining, &prefix_tag);
-                    remaining = remove_phrase(&remaining, &prefix_hash);
-                } else {
-                    remaining = remove_phrase(&remaining, &t_norm);
-                }
+                remaining = remove_phrase(&remaining, &prefix_tag);
+                remaining = remove_phrase(&remaining, &prefix_hash);
             }
         }
 
@@ -382,14 +384,25 @@ fn remove_phrase(haystack_padded: &str, phrase: &str) -> String {
     out
 }
 
-fn extract_explicit_year(padded: &str) -> Option<i32> {
-    for tok in padded.split_whitespace() {
-        if tok.len() == 4
-            && tok.chars().all(|c| c.is_ascii_digit())
-            && let Ok(yr) = tok.parse::<i32>()
-            && (1970..=2099).contains(&yr)
+fn extract_explicit_year(padded: &str) -> Option<(i32, String)> {
+    let tokens: Vec<&str> = padded.split_whitespace().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if let Some(rest) = token.strip_prefix("ano:")
+            && rest.len() == 4
+            && rest.chars().all(|c| c.is_ascii_digit())
+            && let Ok(year) = rest.parse::<i32>()
+            && (1970..=2099).contains(&year)
         {
-            return Some(yr);
+            return Some((year, (*token).to_owned()));
+        }
+        if (*token == "em" || *token == "de")
+            && let Some(next) = tokens.get(index + 1)
+            && next.len() == 4
+            && next.chars().all(|c| c.is_ascii_digit())
+            && let Ok(year) = next.parse::<i32>()
+            && (1970..=2099).contains(&year)
+        {
+            return Some((year, format!("{token} {next}")));
         }
     }
     None
@@ -622,21 +635,23 @@ fn extract_aspect_ratio(padded: &str) -> Option<(AspectRatioFilter, String)> {
         ("formato:verticais", AspectRatioKind::Portrait),
         ("formato:retrato", AspectRatioKind::Portrait),
         ("formato:portrait", AspectRatioKind::Portrait),
-        ("vertical", AspectRatioKind::Portrait),
-        ("verticais", AspectRatioKind::Portrait),
+        ("proporcao:vertical", AspectRatioKind::Portrait),
+        ("proporcao:retrato", AspectRatioKind::Portrait),
+        ("aspect:vertical", AspectRatioKind::Portrait),
+        ("aspect:portrait", AspectRatioKind::Portrait),
         ("formato:horizontal", AspectRatioKind::Landscape),
         ("formato:horizontais", AspectRatioKind::Landscape),
         ("formato:paisagem", AspectRatioKind::Landscape),
         ("formato:landscape", AspectRatioKind::Landscape),
-        ("horizontal", AspectRatioKind::Landscape),
-        ("horizontais", AspectRatioKind::Landscape),
-        ("widescreen", AspectRatioKind::Landscape),
+        ("proporcao:horizontal", AspectRatioKind::Landscape),
+        ("proporcao:paisagem", AspectRatioKind::Landscape),
+        ("aspect:horizontal", AspectRatioKind::Landscape),
+        ("aspect:landscape", AspectRatioKind::Landscape),
         ("formato:quadrada", AspectRatioKind::Square),
         ("formato:quadrado", AspectRatioKind::Square),
         ("formato:square", AspectRatioKind::Square),
-        ("quadrada", AspectRatioKind::Square),
-        ("quadrado", AspectRatioKind::Square),
-        ("square", AspectRatioKind::Square),
+        ("proporcao:quadrada", AspectRatioKind::Square),
+        ("aspect:square", AspectRatioKind::Square),
     ] {
         if contains_phrase(padded, kw) {
             return Some((
