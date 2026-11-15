@@ -16,7 +16,7 @@
 | F0.10 | Confirmação com escopo em ações destrutivas | H | pendente | — | — | — |
 | F0.11 | `cargo fmt` no workspace | H | feito | d52cace | `fmt --check` ok; `cargo check --workspace --all-targets` ok | 19 arquivos `.rs`; diff só de formatação |
 | F0.12 | Corrigir 12 erros de clippy; investigar ocr/vad | S | feito | 9158496 | `clippy --workspace -D warnings` ok; 2 testes unitários novos; `check`/`fmt` ok | Escopo estendido ao workspace (~30 erros extras em uv-app/uv-cli); ocr/vad cobertos por testes |
-| F0.13 | Corrigir 8 violações de `cfg` + ADR do ORT | S | pendente | — | — | — |
+| F0.13 | Corrigir 8 violações de `cfg` + ADR do ORT | S | feito | facfe50 | `cargo xtask ci` verde (arch/fmt/clippy/testes) | Código movido para `uv-platform::process`; ADR `docs/adr/0001` |
 | F0.14 | Fixar toolchain | H | feito | c788fcc | `rustc 1.100.0`; override ativo; `fmt`/`check` ok | Toolchain exato instalado |
 | F0.15 | README e gate-m0 refletem o estado real | H | pendente | — | — | — |
 | F0.16 | Proveniência e quarentena do legado | S | pendente | — | — | — |

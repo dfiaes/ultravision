@@ -19,6 +19,8 @@ struct Cli {
 enum Commands {
     /// Run architecture rules, fmt, clippy, and tests across the workspace.
     Ci,
+    /// Run hermetic checks for a local pre-push hook (no GPU or model weights).
+    CiLocal,
     /// Manage model manifest hashes and verification.
     Models {
         #[command(subcommand)]
@@ -107,6 +109,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Ci => run_ci(&root),
+        Commands::CiLocal => run_ci_local(&root),
         Commands::Models { action } => match action {
             ModelsCommand::Pin { allow_missing } => run_models_pin(&root, allow_missing),
         },
@@ -149,6 +152,46 @@ fn run_ci(root: &Path) -> Result<()> {
     run_cargo(root, &["test", "--workspace", "--lib", "--tests"])?;
 
     println!("[xtask ci] All checks passed.");
+    Ok(())
+}
+
+fn run_ci_local(root: &Path) -> Result<()> {
+    println!("[xtask ci-local] 1/4 Checking architecture boundaries...");
+    check_architecture_rules(root)?;
+
+    println!("[xtask ci-local] 2/4 Running cargo fmt --all -- --check...");
+    run_cargo(root, &["fmt", "--all", "--", "--check"])?;
+
+    println!(
+        "[xtask ci-local] 3/4 Running cargo clippy --workspace --all-targets -- -D warnings..."
+    );
+    run_cargo(
+        root,
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+
+    println!("[xtask ci-local] 4/4 Running hermetic tests (skipping real_*)...");
+    run_cargo(
+        root,
+        &[
+            "test",
+            "--workspace",
+            "--lib",
+            "--tests",
+            "--",
+            "--skip",
+            "real_",
+        ],
+    )?;
+
+    println!("[xtask ci-local] All hermetic checks passed.");
     Ok(())
 }
 

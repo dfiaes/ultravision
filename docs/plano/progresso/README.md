@@ -8,7 +8,7 @@
 
 | Fase | Objetivo | Estado | Tarefas | Concluídas |
 |---|---|---|---|---|
-| F0 | Integridade de dados e gate confiável | em andamento | 19 | 3 |
+| F0 | Integridade de dados e gate confiável | em andamento | 19 | 4 |
 | F1 | Responsividade sobre JSON | pendente | 15 | 0 |
 | F2 | SQLite como armazenamento único | pendente | 11 | 0 |
 | F3 | Qualidade de busca, tags e conteúdo sem censura | pendente | 10 | 0 |
@@ -58,12 +58,19 @@ Atualizar a contagem sempre que uma tarefa mudar de estado. Uma fase só fecha q
 
 **Fase 0 — gate confiável.**
 
+Gate local verde desde `facfe50` (`cargo xtask ci`).
+
 Próximas tarefas recomendadas, em ordem:
 
-1. `F0.13` — violações de `cfg`
-2. `F0.17` — CI remoto mínimo ou `ci-local`
+1. `F0.17` — CI remoto mínimo ou `ci-local` + hook
+2. `F0.1`, `F0.4`, `F0.10` — instância única, UTF-8, confirmações
+3. `F0.7` + `F0.19` — persistência atômica e testes de falha
+4. `F0.8`, `F0.9` — logs e HEIC/AVIF
+5. `F0.2`, `F0.3` — troca de biblioteca, remoção e ejeção
+6. `F0.5`, `F0.6`, `F0.16` — status, proibição de sintéticos, proveniência
+7. `F0.18` — linha de base reproduzível
 
-Feitas: `F0.11` (`d52cace`), `F0.14` (`c788fcc`), `F0.12` (`9158496`).
+Feitas: `F0.11` (`d52cace`), `F0.14` (`c788fcc`), `F0.12` (`9158496`), `F0.13` (`facfe50`).
 
 Depois: `F0.1`, `F0.4`, `F0.10`, `F0.7`, `F0.19`, `F0.8`, `F0.9`, `F0.2`, `F0.3`, `F0.5`, `F0.6`, `F0.16`, `F0.18`.
 
