@@ -830,6 +830,7 @@ enum ServiceExtraCmd {
     RebuildSearchIndex,
     ReprocessAllAi,
     ScanAssetIngested {
+        library_dir: PathBuf,
         generation: u64,
         asset: Box<CatalogAsset>,
         done: u64,
@@ -839,6 +840,7 @@ enum ServiceExtraCmd {
     },
     #[allow(dead_code)]
     ScanAssetEnriched {
+        library_dir: PathBuf,
         generation: u64,
         asset_id: AssetId,
         ai_caption: Option<String>,
@@ -847,15 +849,18 @@ enum ServiceExtraCmd {
         scenes: Vec<SceneSnippet>,
     },
     ScanProgressTick {
+        library_dir: PathBuf,
         generation: u64,
         done: u64,
         total: u64,
         rel_path: Option<String>,
     },
     ScanStopped {
+        library_dir: PathBuf,
         generation: u64,
     },
     ScanCompleted {
+        library_dir: PathBuf,
         generation: u64,
     },
 }
@@ -1273,6 +1278,30 @@ impl ServiceActor {
         }
     }
 
+    fn is_current_scan_event(&self, library_dir: &Path, generation: u64) -> bool {
+        generation == self.scan_generation
+            && self.active_library_dir.as_deref() == Some(library_dir)
+    }
+
+    fn reset_for_library_switch(&mut self) {
+        if let Some(cancel) = self.active_scan_cancel.take() {
+            cancel.cancel();
+        }
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.scan_worker = None;
+        self.ingested_since_persist = 0;
+        self.pending_watch_rescan = false;
+        let _ = self.shell.set_tray(uv_core::TrayState::Idle);
+
+        let mut searches = self
+            .active_searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, token) in searches.drain() {
+            token.cancel();
+        }
+    }
+
     fn handle_extra(&mut self, extra: ServiceExtraCmd) {
         match extra {
             ServiceExtraCmd::RefreshEnvironment => {
@@ -1446,6 +1475,7 @@ impl ServiceActor {
                 }
             }
             ServiceExtraCmd::ScanAssetIngested {
+                library_dir,
                 generation,
                 mut asset,
                 done,
@@ -1453,7 +1483,7 @@ impl ServiceActor {
                 rel_path,
                 replace_existing,
             } => {
-                if generation != self.scan_generation {
+                if !self.is_current_scan_event(&library_dir, generation) {
                     return;
                 }
                 let mut added_id = None;
@@ -1574,6 +1604,7 @@ impl ServiceActor {
                 });
             }
             ServiceExtraCmd::ScanAssetEnriched {
+                library_dir,
                 generation,
                 asset_id,
                 ai_caption,
@@ -1581,7 +1612,7 @@ impl ServiceActor {
                 transcript_segments,
                 scenes,
             } => {
-                if generation != self.scan_generation {
+                if !self.is_current_scan_event(&library_dir, generation) {
                     return;
                 }
                 if let Some(cat_mut) = self.catalog.as_mut()
@@ -1610,12 +1641,13 @@ impl ServiceActor {
                 self.emit(AppEvent::AssetUpdated { asset: asset_id });
             }
             ServiceExtraCmd::ScanProgressTick {
+                library_dir,
                 generation,
                 done,
                 total,
                 rel_path,
             } => {
-                if generation != self.scan_generation {
+                if !self.is_current_scan_event(&library_dir, generation) {
                     return;
                 }
                 let _ = self
@@ -1627,8 +1659,11 @@ impl ServiceActor {
                     current: rel_path,
                 });
             }
-            ServiceExtraCmd::ScanStopped { generation } => {
-                if generation != self.scan_generation {
+            ServiceExtraCmd::ScanStopped {
+                library_dir,
+                generation,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
                     return;
                 }
                 self.active_scan_cancel = None;
@@ -1638,8 +1673,11 @@ impl ServiceActor {
                 self.recompute_unused_cache_bytes();
                 self.sync_snapshot();
             }
-            ServiceExtraCmd::ScanCompleted { generation } => {
-                if generation != self.scan_generation {
+            ServiceExtraCmd::ScanCompleted {
+                library_dir,
+                generation,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
                     return;
                 }
                 self.active_scan_cancel = None;
@@ -1751,6 +1789,7 @@ impl ServiceActor {
     }
 
     fn create_library(&mut self, path: &Path, name: &str) -> Result<(), UvError> {
+        self.reset_for_library_switch();
         fs::create_dir_all(path)?;
         fs::create_dir_all(path.join("cache"))?;
 
@@ -1798,6 +1837,7 @@ impl ServiceActor {
     }
 
     fn open_library(&mut self, path: &Path) -> Result<(), UvError> {
+        self.reset_for_library_switch();
         let lib_dir = if path.is_file() {
             path.parent()
                 .map(Path::to_path_buf)
@@ -2129,6 +2169,7 @@ impl ServiceActor {
 
         let event_tx = self.event_tx.clone();
         let extra_tx = self.extra_tx.clone();
+        let library_dir = lib_dir.clone();
         let toolbox = Arc::clone(&self.toolbox);
         let compute_embeddings = self.config.compute_embeddings;
         let settings = self.runtime_settings.clone();
@@ -2140,13 +2181,19 @@ impl ServiceActor {
                 let mut all_files = Vec::new();
                 for r in &scan_roots {
                     if cancel.is_cancelled() {
-                        let _ = extra_tx.send(ServiceExtraCmd::ScanStopped { generation });
+                        let _ = extra_tx.send(ServiceExtraCmd::ScanStopped {
+                            library_dir: library_dir.clone(),
+                            generation,
+                        });
                         return;
                     }
                     match scan_directory(r, &cancel) {
                         Ok(mut files) => all_files.append(&mut files),
                         Err(UvError::Cancelled) => {
-                            let _ = extra_tx.send(ServiceExtraCmd::ScanStopped { generation });
+                            let _ = extra_tx.send(ServiceExtraCmd::ScanStopped {
+                                library_dir: library_dir.clone(),
+                                generation,
+                            });
                             return;
                         }
                         Err(err) => {
@@ -2164,6 +2211,7 @@ impl ServiceActor {
                     let _ = toolbox.captioner.preload_vocabulary();
                 }
                 let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
+                    library_dir: library_dir.clone(),
                     generation,
                     done: 0,
                     total,
@@ -2172,7 +2220,10 @@ impl ServiceActor {
 
                 for (idx, file) in all_files.into_iter().enumerate() {
                     if cancel.is_cancelled() {
-                        let _ = extra_tx.send(ServiceExtraCmd::ScanStopped { generation });
+                        let _ = extra_tx.send(ServiceExtraCmd::ScanStopped {
+                            library_dir: library_dir.clone(),
+                            generation,
+                        });
                         return;
                     }
                     let done = (idx + 1) as u64;
@@ -2242,6 +2293,7 @@ impl ServiceActor {
                                 check_asset.rel_path = file.rel_path.clone();
                                 check_asset.file_name = file.file_name.clone();
                                 let _ = extra_tx.send(ServiceExtraCmd::ScanAssetIngested {
+                                    library_dir: library_dir.clone(),
                                     generation,
                                     asset: Box::new(check_asset),
                                     done,
@@ -2251,6 +2303,7 @@ impl ServiceActor {
                                 });
                             } else {
                                 let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
+                                    library_dir: library_dir.clone(),
                                     generation,
                                     done,
                                     total,
@@ -2298,6 +2351,7 @@ impl ServiceActor {
                                 }
                             }
                             let _ = extra_tx.send(ServiceExtraCmd::ScanAssetIngested {
+                                library_dir: library_dir.clone(),
                                 generation,
                                 asset: Box::new(asset),
                                 done,
@@ -2313,6 +2367,7 @@ impl ServiceActor {
                                 error: format!("{}: {err}", file.rel_path),
                             });
                             let _ = extra_tx.send(ServiceExtraCmd::ScanProgressTick {
+                                library_dir: library_dir.clone(),
                                 generation,
                                 done,
                                 total,
@@ -2322,7 +2377,10 @@ impl ServiceActor {
                     }
                 }
 
-                let _ = extra_tx.send(ServiceExtraCmd::ScanCompleted { generation });
+                let _ = extra_tx.send(ServiceExtraCmd::ScanCompleted {
+                    library_dir: library_dir.clone(),
+                    generation,
+                });
             })
             .map_err(|e| UvError::Platform(format!("failed to spawn scan worker: {e}")))?;
 

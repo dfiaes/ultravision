@@ -666,6 +666,24 @@ impl UltraVisionGui {
             match ev {
                 AppEvent::LibraryOpened { counts, .. } => {
                     need_snapshot = true;
+                    self.selected_assets.clear();
+                    self.primary_selected = None;
+                    self.selection_anchor = None;
+                    self.player_modal = None;
+                    self.palette.open = false;
+                    self.confirmation = None;
+                    self.active_person_filter = None;
+                    self.active_smart_folder = None;
+                    self.search_query.clear();
+                    self.last_dispatched_query.clear();
+                    self.search_state = SearchResultsState::default();
+                    self.tag_draft.clear();
+                    self.people_search_filter.clear();
+                    self.settings_draft = None;
+                    self.scan_done = 0;
+                    self.scan_total = 0;
+                    self.scan_current = None;
+                    self.thumb_pool.clear();
                     self.set_toast(format!(
                         "Biblioteca carregada ({} mídias).",
                         counts.total_assets

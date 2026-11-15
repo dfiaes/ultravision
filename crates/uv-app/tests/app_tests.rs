@@ -565,6 +565,65 @@ fn gui_helpers_snapshot_duplicates_smart_folders_and_rgba_decode() {
 }
 
 #[test]
+fn switching_library_during_scan_does_not_mix_catalogs() {
+    let ws = TempWorkspace::new("switch_during_scan");
+    let lib_a = ws.path.join("lib_a");
+    let lib_b = ws.path.join("lib_b");
+    let photos_a = ws.path.join("photos_a");
+    fs::create_dir_all(&photos_a).expect("mkdir photos_a");
+    for index in 0..40 {
+        write_sample_png(&photos_a.join(format!("a_{index:02}.png")), 120, 160, 200);
+    }
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::CreateLibrary {
+            path: lib_a,
+            name: "A".into(),
+        })
+        .expect("create library A");
+    let _ = collect_events_until(&service, Duration::from_secs(3), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+
+    service
+        .send(AppCommand::AddRoot {
+            library: LibraryId::new("lib-1"),
+            path: photos_a,
+        })
+        .expect("add root to A");
+
+    // Switch immediately: the scan of A may still be running in the worker.
+    service
+        .send(AppCommand::CreateLibrary {
+            path: lib_b,
+            name: "B".into(),
+        })
+        .expect("create library B");
+    let _ = collect_events_until(&service, Duration::from_secs(3), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+
+    // Give stale scan events time to arrive and be rejected.
+    std::thread::sleep(Duration::from_millis(750));
+
+    let snapshot = service.snapshot();
+    assert_eq!(snapshot.library_name, "B");
+    assert!(
+        snapshot.assets.is_empty(),
+        "library B must not receive assets from A's interrupted scan (got {})",
+        snapshot.assets.len()
+    );
+}
+
+#[test]
 fn search_pause_resume_and_remove_root_behavior() {
     let ws = TempWorkspace::new("search_pause_remove");
     let lib_dir = ws.path.join("lib");

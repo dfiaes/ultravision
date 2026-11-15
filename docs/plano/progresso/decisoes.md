@@ -7,6 +7,7 @@
 |---|---|---|---|---|
 | O1 | 2026-11-14 | Estender `F0.12` de `uv-ml` para o workspace inteiro | Erros em `uv-app`/`uv-cli` só apareceram depois que `uv-ml` compilou; o aceite da fase exige clippy limpo | Correções mecânicas em 4 crates; nenhuma renuneração |
 | O2 | 2026-11-14 | D7: adiar o CI remoto para `F6.11` e entregar `xtask ci-local` + hook de pré-push | Repositório sem remote Git, sem `gh` e sem `.github/workflows` | Gate local herméticos; CI remoto não bloqueia a Fase 0 |
+| O3 | 2026-11-14 | Eventos de scan carregam `library_dir` em vez de `library_id` | `LibraryId` é sempre `lib-1` no catálogo atual, então não distingue bibliotecas | Invalidação por geração + diretório; coberto por teste de troca durante scan |
 
 ## Pendentes
 
