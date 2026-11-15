@@ -9,7 +9,7 @@
 | F0.3 | `remove_root` honra `remove_assets`; ejeção checa exit code | S | feito | 5565ba7 | remoção destrutiva e não destrutiva testadas; `xtask ci` verde | Miniaturas compartilhadas preservadas; ejeção só desanexa em sucesso |
 | F0.4 | Cortar legenda por caractere, não byte | H | feito | 39f73cd | teste com acentos/emoji ok | Preview por `chars()`; os `[..16]` restantes são bytes de hash ASCII |
 | F0.5 | Status por etapa; `is_asset_fully_indexed` verifica artefato | S | feito | fe0f89b | estágios Done/Failed/Skipped/Legacy; testes ok; `xtask ci` verde | UI mostra falhas e “IA legada”; flags deixam de ser evidência |
-| F0.6 | Produção usa `StrictManifest`; proibido sintético | S | pendente | — | — | — |
+| F0.6 | Produção usa `StrictManifest`; proibido sintético | S | feito | 968e0b1 | testes de política e de skip; `xtask ci` verde | Modelos ausentes → etapas `Skipped`; fallback só em teste/env |
 | F0.7 | Persistência atômica, fsync, backup e erro visível | S | feito | 8077bc8 | `xtask ci` verde; retry 3x; `AppEvent::Error` na UI | Backup rotativo de 3; recuperação de `.tmp`/backup; `let _ =` removido |
 | F0.8 | Log rotativo, panic hook e “Abrir logs” | S | feito | 8d3fe0d | log diário criado; contexto GPU/provider; `xtask ci` verde | 14 arquivos; panic hook com backtrace; botão em Configurações |
 | F0.9 | HEIC/HEIF/AVIF via FFmpeg ou AVIF; sem preview se falhar | S | feito | f542553 | 2 testes `uv-media`; `step2` ok; `xtask ci` verde | Fallback FFmpeg; `preview_unavailable` evita retry; aviso na grade/inspetor |
