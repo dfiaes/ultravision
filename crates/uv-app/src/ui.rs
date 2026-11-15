@@ -3860,6 +3860,11 @@ impl UltraVisionGui {
                         let _ = std::fs::create_dir_all(&mdir);
                         let _ = self.service.show_in_explorer(&mdir);
                     }
+                    if ui.button("📂 Abrir Pasta de Logs").clicked() {
+                        let ldir = default_app_data_dir().join("logs");
+                        let _ = std::fs::create_dir_all(&ldir);
+                        let _ = self.service.show_in_explorer(&ldir);
+                    }
                     if ui
                         .button("🧹 Limpar Cache de Miniaturas")
                         .on_hover_text("Remove miniaturas em disco; serão regeneradas na próxima reindexação")

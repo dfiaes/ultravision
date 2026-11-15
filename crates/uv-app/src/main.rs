@@ -20,15 +20,78 @@ fn parse_spike_report_path(args: &[String]) -> Option<PathBuf> {
     None
 }
 
-fn main() {
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::prelude::*;
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(true)
-        .try_init();
+    let log_dir = uv_app::service::default_app_data_dir().join("logs");
+    let file_appender = std::fs::create_dir_all(&log_dir).ok().and_then(|()| {
+        tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("ultravision")
+            .filename_suffix("log")
+            .max_log_files(14)
+            .build(&log_dir)
+            .ok()
+    });
+
+    match file_appender {
+        Some(appender) => {
+            let (writer, guard) = tracing_appender::non_blocking(appender);
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stdout))
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(writer)
+                        .with_ansi(false),
+                )
+                .try_init();
+            Some(guard)
+        }
+        None => {
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stdout))
+                .try_init();
+            None
+        }
+    }
+}
+
+fn main() {
+    let _log_guard = init_logging();
+
+    std::panic::set_hook(Box::new(|info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!(panic = %info, backtrace = %backtrace, "unhandled panic");
+        eprintln!("UltraVision panic: {info}\n{backtrace}");
+    }));
+
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        "UltraVision starting"
+    );
+    let gpu = uv_ml::detect_nvidia_cuda_hardware();
+    tracing::info!(
+        gpu_present = gpu.nvidia_gpu_present,
+        gpu = ?gpu.gpu_name,
+        vram_mb = ?gpu.vram_mb,
+        driver = ?gpu.driver_version,
+        provider = ?uv_ml::loaded_ort_flavor(),
+        "hardware context"
+    );
 
     let args: Vec<String> = env::args().collect();
+    if args.iter().any(|arg| arg == "--log-check") {
+        let log_dir = uv_app::service::default_app_data_dir().join("logs");
+        tracing::info!(path = %log_dir.display(), "log check");
+        println!("logs: {}", log_dir.display());
+        return;
+    }
     if let Some(out_path) = parse_spike_report_path(&args) {
         match uv_app::run_all_spikes() {
             Ok(report) => {
