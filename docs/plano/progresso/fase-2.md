@@ -4,7 +4,7 @@
 
 | ID | Tarefa | M | Estado | Commit | Verificação | Observações |
 |---|---|---|---|---|---|---|
-| F2.1 | Migração `0002`: proveniência/status por etapa, `asset_tags` com `source`/`confidence`/`model_id`, embeddings de rosto, legenda/tags no `asset_fts` | S | pendente | — | — | — |
+| F2.1 | Migração `0002`: proveniência/status por etapa, `asset_tags` com `source`/`confidence`/`model_id`, embeddings de rosto, legenda/tags no `asset_fts` | S | feito | ae4bd07 | migração v2; testes `uv-db`/`uv-cli`; `schema_version=2` | Rostos já em `vec_face`; legenda adicionada ao FTS |
 | F2.2 | Repositórios e testes para os campos novos; migração idempotente e reversível | S | pendente | — | — | — |
 | F2.3 | Importador `library.json` → `library.db`: dry-run, idempotente, preserva notas/favoritos/tags manuais/pessoas/rostos fixados; IA legada entra como `legacy_unverified`, fora do FTS e do ranking; JSON mantido como backup; relatório de contagens | S | pendente | — | — | Depende de D2 |
 | F2.4 | Serviço grava pelo `DbWriterActor`; `LibraryCatalog` em memória deixa de ser fonte de verdade; transações e `busy_timeout` | S | pendente | — | — | — |

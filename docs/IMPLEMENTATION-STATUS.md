@@ -10,7 +10,7 @@
 |---|---|---:|
 | F0 — Integridade e gate | **concluída** | 19/19 |
 | F1 — Responsividade sobre JSON | parcial | 8/15 |
-| F2 — SQLite como armazenamento único | pendente | 0/11 |
+| F2 — SQLite como armazenamento único | em andamento | 1/11 |
 | F3 — Qualidade de busca/tags | pendente | 0/10 |
 | F4 — Throughput | pendente | 0/8 |
 | F5 — UX e produto | pendente | 0/14 |
@@ -70,11 +70,10 @@ Pendentes:
 | F1.11 | Player reutiliza textura; aviso sem FFmpeg | Pendente (áudio real não existe) |
 
 
-## Fases 2–5 — pendentes
+## Fases 2–5
 
-Não implementadas nesta execução:
-
-- **F2:** migração `0002`, importador `library.json` → `library.db`, serviço gravando no `DbWriterActor`, grade keyset, busca pelo `SearchOrchestrator`, vetores contíguos, `IngestOrchestrator`, testes de concorrência e modo sombra.
+- **F2 iniciada:** F2.1 concluída (`ae4bd07`): migração `0002` com `asset_stage_status`, `asset_tags.model_id`, legenda no `asset_fts` e `schema_version=2`. Restam importador, serviço no `DbWriterActor`, grade keyset, busca pelo `SearchOrchestrator`, vetores contíguos, `IngestOrchestrator` e testes de concorrência. `F2.11` cancelada por D23.
+- **F3–F5:** pendentes.
 - **F3:** conjunto de avaliação com rótulos do usuário + rotulagem dinâmica por IA (D12), SigLIP 2 fp16, tagger sem vocabulário fixo e sem censura, legenda Florence-2 real, fusão RRF, vídeo/keyframes, score adulto, rostos e reindexação de qualidade.
 - **F4:** pipeline por estágios com backpressure, passo rápido, um FFmpeg por vídeo, provider por modelo, watcher incremental, progresso/ETA, retomada e orçamento de VRAM.
 - **F5:** tema, grade cover/hover, teclado, menu de contexto, notificações/desfazer, chips, facetas, edição de tags/XMP, similares, visualizador/player avançados, pessoas/duplicatas/pastas, cabeçalho responsivo e onboarding.
