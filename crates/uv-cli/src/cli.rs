@@ -103,6 +103,26 @@ pub enum BenchCommand {
     Thumbs(BenchThumbsArgs),
     /// Run the full M0 gate benchmark suite (D2 db check, D3 ingest, D4 search, thumbs, eval).
     Suite(BenchSuiteArgs),
+    /// Benchmark the desktop app path (JSON catalog + AppService) headlessly.
+    App(BenchAppArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BenchAppArgs {
+    /// Library directory containing library.json; omitted creates a synthetic library.
+    #[arg(long)]
+    pub library: Option<PathBuf>,
+    /// Number of synthetic assets when --library is omitted.
+    #[arg(long, default_value_t = 10_000)]
+    pub synthetic_assets: usize,
+    /// Search repetitions over the standard query set.
+    #[arg(long, default_value_t = 3)]
+    pub search_reps: usize,
+    /// Optional JSON output path.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

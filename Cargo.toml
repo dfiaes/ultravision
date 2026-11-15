@@ -20,6 +20,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+uv-app = { path = "crates/uv-app" }
 uv-core = { path = "crates/uv-core" }
 uv-db = { path = "crates/uv-db" }
 uv-index = { path = "crates/uv-index" }

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use uv_core::{
@@ -25,8 +25,8 @@ use uv_ml::{
 use uv_search::SearchOrchestrator;
 
 use crate::cli::{
-    BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
-    CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
+    BenchAppArgs, BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs,
+    Cli, CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
     IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
 use crate::fixtures::{
@@ -132,6 +132,26 @@ pub struct BenchThumbsOut {
     pub elapsed_ms: f64,
     pub thumbs_per_sec: f64,
     pub thumbs_per_min: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BenchAppOut {
+    pub env: BuildEnvInfo,
+    pub library: String,
+    pub synthetic: bool,
+    pub assets: usize,
+    pub open_ms: f64,
+    pub search_p50_ms: f64,
+    pub search_p95_ms: f64,
+    pub search_p99_ms: f64,
+    pub queries: usize,
+    pub tag_coverage: f64,
+    pub distinct_tags: usize,
+    pub process_rss_mb: f64,
+    pub grid_item_count: usize,
+    pub grid_frame_p50_ms: f64,
+    pub grid_frame_p99_ms: f64,
+    pub grid_ram_mb: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -339,6 +359,42 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                         out.bench_search.warm.p50_ms,
                         out.bench_search.warm.p95_ms,
                         out.eval.summary.recall_at_10
+                    );
+                }
+            }
+            BenchCommand::App(args) => {
+                let out = run_bench_app(&args)?;
+                if let Some(path) = &args.out {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(
+                        path,
+                        serde_json::to_string_pretty(&out)
+                            .map_err(|e| UvError::InvalidInput(e.to_string()))?,
+                    )?;
+                }
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out)
+                            .map_err(|e| UvError::InvalidInput(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "bench app ({} assets, synthetic={}): open={:.1}ms | search p50={:.1}ms p95={:.1}ms p99={:.1}ms | tags={:.1}% ({} distintas) | rss={:.1}MB | grid p50={:.2}ms p99={:.2}ms ram={:.1}MB",
+                        out.assets,
+                        out.synthetic,
+                        out.open_ms,
+                        out.search_p50_ms,
+                        out.search_p95_ms,
+                        out.search_p99_ms,
+                        out.tag_coverage * 100.0,
+                        out.distinct_tags,
+                        out.process_rss_mb,
+                        out.grid_frame_p50_ms,
+                        out.grid_frame_p99_ms,
+                        out.grid_ram_mb
                     );
                 }
             }
@@ -1254,4 +1310,266 @@ fn make_test_rgba(width: u32, height: u32, seed: u8) -> RgbaImage {
         height,
         data,
     }
+}
+
+pub fn run_bench_app(args: &BenchAppArgs) -> Result<BenchAppOut, UvError> {
+    use uv_app::service::{AppService, AppServiceConfig};
+    use uv_core::AppCommand;
+
+    let source_label = args
+        .library
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "synthetic".to_owned());
+    let (lib_dir, synthetic) =
+        prepare_bench_library(args.library.as_deref(), args.synthetic_assets)?;
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+
+    let started = Instant::now();
+    service.send(AppCommand::OpenLibrary {
+        path: lib_dir.clone(),
+    })?;
+    wait_for_library_opened(&service, Duration::from_secs(120))?;
+    let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let snapshot = service.snapshot();
+    let assets = snapshot.assets.len();
+    let with_tags = snapshot
+        .assets
+        .iter()
+        .filter(|asset| !asset.ai_tags.is_empty())
+        .count();
+    let distinct_tags: HashSet<&str> = snapshot
+        .assets
+        .iter()
+        .flat_map(|asset| asset.ai_tags.iter().map(String::as_str))
+        .collect();
+
+    let queries = [
+        "praia",
+        "aniversário",
+        "gato",
+        "cidade",
+        "família",
+        "2023",
+        "vídeo",
+        "retrato",
+        "ocr",
+        "pessoa",
+    ];
+    let reps = args.search_reps.max(1);
+    let mut latencies = Vec::with_capacity(queries.len() * reps);
+    for rep in 0..reps {
+        for (index, query) in queries.iter().enumerate() {
+            let token = SearchToken(((rep * queries.len() + index) as u64) + 1);
+            let started = Instant::now();
+            service.send(AppCommand::Search {
+                token,
+                request: SearchRequest {
+                    query: (*query).to_owned(),
+                    mode: SearchMode::Fast,
+                    filters: AssetFilter::default(),
+                    limit: 50,
+                    group_into_moments: true,
+                },
+            })?;
+            wait_for_search_finished(&service, token, Duration::from_secs(60))?;
+            latencies.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let percentile = |p: f64| -> f64 {
+        if latencies.is_empty() {
+            0.0
+        } else {
+            latencies[((latencies.len() - 1) as f64 * p).round() as usize]
+        }
+    };
+
+    let grid = uv_app::grid::run_spike_grid_50k(50_000);
+    let out = BenchAppOut {
+        env: BuildEnvInfo::capture(),
+        library: source_label,
+        synthetic,
+        assets,
+        open_ms,
+        search_p50_ms: percentile(0.50),
+        search_p95_ms: percentile(0.95),
+        search_p99_ms: percentile(0.99),
+        queries: latencies.len(),
+        tag_coverage: if assets == 0 {
+            0.0
+        } else {
+            with_tags as f64 / assets as f64
+        },
+        distinct_tags: distinct_tags.len(),
+        process_rss_mb: process_rss_mb(),
+        grid_item_count: grid.item_count,
+        grid_frame_p50_ms: grid.frame_time_p50_ms,
+        grid_frame_p99_ms: grid.frame_time_p99_ms,
+        grid_ram_mb: grid.total_estimated_ram_mb,
+    };
+
+    service.shutdown().ok();
+    let _ = fs::remove_dir_all(&lib_dir);
+    Ok(out)
+}
+
+fn prepare_bench_library(
+    source: Option<&Path>,
+    synthetic_assets: usize,
+) -> Result<(PathBuf, bool), UvError> {
+    use uv_app::service::{AssetStages, CatalogAsset, LibraryCatalog, StageProvenance};
+    use uv_core::LibraryId;
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("uv-app-bench-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(dir.join("cache"))?;
+
+    if let Some(path) = source {
+        let catalog_path = if path.is_file() {
+            path.to_path_buf()
+        } else {
+            path.join("library.json")
+        };
+        let raw = fs::read_to_string(&catalog_path)?;
+        let mut catalog: LibraryCatalog = serde_json::from_str(&raw)
+            .map_err(|error| UvError::InvalidInput(format!("invalid library.json: {error}")))?;
+        // Never scan or mutate the user's real library during a benchmark.
+        catalog.paused = true;
+        catalog.roots.clear();
+        fs::write(
+            dir.join("library.json"),
+            serde_json::to_string(&catalog)
+                .map_err(|error| UvError::InvalidInput(error.to_string()))?,
+        )?;
+        return Ok((dir, false));
+    }
+
+    let count = synthetic_assets.max(1);
+    let mut assets = Vec::with_capacity(count);
+    for index in 0..count {
+        let id = index as i64 + 1;
+        let vector: Vec<f32> = (0..768)
+            .map(|dim| (((index * 131 + dim * 17) % 97) as f32) / 97.0)
+            .collect();
+        let tags = vec![format!("tag{}", index % 50), "praia".to_owned()];
+        let caption = format!("mídia sintética {index} na praia");
+        let mut asset = CatalogAsset {
+            id,
+            path: dir.join(format!("synthetic/{index:05}.jpg")),
+            rel_path: format!("synthetic/{index:05}.jpg"),
+            file_name: format!("{index:05}.jpg"),
+            kind: AssetKind::Photo,
+            ai_caption: Some(caption.clone()),
+            ai_tags: tags.clone(),
+            text_blob: format!("{caption} {}", tags.join(" ")),
+            visual_vec_f32: Some(vector),
+            ..Default::default()
+        };
+        asset.stages = AssetStages {
+            visual_embedding: StageProvenance::done(),
+            caption: StageProvenance::done(),
+            tags: StageProvenance::done(),
+            ..Default::default()
+        };
+        assets.push(asset);
+    }
+    let catalog = LibraryCatalog {
+        library_id: LibraryId::new("lib-1"),
+        name: "Synthetic bench".to_owned(),
+        roots: Vec::new(),
+        paused: true,
+        next_asset_id: count as i64 + 1,
+        next_tag_id: 1,
+        next_person_id: 1,
+        next_face_id: 1,
+        assets,
+        detached_assets: Vec::new(),
+        tags: HashMap::new(),
+        people: HashMap::new(),
+        smart_folders: Vec::new(),
+    };
+    fs::write(
+        dir.join("library.json"),
+        serde_json::to_string(&catalog)
+            .map_err(|error| UvError::InvalidInput(error.to_string()))?,
+    )?;
+    Ok((dir, true))
+}
+
+fn wait_for_library_opened(
+    service: &uv_app::service::AppService,
+    timeout: Duration,
+) -> Result<(), UvError> {
+    use uv_core::AppEvent;
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(event) = service.events().recv_timeout(Duration::from_millis(20))
+            && matches!(event, AppEvent::LibraryOpened { .. })
+        {
+            return Ok(());
+        }
+    }
+    Err(UvError::Platform(
+        "timed out waiting for LibraryOpened".to_owned(),
+    ))
+}
+
+fn wait_for_search_finished(
+    service: &uv_app::service::AppService,
+    expected: SearchToken,
+    timeout: Duration,
+) -> Result<(), UvError> {
+    use uv_core::AppEvent;
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(event) = service.events().recv_timeout(Duration::from_millis(20))
+            && let AppEvent::SearchFinished { token, .. } = event
+            && token == expected
+        {
+            return Ok(());
+        }
+    }
+    Err(UvError::Platform(format!(
+        "timed out waiting for SearchFinished({})",
+        expected.0
+    )))
+}
+
+fn process_rss_mb() -> f64 {
+    let output = ProcessCommand::new("tasklist")
+        .args([
+            "/FI",
+            &format!("PID eq {}", std::process::id()),
+            "/FO",
+            "CSV",
+            "/NH",
+        ])
+        .output();
+    let Ok(output) = output else {
+        return 0.0;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Some(last) = text.split(',').next_back() else {
+        return 0.0;
+    };
+    let value = last
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(" K")
+        .replace(['.', ','], "");
+    value
+        .parse::<f64>()
+        .map(|kilobytes| kilobytes / 1024.0)
+        .unwrap_or(0.0)
 }

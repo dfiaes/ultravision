@@ -2,33 +2,33 @@
 
 > Registrar hardware, data, comando e resultado. Sem hardware, o número não vale.
 
-## Hardware de referência (D9)
+## Hardware de referência (medido)
 
 | Item | Valor |
 |---|---|
-| OS | Windows 11 |
-| CPU | a definir |
-| RAM | 16 GB |
-| GPU | RTX 3060 6 GB ou equivalente DirectML |
-| Disco | SSD NVMe |
+| OS | Windows 11 Pro |
+| CPU | AMD Ryzen 7 5800H (8C/16T, 3,2 GHz) |
+| RAM | 31,4 GB |
+| GPU | NVIDIA RTX 3060 Laptop 6 GB (driver 617.42) + AMD Radeon iGPU |
+| Disco | NVMe WD Blue SN550 1 TB + NVMe ADATA 512 GB |
+| Rust | 1.100.0 (x86_64-pc-windows-msvc) |
 
-## Linha de base — F0.18
+## Linha de base — F0.18 (2026-11-14)
 
-| Métrica | Alvo | Medido | Hardware | Data | Observação |
-|---|---:|---:|---|---|---|
-| Abertura da biblioteca real (675) | — | — | — | — | — |
-| Abertura 10k sintéticos | — | — | — | — | — |
-| Quadro p50 / p95 / p99 | — | — | — | — | — |
-| RAM em 10k | — | — | — | — | — |
-| Busca — primeiro resultado p50 / p95 | — | — | — | — | — |
-| Scan — mídias/s | — | — | — | — | — |
-| Cobertura de tags | — | 12,4% (84/675) | — | 2026-11-14 | Catálogo real |
-| Tags distintas | — | 43 | — | 2026-11-14 | Catálogo real |
-| Vetores visuais | — | 675 (768d) | — | 2026-11-14 | Sem proveniência |
-| Rostos | — | 599 (512d) | — | 2026-11-14 | — |
-| OCR | — | 53 | — | 2026-11-14 | — |
-| Transcrições | — | 157 | — | 2026-11-14 | — |
-| Tamanho do JSON | — | 24.773.547 B | — | 2026-11-14 | ~36,7 KB/mídia |
+| Métrica | Alvo | Medido | Contexto | Observação |
+|---|---:|---:|---|---|
+| Abertura real | — | 392,9 ms | 56 assets | Cópia pausada, headless |
+| Abertura 10k | — | 1.812,4 ms | 10k sintéticos | Headless |
+| Busca p50 / p95 / p99 (real) | — | 0,9 / 1,2 / 1,3 ms | 56 assets | 30 consultas |
+| Busca p50 / p95 / p99 (10k) | p95 ≤ 150 ms | 52,8 / 65,8 / 69,3 ms | 10k sintéticos | 20 consultas |
+| Quadro p50 / p99 (spike 50k) | ≤ 33 / ≤ 50 ms | 0,67 / 1,29 ms | 50k | Proxy, não GUI real |
+| RAM 10k | ≤ 500 MB | 169,3 MB | 10k sintéticos | RSS do processo headless |
+| Scan (CLI) | — | 14,15 img/s | 1.000 fotos | Pipeline SQLite, release |
+| Cobertura de tags | — | 100,0% (56/56) | Catálogo real atual | 65 tags distintas |
+
+> **Mudança de catálogo:** o diagnóstico inicial (pré-execução) tinha 675 assets, 84 com tags (12,4%) e 43 tags distintas. A medição de 2026-11-14 encontrou 56 assets. O baseline oficial é o medido; o número antigo fica apenas como histórico em `docs/plano/PLANO.md` §1.
+>
+> **Limites:** tempos de quadro são do spike de grade, não da GUI real (F1.15); scan é do pipeline CLI, não do app JSON (F4.1).
 
 ## Fase 1 — responsividade
 

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+uv-app.workspace = true
 uv-core.workspace = true
 uv-db.workspace = true
 uv-index.workspace = true

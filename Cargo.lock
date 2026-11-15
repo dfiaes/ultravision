@@ -4930,6 +4930,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "uv-app",
  "uv-core",
  "uv-db",
  "uv-index",
