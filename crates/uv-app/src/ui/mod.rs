@@ -26,8 +26,8 @@ use crate::grid::{
 use crate::player::{MomentMarker, VideoPlayerController};
 use crate::review::{EvalReviewSet, MAX_GRADE, grade_label};
 use crate::service::{
-    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, RuntimeSettings, SmartFolder,
-    UiSnapshot, default_app_data_dir, resolve_startup_library_dir,
+    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, ModelInventoryItem,
+    RuntimeSettings, SmartFolder, UiSnapshot, default_app_data_dir, resolve_startup_library_dir,
 };
 
 mod theme;
@@ -41,6 +41,59 @@ use thumb_pool::{ThumbDecodePool, request_face_texture};
 fn display_clean_path(path: &Path) -> String {
     let s = path.display().to_string();
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+/// “provider real · dtype · tempo de carga” for one model (F4.4).
+///
+/// A model that is not loaded reports `unknown`: the requested preference is never shown as if it
+/// were the real backend.
+fn model_runtime_label(item: &ModelInventoryItem) -> String {
+    if item.active_provider == "unknown" {
+        return "provider desconhecido (modelo não carregado)".to_owned();
+    }
+    let mut label = format!("{} · {}", item.active_provider, item.dtype);
+    if let Some(load_ms) = item.load_ms {
+        label.push_str(&format!(" · {load_ms} ms"));
+    }
+    label
+}
+
+fn model_runtime_color(provider: &str) -> Color32 {
+    match provider {
+        "cuda" => Color32::from_rgb(74, 222, 128),
+        "directml" => Color32::from_rgb(147, 197, 253),
+        "cpu" => Color32::from_rgb(250, 204, 21),
+        "deterministic-offline" => Color32::from_rgb(251, 146, 60),
+        _ => Color32::GRAY,
+    }
+}
+
+/// Warning shown when a preferred GPU provider really fell back to CPU/deterministic execution.
+fn model_runtime_warning(
+    preference: ExecutionProviderPreference,
+    inventory: &[ModelInventoryItem],
+) -> Option<String> {
+    if preference == ExecutionProviderPreference::Cpu || inventory.is_empty() {
+        return None;
+    }
+    let providers: Vec<&str> = inventory
+        .iter()
+        .map(|item| item.active_provider.as_str())
+        .collect();
+    if providers.contains(&"deterministic-offline") {
+        return Some(
+            "⚠ Pesos ONNX ausentes ou inválidos: alguns modelos usam o fallback determinístico (sem GPU)."
+                .to_owned(),
+        );
+    }
+    if !providers.contains(&"cpu") {
+        return None;
+    }
+    Some(match preference {
+        ExecutionProviderPreference::Cuda => "⚠ CUDA indisponível: usando CPU".to_owned(),
+        ExecutionProviderPreference::DirectML => "⚠ DirectML indisponível: usando CPU".to_owned(),
+        _ => "⚠ GPU indisponível: usando CPU".to_owned(),
+    })
 }
 
 fn caption_preview(caption: &str) -> String {
@@ -4400,6 +4453,14 @@ impl UltraVisionGui {
                     dep.cuda_runtime_detail
                 ));
                 ui.label(format!("Backend ONNX na Sessão: {}", dep.active_ort_backend));
+                ui.label(format!(
+                    "Providers em uso: {}",
+                    if dep.providers_in_use.is_empty() {
+                        "nenhum modelo carregado ainda".to_owned()
+                    } else {
+                        dep.providers_in_use.join(" · ")
+                    }
+                ));
                 let lib_path_str = self.snapshot.library_dir.as_ref().map_or_else(
                     || display_clean_path(&default_app_data_dir()),
                     |d| display_clean_path(d),
@@ -4728,6 +4789,11 @@ impl UltraVisionGui {
                 if self.snapshot.model_inventory.is_empty() {
                     ui.label(RichText::new("Nenhum manifesto carregado.").color(Color32::GRAY));
                 } else {
+                    let runtime_warning =
+                        model_runtime_warning(edited.execution_provider, &self.snapshot.model_inventory);
+                    if let Some(warning) = runtime_warning {
+                        ui.label(RichText::new(warning).color(Color32::from_rgb(251, 191, 36)));
+                    }
                     for m in &self.snapshot.model_inventory {
                         ui.horizontal(|ui| {
                             let badge_color = if m.mode_label.starts_with("ONNX") {
@@ -4745,6 +4811,11 @@ impl UltraVisionGui {
                                         .color(Color32::GRAY),
                                 );
                             }
+                            ui.label(
+                                RichText::new(model_runtime_label(m))
+                                    .small()
+                                    .color(model_runtime_color(&m.active_provider)),
+                            );
                         });
                     }
                 }

@@ -267,6 +267,11 @@ impl Default for RuntimeSettings {
     }
 }
 
+/// Serde default for the runtime provider/dtype fields: never claim a provider we did not observe.
+fn unknown_runtime_label() -> String {
+    "unknown".to_owned()
+}
+
 /// Per-model inventory entry from `models/manifest.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInventoryItem {
@@ -276,6 +281,18 @@ pub struct ModelInventoryItem {
     pub files_present: bool,
     pub total_bytes: u64,
     pub mode_label: String,
+    /// Execution provider that actually committed this model's session (F4.4).
+    ///
+    /// `"unknown"` when the model is not loaded, so the UI never shows the requested
+    /// preference as if it were the real backend.
+    #[serde(default = "unknown_runtime_label")]
+    pub active_provider: String,
+    /// Weight dtype actually selected on disk (`fp16`, `int8`, ...) or `"unknown"`.
+    #[serde(default = "unknown_runtime_label")]
+    pub dtype: String,
+    /// Measured load time of this model's sessions in milliseconds, when available.
+    #[serde(default)]
+    pub load_ms: Option<u64>,
 }
 
 /// Live local dependency & model readiness summary.
@@ -302,6 +319,9 @@ pub struct DependencyStatus {
     pub cuda_runtime_detail: String,
     #[serde(default)]
     pub active_ort_backend: String,
+    /// Distinct execution providers actually backing loaded models (F4.4), sorted and deduped.
+    #[serde(default)]
+    pub providers_in_use: Vec<String>,
     #[serde(default)]
     pub cuda_provisioning: bool,
     #[serde(default)]
@@ -659,6 +679,15 @@ fn persist_last_library_dir(dir: &Path) {
 /// Probes `ffmpeg`, `ffprobe`, `models/manifest.json`, and library writability.
 #[must_use]
 pub fn probe_dependencies(library_dir: Option<&Path>) -> DependencyStatus {
+    probe_dependencies_with(library_dir, None)
+}
+
+/// Same as [`probe_dependencies`], also summarising the providers loaded models really use.
+#[must_use]
+pub fn probe_dependencies_with(
+    library_dir: Option<&Path>,
+    manager: Option<&OrtModelManager>,
+) -> DependencyStatus {
     let (ffmpeg_ok, ffmpeg_detail) = probe_binary("ffmpeg", &["-version"]);
     let (ffprobe_ok, ffprobe_detail) = probe_binary("ffprobe", &["-version"]);
     let sys_ocr = uv_ml::check_system_ocr_available();
@@ -750,10 +779,40 @@ pub fn probe_dependencies(library_dir: Option<&Path>) -> DependencyStatus {
         cuda_runtime_ok: cuda_st.ready,
         cuda_runtime_detail,
         active_ort_backend,
+        providers_in_use: runtime_providers_in_use(manager),
         cuda_provisioning: false,
         cuda_restart_required: false,
         cuda_notice: None,
         checked_at_unix_ms: now_ms(),
+    }
+}
+
+/// Distinct execution providers actually backing loaded models, sorted and deduplicated.
+///
+/// Empty means no model is loaded yet (nothing to report), never a guessed provider.
+#[must_use]
+pub fn runtime_providers_in_use(manager: Option<&OrtModelManager>) -> Vec<String> {
+    let Some(manager) = manager else {
+        return Vec::new();
+    };
+    let mut providers: Vec<String> = manager
+        .runtime_inventory()
+        .into_iter()
+        .map(|info| info.provider.as_str().to_owned())
+        .collect();
+    providers.sort_by_key(|provider| provider_rank(provider));
+    providers.dedup();
+    providers
+}
+
+/// Stable display order for execution providers (`cuda` → `directml` → `cpu` → fallback).
+fn provider_rank(provider: &str) -> u8 {
+    match provider {
+        "cuda" => 0,
+        "directml" => 1,
+        "cpu" => 2,
+        "deterministic-offline" => 3,
+        _ => 4,
     }
 }
 
@@ -845,6 +904,16 @@ fn probe_binary(name: &str, args: &[&str]) -> (bool, String) {
 /// Inspects `models/manifest.json` and returns per-model file availability & execution mode.
 #[must_use]
 pub fn probe_model_inventory() -> Vec<ModelInventoryItem> {
+    probe_model_inventory_with(None)
+}
+
+/// Same as [`probe_model_inventory`], enriched with the provider/dtype/load time that the
+/// manager's live sessions really use (F4.4). Models that are not loaded report `"unknown"`.
+#[must_use]
+pub fn probe_model_inventory_with(manager: Option<&OrtModelManager>) -> Vec<ModelInventoryItem> {
+    let runtime = manager
+        .map(OrtModelManager::runtime_inventory)
+        .unwrap_or_default();
     let manifest_candidates = [
         PathBuf::from("models/manifest.json"),
         uv_ml::default_models_dir().join("manifest.json"),
@@ -893,6 +962,7 @@ pub fn probe_model_inventory() -> Vec<ModelInventoryItem> {
                     } else {
                         "Fallback Determinístico Offline".to_owned()
                     };
+                    let (active_provider, dtype, load_ms) = summarize_runtime_for(&runtime, &m.id);
                     ModelInventoryItem {
                         id: m.id.clone(),
                         name: m.name.clone(),
@@ -900,12 +970,45 @@ pub fn probe_model_inventory() -> Vec<ModelInventoryItem> {
                         files_present: all_present,
                         total_bytes,
                         mode_label,
+                        active_provider,
+                        dtype,
+                        load_ms,
                     }
                 })
                 .collect();
         }
     }
     Vec::new()
+}
+
+/// Collapses every loaded session of `model_id` into `(provider, dtype, load_ms)`.
+///
+/// A model with several ONNX files (e.g. Florence-2) may run on different providers per file;
+/// all distinct values are reported joined by `" + "` instead of hiding the split. The load time
+/// is the sum of its sessions and stays `None` unless every session measured one.
+fn summarize_runtime_for(
+    runtime: &[uv_ml::ModelRuntimeInfo],
+    model_id: &str,
+) -> (String, String, Option<u64>) {
+    let matching: Vec<&uv_ml::ModelRuntimeInfo> = runtime
+        .iter()
+        .filter(|info| info.model_id == model_id)
+        .collect();
+    if matching.is_empty() {
+        return ("unknown".to_owned(), "unknown".to_owned(), None);
+    }
+    let mut providers: Vec<&str> = matching.iter().map(|info| info.provider.as_str()).collect();
+    providers.sort_by_key(|provider| provider_rank(provider));
+    providers.dedup();
+    let mut dtypes: Vec<&str> = matching.iter().map(|info| info.dtype.as_str()).collect();
+    dtypes.sort_unstable();
+    dtypes.dedup();
+    let load_ms = matching
+        .iter()
+        .map(|info| info.load_ms)
+        .collect::<Option<Vec<u64>>>()
+        .map(|values| values.iter().sum());
+    (providers.join(" + "), dtypes.join(" + "), load_ms)
 }
 
 fn runtime_settings_path() -> PathBuf {
@@ -1607,8 +1710,12 @@ impl ServiceActor {
         } else {
             load_runtime_settings()
         };
+        let toolbox = Arc::new(IngestToolbox::new(
+            &runtime_settings,
+            model_load_policy(config.headless),
+        ));
         let mut last_dependencies = if config.compute_embeddings {
-            probe_dependencies(None)
+            probe_dependencies_with(None, Some(toolbox.manager.as_ref()))
         } else {
             DependencyStatus::default()
         };
@@ -1616,14 +1723,10 @@ impl ServiceActor {
             apply_cuda_policy_to_deps(&mut last_dependencies, runtime_settings.execution_provider);
         }
         let model_inventory = if config.compute_embeddings {
-            probe_model_inventory()
+            probe_model_inventory_with(Some(toolbox.manager.as_ref()))
         } else {
             Vec::new()
         };
-        let toolbox = Arc::new(IngestToolbox::new(
-            &runtime_settings,
-            model_load_policy(config.headless),
-        ));
         Self {
             config,
             event_tx,
@@ -1667,10 +1770,21 @@ impl ServiceActor {
         let _ = self.event_tx.send(ev);
     }
 
+    /// Refreshes the provider summary and per-model runtime inventory from the live manager (F4.4).
+    ///
+    /// Called when models may have just loaded (scan completion, environment refresh), so the UI
+    /// shows the provider/dtype that really ran instead of the requested preference.
+    fn refresh_model_runtime_reports(&mut self) {
+        let manager = Some(self.toolbox.manager.as_ref());
+        self.last_dependencies.providers_in_use = runtime_providers_in_use(manager);
+        self.model_inventory = probe_model_inventory_with(manager);
+    }
+
     fn refresh_dependencies_preserving_cuda(&mut self, library_dir: Option<&Path>) {
         let was_prov = self.last_dependencies.cuda_provisioning;
         let prev_notice = self.last_dependencies.cuda_notice.clone();
-        self.last_dependencies = probe_dependencies(library_dir);
+        self.last_dependencies =
+            probe_dependencies_with(library_dir, Some(self.toolbox.manager.as_ref()));
         if was_prov {
             self.last_dependencies.cuda_provisioning = true;
             self.last_dependencies.cuda_notice = prev_notice;
@@ -1855,7 +1969,10 @@ impl ServiceActor {
                 self.last_volumes = self.volumes.enumerate().unwrap_or_default();
                 let was_prov = self.last_dependencies.cuda_provisioning;
                 let prev_notice = self.last_dependencies.cuda_notice.clone();
-                self.last_dependencies = probe_dependencies(self.active_library_dir.as_deref());
+                self.last_dependencies = probe_dependencies_with(
+                    self.active_library_dir.as_deref(),
+                    Some(self.toolbox.manager.as_ref()),
+                );
                 if was_prov {
                     self.last_dependencies.cuda_provisioning = true;
                     self.last_dependencies.cuda_notice = prev_notice;
@@ -1865,7 +1982,8 @@ impl ServiceActor {
                         self.runtime_settings.execution_provider,
                     );
                 }
-                self.model_inventory = probe_model_inventory();
+                self.model_inventory =
+                    probe_model_inventory_with(Some(self.toolbox.manager.as_ref()));
                 self.sync_snapshot();
             }
             ServiceExtraCmd::ProvisionDependencies => {
@@ -1873,9 +1991,12 @@ impl ServiceActor {
                     Ok(report) => {
                         self.last_volumes = self.volumes.enumerate().unwrap_or_default();
                         let was_prov = self.last_dependencies.cuda_provisioning;
-                        self.last_dependencies =
-                            probe_dependencies(self.active_library_dir.as_deref());
-                        self.model_inventory = probe_model_inventory();
+                        self.last_dependencies = probe_dependencies_with(
+                            self.active_library_dir.as_deref(),
+                            Some(self.toolbox.manager.as_ref()),
+                        );
+                        self.model_inventory =
+                            probe_model_inventory_with(Some(self.toolbox.manager.as_ref()));
                         self.last_dependencies.models_detail = format!(
                             "{} modelos verificados (baixados: {}, compactos gerados: {})",
                             report.verified_models, report.downloaded_count, report.generated_count,
@@ -1902,7 +2023,20 @@ impl ServiceActor {
                 self.sync_snapshot();
             }
             ServiceExtraCmd::CudaProvisionFinished { ok, message } => {
-                self.last_dependencies = probe_dependencies(self.active_library_dir.as_deref());
+                if ok {
+                    self.toolbox = Arc::new(IngestToolbox::new(
+                        &self.runtime_settings,
+                        model_load_policy(self.config.headless),
+                    ));
+                    self.reranker = BgeReranker::new(Arc::clone(&self.toolbox.manager));
+                    // F2.8: the DB pipeline shares the model manager, so a rebuilt toolbox
+                    // invalidates it (the next scan recreates it lazily).
+                    self.db_ingest = None;
+                }
+                self.last_dependencies = probe_dependencies_with(
+                    self.active_library_dir.as_deref(),
+                    Some(self.toolbox.manager.as_ref()),
+                );
                 self.last_dependencies.cuda_provisioning = false;
                 if ok {
                     apply_cuda_policy_to_deps(
@@ -1912,14 +2046,6 @@ impl ServiceActor {
                     if !self.last_dependencies.cuda_restart_required {
                         self.last_dependencies.cuda_notice = Some(format!("✅ {message}"));
                     }
-                    self.toolbox = Arc::new(IngestToolbox::new(
-                        &self.runtime_settings,
-                        model_load_policy(self.config.headless),
-                    ));
-                    self.reranker = BgeReranker::new(Arc::clone(&self.toolbox.manager));
-                    // F2.8: the DB pipeline shares the model manager, so a rebuilt toolbox
-                    // invalidates it (the next scan recreates it lazily).
-                    self.db_ingest = None;
                 } else {
                     self.last_dependencies.cuda_restart_required = false;
                     self.last_dependencies.cuda_notice = Some(format!(
@@ -1927,7 +2053,8 @@ impl ServiceActor {
                     ));
                     self.emit(AppEvent::Error { message });
                 }
-                self.model_inventory = probe_model_inventory();
+                self.model_inventory =
+                    probe_model_inventory_with(Some(self.toolbox.manager.as_ref()));
                 self.sync_snapshot();
             }
             ServiceExtraCmd::AddSmartFolder(folder) => {
@@ -1968,7 +2095,12 @@ impl ServiceActor {
                 }
                 let was_prov = self.last_dependencies.cuda_provisioning;
                 let prev_notice = self.last_dependencies.cuda_notice.clone();
-                self.last_dependencies = probe_dependencies(self.active_library_dir.as_deref());
+                self.last_dependencies = probe_dependencies_with(
+                    self.active_library_dir.as_deref(),
+                    Some(self.toolbox.manager.as_ref()),
+                );
+                self.model_inventory =
+                    probe_model_inventory_with(Some(self.toolbox.manager.as_ref()));
                 if was_prov {
                     self.last_dependencies.cuda_provisioning = true;
                     self.last_dependencies.cuda_notice = prev_notice;
@@ -2310,6 +2442,7 @@ impl ServiceActor {
                     self.reload_catalog_from_db();
                     let _ = self.shell.set_tray(uv_core::TrayState::Idle);
                     self.recompute_unused_cache_bytes();
+                    self.refresh_model_runtime_reports();
                     self.sync_snapshot();
                     self.export_json_backup_now();
                     if self.pending_watch_rescan {
@@ -2332,6 +2465,7 @@ impl ServiceActor {
                 let _ = self.shell.set_tray(uv_core::TrayState::Idle);
                 self.persist_catalog_or_report();
                 self.recompute_unused_cache_bytes();
+                self.refresh_model_runtime_reports();
                 self.sync_snapshot();
 
                 if self.pending_watch_rescan {
@@ -7782,5 +7916,120 @@ mod persistence_tests {
         fs::create_dir(catalog_json_path(&dir)).expect("block main path");
         assert!(write_catalog_atomic(&dir, &test_catalog("fail")).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod model_runtime_inventory_tests {
+    use super::*;
+    use uv_core::ModelRole;
+
+    fn runtime_info(
+        model_id: &str,
+        provider: uv_ml::ExecutionProviderKind,
+        dtype: &str,
+        load_ms: Option<u64>,
+    ) -> uv_ml::ModelRuntimeInfo {
+        uv_ml::ModelRuntimeInfo {
+            model_id: model_id.to_owned(),
+            role: ModelRole::EmbedVision,
+            provider,
+            dtype: dtype.to_owned(),
+            loaded_at_ms: 1,
+            load_ms,
+            vram_bytes: None,
+        }
+    }
+
+    /// F4.4: a model that is not loaded must report `unknown`, never a guessed provider.
+    #[test]
+    fn unloaded_models_report_unknown_provider() {
+        assert_eq!(
+            summarize_runtime_for(&[], "siglip2-base-vision"),
+            ("unknown".to_owned(), "unknown".to_owned(), None)
+        );
+    }
+
+    /// F4.4: a model with several sessions keeps every distinct provider/dtype and sums its load.
+    #[test]
+    fn runtime_summary_joins_providers_and_sums_load_time() {
+        let runtime = vec![
+            runtime_info(
+                "florence2",
+                uv_ml::ExecutionProviderKind::Cuda,
+                "int8",
+                Some(120),
+            ),
+            runtime_info(
+                "florence2",
+                uv_ml::ExecutionProviderKind::Cpu,
+                "int8",
+                Some(30),
+            ),
+            runtime_info("other", uv_ml::ExecutionProviderKind::Cpu, "fp16", Some(5)),
+        ];
+        assert_eq!(
+            summarize_runtime_for(&runtime, "florence2"),
+            ("cuda + cpu".to_owned(), "int8".to_owned(), Some(150))
+        );
+        // A missing measurement keeps the whole model at `None` instead of inventing zero.
+        let partial = vec![
+            runtime_info(
+                "florence2",
+                uv_ml::ExecutionProviderKind::Cuda,
+                "int8",
+                Some(120),
+            ),
+            runtime_info(
+                "florence2",
+                uv_ml::ExecutionProviderKind::Cuda,
+                "int8",
+                None,
+            ),
+        ];
+        assert_eq!(summarize_runtime_for(&partial, "florence2").2, None);
+    }
+
+    /// F4.4: the dependency summary dedupes providers and stays empty before any model loads.
+    #[test]
+    fn providers_in_use_are_deduplicated() {
+        let manager = OrtModelManager::new(ModelManagerConfig::default());
+        assert!(runtime_providers_in_use(None).is_empty());
+        assert!(runtime_providers_in_use(Some(&manager)).is_empty());
+        {
+            let _text = manager
+                .acquire_at(ModelRole::EmbedText, Instant::now())
+                .unwrap();
+            let _vision = manager
+                .acquire_at(ModelRole::EmbedVision, Instant::now())
+                .unwrap();
+            assert_eq!(
+                runtime_providers_in_use(Some(&manager)),
+                vec!["deterministic-offline".to_owned()],
+                "two models on the same provider must appear once"
+            );
+        }
+        let deps = probe_dependencies_with(None, None);
+        assert!(deps.providers_in_use.is_empty());
+    }
+
+    /// F4.4: persisted snapshots from before this change still deserialize with `unknown`.
+    #[test]
+    fn inventory_and_dependencies_stay_backwards_compatible() {
+        let item: ModelInventoryItem = serde_json::from_str(
+            r#"{"id":"m","name":"M","role":"Ocr","files_present":true,"total_bytes":1,"mode_label":"ONNX Ativo"}"#,
+        )
+        .expect("legacy inventory item");
+        assert_eq!(item.active_provider, "unknown");
+        assert_eq!(item.dtype, "unknown");
+        assert_eq!(item.load_ms, None);
+
+        let legacy = serde_json::to_value(DependencyStatus::default())
+            .expect("serialize default dependency status");
+        let mut legacy = legacy.as_object().expect("object").clone();
+        legacy.remove("providers_in_use");
+        let deps: DependencyStatus = serde_json::from_value(serde_json::Value::Object(legacy))
+            .expect("legacy dependency status");
+        assert!(deps.providers_in_use.is_empty());
     }
 }

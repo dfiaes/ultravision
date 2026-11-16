@@ -658,9 +658,9 @@ fn db_scan_persists_stage_provenance_and_reloads_the_visual_vector() {
         assert!(
             matches!(
                 visual.provider.as_deref(),
-                Some("cuda" | "directml" | "cpu")
+                Some("cuda" | "directml" | "cpu" | "deterministic-offline")
             ),
-            "provider must be a real execution provider, got {:?}",
+            "provider must be the real execution backend, got {:?}",
             visual.provider
         );
         assert_eq!(visual.mode.as_deref(), Some("local"));

@@ -1519,10 +1519,13 @@ impl IngestOrchestrator {
         }
     }
 
-    /// Execution provider actually backing `job_kind`: `cuda`/`directml`/`cpu`.
+    /// Execution provider actually backing `job_kind`, read from the session of that model.
     ///
-    /// Non-ONNX stages (scene detection/keyframes via ffmpeg) and roles the manager has not loaded
-    /// report `cpu`; the deterministic fallback is not a hardware provider either.
+    /// F4.4: provenance comes from the ONNX session that really committed the stage's model,
+    /// queried by manifest model id through [`uv_ml::OrtModelManager::runtime_inventory`] — never
+    /// from a process-wide global. Non-ONNX stages (scene detection/keyframes via ffmpeg) report
+    /// `ffmpeg`, and a model the manager has not loaded reports `unknown` instead of pretending to
+    /// run on CPU.
     fn stage_provider(&self, job_kind: &str) -> String {
         let role = match job_kind {
             job_kinds::EMBED_VISUAL => Some(ModelRole::EmbedVision),
@@ -1534,10 +1537,35 @@ impl IngestOrchestrator {
             job_kinds::TAG => Some(ModelRole::EmbedVision),
             _ => None,
         };
-        match role.and_then(|role| self.manager.backend_for(role)) {
-            Some(uv_ml::ExecutionProviderKind::Cuda) => "cuda".to_owned(),
-            Some(uv_ml::ExecutionProviderKind::DirectML) => "directml".to_owned(),
-            _ => "cpu".to_owned(),
+        let Some(role) = role else {
+            return if matches!(job_kind, job_kinds::SCENE_DETECT | job_kinds::KEYFRAMES) {
+                "ffmpeg".to_owned()
+            } else {
+                "unknown".to_owned()
+            };
+        };
+
+        let model_ids: Vec<&str> = uv_ml::model_ids_for_role(role)
+            .iter()
+            .map(|id| id.0)
+            .collect();
+        let inventory = self.manager.runtime_inventory();
+        let mut providers: Vec<&str> = inventory
+            .iter()
+            .filter(|info| model_ids.contains(&info.model_id.as_str()))
+            .map(|info| info.provider.as_str())
+            .collect();
+        providers.sort_by_key(|provider| match *provider {
+            "cuda" => 0,
+            "directml" => 1,
+            "cpu" => 2,
+            _ => 3,
+        });
+        providers.dedup();
+        if providers.is_empty() {
+            "unknown".to_owned()
+        } else {
+            providers.join(" + ")
         }
     }
 

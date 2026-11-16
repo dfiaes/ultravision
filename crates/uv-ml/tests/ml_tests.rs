@@ -474,6 +474,70 @@ fn model_manager_unloads_non_resident_models_after_60s_idle_timeout() {
     assert!(stats.resident_roles.contains(&ModelRole::Rerank));
 }
 
+/// F4.4: nothing loaded means nothing to report — the inventory must not invent a provider.
+#[test]
+fn runtime_inventory_is_empty_before_any_model_is_loaded() {
+    let manager = OrtModelManager::new(ModelManagerConfig::default());
+    assert!(manager.runtime_inventory().is_empty());
+}
+
+/// F4.4: the deterministic offline fallback is reported as such (never as `cuda`/`directml`).
+#[test]
+fn runtime_inventory_reports_the_deterministic_fallback_provider() {
+    let manager = OrtModelManager::new(ModelManagerConfig::default());
+    {
+        let _guard = manager
+            .acquire_at(ModelRole::EmbedVision, Instant::now())
+            .unwrap();
+        let inventory = manager.runtime_inventory();
+        assert_eq!(inventory.len(), 1, "one entry per loaded model");
+        let entry = &inventory[0];
+        assert_eq!(entry.role, ModelRole::EmbedVision);
+        assert_eq!(
+            entry.provider,
+            ExecutionProviderKind::DeterministicOffline,
+            "a deterministic slot must never claim a hardware provider"
+        );
+        assert_eq!(entry.dtype, "deterministic");
+        assert_eq!(
+            entry.model_id,
+            uv_ml::primary_model_id_for_role(ModelRole::EmbedVision)
+                .unwrap()
+                .0
+        );
+        assert!(
+            entry.vram_bytes.is_none(),
+            "vram_bytes must stay None without a real measurement"
+        );
+        assert_eq!(
+            manager.backend_for(ModelRole::EmbedVision),
+            Some(entry.provider)
+        );
+    }
+}
+
+/// F4.4: each loaded model is a separate entry keyed by its own manifest id.
+#[test]
+fn runtime_inventory_uses_one_distinct_id_per_loaded_model() {
+    let manager = OrtModelManager::new(ModelManagerConfig::default());
+    {
+        let _text = manager
+            .acquire_at(ModelRole::EmbedText, Instant::now())
+            .unwrap();
+        let _vision = manager
+            .acquire_at(ModelRole::EmbedVision, Instant::now())
+            .unwrap();
+        let inventory = manager.runtime_inventory();
+        assert_eq!(inventory.len(), 2);
+        let ids: Vec<&str> = inventory.iter().map(|e| e.model_id.as_str()).collect();
+        assert_ne!(ids[0], ids[1], "model ids must be distinct: {ids:?}");
+        for entry in &inventory {
+            assert_eq!(entry.provider, ExecutionProviderKind::DeterministicOffline);
+            assert_eq!(entry.dtype, "deterministic");
+        }
+    }
+}
+
 #[test]
 fn model_manager_serializes_at_most_one_heavy_gpu_job_and_falls_back_to_cpu() {
     assert_eq!(

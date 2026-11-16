@@ -102,6 +102,18 @@ pub const fn is_heavy_gpu_role(role: ModelRole) -> bool {
     )
 }
 
+/// One ONNX session committed for a loaded role, tagged with the manifest model that owns it.
+#[derive(Clone, Debug)]
+struct LoadedSession {
+    /// Manifest model id that produced this session (`siglip2-base-vision`, ...).
+    model_id: String,
+    /// Dtype of the weights actually selected on disk for `model_id`.
+    dtype: String,
+    /// Measured build time of this model's sessions, when the clock was available.
+    load_ms: Option<u64>,
+    handle: OrtSessionHandle,
+}
+
 #[derive(Clone, Debug)]
 struct LoadedSlot {
     vram_bytes: u64,
@@ -109,11 +121,13 @@ struct LoadedSlot {
     active_leases: usize,
     last_used_at: Instant,
     last_used_unix_ms: i64,
+    /// Wall-clock time (Unix ms) at which the slot was committed.
+    loaded_at_ms: i64,
     lru_seq: u64,
     backend: ExecutionProviderKind,
     /// Dtype of the weights actually loaded (`fp16`, `int8`, ...), if any.
     dtype: Option<String>,
-    sessions: Vec<OrtSessionHandle>,
+    sessions: Vec<LoadedSession>,
 }
 
 #[derive(Debug, Default)]
@@ -207,6 +221,24 @@ pub struct ManagerDiagnostics {
     pub max_concurrent_heavy_jobs: usize,
     pub active_heavy_owner: Option<ModelRole>,
     pub backends: HashMap<ModelRole, ExecutionProviderKind>,
+}
+
+/// What a loaded model is **really** running on (F4.4).
+///
+/// One entry per committed ONNX session (or per deterministic slot when no session exists).
+/// `provider` is the execution provider that committed the session, never the requested
+/// preference; `dtype` is the weight variant actually selected on disk. `vram_bytes` stays
+/// `None` until a real measurement exists — the manager's budget estimates are deliberately
+/// not reported as measurements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRuntimeInfo {
+    pub model_id: String,
+    pub role: ModelRole,
+    pub provider: ExecutionProviderKind,
+    pub dtype: String,
+    pub loaded_at_ms: i64,
+    pub load_ms: Option<u64>,
+    pub vram_bytes: Option<u64>,
 }
 
 /// VRAM-aware ONNX Runtime model orchestrator with LRU eviction, 60s idle unloading,
@@ -332,8 +364,59 @@ impl OrtModelManager {
         self.state
             .lock()
             .ok()
-            .and_then(|s| s.slots.get(&role).map(|slot| slot.sessions.clone()))
+            .and_then(|s| {
+                s.slots
+                    .get(&role)
+                    .map(|slot| slot.sessions.iter().map(|s| s.handle.clone()).collect())
+            })
             .unwrap_or_default()
+    }
+
+    /// Returns one [`ModelRuntimeInfo`] per loaded ONNX session, plus one per deterministic slot.
+    ///
+    /// Roles whose weights are missing or failed to load have no session at all: they report a
+    /// single `deterministic-offline` entry keyed by the role's primary manifest id, so callers
+    /// never mistake a fallback for GPU execution. Entries are sorted by role and model id.
+    pub fn runtime_inventory(&self) -> Vec<ModelRuntimeInfo> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (role, slot) in &state.slots {
+            if slot.sessions.is_empty() {
+                out.push(ModelRuntimeInfo {
+                    model_id: primary_model_id_for_role(*role)
+                        .map_or_else(|| "unknown".to_owned(), |id| id.0.to_owned()),
+                    role: *role,
+                    provider: slot.backend,
+                    dtype: slot
+                        .dtype
+                        .clone()
+                        .unwrap_or_else(|| "deterministic".to_owned()),
+                    loaded_at_ms: slot.loaded_at_ms,
+                    load_ms: None,
+                    vram_bytes: None,
+                });
+                continue;
+            }
+            for session in &slot.sessions {
+                out.push(ModelRuntimeInfo {
+                    model_id: session.model_id.clone(),
+                    role: *role,
+                    provider: session.handle.provider(),
+                    dtype: session.dtype.clone(),
+                    loaded_at_ms: slot.loaded_at_ms,
+                    load_ms: session.load_ms,
+                    vram_bytes: None,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            format!("{:?}", a.role)
+                .cmp(&format!("{:?}", b.role))
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        });
+        out
     }
 
     /// Returns the active [`ExecutionProviderKind`] for a loaded role.
@@ -513,6 +596,7 @@ impl OrtModelManager {
                 active_leases: 1,
                 last_used_at: now,
                 last_used_unix_ms: unix_ms,
+                loaded_at_ms: unix_ms,
                 lru_seq: seq,
                 backend,
                 dtype,
@@ -535,7 +619,7 @@ impl OrtModelManager {
     ) -> Result<
         (
             ExecutionProviderKind,
-            Vec<OrtSessionHandle>,
+            Vec<LoadedSession>,
             bool,
             Option<String>,
         ),
@@ -544,6 +628,11 @@ impl OrtModelManager {
         let verified_models = self.verify_role_models(role)?;
         if verified_models.is_empty() {
             let cpu_fallback = self.config.ep_preference != ExecutionProviderPreference::Cpu;
+            info!(
+                role = ?role,
+                provider = ExecutionProviderKind::DeterministicOffline.as_str(),
+                "no verified ONNX weights; using deterministic offline backend"
+            );
             return Ok((
                 ExecutionProviderKind::DeterministicOffline,
                 Vec::new(),
@@ -559,6 +648,8 @@ impl OrtModelManager {
         let models_dir = self.config.models_dir.as_deref();
 
         for verified in &verified_models {
+            let model_started = Instant::now();
+            let mut model_sessions = Vec::new();
             for file in verified
                 .files
                 .iter()
@@ -578,7 +669,21 @@ impl OrtModelManager {
                             used_cpu_fallback = true;
                         }
                         chosen_ep = Some(ep);
-                        sessions.push(handle);
+                        // F4.4: one line per loaded model with the provider that really committed.
+                        info!(
+                            model_id = %verified.entry.id,
+                            role = ?role,
+                            provider = ep.as_str(),
+                            dtype = %verified.dtype,
+                            file = %file.rel_path,
+                            "model session loaded"
+                        );
+                        model_sessions.push(LoadedSession {
+                            model_id: verified.entry.id.clone(),
+                            dtype: verified.dtype.clone(),
+                            load_ms: None,
+                            handle,
+                        });
                     }
                     Err(err) => match self.config.load_policy {
                         ModelLoadPolicy::StrictManifest => return Err(err),
@@ -599,6 +704,11 @@ impl OrtModelManager {
                     },
                 }
             }
+            let load_ms = u64::try_from(model_started.elapsed().as_millis()).ok();
+            for session in &mut model_sessions {
+                session.load_ms = load_ms;
+            }
+            sessions.extend(model_sessions);
         }
 
         let final_ep = chosen_ep.unwrap_or(ExecutionProviderKind::Cpu);

@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use image::{ImageBuffer, Rgba};
 use uv_core::{
-    AssetKind, CancelToken, Embedding, ProgressSink, RefKind, Space, UvError, VectorIndex,
-    VectorItem, VolumeKind, VolumeState, WatchEvent, WatchEventKind, model_ids,
+    AssetKind, CancelToken, Embedding, ModelRole, ProgressSink, RefKind, Space, UvError,
+    VectorIndex, VectorItem, VolumeKind, VolumeState, WatchEvent, WatchEventKind, model_ids,
     truncate_l2_normalize_and_quantize_i8,
 };
 use uv_db::{
@@ -1324,9 +1324,9 @@ fn stage_provenance_is_persisted_for_done_stages() {
     assert!(
         matches!(
             visual.provider.as_deref(),
-            Some("cuda" | "directml" | "cpu")
+            Some("cuda" | "directml" | "cpu" | "deterministic-offline")
         ),
-        "provider must be a real execution provider, got {:?}",
+        "provider must be the real execution backend, got {:?}",
         visual.provider
     );
 
@@ -1396,6 +1396,58 @@ fn stage_provenance_is_persisted_for_done_stages() {
             "{unmapped} must not be written by this profile"
         );
     }
+    drop(conn);
+
+    db.shutdown().expect("shutdown");
+}
+
+/// F4.4: the provider stamped on `visual_embedding` is the provider the manager reports for the
+/// vision model (same session, not a global guess), and that inventory entry carries its dtype.
+#[test]
+fn visual_embedding_provenance_matches_the_runtime_inventory() {
+    let temp = TempDir::new("stage_provider_inventory");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    write_unique_png(&root.join("praia.png"), 17, 0);
+
+    let manager = Arc::new(uv_ml::OrtModelManager::new(uv_ml::ModelManagerConfig {
+        models_dir: Some(temp.path.join("missing-models")),
+        manifest: None,
+        load_policy: uv_ml::ModelLoadPolicy::DeterministicFallback,
+        ..Default::default()
+    }));
+    let (orch, db, _vec_index) =
+        orchestrator_with_manager(&temp, IngestProfile::Full, Arc::clone(&manager));
+    let cancel = CancelToken::new();
+    orch.ingest_root(&root, &cancel, None).expect("full ingest");
+
+    let conn = db.read_conn().expect("read");
+    let vol = orch.ensure_volume_for_root(&root).expect("vol");
+    let asset = AssetRepo::get_by_path(&conn, &vol, "praia.png")
+        .expect("get asset")
+        .expect("asset exists");
+    let stages = StageStatusRepo::list_for_asset(&conn, asset.id).expect("list stages");
+    let visual = stages
+        .iter()
+        .find(|record| record.stage == "visual_embedding")
+        .expect("visual_embedding stage must be recorded");
+
+    let inventory = manager.runtime_inventory();
+    let vision = inventory
+        .iter()
+        .find(|info| info.role == ModelRole::EmbedVision)
+        .expect("the vision model must still be loaded after the stage ran");
+    assert_eq!(vision.dtype, "deterministic");
+    assert_eq!(
+        visual.provider.as_deref(),
+        Some(vision.provider.as_str()),
+        "the stage provider must come from the vision session, got {:?}",
+        visual.provider
+    );
+    assert_eq!(
+        visual.model_id.as_deref(),
+        Some(model_ids::EMBED_GEMMA2_VISION.as_str())
+    );
     drop(conn);
 
     db.shutdown().expect("shutdown");
@@ -1696,7 +1748,7 @@ fn real_caption_and_tag_jobs_write_provenance() {
 }
 
 /// F2.16: `scene_detect`/`keyframes` share the app's `scenes` stage; a scene job that runs records
-/// `done` with the ffmpeg detector id and the CPU provider.
+/// `done` with the ffmpeg detector id and the `ffmpeg` provider (no ONNX session exists).
 #[test]
 fn scene_detect_job_stamps_the_scenes_stage() {
     let temp = TempDir::new("stage_scenes");
@@ -1797,7 +1849,7 @@ fn scene_detect_job_stamps_the_scenes_stage() {
         .expect("scenes stage must be recorded");
     assert_eq!(scenes.status, "done");
     assert_eq!(scenes.model_id.as_deref(), Some("ffmpeg.scene-detect"));
-    assert_eq!(scenes.provider.as_deref(), Some("cpu"));
+    assert_eq!(scenes.provider.as_deref(), Some("ffmpeg"));
     assert_eq!(scenes.mode.as_deref(), Some("local"));
     drop(conn);
 
