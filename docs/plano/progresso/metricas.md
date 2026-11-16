@@ -46,29 +46,31 @@
 
 | Métrica | Orçamento | Medido | Data | Observação |
 |---|---:|---:|---|---|
-| Abertura 50k | ≤ 2 s | — | — | — |
-| RAM 50k | ≤ 800 MB | — | — | — |
-| Escrita de uma mídia | ≤ 5 ms | — | — | — |
-| Busca p95 | ≤ 150 ms | — | — | — |
-| Divergência do modo sombra | 0 | — | — | — |
-| `integrity_check` após crash | ok | — | — | — |
+| Abertura 50k | ≤ 2 s | — | — | Não medido (sem biblioteca de 50k nesta máquina) |
+| RAM 50k | ≤ 800 MB | — | — | Não medido |
+| Escrita de uma mídia | ≤ 5 ms | ~1,0 ms (1 asset) | 2026-11-15 | `save_assets`; save completo de 50 ≈ 33 ms |
+| Busca p95 | ≤ 150 ms | — | — | Coberta por testes de busca; 50k não medido |
+| Divergência do modo sombra | 0 | n/a | — | F2.11 cancelada por D23 |
+| `integrity_check` após crash | ok | ok | 2026-11-15 | Testes de crash/corrupção/restauração |
 
 ## Fase 3 — qualidade
 
 | Métrica | Linha de base | Meta | Medido | Data |
 |---|---:|---:|---:|---|
-| Recall@10 | — | acima da base | — | — |
-| nDCG@10 | — | acima da base | — | — |
-| Cobertura de tags | 12,4% | ≥ 95% | — | — |
-| Consultas fora do vocabulário | — | relevantes | — | — |
-| Consultas adultas | — | relevantes | — | — |
-| Legenda sintética gravada | — | 0 | — | — |
+| Recall@10 | — | acima da base | — | Conjunto real pendente de revisão (F3.1/F3.12) |
+| nDCG@10 | — | acima da base | — | idem |
+| Cobertura de tags | 12,4% | ≥ 95% | — | depende da reindexação no catálogo real |
+| Consultas fora do vocabulário | — | relevantes | — | tagger aberto implementado (F3.3) |
+| Consultas adultas | — | relevantes | — | filtro opt-in (F3.8) |
+| Legenda sintética gravada | — | 0 | 0 | Síntese removida em F3.5 |
+| Legenda Florence-2 (CPU, 320×240) | — | — | ~4–5 s | 64 tokens greedy |
 
 ## Fase 4 — throughput
 
 | Métrica | Linha de base | Meta | Medido | Data |
 |---|---:|---:|---:|---|
-| Mídias/s | — | ≥ 2× base | — | — |
-| Pausa/retomada | — | sem refazer | — | — |
-| Arquivo novo | — | só ele | — | — |
-| Pico de VRAM | — | sem OOM | — | — |
+| Mídias/s | 14,15 img/s (CLI F0) | ≥ 2× base | — | 50k real não medido; pipeline por estágios implementado |
+| Pausa/retomada | — | sem refazer | ok | Testes F4.7 (lease/cancel/idempotência) |
+| Arquivo novo | — | só ele | ok | Testes F4.5 (watcher por caminho) |
+| Keyframes de vídeo | N seeks | 1 passada | 107 ms vs 416 ms (~3,9×) | F4.3, clipe 4 s 64×64 |
+| Pico de VRAM | — | sem OOM | estimativa 5 GiB / 1,15× | F4.8; medição real do driver pendente |

@@ -1,6 +1,6 @@
 # UltraVision — Estado da implementação
 
-> Branch `ultravision-opencode` · atualizado em 2026-11-15
+> Branch `ultravision-opencode` · atualizado em 2026-11-16
 > Fonte de verdade do escopo: [`plano/PLANO.md`](plano/PLANO.md).
 > Progresso operacional: [`plano/progresso/`](plano/progresso/).
 
@@ -9,102 +9,132 @@
 | Fase | Estado | Tarefas feitas |
 |---|---|---:|
 | F0 — Integridade e gate | **concluída** | 19/19 |
-| F1 — Responsividade sobre JSON | parcial | 8/15 |
-| F2 — SQLite como armazenamento único | concluída | 19/20 |
-| F3 - Qualidade de busca/tags | concluída | 13/13 |
-| F4 — Throughput | pendente | 0/8 |
-| F5 — UX e produto | pendente | 0/14 |
+| F1 — Responsividade sobre JSON | parcial (split pragmático, D13) | 8/15 |
+| F2 — SQLite como armazenamento único | **concluída** | 19/20 (F2.11 cancelada por D23) |
+| F3 — Qualidade de busca, tags e conteúdo | **concluída** | 13/13 |
+| F4 — Throughput de indexação | **concluída** | 8/8 |
+| F5 — UX e produto | **concluída** | 14/14 |
 | F6 — Backlog | backlog condicional (D11) | 0/11 |
 
-O gate local `cargo xtask ci` está verde. O CI remoto foi adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local` + hook.
+O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace) está verde.
+O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local` + hook de pré-push.
 
-## Fase 0 — concluída
+## Fase 0 — concluída (19/19)
 
-| ID | Tarefa | Commit |
+Instância única, troca de biblioteca, remoção/ejeção não destrutiva, UTF-8/legenda por caractere,
+status por etapa, `StrictManifest`, persistência atômica, logs rotativos, HEIC/AVIF via FFmpeg,
+confirmações, fmt/clippy/cfg, toolchain 1.100.0, `ci-local` + hook, proveniência/quarentena e baseline.
+Commits em [`plano/progresso/fase-0.md`](plano/progresso/fase-0.md).
+
+## Fase 1 — parcial (8/15, D13)
+
+Feitas: F1.5 (debounce/cache), F1.6 (relevância), F1.8 (prefixos), F1.9 (pool de miniaturas),
+F1.12 (JSON compacto/30 s), F1.13 (scan indexado), F1.14 (filename fora do blob), F1.15 (benchmark).
+F1.1 extraiu `ui/theme`, `ui/thumb_pool`, `service/stages` e `service/persistence`; actor/scan/search/views
+seguem no arquivo grande. F1.2–F1.4, F1.7 (parcial), F1.10 e F1.11 continuam pendentes.
+
+## Fase 2 — concluída (19/20)
+
+SQLite é a fonte de verdade do catálogo (`library.json` virou export/backup), com:
+
+- migrações 0002–0006 (`asset_stage_status`, `asset_tags.model_id`, legenda no FTS, `preview_unavailable`,
+  `locked_person`, `adult_score`, `person_merges`), `schema_version=6`;
+- importador `library.json` → `library.db` idempotente (IA legada como `legacy_unverified`, fora do FTS/ranking);
+- `CatalogDbStore` com load/save, round-trip de cenas/OCR/transcrição e metadados de OCR;
+- grade keyset (sem `OFFSET`) com “Carregar mais” e `paged_assets`;
+- busca do app sempre pelo `SearchOrchestrator` (ids remapeados);
+- vetores em matriz f16 por espaço (cache LRU 512 MiB, kNN matricial, Matryoshka no fallback SQL);
+- ingestão unificada no `IngestOrchestrator` (fila `jobs`, leases, retomada, proveniência por etapa);
+- `DbWriterActor` único com filas limitadas, `reply ⇒ COMMIT`, gravação incremental por asset
+  (`save_assets`: ~1,0 ms vs ~33 ms para 50 assets) e backup JSON com debounce;
+- backup/restore (`VACUUM INTO` + `integrity_check`) e `export-json`;
+- testes de WAL/leitores concorrentes/`busy_timeout`/crash/corrupção/restauração.
+
+`F2.11` (modo sombra) foi cancelada por D23. A F2.14/F2.20 fecharam o round-trip de cenas/OCR/transcrição.
+
+## Fase 3 — concluída (13/13)
+
+- **F3.1/F3.12:** `uv-cli eval build/freeze/run` (seleção determinística, nomes neutros, split dev/test,
+  métricas graduadas) + fila de revisão no app (0–3, Enter, Ctrl+S, conjunto congelado somente leitura).
+  O conjunto real de ~200 mídias depende da biblioteca do usuário e da revisão humana; nada sintético foi
+  comitado como real.
+- **F3.2:** SigLIP 2 calibrado (`sigmoid(logit_scale·dot + logit_bias)`), antialias por média de área,
+  variante fp16 no manifesto com fallback int8, confiança derivada de evidência (sem `0.92`), `model_id` 1.1.
+- **F3.3:** tagger híbrido de vocabulário aberto (tags livres do VLM + SigLIP para termos arbitrários),
+  PT-BR/gírias/inglês, sem censura, dedup por fold, `asset_tags` com `source`/`model_id`.
+- **F3.5:** legenda **real** do Florence-2 (encoder/embed/decoder, greedy); síntese por tags removida;
+  `caption_source`; sem decoder → `skipped`, nunca legenda inventada.
+- **F3.4:** tags personalizadas de texto livre por kNN visual, sem reindexar e sem gravar `asset_tags`.
+- **F3.6:** canais RRF `Caption`/`Ocr`/`Speech`/`Face` separados; reranker só com evidência textual.
+- **F3.7/F3.13:** keyframes proporcionais (5 s, piso 4, teto 32), dedupe por pHash, OCR/rostos em todos;
+  correção do decoder d3d11va que devolvia frame lixo em vídeos pequenos (validação hw×sw + fallback).
+- **F3.8:** score adulto local persistido (migração 0005), filtro `adulto:sim/não` opt-in, modo discreto
+  opcional, sem censura.
+- **F3.9:** reclusterização com filtro de qualidade, sugestão de fusão em 0,68, desfazer fusão (0006).
+- **F3.10:** reindexação em lote preservando rating/favorito/nota/tags manuais/rostos fixados, com
+  `reindex-report.json`.
+- **F3.11:** app legado grava `caption_en` real e só marca estágios `done` com evidência.
+
+## Fase 4 — concluída (8/8)
+
+- **F4.1:** scheduler por `StageClass` (Fast/Heavy/Maintenance), janela `max_inflight_jobs` (default 4) e
+  backpressure por `Condvar`; exclusão por asset; métricas por classe/estágio.
+- **F4.2:** passo rápido (probe/thumb/embed) antes do pesado; `AssetReady` entrega o card à grade cedo.
+- **F4.3:** uma passada de FFmpeg por vídeo para todos os keyframes (≈3,9× vs N seeks), com fallback
+  por timestamp.
+- **F4.4:** provider/dtype/`load_ms` reais por sessão ONNX; Configurações e proveniência por etapa.
+- **F4.5:** watcher incremental por caminho com debounce de 500 ms; rename mantém id, delete não reindexa.
+- **F4.6:** etapa, taxa (janela 5 s) e ETA (clamp 24 h) no progresso, sem inventar número.
+- **F4.7:** pausa/retomada/crash: lease devolvido, reexecução idempotente, OCR/ASR canceláveis.
+- **F4.8:** orçamento de VRAM 5 GiB, estimativa 1,15× pelo manifesto, evicção LRU sem derrubar lease,
+  `VramExhausted` em GPU / fail-open em CPU, `VramStats`.
+
+## Fase 5 — concluída (14/14)
+
+Tema semântico claro/escuro com contraste AA e ícones vetoriais; grade cover com hover e card clicável;
+teclado completo (setas/Shift/Ctrl/Home/End/PageUp/PageDown, Enter/Espaço, F, 0–5, Ctrl+A, type-ahead);
+menu de contexto e barra de lote; notificações com severidade, histórico e desfazer (nota/favorito/tags/fusão);
+chips de evidência com salto ao momento; facetas e autocomplete; edição de tags de IA e XMP; “buscar similares”
+com kNN real; visualizador com pan/zoom no cursor/fullscreen/pré-carga; player com áudio real (`cpal`),
+PTS/drift < 20 ms, volume e transcrição sincronizada; pessoas/duplicatas/pastas inteligentes; cabeçalho
+responsivo com datas sticky; onboarding e modo degradado honesto.
+
+## Medições relevantes
+
+| Métrica | Resultado | Origem |
 |---|---|---|
-| F0.1 | Instância única no `main` | `4578c81` |
-| F0.2 | Troca de biblioteca cancela scan e limpa UI | `3d1c1da` |
-| F0.3 | `remove_root` honra `remove_assets`; ejeção com exit code | `5565ba7` |
-| F0.4 | Legenda truncada por caractere | `39f73cd` |
-| F0.5 | Status por etapa e `is_asset_fully_indexed` por artefato | `fe0f89b` |
-| F0.6 | `StrictManifest` em produção; sem sintéticos | `968e0b1` |
-| F0.7 | Persistência atômica, backups e erro visível | `8077bc8` |
-| F0.8 | Log rotativo, panic hook e “Abrir logs” | `8d3fe0d` |
-| F0.9 | HEIC/HEIF/AVIF via FFmpeg | `f542553` |
-| F0.10 | Confirmação com escopo em ações destrutivas | `39f73cd` |
-| F0.11 | `cargo fmt` no workspace | `d52cace` |
-| F0.12 | Clippy `-D warnings` no workspace | `9158496` |
-| F0.13 | `cfg` de plataforma confinado ao `uv-platform` | `facfe50` |
-| F0.14 | Toolchain fixado em 1.100.0 | `c788fcc` |
-| F0.15 | README e `gate-m0` refletem o estado real | ver commit de docs |
-| F0.16 | Proveniência e quarentena do legado | `4cf57c9` |
-| F0.17 | `xtask ci-local` + hook de pré-push | `825e41b` |
-| F0.18 | Linha de base reproduzível | `3e6e7f5` |
-| F0.19 | Testes de falha de persistência | `8077bc8` |
+| `save_assets` (1 asset) vs save completo (50) | ~1,0 ms vs ~33 ms | F2.12 |
+| Keyframes de vídeo (4 s, 64×64) | 107 ms em 1 passada vs 416 ms em 4 | F4.3 |
+| Matriz f16 768d | ~1.556 B/linha (~77 MB/50k, ~307 MB/200k) | F2.7 |
+| Orçamento de VRAM | 5 GiB, 1,15× estimativa | F4.8 |
+| Baseline F0 (real 56 / 10k) | abertura 392,9/1.812,4 ms; busca p95 1,2/65,8 ms | F0.18 |
 
-## Fase 1 — parcial
+A meta de aceite da F2 com 50k sintéticos **não foi medida nesta máquina**; o caminho foi validado por
+testes de keyset, matriz e concorrência. A linha de base da F3.1 também depende do conjunto real revisado.
 
-Feitas:
+## Limitações conhecidas
 
-| ID | Tarefa | Commit |
-|---|---|---|
-| F1.5 | Debounce de 250 ms, cancelamento e cache de tokens/IDF | `41325d4` |
-| F1.6 | Relevância padrão com consulta ativa | `f0d7e81` |
-| F1.8 | Prefixos obrigatórios no parser | `830b362` |
-| F1.9 | Pool de miniaturas por bytes/LRU/3 workers | `dd9984e` |
-| F1.12 | JSON compacto e persistência a cada 30 s | `2978785` |
-| F1.13 | Scan com índices de caminho/tamanho e hash sob demanda | `add5c72` |
-| F1.14 | Nome de arquivo fora do blob semântico | `ef86d93` |
-| F1.15 | Benchmark de regressão e `bench-check` no `ci-local` | `7e73265` |
+- F1.1/F1.2/F1.3/F1.4/F1.7/F1.10/F1.11 seguem parciais/pendentes (arquivo `service/mod.rs` ainda grande;
+  páginas não carregam vetores/OCR no inspetor; filtros de data/cor/proporção no cliente).
+- `library.json` é backup/export; um restore exige schema igual ao da build.
+- Reexecução de `faces` pode duplicar detecções (pins preservados); reindexação normaliza.
+- Cenas não guardam vetor próprio no DB; `transcript_words`/`scene_id` só voltam na reindexação.
+- `xmp_exported` só persiste no modo JSON; no DB fica em memória.
+- fp16 do SigLIP não foi executado localmente (só seleção/manifesto); `vram_bytes` é estimativa.
+- Player: velocidade ≠ 1.0 reproduz sem áudio; fullscreen não é testável headless.
+- Instaladores v1.0.0 são **não assinados** (D22): o SmartScreen pode avisar.
 
-Pendentes:
+## Como verificar
 
-| ID | Tarefa | Observação |
-|---|---|---|
-| F1.1 | Modularizar `service.rs`/`ui.rs` | Em andamento: `theme`, `thumb_pool`, `stages` e `persistence` extraídos; faltam actor/scan/search e views |
-| F1.2 | Separar `AssetSummary` de detalhes pesados | Depende de F1.1 |
-| F1.3 | Snapshot publicado como `Arc` | Depende de F1.2 |
-| F1.4 | Cache de IDs filtrados/ordenados | Depende de F1.3 |
-| F1.7 | Filtros unificados (data, cor, proporção, pessoa, lugar, volume) | Parcial: parser e UI divergem; lugar/volume exigem schema |
-| F1.10 | Visualizador com `thumb_1024` imediata e decode do original em worker | Pendente |
-| F1.11 | Player reutiliza textura; aviso sem FFmpeg | Pendente (áudio real não existe) |
+```powershell
+cargo xtask ci          # gate completo
+cargo xtask ci-local    # gate hermético (sem testes real_*)
+cargo test --workspace --lib --tests
+```
 
+Instaladores:
 
-## Fases 2–5
-
-- **F2 iniciada:** F2.1 (`ae4bd07`), F2.2 (`bc3e45d`) e F2.3 (`b3e8d80`) concluídas: migrações `0002`/`0003`, `asset_stage_status`, `asset_tags.model_id`, legenda no `asset_fts`, `StageStatusRepo`, importador `import-json`, `schema_version=3`. Restam serviço no `DbWriterActor`, grade keyset, busca pelo `SearchOrchestrator`, vetores contíguos, `IngestOrchestrator` e testes de concorrência. `F2.11` cancelada por D23.
-- **F4-F5:** pendentes.
-- **F3:** conjunto de avaliação com rótulos do usuário + rotulagem dinâmica por IA (D12), SigLIP 2 fp16, tagger sem vocabulário fixo e sem censura, legenda Florence-2 real, fusão RRF, vídeo/keyframes, score adulto, rostos e reindexação de qualidade.
-- **F4:** pipeline por estágios com backpressure, passo rápido, um FFmpeg por vídeo, provider por modelo, watcher incremental, progresso/ETA, retomada e orçamento de VRAM.
-- **F5:** tema, grade cover/hover, teclado, menu de contexto, notificações/desfazer, chips, facetas, edição de tags/XMP, similares, visualizador/player avançados, pessoas/duplicatas/pastas, cabeçalho responsivo e onboarding.
-
-## Linha de base medida (F0.18)
-
-Hardware: Ryzen 7 5800H, 31,4 GB, RTX 3060 Laptop 6 GB, NVMe, Windows 11 Pro.
-
-| Métrica | Real (56 assets) | 10k sintéticos |
-|---|---:|---:|
-| Abertura | 392,9 ms | 1.812,4 ms |
-| Busca p50/p95/p99 | 0,9 / 1,2 / 1,3 ms | 52,8 / 65,8 / 69,3 ms |
-| RAM (RSS) | 14,4 MB | 169,3 MB |
-| Quadro p50/p99 (spike 50k) | 0,53 / 1,10 ms | 0,67 / 1,29 ms |
-| Cobertura de tags | 100% (56/56) | sintético |
-
-Detalhes: [`benchmarks/2026-11-14-f0-baseline.md`](benchmarks/2026-11-14-f0-baseline.md).
-
-## Artefatos de instalação (v0.2.0, 2026-11-15)
-
-| Variante | Arquivo | Tamanho |
-|---|---|---:|
-| Offline DirectML + CPU | `dist/UltraVision-Setup.exe` | 1.514,77 MB |
-| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.606,88 MB |
-| Online | `dist/UltraVision-Setup-Online.exe` | 19,71 MB |
-
-Os instaladores preservam `%LOCALAPPDATA%\UltraVision` e atualizam versões anteriores in-place.
-
-## Como retomar
-
-1. Fechar F1.1 (modularização) e F1.2–F1.4 (resumo/`Arc`/cache) antes de F2.
-2. Implementar F1.7, F1.10, F1.11 e F1.15.
-3. Seguir F2.1 → F2.4 → F2.10/F2.11, depois F3.1 com os rótulos do usuário.
-4. Manter o gate `cargo xtask ci` verde e registrar cada tarefa em `docs/plano/progresso/`.
+```powershell
+cargo build --release -p uv-app -p uv-cli
+.\installer\build-installer.ps1 -Variant All -Version 1.0.0 -SkipTests -SkipBuild
+```

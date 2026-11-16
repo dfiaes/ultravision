@@ -7,12 +7,15 @@ Aplicativo desktop local-first, privado e rápido em Rust para catalogar, organi
 > **Progresso por fase:** [`docs/plano/progresso/`](docs/plano/progresso/)
 > **Estado da implementação:** [`docs/IMPLEMENTATION-STATUS.md`](docs/IMPLEMENTATION-STATUS.md)
 
-## Estado atual (2026-11-15)
+## Estado atual (2026-11-16)
 
-- **Fase 0 (integridade e gate): concluída** — 19/19 tarefas, `cargo xtask ci` verde.
-- **Fase 1 (responsividade): parcial** — parser com prefixos, busca com debounce/cache, relevância, pool de miniaturas, persistência paliativa e scan indexado; modularização e snapshot `Arc` ainda pendentes.
-- **Fases 2–5: planejadas**, ainda não implementadas. A Fase 6 é backlog condicional (D11).
-- **Gate local:** `cargo xtask ci` (arquitetura + fmt + clippy + testes). O CI remoto foi adiado para F6.11 (sem remote); há `cargo xtask ci-local` + hook de pré-push.
+- **Fase 0 (integridade e gate): concluída** — 19/19, `cargo xtask ci` verde.
+- **Fase 1 (responsividade): parcial** — parser, debounce/cache, pool de miniaturas, scan indexado e benchmark; modularização e snapshot `Arc` pendentes.
+- **Fase 2 (SQLite como fonte de verdade): concluída** — 19/20 (F2.11 cancelada por D23), migrações até v6, grade keyset, busca pelo orquestrador, matriz f16, ingestão com jobs/leases, writer incremental e backup/restore.
+- **Fase 3 (qualidade de busca/tags): concluída** — 13/13, SigLIP calibrado, tagger aberto sem censura, legenda Florence-2 real, RRF por canal, vídeo/keyframes, score adulto, rostos e reindexação.
+- **Fase 4 (throughput): concluída** — 8/8, pipeline por estágios com backpressure, passo rápido, um FFmpeg por vídeo, provider real por modelo, watcher incremental, progresso/ETA, retomada e orçamento de VRAM.
+- **Fase 5 (UX): concluída** — 14/14, tema, grade cover, teclado, menus/lote, notificações/desfazer, evidências, facetas, XMP, similares, visualizador, áudio real, pessoas/duplicatas/pastas, cabeçalho e onboarding.
+- **Fase 6:** backlog condicional (D11). Gate local `cargo xtask ci`; CI remoto adiado para F6.11.
 
 ## Arquitetura
 
@@ -29,12 +32,12 @@ O workspace usa `edition = "2024"` e separa domínio puro, persistência, mídia
 | `uv-search` | Normalizador PT-BR, parser determinístico sem censura, BM25/IDF, fusão multimodal e `Moment`/`Evidence`. |
 | `uv-platform` | Único crate com `#[cfg(windows)]`: volumes, watcher, instância única, processo/DLL e integração com o shell. |
 | `uv-app` | App `eframe`/`egui` + `AppService` assíncrono (`flume`), grade, inspetor, visualizador, player, pessoas, duplicatas e configurações. |
-| `uv-cli` | CLI headless: `setup`, `db check`, `index`, `search`, `duplicates`, `people`, `bench` e `eval`. |
+| `uv-cli` | CLI headless: `setup`, `db check/backup/restore`, `index`, `search`, `duplicates`, `people`, `import-json`, `export-json`, `bench` e `eval build/freeze/run`. |
 | `xtask` | `ci`, `ci-local`, `models pin`, `fixtures` e checagens de arquitetura. |
 
 ## Integridade de dados e proveniência
 
-- **Persistência atômica:** `library.json` é escrito em `.tmp`, com `sync_all`, rename e até 3 backups rotativos; recuperação automática de `.tmp`/backup; erro visível na UI via `AppEvent::Error`.
+- **Persistência atômica:** no modo DB, `library.db` (SQLite WAL) é a fonte de verdade e `library.json` é export/backup escrito em `.tmp` + rename; no modo JSON puro, até 3 backups rotativos com recuperação de `.tmp`/backup. Erros aparecem na UI via `AppEvent::Error`.
 - **Status por etapa:** cada asset registra `Pending/Running/Done/Failed/Skipped/LegacyUnverified` por etapa (embedding visual, legenda, tags, OCR, rostos, fala e cenas), com `model_id`, provider, modo e data.
 - **Quarentena do legado:** artefatos antigos sem proveniência são marcados `LegacyUnverified`, ficam fora do blob semântico e da busca visual e são substituídos pela reindexação.
 - **Produção sem sintéticos:** produção usa `ModelLoadPolicy::StrictManifest`; modelos ausentes viram `Skipped` e não geram artefatos sintéticos. O fallback determinístico fica restrito a testes/`headless` ou à variável `ULTRAVISION_ALLOW_DETERMINISTIC_FALLBACK=1`.
@@ -46,23 +49,28 @@ O workspace usa `edition = "2024"` e separa domínio puro, persistência, mídia
 
 ## Busca
 
-- **Sem censura:** termos adultos, gírias PT-BR e inglês permanecem na consulta livre.
-- **Prefixos explícitos:** ano só com `em/de AAAA` ou `ano:AAAA`; tags só com `tag:`/`#`; modo profundo com `modo:deep`/`mode:deep`/`busca profunda`; OCR com `texto:ocr`/`ocr:sim`/`com texto`; proporção com `formato:`/`proporcao:`/`aspect:`.
-- **Pessoa implícita** vira reforço de ranking e o termo permanece na busca.
-- **Nome de arquivo** não faz parte do blob semântico; há apenas um bônus lexical separado e de peso baixo (`+0.4`).
-- **UI:** busca com debounce de 250 ms, cancelamento, cache de tokens/IDF por revisão do catálogo e ordenação por relevância enquanto há consulta ativa.
+- **Sem censura:** termos adultos, gírias PT-BR e inglês permanecem na consulta livre; o filtro adulto é opcional e desligado por padrão (`adulto:sim/não`).
+- **Prefixos explícitos:** ano só com `em/de AAAA` ou `ano:AAAA`; tags só com `tag:`/`#`; pessoa com `pessoa:`/`@`; OCR com `texto:ocr`/`ocr:sim`; proporção com `formato:`/`proporcao:`; modo profundo com `modo:deep`.
+- **Fusão RRF por canal:** visual, áudio, texto, FTS, legenda, OCR, fala e rosto; o reranker BGE só recebe candidatos com evidência textual.
+- **Similares:** kNN visual real (matriz f16 ou fallback SQL), excluindo a própria mídia.
+- **UI:** busca com debounce, cancelamento, facetas com contagem, autocomplete de `tag:`/`pessoa:` e chips de evidência com salto ao momento.
 
 ## Ingestão
 
-- Dois modos: `UpdateLibraryIndex` (novos/incompletos) e `ReindexLibrary` (do zero), preservando estrelas, favoritos, tags manuais e pessoas fixadas.
-- Scan com índices de caminho e tamanho; hash de conteúdo só quando necessário para detectar renomeação/movimentação.
-- Remoção de raiz/ejeção não destrutiva por padrão (move para `detached_assets`, preserva cache); a opção “apagar itens indexados” remove entradas e miniaturas, nunca os originais.
-- Miniaturas em pool com orçamento de 256 MB, LRU, 3 workers e cache de falha.
+- **`IngestOrchestrator` com fila `jobs`:** leases, retomada após crash, prioridades por classe (rápido → pesado → manutenção), janela limitada com backpressure e exclusão por asset.
+- **Passo rápido primeiro:** probe/miniatura/embedding entregam o card à grade antes de legenda, tags, OCR, rostos e fala.
+- **Vídeo:** keyframes proporcionais à duração (5 s, piso 4, teto 32), dedupe por pHash e OCR/rostos em todos os frames mantidos; uma passada de FFmpeg por vídeo.
+- **Watcher incremental:** debounce de 500 ms por caminho; criar/modificar processa só o arquivo, renomear mantém o id e apagar não reindexa a biblioteca.
+- **Proveniência por etapa:** status/modelo/provider/dtype/modo por etapa; legado sem evidência fica `legacy_unverified` fora do FTS/ranking.
+- Remoção de raiz/ejeção não destrutiva por padrão (move para `detached_assets`); “apagar itens indexados” nunca remove os originais.
 
 ## UI
 
-- Grade virtualizada com zoom contínuo, modos grade/proporcional/lista, inspetor, pessoas, duplicatas e configurações.
-- Visualizador/player com navegação, zoom, fullscreen (janela maximizada) e timeline de cenas. **A saída de áudio real ainda não está implementada** (há relógio A/V).
+- Grade virtualizada com zoom contínuo, recorte cover, modos grade/proporcional/lista, agrupamento por data com cabeçalho sticky e cabeçalho responsivo.
+- Teclado completo (setas/Shift/Ctrl, Enter/Espaço, F, 0–5, Ctrl+A, Home/End, PageUp/PageDown, type-ahead), menu de contexto e barra de ações em lote.
+- Inspetor com edição de tags de IA (remover/corrigir/promover), XMP, pessoas, duplicatas lado a lado e pastas inteligentes.
+- Visualizador com pan, zoom no cursor, fullscreen nativo e pré-carga dos vizinhos; player com **áudio real** (`cpal`), PTS/drift < 20 ms, volume/mudo e transcrição sincronizada.
+- Notificações com severidade, histórico e desfazer para nota, favorito, tags e fusão.
 
 ## Instaladores (Inno Setup 6)
 
@@ -95,12 +103,13 @@ cargo run -p uv-cli -- bench app --library "%LOCALAPPDATA%\UltraVision\libraries
 
 ## Limitações conhecidas
 
-- O caminho principal ainda usa `library.json`; `uv-db`/`uv-index` são usados pelo CLI e por um caminho dormente, não pelo app (Fase 2).
-- A busca vetorial é varredura linear sobre BLOBs; não há ANN (F6.8).
-- Artefatos de IA legados estão em quarentena e exigem reindexação para voltar à busca.
-- Player sem saída de áudio; fullscreen é janela maximizada.
-- `service.rs`/`ui.rs` estão em processo de modularização: `theme`, `thumb_pool`, `stages` e `persistence` já foram extraídos; actor/scan/search e views ainda estão nos monólitos (F1.1 em andamento).
-- Fases 2–5 não implementadas nesta execução; o plano e o progresso registram o que falta.
+- F1.1/F1.2/F1.3/F1.4/F1.7/F1.10/F1.11 seguem parciais/pendentes (modularização, páginas sem vetores no inspetor, filtros de data/cor/proporção no cliente).
+- A busca vetorial é varredura linear sobre a matriz/BLOBs; não há ANN (F6.8).
+- `library.json` é backup/export: restore exige schema igual ao da build.
+- Reexecução de `faces` pode duplicar detecções (pins preservados); reindexação normaliza.
+- fp16 do SigLIP não foi executado localmente (seleção/manifesto testados); `vram_bytes` é estimativa.
+- Player: velocidade ≠ 1.0 reproduz sem áudio; fullscreen não é testável headless.
+- Instaladores v1.0.0 são **não assinados** (D22): o SmartScreen pode avisar.
 
 ## Documentação
 
