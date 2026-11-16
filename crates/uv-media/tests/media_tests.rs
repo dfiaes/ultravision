@@ -924,3 +924,221 @@ fn small_stream_hardware_garbage_falls_back_to_software() {
         );
     }
 }
+
+/// Builds a 4 s clip with four structurally distinct one-second segments (four different FFmpeg
+/// test sources) so keyframe extraction can prove it returned the right frame for each timestamp.
+fn generate_segmented_test_mp4(out_path: &Path) -> bool {
+    let dec = FfmpegVideoDecoder::new();
+    let Some(ffmpeg) = dec.ffmpeg_path() else {
+        return false;
+    };
+    let status = Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=64x64:r=10:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x64:r=10:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "smptebars=s=64x64:r=10:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "rgbtestsrc=s=64x64:r=10:d=1",
+            "-filter_complex",
+            "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "10",
+            "-g",
+            "1",
+            "-keyint_min",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(out_path)
+        .status();
+    matches!(status, Ok(s) if s.success() && out_path.is_file())
+}
+
+fn frame_rgba_bytes(frame: &uv_core::FrameRef<'_>) -> Vec<u8> {
+    let row = frame.width as usize * 4;
+    let mut out = Vec::with_capacity(row * frame.height as usize);
+    for y in 0..frame.height as usize {
+        out.extend_from_slice(&frame.data[y * frame.stride..y * frame.stride + row]);
+    }
+    out
+}
+
+/// F4.3: all planned keyframes must come from one FFmpeg invocation, in order and at the right
+/// timestamps, with distinct perceptual hashes.
+#[test]
+fn extract_frames_at_batches_all_keyframes_in_one_pass() {
+    if !has_ffmpeg_and_ffprobe() {
+        return;
+    }
+    let dir = TempDir::new("batch_extract");
+    let mp4_path = dir.file("segments.mp4");
+    if !generate_segmented_test_mp4(&mp4_path) {
+        return;
+    }
+
+    // Software-only, so the spawn counter measures the batching instead of a hardware fallback.
+    let decoder = FfmpegVideoDecoder::with_config(VideoDecoderConfig {
+        prefer_hwaccel_d3d11va: false,
+        ..VideoDecoderConfig::default()
+    });
+    let timestamps = [500_i64, 1_500, 2_500, 3_500];
+
+    let batch_start = std::time::Instant::now();
+    let before = decoder.extraction_spawn_count();
+    let frames = decoder.extract_frames_at(&mp4_path, &timestamps).unwrap();
+    let batch_elapsed = batch_start.elapsed();
+    let spawns = decoder.extraction_spawn_count() - before;
+    assert_eq!(
+        spawns, 1,
+        "extract_frames_at must decode every timestamp in a single ffmpeg invocation"
+    );
+
+    assert_eq!(frames.len(), timestamps.len());
+    let mut hashes = Vec::with_capacity(frames.len());
+    for (idx, frame) in frames.iter().enumerate() {
+        let frame = frame
+            .as_ref()
+            .unwrap_or_else(|| panic!("no frame extracted for timestamp #{}", timestamps[idx]));
+        assert_eq!((frame.width, frame.height), (64, 64));
+        hashes.push(phash_from_rgba(frame).unwrap());
+    }
+
+    for i in 0..hashes.len() {
+        for j in (i + 1)..hashes.len() {
+            assert_ne!(
+                hashes[i], hashes[j],
+                "frames #{i} and #{j} must be perceptually distinct"
+            );
+        }
+    }
+
+    // The batched frame for each timestamp must be exactly the frame the per-seek path decodes.
+    let mut session = decoder.open(&mp4_path).unwrap();
+    for (idx, ts) in timestamps.iter().enumerate() {
+        session.seek(*ts).unwrap();
+        let seeked = session
+            .next_frame()
+            .unwrap()
+            .unwrap_or_else(|| panic!("seek path found no frame at {ts} ms"));
+        let expected = frame_rgba_bytes(&seeked);
+        let actual = &frames[idx].as_ref().unwrap().data;
+        assert_eq!(
+            actual, &expected,
+            "batched frame #{idx} does not match the frame decoded at {ts} ms"
+        );
+    }
+
+    // Measurement: one batched pass versus one pass per timestamp.
+    let per_call_decoder = FfmpegVideoDecoder::with_config(VideoDecoderConfig {
+        prefer_hwaccel_d3d11va: false,
+        ..VideoDecoderConfig::default()
+    });
+    let per_call_start = std::time::Instant::now();
+    for ts in timestamps {
+        let single = per_call_decoder
+            .extract_frames_at(&mp4_path, &[ts])
+            .unwrap();
+        assert!(single[0].is_some(), "single-pass extraction for {ts} ms");
+    }
+    let per_call_elapsed = per_call_start.elapsed();
+    assert_eq!(
+        per_call_decoder.extraction_spawn_count(),
+        timestamps.len() as u64,
+        "the comparison baseline must spawn one process per timestamp"
+    );
+    println!(
+        "F4.3: 1 batched pass = {batch_elapsed:?}; {} single passes = {per_call_elapsed:?}",
+        timestamps.len()
+    );
+}
+
+/// A timestamp past the end of the clip has no frame and must map to `None` instead of silently
+/// returning the last frame.
+#[test]
+fn extract_frames_at_past_duration_returns_none() {
+    if !has_ffmpeg_and_ffprobe() {
+        return;
+    }
+    let dir = TempDir::new("batch_past_end");
+    let mp4_path = dir.file("segments.mp4");
+    if !generate_segmented_test_mp4(&mp4_path) {
+        return;
+    }
+
+    let decoder = FfmpegVideoDecoder::with_config(VideoDecoderConfig {
+        prefer_hwaccel_d3d11va: false,
+        ..VideoDecoderConfig::default()
+    });
+    let frames = decoder
+        .extract_frames_at(&mp4_path, &[500_i64, 9_000])
+        .unwrap();
+    assert_eq!(frames.len(), 2);
+    assert!(frames[0].is_some());
+    assert!(
+        frames[1].is_none(),
+        "timestamp 9000 ms is past the ~4 s clip and must yield None"
+    );
+}
+
+/// F3.13 regression for the batched path: very small streams are the ones where d3d11va has been
+/// observed to hand back an uninitialized surface while exiting 0. The batched extraction must
+/// cross-check hardware against software decode, retry in software when they disagree, and always
+/// return the real, distinct frames.
+#[test]
+fn extract_frames_at_small_stream_falls_back_to_software() {
+    if !has_ffmpeg_and_ffprobe() {
+        return;
+    }
+    let dir = TempDir::new("batch_small_stream");
+    let mp4_path = dir.file("small_clip.mp4");
+    if !generate_small_test_mp4(&mp4_path) {
+        return;
+    }
+
+    let decoder = FfmpegVideoDecoder::new();
+    let timestamps = [100_i64, 700, 1_300, 1_900];
+    let frames = decoder.extract_frames_at(&mp4_path, &timestamps).unwrap();
+    assert_eq!(frames.len(), timestamps.len());
+    let spawns = decoder.extraction_spawn_count();
+    println!("F4.3 small-stream: {spawns} extraction pass(es) (2 = hardware then software retry)");
+    assert!(
+        spawns <= 2,
+        "extraction must retry in software at most once, spawned {spawns} passes"
+    );
+
+    let mut hashes = Vec::with_capacity(frames.len());
+    for (idx, frame) in frames.iter().enumerate() {
+        let frame = frame
+            .as_ref()
+            .unwrap_or_else(|| panic!("no frame extracted for timestamp #{}", timestamps[idx]));
+        assert_eq!((frame.width, frame.height), (32, 32));
+        hashes.push(phash_from_rgba(frame).unwrap());
+    }
+    for (idx, hash) in hashes.iter().enumerate().skip(1) {
+        assert_ne!(
+            *hash, hashes[0],
+            "frame #{idx} matches the first frame: hardware decode garbage was accepted"
+        );
+    }
+}

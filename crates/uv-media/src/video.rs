@@ -2,10 +2,12 @@ use std::io::{BufReader, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use uv_core::{
-    AudioSamples, FrameRef, MediaInfo, MediaProbe, PixelFormat, TsMs, UvError, VideoDecoder,
-    VideoSession,
+    AudioSamples, FrameRef, MediaInfo, MediaProbe, PixelFormat, RgbaImage, TsMs, UvError,
+    VideoDecoder, VideoSession,
 };
 
 use crate::probe::{DefaultMediaProbe, find_binary_in_path};
@@ -49,6 +51,8 @@ pub struct OwnedFrame {
 #[derive(Clone, Debug)]
 pub struct FfmpegVideoDecoder {
     config: VideoDecoderConfig,
+    /// Number of FFmpeg extraction processes spawned by [`Self::extract_frames_at`].
+    extraction_spawns: Arc<AtomicU64>,
 }
 
 impl Default for FfmpegVideoDecoder {
@@ -62,12 +66,16 @@ impl FfmpegVideoDecoder {
     pub fn new() -> Self {
         Self {
             config: VideoDecoderConfig::default(),
+            extraction_spawns: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Creates a decoder with custom configuration.
     pub fn with_config(config: VideoDecoderConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            extraction_spawns: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Returns whether `d3d11va` hardware acceleration is preferred.
@@ -78,6 +86,15 @@ impl FfmpegVideoDecoder {
     /// Returns the configured `ffmpeg` binary path, if any.
     pub fn ffmpeg_path(&self) -> Option<&Path> {
         self.config.ffmpeg_path.as_deref()
+    }
+
+    /// Number of FFmpeg frame-extraction processes spawned so far.
+    ///
+    /// Exposed for diagnostics and tests: [`Self::extract_frames_at`] must decode every requested
+    /// timestamp with a single process (plus at most one software retry when hardware decode is
+    /// distrusted). Single-frame hardware cross-checks are not counted.
+    pub fn extraction_spawn_count(&self) -> u64 {
+        self.extraction_spawns.load(Ordering::Relaxed)
     }
 
     /// Builds the FFmpeg CLI arguments for decoding raw frames starting at `start_ms`.
@@ -93,6 +110,361 @@ impl FfmpegVideoDecoder {
             use_hwaccel && self.config.prefer_hwaccel_d3d11va,
             self.config.output_format,
         )
+    }
+
+    /// Decodes every requested timestamp with a single FFmpeg process (F4.3).
+    ///
+    /// FFmpeg keeps the frame nearest to each timestamp with `select=between(t, ts-ε, ts+ε)`
+    /// windows (ε is half a frame interval plus 1 ms) and `-fps_mode passthrough`, so the default
+    /// sync mode neither duplicates nor drops frames. Frames are read one at a time from the
+    /// rawvideo pipe and only the selected frames are kept in memory — never the whole clip.
+    ///
+    /// Each emitted frame is assigned to the requested timestamp it is closest to. The mapping
+    /// error is bounded by half a frame interval, i.e. at most one 30 fps frame (33 ms) for clips
+    /// at 30 fps or faster. A timestamp past the end of the clip yields `None`; negative
+    /// timestamps are clamped to zero.
+    ///
+    /// Hardware decode (`d3d11va`) is cross-checked against a software decode of the first
+    /// extracted frame (F3.13). When they disagree, the whole extraction is redone once in
+    /// software and the software frames are returned.
+    pub fn extract_frames_at(
+        &self,
+        path: &Path,
+        timestamps: &[TsMs],
+    ) -> Result<Vec<Option<RgbaImage>>, UvError> {
+        if !path.is_file() {
+            return Err(UvError::StaleAsset(format!(
+                "video file not found: {}",
+                path.display()
+            )));
+        }
+        if timestamps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ffmpeg) = self.config.ffmpeg_path.clone() else {
+            return Err(UvError::Media(
+                "ffmpeg binary not available for frame extraction".to_owned(),
+            ));
+        };
+
+        let probe = DefaultMediaProbe::with_ffprobe(self.config.ffprobe_path.clone());
+        let info = probe.probe(path)?;
+        let width = info.width.unwrap_or(0);
+        let height = info.height.unwrap_or(0);
+        if width == 0 || height == 0 {
+            return Err(UvError::Media(format!(
+                "video has zero dimensions: {}",
+                path.display()
+            )));
+        }
+        let fps = info
+            .fps
+            .filter(|&f| f.is_finite() && f > 0.0)
+            .unwrap_or(30.0);
+        let request = ExtractRequest {
+            ffmpeg: &ffmpeg,
+            path,
+            width,
+            height,
+            fps,
+            duration_ms: info.duration_ms.unwrap_or(0).max(0),
+        };
+
+        if self.config.prefer_hwaccel_d3d11va {
+            match self.run_extract_pass(&request, timestamps, true) {
+                Ok(pass) => {
+                    if self.hardware_extraction_matches_software(&request, &pass)? {
+                        return Ok(pass.frames);
+                    }
+                    tracing::debug!(
+                        path = %path.display(),
+                        "d3d11va keyframe extraction disagreed with software decode; retrying in software"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "d3d11va keyframe extraction failed; retrying in software"
+                    );
+                }
+            }
+        }
+
+        Ok(self.run_extract_pass(&request, timestamps, false)?.frames)
+    }
+
+    /// Runs one FFmpeg extraction pass and maps the emitted frames back to `timestamps`.
+    fn run_extract_pass(
+        &self,
+        request: &ExtractRequest<'_>,
+        timestamps: &[TsMs],
+        use_hwaccel: bool,
+    ) -> Result<ExtractPass, UvError> {
+        let ExtractRequest {
+            ffmpeg,
+            path,
+            width,
+            height,
+            fps,
+            duration_ms,
+        } = *request;
+        let frame_bytes = width as usize * height as usize * 4;
+        let epsilon_s = 0.5 / f64::from(fps) + 0.001;
+
+        let mut windows: Vec<Option<(f64, f64)>> = Vec::with_capacity(timestamps.len());
+        let mut terms: Vec<String> = Vec::new();
+        for &ts in timestamps {
+            if duration_ms > 0 && ts > duration_ms {
+                windows.push(None);
+                continue;
+            }
+            let center = ts.max(0) as f64 / 1000.0;
+            let start = (center - epsilon_s).max(0.0);
+            let end = center + epsilon_s;
+            windows.push(Some((start, end)));
+            terms.push(format!("between(t\\,{start:.6}\\,{end:.6})"));
+        }
+
+        if terms.is_empty() {
+            return Ok(ExtractPass {
+                frames: vec![None; timestamps.len()],
+                first_pts_ms: None,
+            });
+        }
+
+        let filter = format!("setpts=PTS-STARTPTS,select={},showinfo", terms.join("+"));
+        let mut args: Vec<String> = vec!["-v".to_owned(), "info".to_owned()];
+        if use_hwaccel {
+            args.push("-hwaccel".to_owned());
+            args.push("d3d11va".to_owned());
+        }
+        args.push("-i".to_owned());
+        args.push(path.to_string_lossy().into_owned());
+        args.extend([
+            "-an".to_owned(),
+            "-sn".to_owned(),
+            "-vf".to_owned(),
+            filter,
+            "-fps_mode".to_owned(),
+            "passthrough".to_owned(),
+            "-f".to_owned(),
+            "rawvideo".to_owned(),
+            "-pix_fmt".to_owned(),
+            "rgba".to_owned(),
+            "pipe:1".to_owned(),
+        ]);
+
+        self.extraction_spawns.fetch_add(1, Ordering::Relaxed);
+        let mut child = KillOnDrop(
+            Command::new(ffmpeg)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        let stdout = child
+            .0
+            .stdout
+            .take()
+            .ok_or_else(|| UvError::Media("failed to capture ffmpeg stdout pipe".to_owned()))?;
+        let stderr = child
+            .0
+            .stderr
+            .take()
+            .ok_or_else(|| UvError::Media("failed to capture ffmpeg stderr pipe".to_owned()))?;
+
+        // `showinfo` logs one `pts_time:` line per selected frame. Drain stderr on a thread so a
+        // long clip cannot deadlock on a full stderr pipe while we are reading stdout.
+        let stderr_handle = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = BufReader::new(stderr).read_to_string(&mut text);
+            crate::scene::parse_showinfo_pts_ms(&text)
+        });
+
+        let cap = timestamps.len().saturating_mul(2).saturating_add(4);
+        let mut raw_frames: Vec<Vec<u8>> = Vec::new();
+        let mut reader = BufReader::with_capacity(frame_bytes.max(64 * 1024), stdout);
+        let mut buf = vec![0u8; frame_bytes];
+        loop {
+            if raw_frames.len() >= cap {
+                // Defensive bound: never hold more than ~2 frames per request.
+                let _ = child.0.kill();
+                break;
+            }
+            if !read_exact_or_eof(&mut reader, &mut buf)? {
+                break;
+            }
+            raw_frames.push(buf.clone());
+        }
+        drop(reader);
+        let status = child.0.wait()?;
+        let pts_ms = stderr_handle.join().unwrap_or_default();
+
+        if raw_frames.is_empty() {
+            if status.success() {
+                return Ok(ExtractPass {
+                    frames: vec![None; timestamps.len()],
+                    first_pts_ms: None,
+                });
+            }
+            return Err(UvError::Media(format!(
+                "ffmpeg frame extraction failed for {} (status {:?})",
+                path.display(),
+                status.code()
+            )));
+        }
+        if !status.success() {
+            return Err(UvError::Media(format!(
+                "ffmpeg frame extraction failed for {} after {} frame(s) (status {:?})",
+                path.display(),
+                raw_frames.len(),
+                status.code()
+            )));
+        }
+        if pts_ms.len() != raw_frames.len() {
+            return Err(UvError::Media(format!(
+                "ffmpeg emitted {} frame(s) but {} timestamp(s) for {}",
+                raw_frames.len(),
+                pts_ms.len(),
+                path.display()
+            )));
+        }
+
+        let tolerance_ms = ((1000.0 / f64::from(fps)).round() as TsMs).max(34);
+        let mut frames: Vec<Option<RgbaImage>> = Vec::with_capacity(timestamps.len());
+        let mut first_pts_ms: Option<TsMs> = None;
+        for (idx, window) in windows.iter().enumerate() {
+            if window.is_none() {
+                frames.push(None);
+                continue;
+            }
+            let ts = timestamps[idx].max(0);
+            let mut best: Option<(TsMs, usize)> = None;
+            for (frame_idx, &pts) in pts_ms.iter().enumerate() {
+                let distance = (pts - ts).abs();
+                if distance <= tolerance_ms
+                    && best.is_none_or(|(best_distance, _)| distance < best_distance)
+                {
+                    best = Some((distance, frame_idx));
+                }
+            }
+            match best {
+                Some((_, frame_idx)) => {
+                    if first_pts_ms.is_none() {
+                        first_pts_ms = Some(pts_ms[frame_idx]);
+                    }
+                    frames.push(Some(rgba_image_from_raw(
+                        width,
+                        height,
+                        &raw_frames[frame_idx],
+                    )?));
+                }
+                None => frames.push(None),
+            }
+        }
+
+        Ok(ExtractPass {
+            frames,
+            first_pts_ms,
+        })
+    }
+
+    /// Cross-checks the first frame of a hardware extraction pass against a software decode of
+    /// the same frame (F3.13). Returns `false` when the backends disagree enough to distrust
+    /// hardware decode for this clip.
+    fn hardware_extraction_matches_software(
+        &self,
+        request: &ExtractRequest<'_>,
+        pass: &ExtractPass,
+    ) -> Result<bool, UvError> {
+        let Some(pts_ms) = pass.first_pts_ms else {
+            return Ok(true);
+        };
+        let Some(hw) = pass.frames.iter().flatten().next() else {
+            return Ok(true);
+        };
+        let Some(sw) = self.decode_single_frame_at(request, pts_ms)? else {
+            // Cannot verify: keep hardware decode instead of paying software cost on a hunch.
+            return Ok(true);
+        };
+        let Some(diff) = mean_abs_rgb_diff(&hw.data, &sw.data) else {
+            return Ok(true);
+        };
+        Ok(diff <= HW_DECODE_PROBE_MAX_MEAN_DIFF)
+    }
+
+    /// Decodes the single frame at `pts_ms` in software, for hardware cross-checking.
+    fn decode_single_frame_at(
+        &self,
+        request: &ExtractRequest<'_>,
+        pts_ms: TsMs,
+    ) -> Result<Option<RgbaImage>, UvError> {
+        let ExtractRequest {
+            ffmpeg,
+            path,
+            width,
+            height,
+            ..
+        } = *request;
+        let center = pts_ms.max(0) as f64 / 1000.0;
+        let start = (center - 0.001).max(0.0);
+        let filter = format!(
+            "setpts=PTS-STARTPTS,select=between(t\\,{start:.6}\\,{:.6})",
+            center + 0.001
+        );
+        let output = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args([
+                "-an",
+                "-sn",
+                "-vf",
+                filter.as_str(),
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Ok(None);
+        }
+        Ok(rgba_image_from_raw(width, height, &output.stdout).ok())
+    }
+}
+
+/// Immutable per-clip parameters shared by the batched extraction helpers.
+struct ExtractRequest<'a> {
+    ffmpeg: &'a Path,
+    path: &'a Path,
+    width: u32,
+    height: u32,
+    fps: f32,
+    duration_ms: TsMs,
+}
+
+/// Result of one batched FFmpeg extraction pass.
+struct ExtractPass {
+    /// One entry per requested timestamp; `None` when FFmpeg emitted no frame for it.
+    frames: Vec<Option<RgbaImage>>,
+    /// Timestamp of the first extracted frame, used to cross-check hardware decode.
+    first_pts_ms: Option<TsMs>,
+}
+
+/// Kills and reaps an FFmpeg child if it is dropped before it was waited on.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -735,6 +1107,22 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, Uv
         read_so_far += n;
     }
     Ok(true)
+}
+
+/// Builds a [`RgbaImage`] from a tightly packed RGBA8 buffer produced by FFmpeg.
+fn rgba_image_from_raw(width: u32, height: u32, raw: &[u8]) -> Result<RgbaImage, UvError> {
+    let expected = width as usize * height as usize * 4;
+    if raw.len() != expected {
+        return Err(UvError::Media(format!(
+            "ffmpeg emitted {} bytes for a {width}x{height} RGBA frame (expected {expected})",
+            raw.len()
+        )));
+    }
+    Ok(RgbaImage {
+        width,
+        height,
+        data: raw.to_vec(),
+    })
 }
 
 /// Maximum mean absolute RGB difference (0..=255) tolerated between a hardware and a software

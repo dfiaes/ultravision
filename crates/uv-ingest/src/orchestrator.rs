@@ -1951,15 +1951,49 @@ impl IngestOrchestrator {
         let mut extracted: Vec<ExtractedKeyframe> = Vec::new();
         let mut kept_hashes: Vec<u64> = Vec::new();
 
-        for (scene_id, ts_ms) in plan {
-            cancel.check()?;
-            if session.seek(ts_ms).is_err() {
-                continue;
+        // F4.3: decode every planned keyframe in a single FFmpeg pass instead of one process per
+        // timestamp. The decoder maps each requested timestamp to its nearest frame and keeps the
+        // hardware-vs-software validation of F3.13, retrying once in software when needed.
+        let planned_ts: Vec<TsMs> = {
+            let mut ts: Vec<TsMs> = plan.iter().map(|(_, ts)| *ts).collect();
+            ts.sort_unstable();
+            ts.dedup();
+            ts
+        };
+        let batch = match self.video_decoder.extract_frames_at(abs_path, &planned_ts) {
+            Ok(frames) => Some(frames),
+            Err(err) => {
+                tracing::debug!(
+                    path = %abs_path.display(),
+                    error = %err,
+                    "batched keyframe extraction failed; falling back to per-timestamp decode"
+                );
+                None
             }
-            let Some(frame) = session.next_frame()? else {
-                continue;
+        };
+
+        for (scene_id, ts_ms) in &plan {
+            cancel.check()?;
+            let rgba = match &batch {
+                Some(frames) => {
+                    let Ok(idx) = planned_ts.binary_search(ts_ms) else {
+                        continue;
+                    };
+                    match &frames[idx] {
+                        Some(rgba) => rgba.clone(),
+                        None => continue,
+                    }
+                }
+                None => {
+                    if session.seek(*ts_ms).is_err() {
+                        continue;
+                    }
+                    let Some(frame) = session.next_frame()? else {
+                        continue;
+                    };
+                    frame_ref_to_rgba(&frame)?
+                }
             };
-            let rgba = frame_ref_to_rgba(&frame)?;
             let phash = phash_from_rgba(&rgba)?;
             if kept_hashes
                 .iter()
@@ -1969,10 +2003,10 @@ impl IngestOrchestrator {
                 continue;
             }
             kept_hashes.push(phash);
-            let (rel_path, bytes) = self.save_keyframe_png(&hash16, &rgba, ts_ms)?;
+            let (rel_path, bytes) = self.save_keyframe_png(&hash16, &rgba, *ts_ms)?;
             extracted.push(ExtractedKeyframe {
-                scene_id,
-                ts_ms,
+                scene_id: *scene_id,
+                ts_ms: *ts_ms,
                 phash: phash as i64,
                 rel_path,
                 bytes,
