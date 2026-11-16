@@ -2366,3 +2366,29 @@ fn real_bge_reranker_cuda_batching() {
     assert!(scores[0] > scores[1]);
     assert!(scores[0] > scores[2]);
 }
+
+#[test]
+fn batch_image_embedding_returns_one_vector_per_image() {
+    let captioner = deterministic_captioner();
+    let embedder = captioner.embedder();
+    let images = [
+        ImageInput {
+            pixels: RgbaImage {
+                width: 8,
+                height: 8,
+                data: [200_u8, 30, 30, 255].repeat(64),
+            },
+        },
+        ImageInput {
+            pixels: RgbaImage {
+                width: 8,
+                height: 8,
+                data: [30_u8, 30, 200, 255].repeat(64),
+            },
+        },
+    ];
+    let batch = embedder.embed_images_matryoshka(&images).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].search_i8.dim, batch[1].search_i8.dim);
+    assert!(!batch[0].search_i8.data.is_empty());
+}

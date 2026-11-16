@@ -228,6 +228,36 @@ impl EmbeddingGemma2Embedder {
         let sessions = self.manager.sessions_for(ModelRole::EmbedVision);
         let mut out = Vec::with_capacity(batch.len());
 
+        // F4.12: try one ONNX call for the whole batch. The exported models may have a fixed
+        // batch dimension; if the run fails we fall back to the per-image loop below, so the
+        // batch never changes correctness and never increases the VRAM budget.
+        if batch.len() > 1
+            && let Some(session) = sessions
+                .first()
+                .filter(|session| !session.is_compact_model())
+        {
+            let images: Vec<&RgbaImage> = batch.iter().map(|img| &img.pixels).collect();
+            match self.infer_images_onnx(session, &images) {
+                Ok(vectors) => {
+                    for full_768 in vectors {
+                        out.push(self.build_matryoshka(
+                            Space::Visual,
+                            model_ids::EMBED_GEMMA2_VISION,
+                            full_768,
+                        )?);
+                    }
+                    return Ok(out);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        batch = batch.len(),
+                        "batched image embedding failed; falling back to one image per call"
+                    );
+                }
+            }
+        }
+
         for img in batch {
             let full_768 = match sessions.first() {
                 Some(session) if !session.is_compact_model() => {
@@ -487,6 +517,48 @@ impl EmbeddingGemma2Embedder {
         }
 
         pool_masked_hidden_state(&shape, &raw, self.full_dim, None)
+    }
+
+    fn infer_images_onnx(
+        &self,
+        session: &OrtSessionHandle,
+        images: &[&RgbaImage],
+    ) -> Result<Vec<Vec<f32>>, UvError> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n = images.len();
+        let mut batch = Vec::with_capacity(n * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+        for image in images {
+            batch.extend_from_slice(&preprocess_siglip_224(image));
+        }
+        let out_names = session.output_names();
+        let out_idx = out_names
+            .iter()
+            .position(|name| name == "pooler_output" || name == "image_embeds")
+            .unwrap_or(if out_names.len() >= 2 { 1 } else { 0 });
+        let (shape, raw) = session.run_f32_output(
+            &[n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
+            &batch,
+            out_idx,
+        )?;
+        if shape.len() != 2
+            || usize::try_from(shape[0]).ok() != Some(n)
+            || usize::try_from(shape[1]).ok() != Some(self.full_dim)
+        {
+            return Err(UvError::Inference(format!(
+                "batch image embedding returned unexpected shape {shape:?} (expected [{n}, {}])",
+                self.full_dim
+            )));
+        }
+        let mut out = Vec::with_capacity(n);
+        for index in 0..n {
+            let start = index * self.full_dim;
+            let mut vector = raw[start..start + self.full_dim].to_vec();
+            l2_normalize_in_place(&mut vector)?;
+            out.push(vector);
+        }
+        Ok(out)
     }
 
     fn infer_audio_onnx(
