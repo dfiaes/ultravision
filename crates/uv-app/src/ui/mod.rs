@@ -24,6 +24,7 @@ use crate::grid::{
     calculate_photo_display_size, clamp_photo_zoom, clamp_zoom_px, should_use_high_res_thumb,
 };
 use crate::player::{MomentMarker, VideoPlayerController};
+use crate::review::{EvalReviewSet, MAX_GRADE, grade_label};
 use crate::service::{
     ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, RuntimeSettings, SmartFolder,
     UiSnapshot, default_app_data_dir, resolve_startup_library_dir,
@@ -97,6 +98,8 @@ pub enum SidebarSection {
     Duplicates,
     SmartFolders,
     CustomTags,
+    /// F3.12: human review queue for the frozen evaluation set.
+    Review,
     Volumes,
     Settings,
 }
@@ -432,6 +435,14 @@ pub struct UltraVisionGui {
     confirmation: Option<PendingConfirmation>,
     /// Signature of the filters the current keyset pages were loaded with (F2.5).
     paged_signature: Option<String>,
+    /// F3.12: path typed in the review view (kept across frames).
+    review_path_draft: String,
+    /// F3.12: opened evaluation set and its review state.
+    review_set: Option<EvalReviewSet>,
+    /// F3.12: media preview textures, cleared whenever a set is opened.
+    review_textures: HashMap<String, Option<TextureHandle>>,
+    /// F3.12: last review message (open errors, saved labels, frozen notice).
+    review_message: Option<String>,
 }
 
 impl UltraVisionGui {
@@ -504,6 +515,10 @@ impl UltraVisionGui {
             show_search_help: false,
             confirmation: None,
             paged_signature: None,
+            review_path_draft: String::new(),
+            review_set: None,
+            review_textures: HashMap::new(),
+            review_message: None,
         }
     }
 
@@ -1832,6 +1847,26 @@ impl UltraVisionGui {
 
                 ui.separator();
                 ui.label(
+                    RichText::new("AVALIAÇÃO")
+                        .small()
+                        .strong()
+                        .color(Color32::GRAY),
+                );
+                if ui
+                    .selectable_label(
+                        self.section == SidebarSection::Review,
+                        "📋 Revisão de avaliação",
+                    )
+                    .on_hover_text(
+                        "Fila do conjunto de avaliação (F3.12): mídia, consulta e pré-rótulo de IA; a revisão grava labels.jsonl (0–3)",
+                    )
+                    .clicked()
+                {
+                    self.section = SidebarSection::Review;
+                }
+
+                ui.separator();
+                ui.label(
                     RichText::new("SISTEMA")
                         .small()
                         .strong()
@@ -2418,6 +2453,7 @@ impl UltraVisionGui {
                 SidebarSection::Duplicates => self.render_duplicates_view(ui),
                 SidebarSection::SmartFolders => self.render_smart_folders_view(ui),
                 SidebarSection::CustomTags => self.render_custom_tags_view(ui),
+                SidebarSection::Review => self.render_review_view(ctx, ui),
                 SidebarSection::Volumes => self.render_volumes_view(ui),
                 SidebarSection::Settings => self.render_settings_view(ui),
             }
@@ -3692,6 +3728,470 @@ impl UltraVisionGui {
             self.active_custom_tag = None;
             self.set_toast(format!("Falha ao pontuar a tag: {error}"));
         }
+    }
+
+    /// F3.12: opens the typed set directory into the review queue.
+    fn open_review_set(&mut self) {
+        let path = self.review_path_draft.trim().to_owned();
+        if path.is_empty() {
+            self.review_message = Some("Informe a pasta do conjunto de avaliação.".to_owned());
+            return;
+        }
+        match EvalReviewSet::open(&path) {
+            Ok(set) => {
+                let total = set.total();
+                let frozen = set.is_frozen();
+                self.review_set = Some(set);
+                self.review_textures.clear();
+                self.review_message = Some(if frozen {
+                    format!("Conjunto aberto: {total} item(ns). 🔒 Congelado: somente leitura.")
+                } else {
+                    format!("Conjunto aberto: {total} item(ns) para revisar.")
+                });
+            }
+            Err(error) => {
+                self.review_set = None;
+                self.review_textures.clear();
+                self.review_message = Some(format!("Falha ao abrir o conjunto: {error}"));
+            }
+        }
+    }
+
+    fn review_jump_query(&mut self, query_id: &str) {
+        let result = self
+            .review_set
+            .as_mut()
+            .map(|set| set.jump_to_query(query_id));
+        match result {
+            None => {}
+            Some(Ok(())) => {}
+            Some(Err(error)) => self.review_message = Some(error.to_string()),
+        }
+    }
+
+    fn review_set_grade(&mut self, grade: u8) {
+        let result = self.review_set.as_mut().map(|set| set.set_grade(grade));
+        match result {
+            None => {
+                self.review_message =
+                    Some("Abra um conjunto de avaliação antes de dar notas.".to_owned());
+            }
+            Some(Ok(())) => {
+                self.review_message = Some(format!(
+                    "Nota {grade} registrada em memória; Ctrl+S grava labels.jsonl."
+                ));
+            }
+            Some(Err(error)) => self.review_message = Some(error.to_string()),
+        }
+    }
+
+    /// `Enter`: accepts the AI prelabel, or keeps the current grade when there is none.
+    fn review_accept_prelabel(&mut self) {
+        let result: Option<Result<String, String>> = self.review_set.as_mut().map(|set| {
+            if set.current_prelabel().is_some() {
+                set.accept_prelabel()
+                    .map(|grade| format!("Pré-rótulo {grade} aceito; Ctrl+S grava labels.jsonl."))
+                    .map_err(|error| error.to_string())
+            } else if let Some(grade) = set.current_grade() {
+                Ok(format!(
+                    "Sem pré-rótulo de IA; nota atual {grade} mantida. Ctrl+S grava labels.jsonl."
+                ))
+            } else {
+                Err("sem pré-rótulo de IA para este item: escolha uma nota 0–3.".to_owned())
+            }
+        });
+        match result {
+            None => {
+                self.review_message =
+                    Some("Abra um conjunto de avaliação antes de aceitar pré-rótulos.".to_owned());
+            }
+            Some(Ok(message)) => self.review_message = Some(message),
+            Some(Err(error)) => self.review_message = Some(error),
+        }
+    }
+
+    fn review_step(&mut self, forward: bool) {
+        if self.review_set.is_none() {
+            return;
+        }
+        let moved = self
+            .review_set
+            .as_mut()
+            .is_some_and(|set| if forward { set.next() } else { set.prev() });
+        if !moved {
+            self.review_message = Some(if forward {
+                "Fim da fila de revisão.".to_owned()
+            } else {
+                "Início da fila de revisão.".to_owned()
+            });
+        }
+    }
+
+    fn review_save(&mut self) {
+        let result = self.review_set.as_ref().map(EvalReviewSet::save_labels);
+        match result {
+            None => {
+                self.review_message =
+                    Some("Abra um conjunto de avaliação antes de salvar.".to_owned());
+            }
+            Some(Ok(count)) => {
+                let message = format!("{count} rótulo(s) gravado(s) em labels.jsonl.");
+                self.review_message = Some(message.clone());
+                self.set_toast(message);
+            }
+            Some(Err(error)) => {
+                self.review_message = Some(format!("Não foi possível salvar: {error}"));
+            }
+        }
+    }
+
+    /// Keyboard queue controls: `0..3` grade, `Enter` accept, `Espaço`/`→` next, `←` prev, `Ctrl+S` save.
+    fn handle_review_keys(&mut self, ctx: &egui::Context) {
+        if self.section != SidebarSection::Review || self.review_set.is_none() {
+            return;
+        }
+        // Never steal keys from the path field (or any other text widget).
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let grade = ctx.input_mut(|input| {
+            [
+                egui::Key::Num0,
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+            ]
+            .into_iter()
+            .position(|key| input.consume_key(egui::Modifiers::NONE, key))
+            .map(|index| index as u8)
+        });
+        let enter =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let forward = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+        });
+        let back =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+        let save = ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::S));
+
+        if let Some(grade) = grade {
+            self.review_set_grade(grade);
+        }
+        if enter {
+            self.review_accept_prelabel();
+        }
+        if save {
+            self.review_save();
+        }
+        if forward {
+            self.review_step(true);
+        }
+        if back {
+            self.review_step(false);
+        }
+    }
+
+    /// Decodes a review preview (`image::open` -> `ColorImage` -> `load_texture`) and caches it.
+    fn review_texture(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        path: &Path,
+    ) -> Option<TextureHandle> {
+        if let Some(cached) = self.review_textures.get(key) {
+            return cached.clone();
+        }
+        let texture = image::open(path).ok().map(|image| {
+            // Bound GPU memory: previews are capped at 1280 px on the long edge.
+            let image = if image.width() > 1280 || image.height() > 1280 {
+                image.thumbnail(1280, 1280)
+            } else {
+                image
+            };
+            let rgba = image.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture(key, color, egui::TextureOptions::LINEAR)
+        });
+        self.review_textures.insert(key.to_owned(), texture.clone());
+        texture
+    }
+
+    /// F3.12: media, query and AI prelabel queue with fast human accept/adjust.
+    fn render_review_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.heading("📋 Revisão de avaliação");
+        ui.label(
+            RichText::new(
+                "Fila do conjunto real de avaliação (F3.1): mídia, consulta e pré-rótulo de IA. A revisão humana grava labels.jsonl com relevância 0–3, e é esse arquivo que `uv-cli eval freeze` congela. Conjunto congelado é somente leitura.",
+            )
+            .small()
+            .color(Color32::GRAY),
+        );
+        ui.separator();
+
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.review_path_draft)
+                    .hint_text("Pasta do conjunto (manifest.json, queries.jsonl, labels.jsonl)...")
+                    .desired_width(420.0),
+            );
+            if ui
+                .button("📂 Escolher...")
+                .on_hover_text("Selecionar a pasta gerada por `uv-cli eval build`")
+                .clicked()
+                && let Some(folder) = rfd::FileDialog::new()
+                    .set_title("Selecionar conjunto de avaliação")
+                    .pick_folder()
+            {
+                self.review_path_draft = folder.display().to_string();
+                self.open_review_set();
+            }
+            if ui.button("Abrir").clicked() {
+                self.open_review_set();
+            }
+            if self.review_set.is_some()
+                && ui
+                    .button("🔄 Recarregar")
+                    .on_hover_text("Reler o conjunto do disco, descartando notas não salvas")
+                    .clicked()
+            {
+                self.open_review_set();
+            }
+        });
+        if let Some(message) = self.review_message.clone() {
+            ui.label(
+                RichText::new(message)
+                    .small()
+                    .color(Color32::from_rgb(148, 163, 184)),
+            );
+        }
+        ui.add_space(4.0);
+
+        let Some(set) = self.review_set.as_ref() else {
+            ui.add_space(20.0);
+            ui.label(
+                RichText::new(
+                    "Nenhum conjunto aberto. Informe a pasta gerada por `uv-cli eval build` e clique em Abrir.",
+                )
+                .color(Color32::GRAY),
+            );
+            return;
+        };
+        if set.total() == 0 {
+            ui.label(
+                RichText::new(
+                    "O conjunto não tem pré-rótulos de IA nem rótulos humanos: rode `uv-cli eval build` e confira queries.draft.jsonl / labels.draft.jsonl.",
+                )
+                .color(Color32::from_rgb(250, 204, 21)),
+            );
+            return;
+        }
+
+        let is_frozen = set.is_frozen();
+        let total = set.total();
+        let reviewed = set.reviewed();
+        let cursor = set.cursor();
+        let queries = set.queries().to_vec();
+        let current = set.current().cloned();
+        let current_query = set.current_query().cloned();
+        let current_grade = set.current_grade();
+        let current_prelabel = set.current_prelabel();
+        let media_kind = current
+            .as_ref()
+            .and_then(|item| set.media_kind(&item.media).map(str::to_owned));
+        let media_path = current
+            .as_ref()
+            .and_then(|item| set.media_path(&item.media).ok());
+        let media_name = current.as_ref().map(|item| item.media.clone());
+
+        if is_frozen {
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(69, 26, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "🔒 Conjunto congelado (frozen.json): somente leitura. Notas e Ctrl+S são recusados; edite uma cópia do conjunto para revisar.",
+                        )
+                        .color(Color32::from_rgb(253, 186, 116)),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Consulta:");
+            let selected_label = current_query
+                .as_ref()
+                .map(|query| format!("{} — {}", query.id, query.query))
+                .unwrap_or_else(|| "—".to_owned());
+            egui::ComboBox::from_id_salt("uv_review_query")
+                .selected_text(selected_label)
+                .width(520.0)
+                .show_ui(ui, |ui| {
+                    for query in &queries {
+                        let selected = current_query
+                            .as_ref()
+                            .is_some_and(|current| current.id == query.id);
+                        let text = if query.negative {
+                            format!("{} — {} (negativa)", query.id, query.query)
+                        } else {
+                            format!("{} — {}", query.id, query.query)
+                        };
+                        if ui.selectable_label(selected, text).clicked() {
+                            self.review_jump_query(&query.id);
+                        }
+                    }
+                });
+        });
+        ui.add(
+            egui::ProgressBar::new(reviewed as f32 / total as f32).text(format!(
+                "{reviewed} de {total} revisados · item {}/{total}",
+                cursor + 1
+            )),
+        );
+        ui.separator();
+
+        ui.horizontal_top(|ui| {
+            let thumb_width = (ui.available_width() * 0.42).clamp(240.0, 620.0);
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(17, 24, 39))
+                .show(ui, |ui| {
+                    ui.set_width(thumb_width);
+                    ui.set_min_height(thumb_width * 0.62);
+                    ui.vertical_centered(|ui| {
+                        let texture = media_path.as_deref().zip(media_name.as_deref()).and_then(
+                            |(path, name)| {
+                                self.review_texture(ctx, &format!("review:{name}"), path)
+                            },
+                        );
+                        match texture {
+                            Some(texture) => {
+                                let size = texture.size_vec2();
+                                let scale = (thumb_width / size.x.max(1.0))
+                                    .min((thumb_width * 0.62) / size.y.max(1.0))
+                                    .max(0.01);
+                                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                    texture.id(),
+                                    size * scale,
+                                )));
+                            }
+                            None => {
+                                ui.add_space(24.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Prévia indisponível (vídeo/áudio ou arquivo ausente)",
+                                    )
+                                    .small()
+                                    .color(Color32::GRAY),
+                                );
+                            }
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                if let Some(query) = &current_query {
+                    ui.label(RichText::new(&query.query).heading());
+                    let lang = if query.lang.is_empty() {
+                        "und"
+                    } else {
+                        query.lang.as_str()
+                    };
+                    let split = if query.split.is_empty() {
+                        "?"
+                    } else {
+                        query.split.as_str()
+                    };
+                    ui.label(
+                        RichText::new(format!("{} · {} · split {}", query.id, lang, split))
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                    if query.negative {
+                        ui.label(
+                            RichText::new(
+                                "Consulta negativa: nenhuma mídia deve ser relevante (nota 0).",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(250, 204, 21)),
+                        );
+                    }
+                }
+                if let Some(name) = &media_name {
+                    let kind = media_kind
+                        .as_deref()
+                        .map(|kind| format!(" · {kind}"))
+                        .unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!("Mídia: {name}{kind}"))
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                }
+                ui.add_space(8.0);
+                match current_prelabel {
+                    Some(grade) => ui.label(
+                        RichText::new(format!(
+                            "Pré-rótulo de IA: {grade} — {}",
+                            grade_label(grade)
+                        ))
+                        .color(Color32::from_rgb(147, 197, 253)),
+                    ),
+                    None => ui.label(
+                        RichText::new(
+                            "⚠ Sem pré-rótulo de IA para este item: escolha uma nota 0–3.",
+                        )
+                        .color(Color32::from_rgb(250, 204, 21)),
+                    ),
+                };
+                ui.label(match current_grade {
+                    Some(grade) => format!("Nota atual: {grade} — {}", grade_label(grade)),
+                    None => "Nota atual: sem nota".to_owned(),
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for grade in 0..=MAX_GRADE {
+                        let label = if current_grade == Some(grade) {
+                            format!("[{grade}]")
+                        } else {
+                            format!("{grade}")
+                        };
+                        if ui
+                            .add_enabled(!is_frozen, egui::Button::new(label))
+                            .on_hover_text(format!("Nota {grade}: {}", grade_label(grade)))
+                            .clicked()
+                        {
+                            self.review_set_grade(grade);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !is_frozen,
+                            egui::Button::new("✔ Aceitar pré-rótulo (Enter)"),
+                        )
+                        .clicked()
+                    {
+                        self.review_accept_prelabel();
+                    }
+                    if ui.button("← Anterior").clicked() {
+                        self.review_step(false);
+                    }
+                    if ui.button("→ Próximo (Espaço)").clicked() {
+                        self.review_step(true);
+                    }
+                    if ui
+                        .add_enabled(!is_frozen, egui::Button::new("💾 Salvar (Ctrl+S)"))
+                        .clicked()
+                    {
+                        self.review_save();
+                    }
+                });
+            });
+        });
     }
 
     fn render_volumes_view(&mut self, ui: &mut egui::Ui) {
@@ -5003,6 +5503,7 @@ impl eframe::App for UltraVisionGui {
 
         self.render_top_header(ctx);
         self.render_left_sidebar(ctx);
+        self.handle_review_keys(ctx);
         self.render_right_inspector(ctx);
         self.render_bottom_bar(ctx);
         self.render_central(ctx);

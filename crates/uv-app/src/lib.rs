@@ -6,6 +6,7 @@
 
 pub mod grid;
 pub mod player;
+pub mod review;
 pub mod service;
 pub mod shell_input;
 pub mod ui;
