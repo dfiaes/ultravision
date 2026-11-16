@@ -102,6 +102,7 @@ Os nomes “Opus/Sonnet/Haiku” são ilustrativos. O que importa é a divisão 
 8. Toda correção de bug acrescenta um teste que falharia antes.
 9. Nenhuma tarefa pode introduzir dado sintético no catálogo de produção. Fallback determinístico só em teste ou flag explícita de desenvolvimento.
 10. Nenhuma meta de qualidade usa o conjunto de teste para ajuste. O conjunto de avaliação é congelado.
+11. **Higiene de disco do `target/`:** nenhuma tarefa termina com artefato de build morto. Ao fechar a tarefa, rodar a auditoria do Apêndice 8.4 e garantir: (a) nenhum **perfil morto** — diretório de perfil sem `deps/` ou sem `.fingerprint/`, ou que só tenha `build/` e `incremental/`; (b) nenhum **perfil órfão** que a tarefa não usa (`target/dev-fast/`, `target/uv-cli-bench/`, `target/profiling/`, `target/tmp/`); (c) `target/` dentro do orçamento de **60 GB** somando os perfis ativos. Limpeza parcial é proibida: perfil se apaga inteiro (`target/debug`, `target/release`), nunca `deps/`, `.fingerprint/` ou `incremental/` isolados, porque isso deixa `build/` órfão ocupando disco **e** força rebuild completo sem devolver cache útil. Para um crate isolado, usar `cargo clean -p <crate>`. `models/` e `dist/` ficam fora da auditoria e só saem com decisão registrada em `decisoes.md`.
 
 ### 2.3 Definição de pronto
 
@@ -113,6 +114,7 @@ Uma tarefa só está pronta com:
 - nenhum dado sintético gravado;
 - proveniência registrada quando gera artefato de IA;
 - documentação afetada atualizada;
+- higiene de disco conferida pelo Apêndice 8.4: nenhum perfil morto ou órfão em `target/` e total dentro do orçamento;
 - entrada em `docs/plano/progresso/fase-N.md`.
 
 ### 2.4 Caminho crítico
@@ -152,6 +154,7 @@ F5.1–F5.14
 - Não confiar em `vlm_done`/`ocr_done`/`faces_done`/`asr_done` para decidir reindexação.
 - Não trocar JSON, busca e modelos no mesmo commit.
 - Não usar o spike sintético de 50k como prova de performance da UI real.
+- Não fechar tarefa com perfil morto ou órfão em `target/`; limpeza parcial (`deps/`, `.fingerprint/`, `incremental/` isolados) é proibida.
 
 ---
 
@@ -465,3 +468,32 @@ $j = Get-Content $p -Raw | ConvertFrom-Json
 - “O player tem áudio.” — Tem relógio A/V, não saída de áudio.
 - “A grade 50k foi validada na UI real.” — Foi validada em spike sintético.
 - “A instância única está ativa.” — O guard existe, mas não é chamado no `main`.
+
+### 8.4 Higiene de disco do `target/` (regra 11)
+
+```powershell
+# 8.4.1 Auditoria: tamanho por perfil e estado (completo vs morto)
+Get-ChildItem target -Directory -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -notin @('examples', 'tmp') } | ForEach-Object {
+    $gb = [math]::Round((Get-ChildItem $_.FullName -Recurse -Force -File -ErrorAction SilentlyContinue |
+        Measure-Object Length -Sum).Sum / 1GB, 2)
+    $alive = (Test-Path (Join-Path $_.FullName 'deps')) -and (Test-Path (Join-Path $_.FullName '.fingerprint'))
+    [PSCustomObject]@{ Perfil = $_.Name; GB = $gb; Estado = if ($alive) { 'completo' } else { 'MORTO (apagar)' } }
+} | Sort-Object GB -Descending | Format-Table -AutoSize
+```
+
+```powershell
+# 8.4.2 Total do target/ — orçamento de 60 GB somando os perfis ativos
+[math]::Round((Get-ChildItem target -Recurse -Force -File -ErrorAction SilentlyContinue |
+    Measure-Object Length -Sum).Sum / 1GB, 2)
+```
+
+```powershell
+# 8.4.3 Limpeza correta: perfil inteiro ou crate isolado, nunca parcial
+Remove-Item target\dev-fast -Recurse -Force   # perfil órfão, apagado por inteiro
+cargo clean -p uv-app                         # crate isolado, resto do perfil preservado
+```
+
+Critérios: `target/` ≤ **60 GB** no total; nenhum perfil `MORTO` e nenhum perfil órfão ao fechar a tarefa. `deps/`, `.fingerprint/` e `incremental/` nunca são apagados isoladamente: sem eles o `build/` fica órfão, ocupa disco e força rebuild completo do mesmo jeito. `models/` e `dist/` não entram na auditoria.
+
+Rodar a auditoria com a workspace ociosa (nenhum `cargo`/`rustc` ativo, nenhum teste rodando): durante um build o perfil é transitório e aparece como `MORTO` sem estar. A limpeza nunca roda em paralelo com build, teste ou agente que esteja editando o workspace.

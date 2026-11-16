@@ -26,6 +26,7 @@
 | D25 | 2026-11-15 | Lugares adiados: manter GPS lat/lon; mapa e agrupamento por local no F6; F1.7 fica parcial | Decisão do usuário; sem dataset/rede agora | F1.7, F6.5 |
 | D26 | 2026-11-15 | F3.1: fila de revisão no app, ~200 mídias e ~50 consultas; IA pré-rotula e o usuário revisa | Decisão do usuário | F3.1 |
 | D27 | 2026-11-15 | Manter o bundle offline dos modelos atuais, com avisos de licença no README/instalador | Decisão do usuário | F3.2, F3.5, instaladores |
+| D28 | 2026-11-16 | Higiene obrigatória de `target/` ao fim de cada tarefa: nenhum perfil morto ou órfão, orçamento de 60 GB, limpeza só por perfil inteiro (`cargo clean -p` para crate isolado); `models/` e `dist/` fora da auditoria | Decisão do usuário; `target/` chegou a 38,6 GB com ~31 GB já inutilizáveis (sem `deps/` e `.fingerprint/`) e E: com 15,4 GB livres | Regra 11 em 2.2, item na Definição de pronto e Apêndice 8.4; nenhuma renumereração |
 
 ## Pendentes
 
