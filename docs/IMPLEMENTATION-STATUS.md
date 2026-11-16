@@ -12,8 +12,8 @@
 | F1 — Responsividade sobre JSON | parcial (split pragmático, D13) | 8/15 |
 | F2 — SQLite como armazenamento único | **concluída** | 19/20 (F2.11 cancelada por D23) |
 | F3 — Qualidade de busca, tags e conteúdo | **concluída** | 13/13 |
-| F4 — Throughput de indexação | **concluída** (F4.9/F4.11 abertas) | 9/11 |
-| F5 — UX e produto | **concluída** | 14/14 |
+| F4 — Throughput de indexação | **concluída** (F4.9 aberta) | 11/12 |
+| F5 — UX e produto | **concluída** | 18/18 |
 | F6 — Backlog | backlog condicional (D11) | 0/11 |
 
 O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace) está verde.
@@ -75,7 +75,7 @@ SQLite é a fonte de verdade do catálogo (`library.json` virou export/backup), 
   `reindex-report.json`.
 - **F3.11:** app legado grava `caption_en` real e só marca estágios `done` com evidência.
 
-## Fase 4 — concluída (8/8)
+## Fase 4 — concluída (11/12, F4.9 aberta)
 
 - **F4.1:** scheduler por `StageClass` (Fast/Heavy/Maintenance), janela `max_inflight_jobs` (default 4) e
   backpressure por `Condvar`; exclusão por asset; métricas por classe/estágio.
@@ -90,10 +90,14 @@ SQLite é a fonte de verdade do catálogo (`library.json` virou export/backup), 
   `VramExhausted` em GPU / fail-open em CPU, `VramStats`.
 - **F4.10:** fast lane: no máximo 1 job pesado em voo, deixando a janela para o passo rápido; o
   progresso mostra “N prontas” antes do enriquecimento.
+- **F4.11:** jobs agrupados por estágio (`scene_detect→keyframes→vad→caption→tag→ocr→faces→asr→
+  embed_audio→embed_text`) para manter o modelo carregado entre assets.
+- **F4.12:** encoder de imagens processa N imagens por chamada ONNX, com fallback automático para
+  uma imagem por chamada quando o modelo exportado tem batch fixo.
 - **F4.9:** a taxa total de 1.000 fotos (2,03 img/s) ainda não bate a meta de 2×; medir com provider
   GPU e atacar o custo de tag/caption/batching.
 
-## Fase 5 — concluída (14/14)
+## Fase 5 — concluída (18/18)
 
 Tema semântico claro/escuro com contraste AA e ícones vetoriais; grade cover com hover e card clicável;
 teclado completo (setas/Shift/Ctrl/Home/End/PageUp/PageDown, Enter/Espaço, F, 0–5, Ctrl+A, type-ahead);
@@ -102,6 +106,12 @@ chips de evidência com salto ao momento; facetas e autocomplete; edição de ta
 com kNN real; visualizador com pan/zoom no cursor/fullscreen/pré-carga; player com áudio real (`cpal`),
 PTS/drift < 20 ms, volume e transcrição sincronizada; pessoas/duplicatas/pastas inteligentes; cabeçalho
 responsivo com datas sticky; onboarding e modo degradado honesto.
+
+Correções pós-build: caminhos `\\?\` normalizados no catálogo/DB/UI/Explorer (F5.15); raízes
+removidas não ressuscitam de volumes antigos e volumes `root:` sem assets são podados (F5.16);
+a grade esconde `pending` sem preview, `missing`, `ignored` e `error`, e “N prontas” é publicado
+no instante do `AssetReady` (F5.17); `uv-cli db reset --force` apaga DB/JSON/cache e recria o
+schema vazio, com `vol-unrooted` criado para não falhar a FK ao salvar sem raízes (F5.18).
 
 ## Medições relevantes
 
@@ -126,15 +136,15 @@ testes de keyset, matriz e concorrência. A linha de base da F3.1 também depend
 - `xmp_exported` só persiste no modo JSON; no DB fica em memória.
 - fp16 do SigLIP não foi executado localmente (só seleção/manifesto); `vram_bytes` é estimativa.
 - Player: velocidade ≠ 1.0 reproduz sem áudio; fullscreen não é testável headless.
-- Instaladores v1.0.0 são **não assinados** (D22): o SmartScreen pode avisar.
+- Instaladores v1.x são **não assinados** (D22): o SmartScreen pode avisar.
 
-## Artefatos v1.0.5 (2026-11-16)
+## Artefatos v1.0.6 (2026-11-16)
 
 | Variante | Arquivo | Tamanho | SHA-256 |
 |---|---|---:|---|
-| Offline DirectML + CPU | `dist/UltraVision-Setup.exe` | 1.515,93 MB | `9F4A9182BAC2C23B2CCBDCB2695D97ECB152972AD74553F508F28B48B6B5D655` |
-| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.608,04 MB | `5E947F9C7C4BD7452566916D8B9CA68AF2408E795B44AFF35FD06617A53A586F` |
-| Online | `dist/UltraVision-Setup-Online.exe` | 20,87 MB | `2AE4D4327053A60C47180E1241FA05C70A2CE336F6B8F643B50FB657FD4214A2` |
+| Offline DirectML + CPU | `dist/UltraVision-Setup.exe` | 1.516,56 MB | `E230D91570666FAC1FB0EA27DE6A28677B4F9F0879A0F5639FBA939A3DFA5CD3` |
+| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.608,67 MB | `CF9749E839379FABA75BC9AA3DEC1B88CA62D1BF30FCB53D98B8A97AF9C39D1D` |
+| Online | `dist/UltraVision-Setup-Online.exe` | 21,51 MB | `A8CA48AEC5B2A691AB786AEE209B460C42C9D40E01ECDED9D6ABDC5127E9B4B0` |
 
 Não assinados (D22): o SmartScreen pode avisar. Os instaladores preservam `%LOCALAPPDATA%\UltraVision`
 e atualizam versões anteriores in-place.

@@ -12,8 +12,8 @@
 | F1 | Responsividade sobre JSON | em andamento | 15 | 8 |
 | F2 | SQLite como armazenamento único | concluída | 20 | 19 |
 | F3 | Qualidade de busca, tags e conteúdo sem censura | concluída | 13 | 13 |
-| F4 | Throughput de indexação | concluída (F4.9/F4.12 abertas) | 12 | 10 |
-| F5 | UX e produto | concluída | 15 | 15 |
+| F4 | Throughput de indexação | concluída (F4.9 aberta) | 12 | 11 |
+| F5 | UX e produto | concluída | 18 | 18 |
 | F6 | Backlog | pendente | 11 | 0 |
 
 Atualizar a contagem sempre que uma tarefa mudar de estado. Uma fase só fecha quando o critério de saída do plano for medido e registrado em `metricas.md`.

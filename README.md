@@ -77,22 +77,22 @@ O workspace usa `edition = "2024"` e separa domínio puro, persistência, mídia
 O script [`installer/build-installer.ps1`](installer/build-installer.ps1) gera as variantes em `dist/`, preservando `%LOCALAPPDATA%\UltraVision`:
 
 ```powershell
-.\installer\build-installer.ps1 -Variant All -Version 1.0.5 -SkipTests
+.\installer\build-installer.ps1 -Variant All -Version 1.0.6 -SkipTests
 ```
 
 | Variante | Artefato | Tamanho | Conteúdo |
 |---|---|---:|---|
-| Offline DirectML + CPU | `dist\UltraVision-Setup.exe` | 1.515,93 MB | Modelos + runtime DirectML/CPU |
-| Offline CUDA | `dist\UltraVision-Setup-CUDA.exe` | 2.608,04 MB | Modelos + runtime CUDA 13/cuDNN 9 |
-| Online | `dist\UltraVision-Setup-Online.exe` | 20,87 MB | Instalador leve; baixa modelos no setup |
+| Offline DirectML + CPU | `dist\UltraVision-Setup.exe` | 1.516,56 MB | Modelos + runtime DirectML/CPU |
+| Offline CUDA | `dist\UltraVision-Setup-CUDA.exe` | 2.608,67 MB | Modelos + runtime CUDA 13/cuDNN 9 |
+| Online | `dist\UltraVision-Setup-Online.exe` | 21,51 MB | Instalador leve; baixa modelos no setup |
 
-Artefatos gerados em 2026-11-16 com a versão **1.0.5** (não assinados, D22):
+Artefatos gerados em 2026-11-16 com a versão **1.0.6** (não assinados, D22):
 
 | Arquivo | SHA-256 |
 |---|---|
-| `UltraVision-Setup.exe` | `9F4A9182BAC2C23B2CCBDCB2695D97ECB152972AD74553F508F28B48B6B5D655` |
-| `UltraVision-Setup-CUDA.exe` | `5E947F9C7C4BD7452566916D8B9CA68AF2408E795B44AFF35FD06617A53A586F` |
-| `UltraVision-Setup-Online.exe` | `2AE4D4327053A60C47180E1241FA05C70A2CE336F6B8F643B50FB657FD4214A2` |
+| `UltraVision-Setup.exe` | `E230D91570666FAC1FB0EA27DE6A28677B4F9F0879A0F5639FBA939A3DFA5CD3` |
+| `UltraVision-Setup-CUDA.exe` | `CF9749E839379FABA75BC9AA3DEC1B88CA62D1BF30FCB53D98B8A97AF9C39D1D` |
+| `UltraVision-Setup-Online.exe` | `A8CA48AEC5B2A691AB786AEE209B460C42C9D40E01ECDED9D6ABDC5127E9B4B0` |
 
 ## Desenvolvimento e verificação
 

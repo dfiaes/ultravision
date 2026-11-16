@@ -19,7 +19,7 @@
 | F5.15 | Normalizar caminhos `\\?\`/`//?/` no catálogo, DB, UI e Explorer; permitir começar sem raiz e notificar falha ao anexar; corrigir scoring de tags personalizadas em 256d | S | feito | 58d595b | `normalize_local_path`; teste de round-trip; `xtask ci` verde | Corrige miniaturas/abrir/Explorer e onboarding |
 | F5.16 | Não ressuscitar raízes removidas/ejetadas a partir de volumes antigos; podar volumes `root:` sem assets; mapear `poster` de vídeo para o preview 1024; logar falha do player interno | S | feito | df01a0a | teste de raiz fantasma; `xtask ci` verde | Exige reindexar após remover a raiz fantasma |
 | F5.17 | Esconder da grade itens sem preview ainda pendentes e `missing`/`ignored`/`error`; publicar “N prontas” no instante do `AssetReady`; contagens alinhadas à grade | S | feito | 8c8725d | `list_page` filtra; evento imediato; teste; `xtask ci` verde | Contagem total ainda inclui `missing` (catálogo) |
-| F5.18 | Reset explícito de biblioteca: apagar DB/JSON/cache e recriar schema vazio com `--force`; criar `vol-unrooted` para evitar FK ao salvar sem raízes | S | feito | pendente | `uv-cli db reset`; teste; `xtask ci` verde | Não apaga as mídias originais |
+| F5.18 | Reset explícito de biblioteca: apagar DB/JSON/cache e recriar schema vazio com `--force`; criar `vol-unrooted` para evitar FK ao salvar sem raízes | S | feito | 405fcf1 | `uv-cli db reset`; teste; `xtask ci` verde | Não apaga as mídias originais |
 
 ## Aceite
 
