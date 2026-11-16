@@ -69,7 +69,7 @@ O workspace usa `edition = "2024"` e separa domínio puro, persistência, mídia
 O script [`installer/build-installer.ps1`](installer/build-installer.ps1) gera as variantes em `dist/`, preservando `%LOCALAPPDATA%\UltraVision`:
 
 ```powershell
-.\installer\build-installer.ps1 -Variant All -Version 0.2.0 -SkipTests
+.\installer\build-installer.ps1 -Variant All -Version 1.0.0 -SkipTests
 ```
 
 | Variante | Artefato | Tamanho | Conteúdo |
@@ -78,7 +78,7 @@ O script [`installer/build-installer.ps1`](installer/build-installer.ps1) gera a
 | Offline CUDA | `dist\UltraVision-Setup-CUDA.exe` | 2.606,88 MB | Modelos + runtime CUDA 13/cuDNN 9 |
 | Online | `dist\UltraVision-Setup-Online.exe` | 19,71 MB | Instalador leve; baixa modelos no setup |
 
-Artefatos gerados em 2026-11-15 com a versão **0.2.0**.
+Artefatos gerados em 2026-11-16 com a versão **1.0.0**.
 
 ## Desenvolvimento e verificação
 
