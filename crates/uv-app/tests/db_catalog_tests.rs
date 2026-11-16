@@ -210,6 +210,38 @@ where
 }
 
 #[test]
+fn extended_length_roots_round_trip_to_plain_windows_paths() {
+    let workspace = TempWorkspace::new("extended_paths");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    // Folder pickers return `\\?\E:\...`; the DB stores `root:<path>` and the round-trip used to
+    // hand back `//?/E:/...`, which `image::open`/Explorer rejected.
+    let extended = std::path::PathBuf::from(format!(r"\\?\{}", root.display()));
+    let catalog = sample_catalog(&extended);
+    let db_path = lib_dir.join("library.db");
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+    store.save(&catalog).expect("save catalog");
+    let loaded = store.load().expect("load catalog");
+
+    assert_eq!(loaded.roots, vec![root.clone()]);
+    for asset in &loaded.assets {
+        assert!(
+            asset.path.starts_with(&root),
+            "path must be normalized, got {}",
+            asset.path.display()
+        );
+        assert!(
+            !asset.path.to_string_lossy().contains(r"\\?\"),
+            "extended prefix leaked into {}",
+            asset.path.display()
+        );
+    }
+}
+
+#[test]
 fn catalog_round_trips_through_library_db() {
     let workspace = TempWorkspace::new("round_trip");
     let root = workspace.path.join("fotos");
@@ -1692,8 +1724,17 @@ fn shutdown_flushes_a_pending_json_backup() {
 /// The service and these tests run headless with `DeterministicFallback`, so both produce the same
 /// vectors for the same text without downloading model weights.
 fn deterministic_text_vectors(text: &str) -> (Vec<f32>, Vec<f32>) {
+    // Mirror the service's `IngestToolbox` exactly (models dir + manifest) so both sides load the
+    // same ONNX variant (int8/fp16). Using `models_dir: None` could resolve a different variant
+    // and make the cosine assertions meaningless.
+    let models_dir = uv_ml::default_models_dir();
+    let manifest = std::fs::read_to_string(models_dir.join("manifest.json"))
+        .ok()
+        .and_then(|raw| uv_ml::ModelManifest::parse_str(&raw).ok());
     let manager = Arc::new(OrtModelManager::new(ModelManagerConfig {
         load_policy: ModelLoadPolicy::DeterministicFallback,
+        models_dir: Some(models_dir),
+        manifest,
         ..ModelManagerConfig::default()
     }));
     let embedder = EmbeddingGemma2Embedder::new(manager);

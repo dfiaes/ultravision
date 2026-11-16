@@ -66,6 +66,7 @@ use uv_db::{
     TagAlbumRepo, VolumeRecord, VolumeRepo, WriterConfig, db_err, with_savepoint,
 };
 use uv_ml::{adult_score, adult_score_model_id, adult_tag_score, skin_ratio};
+use uv_platform::normalize_local_path;
 
 use super::{
     AssetStages, CatalogAsset, CustomTag, FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet,
@@ -318,7 +319,11 @@ impl CatalogDbStore {
             }
         }
 
-        let mut roots = meta.roots.clone();
+        let mut roots: Vec<std::path::PathBuf> = meta
+            .roots
+            .iter()
+            .map(|root| normalize_local_path(root))
+            .collect();
         for volume in &volumes {
             let candidate = if let Some(root) = volume.id.strip_prefix(VOLUME_ROOT_PREFIX) {
                 Some(std::path::PathBuf::from(root))
@@ -331,7 +336,7 @@ impl CatalogDbStore {
                 && !root.as_os_str().is_empty()
                 && !roots.contains(&root)
             {
-                roots.push(root);
+                roots.push(normalize_local_path(&root));
             }
         }
 
@@ -511,7 +516,11 @@ impl CatalogDbStore {
         }
 
         let meta = catalog_meta(catalog);
-        let roots = catalog.roots.clone();
+        let roots: Vec<std::path::PathBuf> = catalog
+            .roots
+            .iter()
+            .map(|root| normalize_local_path(root))
+            .collect();
 
         // Only the affected assets are cloned: a full `CatalogAsset` carries vectors, faces and
         // transcript, so this keeps an edit proportional to what it touched.
@@ -598,8 +607,13 @@ fn write_full_catalog(
     owned: &HashSet<AssetId>,
 ) -> Result<(SaveStats, HashMap<AssetId, AssetId>), UvError> {
     let now_ms = uv_db::now_unix_ms();
+    let roots: Vec<std::path::PathBuf> = catalog
+        .roots
+        .iter()
+        .map(|root| normalize_local_path(root))
+        .collect();
 
-    for root in &catalog.roots {
+    for root in &roots {
         upsert_volume(conn, root)?;
     }
     upsert_fixed_volume(conn, VOLUME_DETACHED, "detached", None)?;
@@ -637,7 +651,7 @@ fn write_full_catalog(
     for asset in &catalog.assets {
         let asset_stats = sync_asset(
             conn,
-            &catalog.roots,
+            &roots,
             asset,
             false,
             &people_map,
@@ -650,7 +664,7 @@ fn write_full_catalog(
     for asset in &catalog.detached_assets {
         let asset_stats = sync_asset(
             conn,
-            &catalog.roots,
+            &roots,
             asset,
             true,
             &people_map,
@@ -810,17 +824,18 @@ fn db_location(
     }
 
     // Longest matching root wins, so nested roots keep the shortest relative path.
+    let asset_path = normalize_local_path(&asset.path);
     let best = roots
         .iter()
-        .filter(|root| asset.path.starts_with(root))
+        .filter(|root| asset_path.starts_with(root))
         .max_by_key(|root| root.components().count());
 
     match best {
         Some(root) => {
-            let rel = asset.path.strip_prefix(root).unwrap_or(&asset.path);
+            let rel = asset_path.strip_prefix(root).unwrap_or(&asset_path);
             (root_volume_id(root), path_to_db(rel))
         }
-        None => (VOLUME_UNROOTED.to_owned(), path_to_db(&asset.path)),
+        None => (VOLUME_UNROOTED.to_owned(), path_to_db(&asset_path)),
     }
 }
 
@@ -831,7 +846,11 @@ fn location_for(
     let rel_path = record.rel_path.replace('\\', "/");
     if record.volume_id == VOLUME_DETACHED {
         // Detached assets keep the absolute path in `rel_path`.
-        return (std::path::PathBuf::from(&record.rel_path), rel_path, true);
+        return (
+            normalize_local_path(std::path::Path::new(&record.rel_path)),
+            rel_path,
+            true,
+        );
     }
     let mount = if let Some(root) = record.volume_id.strip_prefix(VOLUME_ROOT_PREFIX) {
         Some(std::path::PathBuf::from(root))
@@ -842,8 +861,16 @@ fn location_for(
             .map(std::path::PathBuf::from)
     };
     match mount {
-        Some(root) => (root.join(&record.rel_path), rel_path, false),
-        None => (std::path::PathBuf::from(&record.rel_path), rel_path, false),
+        Some(root) => (
+            normalize_local_path(&root.join(&record.rel_path)),
+            rel_path,
+            false,
+        ),
+        None => (
+            normalize_local_path(Path::new(&record.rel_path)),
+            rel_path,
+            false,
+        ),
     }
 }
 
@@ -1678,7 +1705,11 @@ fn catalog_meta(catalog: &LibraryCatalog) -> CatalogMeta {
     CatalogMeta {
         library_id: catalog.library_id.as_str().to_owned(),
         name: catalog.name.clone(),
-        roots: catalog.roots.clone(),
+        roots: catalog
+            .roots
+            .iter()
+            .map(|root| normalize_local_path(root))
+            .collect(),
         paused: catalog.paused,
         next_asset_id: catalog.next_asset_id,
         next_tag_id: catalog.next_tag_id,
@@ -1741,7 +1772,10 @@ fn upsert_fixed_volume(
 }
 
 fn root_volume_id(root: &Path) -> String {
-    format!("{VOLUME_ROOT_PREFIX}{}", path_to_db(root))
+    format!(
+        "{VOLUME_ROOT_PREFIX}{}",
+        path_to_db(&normalize_local_path(root))
+    )
 }
 
 /// Volume id this store assigns to assets under `root` (`root:<path>`), shared with the ingest
@@ -1940,6 +1974,18 @@ mod tests {
     fn f32_bytes_round_trip() {
         let values = vec![1.0_f32, -0.5, 3.25];
         assert_eq!(f32_vec(&f32_bytes(&values)), values);
+    }
+
+    #[test]
+    fn root_volume_id_normalizes_extended_paths() {
+        assert_eq!(
+            root_volume_id(std::path::Path::new(r"\\?\E:\download\pt1")),
+            "root:E:/download/pt1"
+        );
+        assert_eq!(
+            root_volume_id(std::path::Path::new(r"//?/E:/download/pt1")),
+            "root:E:/download/pt1"
+        );
     }
 
     #[test]

@@ -165,8 +165,33 @@ fn run_ci(root: &Path) -> Result<()> {
         ],
     )?;
 
-    println!("[xtask ci] 4/4 Running cargo test --workspace --lib --tests...");
-    run_cargo(root, &["test", "--workspace", "--lib", "--tests"])?;
+    println!("[xtask ci] 4/4 Running cargo test --workspace --lib --tests (uv-app serial)...");
+    // `uv-app`'s DB ingest tests load real ONNX models and share the 6 GB GPU; running them in
+    // parallel with the rest of the workspace causes OOM/timeouts. Keep the rest parallel and
+    // run the app suite serially.
+    run_cargo(
+        root,
+        &[
+            "test",
+            "--workspace",
+            "--lib",
+            "--tests",
+            "--exclude",
+            "uv-app",
+        ],
+    )?;
+    run_cargo(
+        root,
+        &[
+            "test",
+            "-p",
+            "uv-app",
+            "--lib",
+            "--tests",
+            "--",
+            "--test-threads=1",
+        ],
+    )?;
 
     println!("[xtask ci] All checks passed.");
     Ok(())
@@ -194,7 +219,7 @@ fn run_ci_local(root: &Path) -> Result<()> {
         ],
     )?;
 
-    println!("[xtask ci-local] 4/5 Running hermetic tests (skipping real_*)...");
+    println!("[xtask ci-local] 4/5 Running hermetic tests (skipping real_*, uv-app serial)...");
     run_cargo(
         root,
         &[
@@ -202,9 +227,25 @@ fn run_ci_local(root: &Path) -> Result<()> {
             "--workspace",
             "--lib",
             "--tests",
+            "--exclude",
+            "uv-app",
             "--",
             "--skip",
             "real_",
+        ],
+    )?;
+    run_cargo(
+        root,
+        &[
+            "test",
+            "-p",
+            "uv-app",
+            "--lib",
+            "--tests",
+            "--",
+            "--skip",
+            "real_",
+            "--test-threads=1",
         ],
     )?;
 

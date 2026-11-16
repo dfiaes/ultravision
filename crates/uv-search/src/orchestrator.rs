@@ -558,7 +558,7 @@ impl SearchOrchestrator {
         let threshold = threshold.clamp(0.0, 1.0);
         let limit = limit.max(1);
 
-        let (q_bytes, q_dim, q_full) = self.embedder.embed_query(text)?;
+        let (q_bytes, q_dim, _q_full) = self.embedder.embed_query(text)?;
         if q_dim != EMBEDDING_SEARCH_DIM {
             return Ok(CustomTagScore::default());
         }
@@ -594,9 +594,10 @@ impl SearchOrchestrator {
             k,
             filter: None,
         };
-        let neighbors = self
-            .index
-            .knn_with_full_query(&knn_query, q_full.as_deref())?;
+        // Custom tags are scored in the same Matryoshka window as the query (256d). Passing the
+        // full 768d vector here would compare zero-padded 768d fixture/stored vectors and dilute
+        // the cosine; the full vector is only needed by the search rerank path.
+        let neighbors = self.index.knn_with_full_query(&knn_query, None)?;
         if neighbors.is_empty() {
             return Ok(CustomTagScore {
                 hits: Vec::new(),

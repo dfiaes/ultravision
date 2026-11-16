@@ -47,7 +47,9 @@ use uv_ml::{
     detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned, inspect_cuda_runtime,
     is_ort_env_initialized, loaded_ort_flavor,
 };
-use uv_platform::{NotifyFileWatcher, WindowsShellIntegration, WindowsVolumeProvider};
+use uv_platform::{
+    NotifyFileWatcher, WindowsShellIntegration, WindowsVolumeProvider, normalize_local_path,
+};
 use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, tokenize_ptbr};
 
 mod db_store;
@@ -3470,6 +3472,8 @@ impl ServiceActor {
     }
 
     fn add_root(&mut self, library: LibraryId, path: &Path) -> Result<(), UvError> {
+        let path = normalize_local_path(path);
+        let path = path.as_path();
         {
             let Some(cat) = self.catalog.as_ref() else {
                 return Err(UvError::InvalidInput(
@@ -3501,7 +3505,8 @@ impl ServiceActor {
             });
         }
 
-        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let canon =
+            normalize_local_path(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
         let paused = {
             let Some(cat) = self.catalog.as_mut() else {
                 return Err(UvError::InvalidInput(
@@ -4005,15 +4010,22 @@ impl ServiceActor {
         requested
             .iter()
             .map(|root| {
-                let canon = root.canonicalize().ok();
+                let root = normalize_local_path(root);
+                let canon = root.canonicalize().ok().map(|p| normalize_local_path(&p));
                 cat.roots
                     .iter()
                     .find(|registered| {
-                        *registered == root
-                            || (canon.is_some() && registered.canonicalize().ok() == canon)
+                        let registered = normalize_local_path(registered);
+                        registered == root
+                            || (canon.is_some()
+                                && registered
+                                    .canonicalize()
+                                    .ok()
+                                    .map(|p| normalize_local_path(&p))
+                                    == canon)
                     })
-                    .cloned()
-                    .unwrap_or_else(|| root.clone())
+                    .map(|registered| normalize_local_path(registered))
+                    .unwrap_or(root)
             })
             .collect()
     }

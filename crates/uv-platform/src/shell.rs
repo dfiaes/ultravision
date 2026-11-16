@@ -56,26 +56,61 @@ impl ShellIntegration for WindowsShellIntegration {
     }
 }
 
+/// Normalizes a Windows path for local file-system use.
+///
+/// Folder pickers return extended-length paths (`\\?\E:\...`). The catalog stores
+/// roots in that form and the DB round-trip converts separators to `/`, which
+/// produced invalid paths such as `//?/E:/...` or `//E:/...`; `image::open`,
+/// `explorer /select` and `Path::is_file` all failed on them. This collapses the
+/// extended prefix and the duplicated leading slash back to `E:\...`, while
+/// preserving real UNC paths (`\\server\share`).
+pub fn normalize_local_path(path: &Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    let mut s = raw.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_owned();
+    }
+    // `\\E:\...` (produced by `//E:/...`) is not a UNC share: collapse to `E:\...`.
+    let bytes = s.as_bytes();
+    if s.starts_with(r"\\")
+        && bytes.len() >= 4
+        && bytes[2].is_ascii_alphabetic()
+        && bytes[3] == b':'
+    {
+        s = s[2..].to_owned();
+    }
+    // A single leading slash before a drive letter is also invalid.
+    let bytes = s.as_bytes();
+    if s.starts_with('\\') && bytes.len() >= 3 && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+    {
+        s = s[1..].to_owned();
+    }
+    std::path::PathBuf::from(s)
+}
+
 #[cfg(windows)]
 fn strip_win_extended_prefix(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        s.into_owned()
-    }
+    normalize_local_path(path).to_string_lossy().into_owned()
 }
 
 #[cfg(windows)]
 fn show_in_os_explorer(path: &Path) -> Result<(), UvError> {
-    let clean = strip_win_extended_prefix(path);
+    let clean = normalize_local_path(path);
     let mut cmd = Command::new("explorer.exe");
-    if path.is_dir() {
+    if clean.is_dir() {
         cmd.arg(&clean);
+    } else if clean.is_file() {
+        cmd.args(["/select,", &clean.to_string_lossy()]);
+    } else if let Some(parent) = clean.parent().filter(|parent| parent.is_dir()) {
+        // A missing file must open its folder, never the default Documents folder.
+        cmd.arg(parent);
     } else {
-        cmd.args(["/select,", &clean]);
+        return Err(UvError::Platform(format!(
+            "caminho não encontrado: {}",
+            clean.display()
+        )));
     }
     cmd.spawn()
         .map_err(|e| UvError::Platform(format!("falha ao abrir explorer.exe: {e}")))?;
@@ -160,4 +195,39 @@ fn acquire_single_instance(id: &str) -> Result<InstanceGuard, UvError> {
     Ok(InstanceGuard::new(move || {
         let _ = std::fs::remove_file(lock_path);
     }))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::normalize_local_path;
+    use std::path::Path;
+
+    #[test]
+    fn normalize_strips_extended_prefix_and_duplicated_slashes() {
+        let cases = [
+            (r"\\?\E:\download\pt1", r"E:\download\pt1"),
+            (r"//?/E:/download/pt1", r"E:\download\pt1"),
+            (r"//E:/download/pt1", r"E:\download\pt1"),
+            (r"/E:/download/pt1", r"E:\download\pt1"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                normalize_local_path(Path::new(input)).to_string_lossy(),
+                expected,
+                "input {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_keeps_real_unc_paths() {
+        assert_eq!(
+            normalize_local_path(Path::new(r"\\server\share\foto.jpg")).to_string_lossy(),
+            r"\\server\share\foto.jpg"
+        );
+        assert_eq!(
+            normalize_local_path(Path::new(r"\\?\UNC\server\share\foto.jpg")).to_string_lossy(),
+            r"\\server\share\foto.jpg"
+        );
+    }
 }

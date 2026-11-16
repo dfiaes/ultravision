@@ -36,6 +36,7 @@ use crate::service::{
     default_app_data_dir, degraded_mode_status, load_app_state, onboarding_decision,
     persist_onboarding_completed, plan_onboarding, resolve_startup_library_dir,
 };
+use uv_platform::normalize_local_path;
 
 mod theme;
 
@@ -47,8 +48,7 @@ mod thumb_pool;
 use thumb_pool::{ThumbDecodePool, request_face_texture};
 
 fn display_clean_path(path: &Path) -> String {
-    let s = path.display().to_string();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+    normalize_local_path(path).display().to_string()
 }
 
 /// “provider real · dtype · tempo de carga” for one model (F4.4).
@@ -2779,11 +2779,16 @@ impl UltraVisionGui {
                     );
                     // F5.14: the root chosen during onboarding is attached only now, because the
                     // command needs the library id the service just assigned.
-                    if let Some(root) = self.pending_onboarding_root.take() {
-                        let _ = self.service.send(AppCommand::AddRoot {
+                    if let Some(root) = self.pending_onboarding_root.take()
+                        && let Err(err) = self.service.send(AppCommand::AddRoot {
                             library,
                             path: root,
-                        });
+                        })
+                    {
+                        self.notifications.push(
+                            NotificationSeverity::Error,
+                            format!("Falha ao anexar a pasta escolhida: {err}"),
+                        );
                     }
                 }
                 AppEvent::ScanProgress {
@@ -4459,7 +4464,7 @@ impl UltraVisionGui {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let can_start = onboarding.root.is_some();
+                let can_start = true;
                 if ui
                     .add_enabled(
                         can_start,
@@ -4487,14 +4492,14 @@ impl UltraVisionGui {
                 .set_title("Escolher ou criar a pasta da biblioteca")
                 .pick_folder()
         {
-            onboarding.library_dir = folder;
+            onboarding.library_dir = normalize_local_path(&folder);
         }
         if pick_root
             && let Some(folder) = rfd::FileDialog::new()
                 .set_title("Escolher a pasta raiz para indexar")
                 .pick_folder()
         {
-            onboarding.root = Some(folder);
+            onboarding.root = Some(normalize_local_path(&folder));
         }
         if provision {
             self.service.provision_dependencies();
