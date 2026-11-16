@@ -187,6 +187,11 @@ impl JobQueue {
     /// has a leased job is never handed out, so two stages of the same asset never run at the same
     /// time (thumbnail before keyframes before OCR/caption, etc.). Library-wide maintenance jobs
     /// (`asset_id IS NULL`) are always eligible and the caller serializes them.
+    ///
+    /// `embed_visual` carries one extra dependency: for a video it embeds the stored keyframes, so
+    /// it is not eligible while that asset still has a `scene_detect`/`keyframes` job queued or
+    /// running. Otherwise the fast class would produce the grey fallback vector of a video whose
+    /// keyframes were never extracted.
     pub fn lease_next_in_class(
         conn: &Connection,
         worker: &str,
@@ -222,8 +227,20 @@ impl JobQueue {
         let sql = format!(
             "SELECT id FROM jobs
              WHERE state = 'queued' AND kind IN ({kind_placeholders}) {asset_filter}
+               AND NOT (
+                 kind = '{EMBED_VISUAL}'
+                 AND asset_id IN (
+                   SELECT asset_id FROM jobs
+                   WHERE asset_id IS NOT NULL
+                     AND kind IN ('{SCENE_DETECT}', '{KEYFRAMES}')
+                     AND state IN ('queued', 'running')
+                 )
+               )
              ORDER BY priority ASC, id ASC
-             LIMIT 1"
+             LIMIT 1",
+            EMBED_VISUAL = job_kinds::EMBED_VISUAL,
+            SCENE_DETECT = job_kinds::SCENE_DETECT,
+            KEYFRAMES = job_kinds::KEYFRAMES,
         );
         let maybe_id: Option<JobId> = conn
             .query_row(&sql, rusqlite::params_from_iter(args), |row| row.get(0))

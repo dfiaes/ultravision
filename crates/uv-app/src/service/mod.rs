@@ -19,15 +19,15 @@ use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats, Evidence,
     FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD, FaceDetector,
     FaceReclusterOptions, FaceReclusterReport, FileWatcher, LibraryCounts, LibraryId, MediaProbe,
-    ModelState, Moment, Ocr, PersonId, ProgressSink, QueryPlanner, ReindexReport, Reranker,
-    SceneDetector, SceneId, SceneOptions, SearchMode, SearchRequest, SearchToken, ShellIntegration,
-    TagId, TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions, Transcriber, TsMs,
-    UvError, VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider, VolumeState,
-    WatchEventKind, WatchSession, cosine_similarity_f32, model_ids,
+    ModelState, Moment, Ocr, PersonId, PipelineEvent, ProgressSink, QueryPlanner, ReindexReport,
+    Reranker, SceneDetector, SceneId, SceneOptions, SearchMode, SearchRequest, SearchToken,
+    ShellIntegration, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions,
+    Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider,
+    VolumeState, WatchEventKind, WatchSession, cosine_similarity_f32, model_ids,
 };
 use uv_db::{
-    DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge, PersonMergeRecord, PersonMergeRepo,
-    WriterConfig, WriterQueueStats,
+    AssetRepo, DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge, PersonMergeRecord,
+    PersonMergeRepo, WriterConfig, WriterQueueStats,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::{IngestConfig, IngestOrchestrator, IngestProfile, scan_directory};
@@ -1089,6 +1089,13 @@ enum ServiceExtraCmd {
         total: u64,
         rel_path: Option<String>,
     },
+    /// F4.2: the fast pass of one asset finished; it can be shown in the grid even with heavy
+    /// stages still queued.
+    ScanAssetReady {
+        library_dir: PathBuf,
+        generation: u64,
+        asset_id: AssetId,
+    },
     ScanStopped {
         library_dir: PathBuf,
         generation: u64,
@@ -1583,6 +1590,18 @@ impl ProgressSink for ScanProgressBridge {
             total,
             rel_path: message.map(str::to_owned),
         });
+    }
+
+    fn pipeline_event(&self, event: PipelineEvent<'_>) {
+        // F4.2: the asset can enter the grid as soon as its fast pass is done; the heavy stages
+        // keep running in the background.
+        if let PipelineEvent::AssetReady { asset, .. } = event {
+            let _ = self.extra_tx.send(ServiceExtraCmd::ScanAssetReady {
+                library_dir: self.library_dir.clone(),
+                generation: self.generation,
+                asset_id: asset,
+            });
+        }
     }
 }
 
@@ -2345,6 +2364,54 @@ impl ServiceActor {
                     current: rel_path,
                 });
             }
+            ServiceExtraCmd::ScanAssetReady {
+                library_dir,
+                generation,
+                asset_id,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
+                    return;
+                }
+                // The grid is served by the DB pages. The legacy JSON path already publishes each
+                // asset through `ScanAssetIngested`, so this signal is DB-only.
+                let Some(catalog_id) = self.catalog_db.as_ref().map(|store| {
+                    store
+                        .asset_id_map()
+                        .get(&asset_id)
+                        .copied()
+                        .unwrap_or(asset_id)
+                }) else {
+                    return;
+                };
+                let already_visible = self
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .paged_assets
+                    .iter()
+                    .any(|asset| asset.id == catalog_id);
+                if already_visible {
+                    return;
+                }
+                let Some(library) = self.catalog.as_ref().map(|cat| cat.library_id.clone()) else {
+                    return;
+                };
+                // Reload only the first page: new assets are the newest rows, so the ready asset is
+                // on it. Reloading is skipped while the asset is already on the page, which
+                // amortizes the cost to roughly one reload per page of newly ready assets. This is
+                // deliberately not an `AssetPageLoaded` (that event means "the scan finished").
+                if let Err(err) = self.load_asset_page_data(
+                    library,
+                    AssetFilter::default(),
+                    None,
+                    ASSET_PAGE_SIZE,
+                ) {
+                    tracing::warn!(error = %err, "failed to publish a ready asset to the grid");
+                    return;
+                }
+                self.refresh_counts_from_db();
+                self.emit(AppEvent::AssetUpdated { asset: catalog_id });
+            }
             ServiceExtraCmd::ReindexProgressTick {
                 library_dir,
                 generation,
@@ -2613,6 +2680,27 @@ impl ServiceActor {
         cursor: Option<(i64, i64)>,
         limit: usize,
     ) -> Result<(), UvError> {
+        let (count, has_more) =
+            self.load_asset_page_data(library.clone(), filter, cursor, limit)?;
+        self.emit(AppEvent::AssetPageLoaded {
+            library,
+            count,
+            has_more,
+        });
+        Ok(())
+    }
+
+    /// Refreshes one grid page without emitting `AssetPageLoaded`.
+    ///
+    /// The early grid-ready signal (F4.2) uses it so a page refresh in the middle of a scan is not
+    /// mistaken for the scan completion event; the actor emits `AssetUpdated` instead.
+    fn load_asset_page_data(
+        &self,
+        library: LibraryId,
+        filter: AssetFilter,
+        cursor: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<(usize, bool), UvError> {
         let Some(cat) = self.catalog.as_ref() else {
             return Err(UvError::InvalidInput(
                 "no library is currently open".to_owned(),
@@ -2624,7 +2712,7 @@ impl ServiceActor {
             )));
         }
         let Some(store) = self.catalog_db.as_ref() else {
-            return Ok(());
+            return Ok((0, false));
         };
 
         let limit = limit.clamp(1, ASSET_PAGE_MAX);
@@ -2652,13 +2740,7 @@ impl ServiceActor {
             snap.paging_active = true;
         }
         self.catalog_revision.fetch_add(1, Ordering::Relaxed);
-
-        self.emit(AppEvent::AssetPageLoaded {
-            library,
-            count,
-            has_more,
-        });
-        Ok(())
+        Ok((count, has_more))
     }
 
     fn sync_snapshot(&self) {
@@ -3894,6 +3976,26 @@ impl ServiceActor {
                 });
             }
         }
+    }
+
+    /// Refreshes the snapshot's aggregate counts from `library.db` without reloading the catalog.
+    ///
+    /// Used by the early grid-ready signal (F4.2): the in-memory catalog is only rebuilt when the
+    /// scan finishes, but the header counts must already reflect the rows the fast pass wrote.
+    fn refresh_counts_from_db(&self) {
+        let Some(store) = self.catalog_db.as_ref() else {
+            return;
+        };
+        let Ok(conn) = store.db().read_conn() else {
+            return;
+        };
+        let Ok(counts) = AssetRepo::counts(&conn) else {
+            return;
+        };
+        self.snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .counts = counts;
     }
 
     /// Rebuilds the in-memory catalog and the first grid page from `library.db` (F2.8).

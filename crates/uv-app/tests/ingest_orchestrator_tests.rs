@@ -4,7 +4,7 @@
 //! The files on disk are tiny PNGs generated here (same helper shape as `uv-ingest/tests`), so the
 //! pipeline exercises real hashing, probing, thumbnails and embeddings without any fixture data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -761,6 +761,80 @@ fn db_scan_persists_stage_provenance_and_reloads_the_visual_vector() {
     assert_eq!(
         items[0].asset, photo.id,
         "the search result must map back to the catalog asset"
+    );
+
+    service.shutdown().expect("shutdown service");
+}
+
+/// F4.2: the grid receives an asset as soon as its fast pass (probe + thumbnail + visual
+/// embedding) finishes, while heavy jobs are still queued. The early page reload must not
+/// duplicate entries and must not lose any asset.
+#[test]
+fn db_scan_publishes_ready_assets_to_the_grid_before_the_queue_drains() {
+    let workspace = TempWorkspace::new("early_grid");
+    let (service, root, lib_dir) = open_empty_db_library(&workspace);
+    let db_path = lib_dir.join("library.db");
+
+    for seed in 0..12u32 {
+        write_png(&root.join(format!("foto_{seed:02}.png")), 120 + seed);
+    }
+    service.drain_events();
+    service
+        .send(AppCommand::ScanNow {
+            library: LibraryId::new("lib-1"),
+        })
+        .expect("send scan now");
+
+    // Observe the grid while the queue still has work: a ready asset must already be published.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut saw_early_asset = false;
+    while Instant::now() < deadline {
+        let counts = db_counts(&db_path);
+        let visible = !service.snapshot().paged_assets.is_empty();
+        if visible && counts.pending_jobs > 0 {
+            saw_early_asset = true;
+            break;
+        }
+        if counts.pending_jobs == 0 && counts.total_assets == 12 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_early_asset,
+        "the grid must receive a ready asset before the ingest queue drains"
+    );
+
+    wait_until(Duration::from_secs(90), "the scan to drain", || {
+        let counts = db_counts(&db_path);
+        counts.total_assets == 12 && counts.pending_jobs == 0
+    });
+    let _ = collect_events_until(&service, Duration::from_secs(30), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetPageLoaded { .. }))
+    });
+    wait_until(
+        Duration::from_secs(30),
+        "the snapshot to publish every asset",
+        || service.snapshot().assets.len() == 12,
+    );
+
+    let snapshot = service.snapshot();
+    assert_eq!(snapshot.assets.len(), 12, "no asset may be lost");
+    assert_eq!(snapshot.counts.total_assets, 12);
+    let paged_ids: HashSet<_> = snapshot.paged_assets.iter().map(|asset| asset.id).collect();
+    assert_eq!(
+        paged_ids.len(),
+        snapshot.paged_assets.len(),
+        "the early grid reload must not duplicate a page entry"
+    );
+    assert!(
+        snapshot
+            .paged_assets
+            .iter()
+            .all(|asset| asset.thumb_256_path.is_some()),
+        "every published asset must carry the thumbnail the fast pass wrote"
     );
 
     service.shutdown().expect("shutdown service");

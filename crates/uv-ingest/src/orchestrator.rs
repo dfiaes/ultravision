@@ -119,6 +119,43 @@ pub struct ReindexBatchStats {
 /// Maximum number of failure strings kept in a [`ReindexBatchStats`] report.
 const REINDEX_FAILURE_LIMIT: usize = 200;
 
+/// Priority band of each stage class when one asset's stages are enqueued (F4.2).
+///
+/// The fast pass is always more urgent than the heavy stages: a scan queues the grid work as
+/// `RECENT` and the AI evidence as `BACKGROUND`, a user drop queues it as `INTERACTIVE`, and a
+/// quality reindex keeps every stage at `MAINTENANCE` (it is background maintenance by definition).
+#[derive(Clone, Copy, Debug)]
+struct StagePriority {
+    fast: i32,
+    heavy: i32,
+}
+
+impl StagePriority {
+    /// New files found by a directory scan.
+    const SCAN: Self = Self {
+        fast: JobPriority::RECENT,
+        heavy: JobPriority::BACKGROUND,
+    };
+    /// Files dropped/created while the app is open.
+    const WATCH: Self = Self {
+        fast: JobPriority::INTERACTIVE,
+        heavy: JobPriority::BACKGROUND,
+    };
+    /// Batch quality reindex (F3.10): everything is maintenance work.
+    const REINDEX: Self = Self {
+        fast: JobPriority::MAINTENANCE,
+        heavy: JobPriority::MAINTENANCE,
+    };
+
+    fn priority(self, class: StageClass, offset: i32) -> i32 {
+        match class {
+            StageClass::Fast => self.fast + offset,
+            StageClass::Heavy => self.heavy + offset,
+            StageClass::Maintenance => self.heavy + offset,
+        }
+    }
+}
+
 /// Stage jobs (`kind`, priority offset) one asset of `kind` runs under `profile`.
 ///
 /// Shared by the enqueue path and by the F3.10 requeue path so a quality reindex resets exactly the
@@ -446,7 +483,7 @@ impl IngestOrchestrator {
                     &volume_id,
                     file.kind,
                     &chash,
-                    self.config.default_priority,
+                    StagePriority::SCAN,
                 )?;
                 stats.jobs_enqueued += enq;
                 stats.modified += 1;
@@ -517,7 +554,7 @@ impl IngestOrchestrator {
                     &volume_id,
                     file.kind,
                     &chash,
-                    self.config.default_priority,
+                    StagePriority::SCAN,
                 )?;
                 stats.jobs_enqueued += enq;
                 stats.added += 1;
@@ -681,7 +718,7 @@ impl IngestOrchestrator {
                         &volume_id,
                         kind,
                         &chash,
-                        JobPriority::INTERACTIVE,
+                        StagePriority::WATCH,
                     )?;
                     path_map.insert(asset_id, ev.path.clone());
                 }
@@ -765,12 +802,13 @@ impl IngestOrchestrator {
     ) -> Result<(), UvError> {
         cancel.check()?;
         let window = self.config.inflight_window();
-        let total_hint = known_paths.len().max(1);
-        let mut completed_assets: HashSet<AssetId> = HashSet::new();
+        let mut drain = DrainState {
+            total_hint: known_paths.len().max(1),
+            ..DrainState::default()
+        };
         let mut in_flight_assets: HashSet<AssetId> = HashSet::new();
         let mut in_flight = 0usize;
         let mut max_in_flight = 0usize;
-        let mut cancelled = false;
         let mut fatal: Option<UvError> = None;
 
         let work = JobWorkQueue::new();
@@ -792,9 +830,9 @@ impl IngestOrchestrator {
             loop {
                 // Fill the window. Each iteration leases at most one job, always asking for the
                 // next class in order, so eligible fast work is never overtaken by heavy work.
-                while in_flight < window && !cancelled && fatal.is_none() {
+                while in_flight < window && !drain.cancelled && fatal.is_none() {
                     if cancel.is_cancelled() {
-                        cancelled = true;
+                        drain.cancelled = true;
                         break;
                     }
                     let allow_maintenance = in_flight == 0;
@@ -837,16 +875,11 @@ impl IngestOrchestrator {
                         if let Some(asset_id) = report.asset_id {
                             in_flight_assets.remove(&asset_id);
                         }
-                        if let Err(err) = self.record_job_report(
-                            report,
-                            progress,
-                            stats,
-                            &mut completed_assets,
-                            &mut cancelled,
-                            total_hint,
-                        ) {
+                        if let Err(err) =
+                            self.record_job_report(report, progress, stats, &mut drain)
+                        {
                             fatal.get_or_insert(err);
-                            cancelled = true;
+                            drain.cancelled = true;
                         }
                     }
                     // Every worker is gone: nothing else can report.
@@ -861,7 +894,7 @@ impl IngestOrchestrator {
         if let Some(err) = fatal {
             return Err(err);
         }
-        if cancelled {
+        if drain.cancelled {
             return Err(UvError::Cancelled);
         }
         Ok(())
@@ -1091,14 +1124,15 @@ impl IngestOrchestrator {
     }
 
     /// Folds one worker report into the run totals, the metrics and the progress line (F4.1).
+    ///
+    /// A finished fast stage also checks whether the asset's fast pass is complete and, if so,
+    /// emits [`PipelineEvent::AssetReady`] once (F4.2) — even when heavy stages are still queued.
     fn record_job_report(
         &self,
         report: JobReport,
         progress: Option<&dyn ProgressSink>,
         stats: &mut IngestStats,
-        completed_assets: &mut HashSet<AssetId>,
-        cancelled: &mut bool,
-        total_hint: usize,
+        drain: &mut DrainState,
     ) -> Result<(), UvError> {
         stats.merge_job_counters(&report.stats);
         let elapsed_ms = u64::try_from(report.elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -1113,22 +1147,39 @@ impl IngestOrchestrator {
         match &report.outcome {
             Ok(JobOutcome::Done) => {
                 stats.jobs_executed += 1;
-                if let Some(asset_id) = report.asset_id
-                    && completed_assets.insert(asset_id)
-                    && let Some(sink) = progress
-                {
-                    let done = completed_assets.len().min(total_hint) as u64;
-                    let message = progress_message(&report.rel_path, stats);
-                    sink.report(done, total_hint as u64, Some(&message));
+                if let Some(asset_id) = report.asset_id {
+                    if drain.completed_assets.insert(asset_id)
+                        && let Some(sink) = progress
+                    {
+                        let done = drain.completed_assets.len().min(drain.total_hint) as u64;
+                        let message = progress_message(&report.rel_path, stats);
+                        sink.report(done, drain.total_hint as u64, Some(&message));
+                    }
+                    self.signal_asset_ready(
+                        report.class,
+                        asset_id,
+                        &report.rel_path,
+                        &mut drain.ready_assets,
+                        progress,
+                    )?;
                 }
             }
             Ok(JobOutcome::Skipped(_)) => {
                 stats.jobs_skipped += 1;
+                if let Some(asset_id) = report.asset_id {
+                    self.signal_asset_ready(
+                        report.class,
+                        asset_id,
+                        &report.rel_path,
+                        &mut drain.ready_assets,
+                        progress,
+                    )?;
+                }
             }
             Err(UvError::Cancelled) => {
                 // The worker already released the lease; stop leasing new work and let the jobs
                 // that are still running observe the same token.
-                *cancelled = true;
+                drain.cancelled = true;
             }
             Err(err) => {
                 stats.jobs_failed += 1;
@@ -1138,6 +1189,62 @@ impl IngestOrchestrator {
             }
         }
         Ok(())
+    }
+
+    /// Emits [`PipelineEvent::AssetReady`] once per asset, when its fast pass is complete (F4.2).
+    fn signal_asset_ready(
+        &self,
+        class: StageClass,
+        asset_id: AssetId,
+        rel_path: &str,
+        ready_assets: &mut HashSet<AssetId>,
+        progress: Option<&dyn ProgressSink>,
+    ) -> Result<(), UvError> {
+        if class != StageClass::Fast || ready_assets.contains(&asset_id) {
+            return Ok(());
+        }
+        if !self.asset_fast_pass_complete(asset_id)? {
+            return Ok(());
+        }
+        ready_assets.insert(asset_id);
+        if let Some(sink) = progress {
+            sink.pipeline_event(PipelineEvent::AssetReady {
+                asset: asset_id,
+                rel_path,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether every fast job of `asset_id` reached a final state and a preview exists (F4.2).
+    ///
+    /// The preview is what the grid needs: `thumb256` for a photo/video, `poster` for a video
+    /// without the thumbnailer and `waveform` for audio. The visual vector comes from the same fast
+    /// pass, but a failed embedding must not keep an asset with a usable thumbnail out of the grid.
+    fn asset_fast_pass_complete(&self, asset_id: AssetId) -> Result<bool, UvError> {
+        let conn = self.db.read_conn()?;
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs
+                 WHERE asset_id = ?1
+                   AND kind IN ('probe', 'thumb', 'embed_visual')
+                   AND state IN ('queued', 'running')",
+                rusqlite::params![asset_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        if pending > 0 {
+            return Ok(false);
+        }
+        let previews: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM derivatives
+                 WHERE asset_id = ?1 AND kind IN ('thumb256', 'poster', 'waveform')",
+                rusqlite::params![asset_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        Ok(previews > 0)
     }
 
     /// Number of `queued`/`running` jobs belonging to assets of `volume_id`.
@@ -1301,7 +1408,7 @@ impl IngestOrchestrator {
             &asset.volume_id,
             asset.kind,
             &content_hash,
-            JobPriority::MAINTENANCE,
+            StagePriority::REINDEX,
         )
     }
 
@@ -3216,7 +3323,7 @@ impl IngestOrchestrator {
         volume_id: &str,
         kind: AssetKind,
         content_hash: &[u8],
-        base_priority: i32,
+        priority: StagePriority,
     ) -> Result<usize, UvError> {
         let now_ms = now_unix_ms();
         let stages = stage_kinds(kind, self.config.profile);
@@ -3248,7 +3355,7 @@ impl IngestOrchestrator {
                     kind: (*stage_kind).to_owned(),
                     asset_id: Some(asset_id),
                     volume_id: Some(vol_owned.clone()),
-                    priority: base_priority + *offset,
+                    priority: priority.priority(StageClass::of(stage_kind), *offset),
                     max_attempts,
                     input_key,
                     payload_json: Some("{}".to_owned()),
@@ -3515,6 +3622,19 @@ impl IngestOrchestrator {
             .map_err(|e| UvError::Database(e.to_string()))?;
         Ok(rows)
     }
+}
+
+/// Mutable scheduler state of one drain (F4.1/F4.2).
+#[derive(Default)]
+struct DrainState {
+    /// Assets whose progress line was already reported.
+    completed_assets: HashSet<AssetId>,
+    /// Assets already reported ready for the grid.
+    ready_assets: HashSet<AssetId>,
+    /// A worker observed the cancellation token; no new job may be leased.
+    cancelled: bool,
+    /// Denominator used by the progress sink.
+    total_hint: usize,
 }
 
 /// One job leased by the drain scheduler and handed to a worker (F4.1).

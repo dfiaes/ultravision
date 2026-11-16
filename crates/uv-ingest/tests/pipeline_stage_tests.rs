@@ -11,10 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{ImageBuffer, Rgba};
-use uv_core::{AssetId, CancelToken, PipelineEvent, ProgressSink, UvError};
+use uv_core::{
+    AssetId, CancelToken, PipelineEvent, ProgressSink, UvError, WatchEvent, WatchEventKind,
+};
 use uv_db::{DbWriterActor, WriterConfig};
 use uv_index::SqliteVecIndex;
-use uv_ingest::{IngestConfig, IngestOrchestrator, IngestProfile, StageClass, job_kinds};
+use uv_ingest::{
+    IngestConfig, IngestOrchestrator, IngestProfile, JobPriority, StageClass, job_kinds,
+};
 
 struct TempDir {
     path: PathBuf,
@@ -84,19 +88,43 @@ struct SinkState {
     /// Jobs of an asset that already finished, used to assert per-asset stage ordering.
     finished_per_asset: HashMap<AssetId, HashSet<String>>,
     ordering_violations: Vec<String>,
+    /// Every `AssetReady` signal, in order (F4.2).
+    ready_assets: Vec<(AssetId, String)>,
+    /// DB state captured at each `AssetReady` signal (F4.2).
+    ready_checks: Vec<ReadyCheck>,
 }
 
 /// Observes the pipeline from the worker side: the concurrency counter is real overlap, not the
 /// scheduler's own bookkeeping.
 struct LifecycleSink {
     cancel_on: Option<(&'static str, CancelToken)>,
+    /// When set, the sink inspects the DB at every `AssetReady` signal (F4.2).
+    db: Option<uv_db::DbHandle>,
     state: Mutex<SinkState>,
+}
+
+/// DB state captured when one asset was reported ready (F4.2).
+struct ReadyCheck {
+    asset: AssetId,
+    rel_path: String,
+    previews: i64,
+    visual_done: i64,
+    heavy_started: i64,
 }
 
 impl LifecycleSink {
     fn new() -> Self {
         Self {
             cancel_on: None,
+            db: None,
+            state: Mutex::new(SinkState::default()),
+        }
+    }
+
+    fn with_db(db: uv_db::DbHandle) -> Self {
+        Self {
+            cancel_on: None,
+            db: Some(db),
             state: Mutex::new(SinkState::default()),
         }
     }
@@ -104,6 +132,7 @@ impl LifecycleSink {
     fn cancelling_on(kind: &'static str, token: CancelToken) -> Self {
         Self {
             cancel_on: Some((kind, token)),
+            db: None,
             state: Mutex::new(SinkState::default()),
         }
     }
@@ -155,12 +184,51 @@ impl ProgressSink for LifecycleSink {
                         .insert(kind.to_owned());
                 }
             }
+            PipelineEvent::AssetReady { asset, rel_path } => {
+                state.ready_assets.push((asset, rel_path.to_owned()));
+                if let Some(db) = &self.db
+                    && let Ok(conn) = db.read_conn()
+                {
+                    let previews = count_param(
+                        &conn,
+                        "SELECT COUNT(*) FROM derivatives
+                         WHERE asset_id = ?1 AND kind IN ('thumb256', 'poster', 'waveform')",
+                        asset,
+                    );
+                    let visual_done = count_param(
+                        &conn,
+                        "SELECT COUNT(*) FROM asset_stage_status
+                         WHERE asset_id = ?1 AND stage = 'visual_embedding' AND status = 'done'",
+                        asset,
+                    );
+                    let heavy_started = count_param(
+                        &conn,
+                        "SELECT COUNT(*) FROM jobs
+                         WHERE asset_id = ?1
+                           AND kind IN ('caption', 'tag', 'ocr', 'faces', 'asr', 'embed_text')
+                           AND state <> 'queued'",
+                        asset,
+                    );
+                    state.ready_checks.push(ReadyCheck {
+                        asset,
+                        rel_path: rel_path.to_owned(),
+                        previews,
+                        visual_done,
+                        heavy_started,
+                    });
+                }
+            }
         }
     }
 }
 
 fn count(conn: &rusqlite::Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |row| row.get(0)).expect("count")
+}
+
+fn count_param(conn: &rusqlite::Connection, sql: &str, asset: AssetId) -> i64 {
+    conn.query_row(sql, rusqlite::params![asset], |row| row.get(0))
+        .expect("count for asset")
 }
 
 #[test]
@@ -366,6 +434,170 @@ fn cancelling_the_drain_releases_leases_without_losing_jobs() {
         .resume_pending_jobs(&root, &volume_id, &resume_token, None)
         .expect("second resume");
     assert_eq!(again.jobs_executed, 0, "a drained queue is a no-op");
+
+    db.shutdown().expect("shutdown db");
+}
+
+fn query_i64(conn: &rusqlite::Connection, sql: &str, asset: AssetId) -> i64 {
+    conn.query_row(sql, rusqlite::params![asset], |row| row.get(0))
+        .expect("query for asset")
+}
+
+/// F4.2: the asset becomes grid-ready (thumbnail + visual embedding, no heavy stage started) as
+/// soon as its fast pass finishes, while `caption`/`tag`/`ocr`/`faces` are still queued.
+#[test]
+fn asset_ready_signal_precedes_every_heavy_stage() {
+    let temp = TempDir::new("ready");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    for seed in 0..3u32 {
+        write_png(&root.join(format!("pronta_{seed}.png")), 30 + seed);
+    }
+
+    let (orch, db, _vec_index) = setup_orchestrator(&temp, IngestProfile::Full, 2);
+    let sink = LifecycleSink::with_db(db.clone());
+    let cancel = CancelToken::new();
+    let stats = orch
+        .ingest_root(&root, &cancel, Some(&sink))
+        .expect("ingest");
+    assert_eq!(stats.added, 3);
+
+    let state = sink.state.lock().expect("lock sink");
+    assert_eq!(
+        state.ready_assets.len(),
+        3,
+        "one ready signal per asset: {:?}",
+        state.ready_assets
+    );
+    let unique: HashSet<AssetId> = state.ready_assets.iter().map(|(asset, _)| *asset).collect();
+    assert_eq!(
+        unique.len(),
+        3,
+        "an asset must never be reported ready twice"
+    );
+    assert_eq!(state.ready_checks.len(), 3, "every signal was inspected");
+    for check in &state.ready_checks {
+        assert_eq!(
+            check.previews, 1,
+            "asset {} ({}) must have a preview when it becomes ready",
+            check.asset, check.rel_path
+        );
+        assert_eq!(
+            check.visual_done, 1,
+            "asset {} ({}) must have its visual embedding before heavy stages",
+            check.asset, check.rel_path
+        );
+        assert_eq!(
+            check.heavy_started, 0,
+            "heavy work ran before the ready signal of asset {} ({})",
+            check.asset, check.rel_path
+        );
+    }
+    drop(state);
+
+    db.shutdown().expect("shutdown db");
+}
+
+/// F4.2: a scan queues the grid work as `RECENT` and the AI evidence as `BACKGROUND`, so the fast
+/// pass is always leased (and therefore executed) first.
+#[test]
+fn scan_queues_the_fast_pass_as_recent_and_heavy_work_as_background() {
+    let temp = TempDir::new("priority_scan");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    write_png(&root.join("foto.png"), 55);
+
+    let (orch, db, _vec_index) = setup_orchestrator(&temp, IngestProfile::M0Default, 2);
+    let cancel = CancelToken::new();
+    orch.ingest_root(&root, &cancel, None).expect("ingest");
+
+    let conn = db.read_conn().expect("read conn");
+    let asset: AssetId = conn
+        .query_row("SELECT id FROM assets LIMIT 1", [], |row| row.get(0))
+        .expect("asset id");
+    let fast_min = query_i64(
+        &conn,
+        "SELECT MIN(priority) FROM jobs
+         WHERE asset_id = ?1 AND kind IN ('probe', 'thumb', 'embed_visual')",
+        asset,
+    );
+    let fast_max = query_i64(
+        &conn,
+        "SELECT MAX(priority) FROM jobs
+         WHERE asset_id = ?1 AND kind IN ('probe', 'thumb', 'embed_visual')",
+        asset,
+    );
+    let heavy_min = query_i64(
+        &conn,
+        "SELECT MIN(priority) FROM jobs
+         WHERE asset_id = ?1 AND kind IN ('faces', 'ocr', 'tag')",
+        asset,
+    );
+    assert_eq!(fast_min, i64::from(JobPriority::RECENT));
+    assert!(
+        heavy_min >= i64::from(JobPriority::BACKGROUND)
+            && heavy_min < i64::from(JobPriority::BACKGROUND) + 50,
+        "heavy work must live in the BACKGROUND band, got {heavy_min}"
+    );
+    assert!(
+        fast_max < heavy_min,
+        "every fast stage ({fast_min}..{fast_max}) must outrank heavy work ({heavy_min})"
+    );
+    drop(conn);
+
+    db.shutdown().expect("shutdown db");
+}
+
+/// F4.2: a file dropped while the app is open is `INTERACTIVE` for the grid work.
+#[test]
+fn watch_events_queue_the_fast_pass_as_interactive() {
+    let temp = TempDir::new("priority_watch");
+    let root = temp.path.join("media");
+    fs::create_dir_all(&root).expect("mkdir");
+    let file = root.join("chegou.png");
+    write_png(&file, 77);
+
+    let (orch, db, _vec_index) = setup_orchestrator(&temp, IngestProfile::M0Default, 2);
+    let cancel = CancelToken::new();
+    let stats = orch
+        .handle_watch_events(
+            &root,
+            &[WatchEvent {
+                kind: WatchEventKind::Created,
+                path: file,
+                old_path: None,
+            }],
+            &cancel,
+            None,
+        )
+        .expect("watch event");
+    assert_eq!(stats.added, 1);
+
+    let conn = db.read_conn().expect("read conn");
+    let asset: AssetId = conn
+        .query_row("SELECT id FROM assets LIMIT 1", [], |row| row.get(0))
+        .expect("asset id");
+    assert_eq!(
+        query_i64(
+            &conn,
+            "SELECT MIN(priority) FROM jobs
+             WHERE asset_id = ?1 AND kind IN ('probe', 'thumb', 'embed_visual')",
+            asset,
+        ),
+        i64::from(JobPriority::INTERACTIVE)
+    );
+    let heavy_min = query_i64(
+        &conn,
+        "SELECT MIN(priority) FROM jobs
+         WHERE asset_id = ?1 AND kind IN ('faces', 'ocr', 'tag')",
+        asset,
+    );
+    assert!(
+        heavy_min >= i64::from(JobPriority::BACKGROUND)
+            && heavy_min < i64::from(JobPriority::BACKGROUND) + 50,
+        "heavy work must live in the BACKGROUND band, got {heavy_min}"
+    );
+    drop(conn);
 
     db.shutdown().expect("shutdown db");
 }

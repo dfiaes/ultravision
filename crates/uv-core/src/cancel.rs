@@ -58,6 +58,11 @@ pub enum PipelineEvent<'a> {
         kind: &'a str,
         asset: Option<AssetId>,
     },
+    /// The fast pass (`probe` + `thumb` + `embed_visual`) of `asset` finished (F4.2).
+    ///
+    /// Emitted as soon as the asset has a preview and no fast job is pending, even when heavy
+    /// stages are still queued: the grid can show it immediately.
+    AssetReady { asset: AssetId, rel_path: &'a str },
 }
 
 /// No-op progress sink for tests or callers that ignore progress updates.
