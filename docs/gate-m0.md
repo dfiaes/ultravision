@@ -6,7 +6,7 @@
 > - Ingestão unificada no `IngestOrchestrator` (jobs/leases/retomada), proveniência por etapa, watcher incremental e reindexação preservando edições.
 > - Busca por RRF com canais de legenda/OCR/fala/rosto; tagger aberto sem censura; legenda Florence-2 **real** (sem síntese); score adulto opt-in.
 > - Player com **áudio real (`cpal`)**, PTS/drift < 20 ms, volume e transcrição sincronizada; visualizador com fullscreen nativo.
-> - Instaladores **v1.0.7** (não assinados, D22): 1.516,56 MB / 2.608,67 MB / 21,51 MB, hashes em [`IMPLEMENTATION-STATUS.md`](IMPLEMENTATION-STATUS.md).
+> - Instaladores **v1.0.7** (não assinados, D22): 1.516,20 MB / 2.608,31 MB / 21,14 MB, hashes em [`IMPLEMENTATION-STATUS.md`](IMPLEMENTATION-STATUS.md).
 > - O conteúdo abaixo é histórico do gate M0 original e não deve ser lido como estado atual.
 
 > **Atualização 2026-11-15 (branch `ultravision-opencode`):**
