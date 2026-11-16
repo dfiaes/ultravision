@@ -344,6 +344,190 @@ pub fn format_evidence_chip(ev: &Evidence) -> String {
     }
 }
 
+/// Short channel label shown by an evidence chip (F5.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EvidenceChipKind {
+    Visual,
+    Caption,
+    Ocr,
+    Speech,
+    Person,
+    Tag,
+    Manual,
+    Place,
+    Audio,
+    Text,
+    Other,
+}
+
+impl EvidenceChipKind {
+    /// Short Portuguese label rendered inside the chip.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Visual => "Visual",
+            Self::Caption => "Legenda",
+            Self::Ocr => "OCR",
+            Self::Speech => "Fala",
+            Self::Person => "Rosto",
+            Self::Tag => "Tag",
+            Self::Manual => "Manual",
+            Self::Place => "Local",
+            Self::Audio => "Áudio",
+            Self::Text => "Texto",
+            Self::Other => "Meta",
+        }
+    }
+}
+
+/// One explainability chip derived from a real [`Evidence`] (F5.6).
+///
+/// The chip never invents a channel: every instance comes from one `Evidence` entry of the
+/// [`Moment`] returned by the service. `detail` is only used as hover text; the card shows the
+/// short [`EvidenceChipKind::label`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvidenceChip {
+    pub kind: EvidenceChipKind,
+    pub detail: String,
+    pub ts_ms: Option<TsMs>,
+    pub score: Option<f32>,
+}
+
+impl EvidenceChip {
+    /// Builds the chip for one evidence entry, mapping metadata labels to their real channel.
+    #[must_use]
+    pub fn from_evidence(ev: &Evidence) -> Self {
+        match ev {
+            Evidence::Visual { score, ts_ms, .. } => Self {
+                kind: EvidenceChipKind::Visual,
+                detail: format_evidence_chip(ev),
+                ts_ms: *ts_ms,
+                score: Some(*score),
+            },
+            Evidence::Speech { text, start_ms, .. } => Self {
+                kind: EvidenceChipKind::Speech,
+                detail: text.clone(),
+                ts_ms: Some(*start_ms),
+                score: None,
+            },
+            Evidence::Ocr { text, ts_ms, .. } => Self {
+                kind: EvidenceChipKind::Ocr,
+                detail: text.clone(),
+                ts_ms: Some(*ts_ms),
+                score: None,
+            },
+            Evidence::Person { name, score, .. } => Self {
+                kind: EvidenceChipKind::Person,
+                detail: name.clone(),
+                ts_ms: None,
+                score: Some(*score),
+            },
+            Evidence::Place { name, distance_m } => Self {
+                kind: EvidenceChipKind::Place,
+                detail: match distance_m {
+                    Some(distance) => format!("{name} ({distance}m)"),
+                    None => name.clone(),
+                },
+                ts_ms: None,
+                score: None,
+            },
+            Evidence::Meta { label, value } => {
+                let kind = match label.as_str() {
+                    "caption" | "legenda_ia" | "cena_legenda" => EvidenceChipKind::Caption,
+                    "tag_ia" => EvidenceChipKind::Tag,
+                    "arquivo" | "match" | "manual" => EvidenceChipKind::Manual,
+                    "audio" => EvidenceChipKind::Audio,
+                    "semantic_text" => EvidenceChipKind::Text,
+                    _ => EvidenceChipKind::Other,
+                };
+                Self {
+                    kind,
+                    detail: value.clone(),
+                    ts_ms: None,
+                    score: None,
+                }
+            }
+        }
+    }
+
+    /// Short label of this chip.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        self.kind.label()
+    }
+
+    /// Theme color token used to paint this chip.
+    #[must_use]
+    pub fn color(&self, theme: &ThemeTokens) -> Color32 {
+        match self.kind {
+            EvidenceChipKind::Visual => theme.colors.accent,
+            EvidenceChipKind::Caption | EvidenceChipKind::Speech => theme.colors.success,
+            EvidenceChipKind::Ocr => theme.colors.warning,
+            EvidenceChipKind::Person => theme.colors.selection,
+            EvidenceChipKind::Place => theme.colors.text_muted,
+            EvidenceChipKind::Tag | EvidenceChipKind::Manual => theme.colors.text_muted,
+            EvidenceChipKind::Audio => theme.colors.accent,
+            EvidenceChipKind::Text => theme.colors.warning,
+            EvidenceChipKind::Other => theme.colors.text_muted,
+        }
+    }
+}
+
+/// What a chip click must do (F5.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipJump {
+    /// Video/audio: open the player and seek to the evidence timestamp.
+    Seek(TsMs),
+    /// Photo (or a moment without a timestamp): open the viewer at the start.
+    Open,
+}
+
+/// Resolves the click target of a chip for an asset kind.
+///
+/// A photo never seeks; a video/audio with a real evidence timestamp always seeks to it. A video
+/// moment without a timestamp opens the player at the beginning, which is still a real action
+/// derived from the evidence (no fabricated timestamp).
+#[must_use]
+pub fn chip_jump(asset_kind: AssetKind, chip: &EvidenceChip) -> ChipJump {
+    if asset_kind == AssetKind::Photo {
+        return ChipJump::Open;
+    }
+    chip.ts_ms.map_or(ChipJump::Open, ChipJump::Seek)
+}
+
+/// Deduplicated chips of a search result, in evidence order, capped for the card.
+///
+/// The same channel at the same timestamp is one chip (RRF can carry several rows of the same
+/// scene); different timestamps remain distinct so the user can jump to each moment.
+#[must_use]
+pub fn evidence_chips(moment: &Moment) -> Vec<EvidenceChip> {
+    let mut seen: HashSet<(EvidenceChipKind, Option<TsMs>)> = HashSet::new();
+    let mut chips = Vec::new();
+    for evidence in &moment.evidence {
+        let chip = EvidenceChip::from_evidence(evidence);
+        if seen.insert((chip.kind, chip.ts_ms)) {
+            chips.push(chip);
+        }
+        if chips.len() >= 6 {
+            break;
+        }
+    }
+    chips
+}
+
+/// Best timestamp a "go to moment" action can use for this result.
+#[must_use]
+pub fn moment_jump_ts(moment: &Moment) -> Option<TsMs> {
+    moment.start_ms.or_else(|| {
+        moment.evidence.iter().find_map(|evidence| match evidence {
+            Evidence::Speech { start_ms, .. } => Some(*start_ms),
+            Evidence::Ocr { ts_ms, .. } => Some(*ts_ms),
+            Evidence::Visual { ts_ms, .. } => *ts_ms,
+            _ => None,
+        })
+    })
+}
+
 /// Best-effort image aspect ratio for cover cropping.
 ///
 /// Prefers the indexed `aspect_ratio`, falls back to width/height, and finally to 1.0 (square) so a
@@ -3482,21 +3666,48 @@ impl UltraVisionGui {
                             .fill(theme.colors.surface)
                             .show(ui, |ui| {
                                 ui.label(RichText::new("💡 Por que apareceu?").strong());
-                                for ev in &moment.evidence {
-                                    let chip_txt = format_evidence_chip(ev);
-                                    let jump_ts = match ev {
-                                        Evidence::Speech { start_ms, .. } => Some(*start_ms),
-                                        Evidence::Ocr { ts_ms, .. } => Some(*ts_ms),
-                                        Evidence::Visual { ts_ms, .. } => *ts_ms,
-                                        _ => None,
-                                    };
-                                    if let Some(ts) = jump_ts {
-                                        if ui.selectable_label(false, format!("⏩ {chip_txt}")).clicked() {
-                                            self.open_player_modal(&asset, Some(ts));
+                                let chips = evidence_chips(&moment);
+                                if chips.is_empty() {
+                                    ui.label(
+                                        RichText::new("Sem evidências registradas para este resultado.")
+                                            .small()
+                                            .color(theme.colors.text_muted),
+                                    );
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for chip in &chips {
+                                        let color = chip.color(&theme);
+                                        let label = match chip.ts_ms {
+                                            Some(ts) => format!("{} {}", chip.kind.label(), format_ts_ms(ts)),
+                                            None => chip.kind.label().to_owned(),
+                                        };
+                                        let response = ui.add(
+                                            egui::Button::new(RichText::new(label).small().color(color))
+                                                .fill(color.gamma_multiply(0.16))
+                                                .stroke(Stroke::new(1.0_f32, color))
+                                                .small(),
+                                        )
+                                        .on_hover_text(&chip.detail);
+                                        if response.clicked() {
+                                            match chip_jump(asset.kind, chip) {
+                                                ChipJump::Seek(ts) => {
+                                                    self.open_player_modal(&asset, Some(ts));
+                                                }
+                                                ChipJump::Open => {
+                                                    self.open_player_modal(&asset, None);
+                                                }
+                                            }
                                         }
-                                    } else {
-                                        ui.label(RichText::new(chip_txt).small());
                                     }
+                                });
+                                if matches!(asset.kind, AssetKind::Video | AssetKind::Audio)
+                                    && let Some(ts) = moment_jump_ts(&moment)
+                                    && ui
+                                        .small_button(format!("⏩ Ir ao momento ({})", format_ts_ms(ts)))
+                                        .on_hover_text("Abrir o player no instante da evidência")
+                                        .clicked()
+                                {
+                                    self.open_player_modal(&asset, Some(ts));
                                 }
                             });
                         ui.add_space(6.0);
@@ -5095,6 +5306,7 @@ impl UltraVisionGui {
                                     Stroke::new(1.0_f32, theme.colors.border)
                                 };
 
+                                let mut card_chip_jump: Option<ChipJump> = None;
                                 let frame_resp = egui::Frame::group(ui.style())
                                     .fill(card_bg)
                                     .stroke(border)
@@ -5221,22 +5433,39 @@ impl UltraVisionGui {
                                         );
                                         if let Some(moment) =
                                             self.search_state.hits_by_asset.get(&asset.id)
-                                            && let Some(first_ev) = moment.evidence.first()
                                         {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format_evidence_chip(first_ev))
-                                                        .small()
-                                                        .color(Color32::from_rgb(147, 197, 253)),
-                                                )
-                                                .truncate(),
-                                            );
+                                            let chips = evidence_chips(moment);
+                                            if !chips.is_empty() {
+                                                ui.horizontal(|ui| {
+                                                    for chip in chips.iter().take(3) {
+                                                        let color = chip.color(&theme);
+                                                        let response = ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new(
+                                                                        chip.kind.label(),
+                                                                    )
+                                                                    .small()
+                                                                    .color(color),
+                                                                )
+                                                                .fill(color.gamma_multiply(0.16))
+                                                                .stroke(Stroke::new(1.0_f32, color))
+                                                                .small(),
+                                                            )
+                                                            .on_hover_text(&chip.detail);
+                                                        if response.clicked() {
+                                                            card_chip_jump =
+                                                                Some(chip_jump(asset.kind, chip));
+                                                        }
+                                                    }
+                                                });
+                                            }
                                         }
-                                        (favorite_rect, select_rect)
+                                        (favorite_rect, select_rect, card_chip_jump)
                                     });
 
                                 let card_resp = frame_resp.response.interact(egui::Sense::click());
-                                let (favorite_rect, select_rect) = frame_resp.inner;
+                                let (favorite_rect, select_rect, chip_jump) = frame_resp.inner;
                                 let regions = CardHitRegions {
                                     card: grid_rect_from_egui(card_resp.rect),
                                     favorite: favorite_rect.map_or(
@@ -5263,7 +5492,13 @@ impl UltraVisionGui {
                                         pos,
                                     });
                                 }
-                                if card_resp.clicked() || card_resp.double_clicked() {
+                                if let Some(jump) = chip_jump {
+                                    let jump_ms = match jump {
+                                        ChipJump::Seek(ts) => Some(ts),
+                                        ChipJump::Open => None,
+                                    };
+                                    open_modal_for = Some((asset.clone(), jump_ms));
+                                } else if card_resp.clicked() || card_resp.double_clicked() {
                                     match hit {
                                         CardHit::Favorite => {
                                             self.toggle_favorite_many(vec![asset.id]);
@@ -5276,7 +5511,7 @@ impl UltraVisionGui {
                                                 .search_state
                                                 .hits_by_asset
                                                 .get(&asset.id)
-                                                .and_then(|m| m.start_ms);
+                                                .and_then(moment_jump_ts);
                                             open_modal_for = Some((asset.clone(), jump));
                                         }
                                         CardHit::Card => {
@@ -5332,6 +5567,7 @@ impl UltraVisionGui {
                                     Stroke::new(1.0_f32, theme.colors.border)
                                 };
 
+                                let mut card_chip_jump: Option<ChipJump> = None;
                                 let frame_resp = egui::Frame::group(ui.style())
                                     .fill(card_bg)
                                     .stroke(border)
@@ -5427,22 +5663,39 @@ impl UltraVisionGui {
                                         );
                                         if let Some(moment) =
                                             self.search_state.hits_by_asset.get(&asset.id)
-                                            && let Some(first_ev) = moment.evidence.first()
                                         {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format_evidence_chip(first_ev))
-                                                        .small()
-                                                        .color(theme.colors.accent),
-                                                )
-                                                .truncate(),
-                                            );
+                                            let chips = evidence_chips(moment);
+                                            if !chips.is_empty() {
+                                                ui.horizontal(|ui| {
+                                                    for chip in chips.iter().take(3) {
+                                                        let color = chip.color(&theme);
+                                                        let response = ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new(
+                                                                        chip.kind.label(),
+                                                                    )
+                                                                    .small()
+                                                                    .color(color),
+                                                                )
+                                                                .fill(color.gamma_multiply(0.16))
+                                                                .stroke(Stroke::new(1.0_f32, color))
+                                                                .small(),
+                                                            )
+                                                            .on_hover_text(&chip.detail);
+                                                        if response.clicked() {
+                                                            card_chip_jump =
+                                                                Some(chip_jump(asset.kind, chip));
+                                                        }
+                                                    }
+                                                });
+                                            }
                                         }
-                                        (favorite_rect, select_rect)
+                                        (favorite_rect, select_rect, card_chip_jump)
                                     });
 
                                 let card_resp = frame_resp.response.interact(egui::Sense::click());
-                                let (favorite_rect, select_rect) = frame_resp.inner;
+                                let (favorite_rect, select_rect, chip_jump) = frame_resp.inner;
                                 let regions = CardHitRegions {
                                     card: grid_rect_from_egui(card_resp.rect),
                                     favorite: favorite_rect.map_or(
@@ -5469,7 +5722,13 @@ impl UltraVisionGui {
                                         pos,
                                     });
                                 }
-                                if card_resp.clicked() || card_resp.double_clicked() {
+                                if let Some(jump) = chip_jump {
+                                    let jump_ms = match jump {
+                                        ChipJump::Seek(ts) => Some(ts),
+                                        ChipJump::Open => None,
+                                    };
+                                    open_modal_for = Some((asset.clone(), jump_ms));
+                                } else if card_resp.clicked() || card_resp.double_clicked() {
                                     match hit {
                                         CardHit::Favorite => {
                                             self.toggle_favorite_many(vec![asset.id]);
@@ -5482,7 +5741,7 @@ impl UltraVisionGui {
                                                 .search_state
                                                 .hits_by_asset
                                                 .get(&asset.id)
-                                                .and_then(|m| m.start_ms);
+                                                .and_then(moment_jump_ts);
                                             open_modal_for = Some((asset.clone(), jump));
                                         }
                                         CardHit::Card => {
@@ -8648,5 +8907,136 @@ mod tests {
         );
         let context = autocomplete_context("@An").expect("person context");
         assert_eq!(apply_autocomplete("@An", &context, "Ana"), "pessoa:Ana ");
+    }
+
+    fn evidence_moment(evidence: Vec<Evidence>, start_ms: Option<TsMs>) -> Moment {
+        Moment {
+            asset: 1,
+            kind: AssetKind::Video,
+            start_ms,
+            end_ms: None,
+            score: 0.9,
+            evidence,
+            thumbnail: None,
+        }
+    }
+
+    /// F5.6: every real channel maps to its short chip, never to a made-up one.
+    #[test]
+    fn evidence_chips_map_real_channels_to_short_labels() {
+        let moment = evidence_moment(
+            vec![
+                Evidence::Visual {
+                    score: 0.82,
+                    scene: None,
+                    ts_ms: Some(1_500),
+                },
+                Evidence::Speech {
+                    segment: 1,
+                    text: "a astronomia do céu".to_owned(),
+                    start_ms: 2_000,
+                    end_ms: 3_000,
+                },
+                Evidence::Ocr {
+                    block: 2,
+                    text: "IMPERIAL".to_owned(),
+                    ts_ms: 4_000,
+                },
+                Evidence::Person {
+                    person: 7,
+                    name: "Ana".to_owned(),
+                    score: 0.91,
+                },
+                Evidence::Meta {
+                    label: "legenda_ia".to_owned(),
+                    value: "praia ao pôr do sol".to_owned(),
+                },
+                Evidence::Meta {
+                    label: "tag_ia".to_owned(),
+                    value: "surf".to_owned(),
+                },
+            ],
+            Some(1_500),
+        );
+        let chips = evidence_chips(&moment);
+        let kinds: Vec<EvidenceChipKind> = chips.iter().map(|chip| chip.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EvidenceChipKind::Visual,
+                EvidenceChipKind::Speech,
+                EvidenceChipKind::Ocr,
+                EvidenceChipKind::Person,
+                EvidenceChipKind::Caption,
+                EvidenceChipKind::Tag,
+            ]
+        );
+        assert_eq!(chips[0].label(), "Visual");
+        assert_eq!(chips[1].ts_ms, Some(2_000));
+        assert_eq!(chips[2].ts_ms, Some(4_000));
+        assert_eq!(moment_jump_ts(&moment), Some(1_500));
+    }
+
+    /// F5.6: no evidence means no chip — the card must not invent a channel.
+    #[test]
+    fn no_evidence_means_no_chip() {
+        let moment = evidence_moment(Vec::new(), None);
+        assert!(evidence_chips(&moment).is_empty());
+        assert_eq!(moment_jump_ts(&moment), None);
+    }
+
+    /// F5.6: a video chip seeks to the evidence timestamp; a photo opens the viewer.
+    #[test]
+    fn chip_click_seeks_video_and_opens_photo() {
+        let video = evidence_moment(
+            vec![Evidence::Speech {
+                segment: 3,
+                text: "fala".to_owned(),
+                start_ms: 7_250,
+                end_ms: 8_000,
+            }],
+            Some(7_250),
+        );
+        let chip = &evidence_chips(&video)[0];
+        assert_eq!(chip_jump(AssetKind::Video, chip), ChipJump::Seek(7_250));
+        assert_eq!(chip_jump(AssetKind::Audio, chip), ChipJump::Seek(7_250));
+        assert_eq!(chip_jump(AssetKind::Photo, chip), ChipJump::Open);
+
+        // A video moment without a timestamp opens at the beginning instead of inventing one.
+        let untimed = EvidenceChip::from_evidence(&Evidence::Person {
+            person: 1,
+            name: "Ana".to_owned(),
+            score: 0.9,
+        });
+        assert_eq!(chip_jump(AssetKind::Video, &untimed), ChipJump::Open);
+    }
+
+    /// F5.6: repeated rows of the same channel at the same timestamp are one chip.
+    #[test]
+    fn evidence_chips_are_deduplicated_by_channel_and_timestamp() {
+        let moment = evidence_moment(
+            vec![
+                Evidence::Ocr {
+                    block: 1,
+                    text: "A".to_owned(),
+                    ts_ms: 100,
+                },
+                Evidence::Ocr {
+                    block: 2,
+                    text: "B".to_owned(),
+                    ts_ms: 100,
+                },
+                Evidence::Ocr {
+                    block: 3,
+                    text: "C".to_owned(),
+                    ts_ms: 200,
+                },
+            ],
+            None,
+        );
+        let chips = evidence_chips(&moment);
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].ts_ms, Some(100));
+        assert_eq!(chips[1].ts_ms, Some(200));
     }
 }
