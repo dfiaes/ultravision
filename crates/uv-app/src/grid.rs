@@ -2,7 +2,7 @@
 //! keyboard navigation, Ctrl+K command palette, Inspector, Tasks panel, and Spike 8.1 benchmark.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use uv_core::{AssetId, Evidence, Moment};
@@ -389,12 +389,34 @@ pub struct VisibleSlice {
     pub columns: usize,
 }
 
+/// Explicit cell metrics, used when the UI zoom is continuous (F5.3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridMetrics {
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub gap: f32,
+}
+
+impl GridMetrics {
+    #[must_use]
+    pub fn from_zoom(zoom: ZoomScale) -> Self {
+        let (cell_width, cell_height) = zoom.cell_size();
+        Self {
+            cell_width,
+            cell_height,
+            gap: zoom.gap(),
+        }
+    }
+}
+
 /// Virtualized layout engine supporting 50,000+ media cells at >= 120 FPS.
 #[derive(Debug, Clone)]
 pub struct GridLayout {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub zoom: ZoomScale,
+    /// Optional explicit metrics; `None` uses `zoom.cell_size()` / `zoom.gap()`.
+    pub metrics_override: Option<GridMetrics>,
     pub overscan_rows: usize,
     pub scroll_y: f32,
     pub velocity_y: f32,
@@ -406,6 +428,7 @@ impl Default for GridLayout {
             viewport_width: 1280.0,
             viewport_height: 800.0,
             zoom: ZoomScale::Day,
+            metrics_override: None,
             overscan_rows: 2,
             scroll_y: 0.0,
             velocity_y: 0.0,
@@ -414,18 +437,37 @@ impl Default for GridLayout {
 }
 
 impl GridLayout {
+    /// Layout with continuous zoom metrics matching the actual UI columns and row pitch.
+    #[must_use]
+    pub fn with_metrics(viewport_width: f32, viewport_height: f32, metrics: GridMetrics) -> Self {
+        Self {
+            viewport_width,
+            viewport_height,
+            zoom: ZoomScale::Day,
+            metrics_override: Some(metrics),
+            overscan_rows: 2,
+            scroll_y: 0.0,
+            velocity_y: 0.0,
+        }
+    }
+
+    #[must_use]
+    pub fn metrics(&self) -> GridMetrics {
+        self.metrics_override
+            .unwrap_or_else(|| GridMetrics::from_zoom(self.zoom))
+    }
+
     #[must_use]
     pub fn columns(&self) -> usize {
-        let (cell_w, _) = self.zoom.cell_size();
-        let gap = self.zoom.gap();
-        let usable = (self.viewport_width - gap).max(cell_w);
-        ((usable / (cell_w + gap)).floor() as usize).max(1)
+        let metrics = self.metrics();
+        let usable = (self.viewport_width - metrics.gap).max(metrics.cell_width);
+        ((usable / (metrics.cell_width + metrics.gap)).floor() as usize).max(1)
     }
 
     #[must_use]
     pub fn row_pitch(&self) -> f32 {
-        let (_, cell_h) = self.zoom.cell_size();
-        cell_h + self.zoom.gap()
+        let metrics = self.metrics();
+        metrics.cell_height + metrics.gap
     }
 
     #[must_use]
@@ -502,15 +544,14 @@ impl GridLayout {
     #[must_use]
     pub fn item_rect(&self, index: usize) -> GridRect {
         let cols = self.columns();
-        let (cell_w, cell_h) = self.zoom.cell_size();
-        let gap = self.zoom.gap();
+        let metrics = self.metrics();
         let row = index / cols;
         let col = index % cols;
         GridRect {
-            x: gap + col as f32 * (cell_w + gap),
-            y: gap + row as f32 * (cell_h + gap),
-            width: cell_w,
-            height: cell_h,
+            x: metrics.gap + col as f32 * (metrics.cell_width + metrics.gap),
+            y: metrics.gap + row as f32 * (metrics.cell_height + metrics.gap),
+            width: metrics.cell_width,
+            height: metrics.cell_height,
         }
     }
 }
@@ -685,12 +726,16 @@ pub enum NavKey {
 }
 
 /// Moves focus cleanly inside `[0, item_count)` and ensures the focused row stays visible.
-pub fn navigate_grid(
+///
+/// `extend_shift` extends the range from the anchor (Shift); `move_only` moves the focus without
+/// changing the selection (Ctrl).
+pub fn navigate_grid_ext(
     key: NavKey,
     selection: &mut SelectionState,
     layout: &mut GridLayout,
     item_count: usize,
     extend_shift: bool,
+    move_only: bool,
 ) -> Option<usize> {
     if item_count == 0 {
         return None;
@@ -708,7 +753,9 @@ pub fn navigate_grid(
         NavKey::PageUp => current.saturating_sub(page_rows * cols),
         NavKey::PageDown => (current + page_rows * cols).min(item_count - 1),
     };
-    if extend_shift {
+    if move_only && !extend_shift {
+        selection.focused = Some(next);
+    } else if extend_shift {
         selection.select_shift_range(next);
     } else {
         selection.select_single(next);
@@ -723,9 +770,151 @@ pub fn navigate_grid(
     Some(next)
 }
 
+/// Moves focus/selection inside `[0, item_count)` (see [`navigate_grid_ext`]).
+pub fn navigate_grid(
+    key: NavKey,
+    selection: &mut SelectionState,
+    layout: &mut GridLayout,
+    item_count: usize,
+    extend_shift: bool,
+) -> Option<usize> {
+    navigate_grid_ext(key, selection, layout, item_count, extend_shift, false)
+}
+
+/// Semantic keyboard command applied to the grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridKey {
+    Navigate(NavKey),
+    Open,
+    Favorite,
+    Rating(u8),
+    SelectAll,
+    ClearSelection,
+}
+
+/// Result of [`apply_grid_key`]; the UI turns it into commands/toasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridKeyOutcome {
+    None,
+    Navigated(usize),
+    Open(usize),
+    Favorite(usize),
+    Rating(usize, u8),
+    SelectAll,
+    ClearSelection,
+}
+
+/// Applies a keyboard command to the selection model.
+///
+/// Pure (no `egui` input), so keyboard transitions are unit-testable.
+pub fn apply_grid_key(
+    key: GridKey,
+    selection: &mut SelectionState,
+    layout: &mut GridLayout,
+    item_count: usize,
+    extend_shift: bool,
+    move_only: bool,
+) -> GridKeyOutcome {
+    let focused = selection.focused.filter(|index| *index < item_count);
+    match key {
+        GridKey::Navigate(nav) => {
+            navigate_grid_ext(nav, selection, layout, item_count, extend_shift, move_only)
+                .map_or(GridKeyOutcome::None, GridKeyOutcome::Navigated)
+        }
+        GridKey::Open => focused.map_or(GridKeyOutcome::None, GridKeyOutcome::Open),
+        GridKey::Favorite => focused.map_or(GridKeyOutcome::None, GridKeyOutcome::Favorite),
+        GridKey::Rating(rating) => focused.map_or(GridKeyOutcome::None, |index| {
+            GridKeyOutcome::Rating(index, rating)
+        }),
+        GridKey::SelectAll => {
+            if item_count == 0 {
+                selection.selected.clear();
+                selection.anchor = None;
+                selection.focused = None;
+            } else {
+                selection.selected = (0..item_count).collect();
+                selection.anchor = Some(0);
+                selection.focused = focused.or(Some(0));
+            }
+            GridKeyOutcome::SelectAll
+        }
+        GridKey::ClearSelection => {
+            selection.selected.clear();
+            selection.anchor = None;
+            selection.focused = None;
+            GridKeyOutcome::ClearSelection
+        }
+    }
+}
+
+/// Parses a `0..=5` rating shortcut. Returns `None` for other characters.
+#[must_use]
+pub fn digit_rating(digit: char) -> Option<u8> {
+    match digit {
+        '0'..='5' => Some(digit as u8 - b'0'),
+        _ => None,
+    }
+}
+
+/// Type-ahead timeout: a new character after this idle period starts a fresh prefix.
+pub const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Type-ahead buffer with an injectable clock, so timeout behavior is deterministic in tests.
+#[derive(Debug, Clone, Default)]
+pub struct TypeAheadState {
+    buffer: String,
+    last_input: Option<Instant>,
+}
+
+impl TypeAheadState {
+    /// Appends `character`, starting a new prefix when the previous one expired.
+    pub fn push(&mut self, character: char, now: Instant) -> &str {
+        if self.is_expired(now) {
+            self.buffer.clear();
+        }
+        self.buffer.push(character);
+        self.last_input = Some(now);
+        &self.buffer
+    }
+
+    /// Clears the buffer (Escape, mouse selection, section change).
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.last_input = None;
+    }
+
+    #[must_use]
+    pub fn buffer(&self) -> &str {
+        &self.buffer
+    }
+
+    #[must_use]
+    pub fn is_expired(&self, now: Instant) -> bool {
+        self.last_input
+            .is_some_and(|last| now.duration_since(last) > TYPE_AHEAD_TIMEOUT)
+    }
+}
+
+/// Label source for [`type_ahead_jump`]; implemented by [`GridItem`] and `&str`.
+pub trait GridLabel {
+    fn grid_label(&self) -> &str;
+}
+
+impl GridLabel for GridItem {
+    fn grid_label(&self) -> &str {
+        &self.label
+    }
+}
+
+impl GridLabel for &str {
+    fn grid_label(&self) -> &str {
+        self
+    }
+}
+
 /// Type-ahead jump to the first item whose lowercase label starts with `prefix`.
-pub fn type_ahead_jump(
-    items: &[GridItem],
+pub fn type_ahead_jump<T: GridLabel>(
+    items: &[T],
     prefix: &str,
     selection: &mut SelectionState,
     layout: &mut GridLayout,
@@ -736,7 +925,7 @@ pub fn type_ahead_jump(
     }
     let idx = items
         .iter()
-        .position(|item| item.label.to_lowercase().starts_with(&needle))?;
+        .position(|item| item.grid_label().to_lowercase().starts_with(&needle))?;
     selection.select_single(idx);
     let rect = layout.item_rect(idx);
     layout.scroll_y = rect.y;
@@ -918,6 +1107,7 @@ pub fn run_spike_grid_50k(item_count: usize) -> GridSpikeReport {
         viewport_width: 1440.0,
         viewport_height: 900.0,
         zoom: ZoomScale::Day,
+        metrics_override: None,
         overscan_rows: 2,
         scroll_y: 0.0,
         velocity_y: 0.0,
@@ -1135,11 +1325,253 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_navigation_updates_selection_and_shift_range() {
+        let mut layout = GridLayout::default();
+        let mut selection = SelectionState::default();
+        selection.select_single(2);
+
+        // Right selects the next cell and moves the anchor.
+        let outcome = apply_grid_key(
+            GridKey::Navigate(NavKey::Right),
+            &mut selection,
+            &mut layout,
+            10,
+            false,
+            false,
+        );
+        assert_eq!(outcome, GridKeyOutcome::Navigated(3));
+        assert_eq!(selection.focused, Some(3));
+        assert_eq!(selection.selected, HashSet::from([3]));
+
+        // Shift+Right extends from the anchor.
+        let outcome = apply_grid_key(
+            GridKey::Navigate(NavKey::Right),
+            &mut selection,
+            &mut layout,
+            10,
+            true,
+            false,
+        );
+        assert_eq!(outcome, GridKeyOutcome::Navigated(4));
+        assert_eq!(selection.selected, HashSet::from([3, 4]));
+        assert_eq!(selection.anchor, Some(3));
+
+        // Home/End and page keys clamp at the edges.
+        assert_eq!(
+            apply_grid_key(
+                GridKey::Navigate(NavKey::Home),
+                &mut selection,
+                &mut layout,
+                10,
+                false,
+                false,
+            ),
+            GridKeyOutcome::Navigated(0)
+        );
+        assert_eq!(
+            apply_grid_key(
+                GridKey::Navigate(NavKey::End),
+                &mut selection,
+                &mut layout,
+                10,
+                false,
+                false,
+            ),
+            GridKeyOutcome::Navigated(9)
+        );
+        assert_eq!(
+            apply_grid_key(
+                GridKey::Navigate(NavKey::PageUp),
+                &mut selection,
+                &mut layout,
+                10,
+                false,
+                false,
+            ),
+            GridKeyOutcome::Navigated(0)
+        );
+        assert_eq!(
+            apply_grid_key(
+                GridKey::Navigate(NavKey::PageDown),
+                &mut selection,
+                &mut layout,
+                10,
+                false,
+                false,
+            ),
+            GridKeyOutcome::Navigated(9)
+        );
+    }
+
+    #[test]
+    fn ctrl_navigation_moves_focus_without_changing_selection() {
+        let mut layout = GridLayout::default();
+        let mut selection = SelectionState::default();
+        selection.select_single(2);
+
+        let outcome = apply_grid_key(
+            GridKey::Navigate(NavKey::Right),
+            &mut selection,
+            &mut layout,
+            10,
+            false,
+            true,
+        );
+        assert_eq!(outcome, GridKeyOutcome::Navigated(3));
+        assert_eq!(selection.focused, Some(3));
+        assert_eq!(selection.selected, HashSet::from([2]));
+        assert_eq!(selection.anchor, Some(2));
+
+        // Ctrl+Home also moves only the focus.
+        apply_grid_key(
+            GridKey::Navigate(NavKey::Home),
+            &mut selection,
+            &mut layout,
+            10,
+            false,
+            true,
+        );
+        assert_eq!(selection.focused, Some(0));
+        assert_eq!(selection.selected, HashSet::from([2]));
+    }
+
+    #[test]
+    fn select_all_and_clear_selection() {
+        let mut layout = GridLayout::default();
+        let mut selection = SelectionState::default();
+        selection.select_single(4);
+
+        assert_eq!(
+            apply_grid_key(
+                GridKey::SelectAll,
+                &mut selection,
+                &mut layout,
+                10,
+                false,
+                false,
+            ),
+            GridKeyOutcome::SelectAll
+        );
+        assert_eq!(selection.selected.len(), 10);
+        assert_eq!(selection.focused, Some(4));
+        assert_eq!(selection.anchor, Some(0));
+
+        assert_eq!(
+            apply_grid_key(
+                GridKey::ClearSelection,
+                &mut selection,
+                &mut layout,
+                10,
+                false,
+                false,
+            ),
+            GridKeyOutcome::ClearSelection
+        );
+        assert!(selection.selected.is_empty());
+        assert_eq!(selection.focused, None);
+        assert_eq!(selection.anchor, None);
+    }
+
+    #[test]
+    fn rating_and_favorite_target_the_focused_item() {
+        let mut layout = GridLayout::default();
+        let mut selection = SelectionState::default();
+        selection.select_single(2);
+
+        assert_eq!(
+            apply_grid_key(
+                GridKey::Favorite,
+                &mut selection,
+                &mut layout,
+                10,
+                false,
+                false,
+            ),
+            GridKeyOutcome::Favorite(2)
+        );
+        assert_eq!(
+            apply_grid_key(
+                GridKey::Rating(4),
+                &mut selection,
+                &mut layout,
+                10,
+                false,
+                false,
+            ),
+            GridKeyOutcome::Rating(2, 4)
+        );
+        assert_eq!(digit_rating('0'), Some(0));
+        assert_eq!(digit_rating('5'), Some(5));
+        assert_eq!(digit_rating('6'), None);
+        assert_eq!(digit_rating('f'), None);
+
+        // Empty grids and missing focus are no-ops, never panics.
+        let mut empty = SelectionState::default();
+        assert_eq!(
+            apply_grid_key(GridKey::Open, &mut empty, &mut layout, 0, false, false,),
+            GridKeyOutcome::None
+        );
+        assert_eq!(
+            apply_grid_key(GridKey::Favorite, &mut empty, &mut layout, 0, false, false,),
+            GridKeyOutcome::None
+        );
+    }
+
+    #[test]
+    fn type_ahead_timeout_is_deterministic_without_sleeping() {
+        let start = Instant::now();
+        let mut state = TypeAheadState::default();
+        assert_eq!(state.push('p', start), "p");
+        assert_eq!(state.push('r', start + Duration::from_millis(500)), "pr");
+        // 900 ms after the last key: the buffer restarts instead of accumulating.
+        assert_eq!(state.push('a', start + Duration::from_millis(1400)), "a");
+        assert!(!state.is_expired(start + Duration::from_millis(1400)));
+        assert!(state.is_expired(start + Duration::from_millis(2300)));
+        state.clear();
+        assert!(state.buffer().is_empty());
+        assert!(!state.is_expired(start + Duration::from_millis(2300)));
+    }
+
+    #[test]
+    fn type_ahead_jump_accepts_labels_and_grid_items() {
+        let labels = vec!["alpha.jpg", "praia.jpg", "Prédio.jpg"];
+        let mut selection = SelectionState::default();
+        let mut layout = GridLayout::default();
+        assert_eq!(
+            type_ahead_jump(&labels, "pr", &mut selection, &mut layout),
+            Some(1)
+        );
+        assert_eq!(selection.focused, Some(1));
+
+        let items = vec![GridItem {
+            asset_id: 7,
+            label: "Zebra.jpg".into(),
+            content_hash: "07".into(),
+            captured_ts_ms: 0,
+            duration_ms: None,
+            dominant_color: "#000000".into(),
+            aspect_ratio: 1.0,
+            rating: 0,
+            favorite: false,
+            evidence: Vec::new(),
+        }];
+        assert_eq!(
+            type_ahead_jump(&items, "ze", &mut selection, &mut layout),
+            Some(0)
+        );
+        assert_eq!(
+            type_ahead_jump(&labels, "", &mut selection, &mut layout),
+            None
+        );
+    }
+
+    #[test]
     fn test_grid_layout_metrics() {
         let layout = GridLayout {
             viewport_width: 1000.0,
             viewport_height: 600.0,
             zoom: ZoomScale::Day,
+            metrics_override: None,
             overscan_rows: 1,
             scroll_y: 0.0,
             velocity_y: 0.0,

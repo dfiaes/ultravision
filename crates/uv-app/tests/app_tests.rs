@@ -312,6 +312,7 @@ fn d5_spike_8_1_grid_50k_virtualization_selection_and_palette() {
         viewport_width: 1000.0,
         viewport_height: 600.0,
         zoom: ZoomScale::Month,
+        metrics_override: None,
         overscan_rows: 2,
         scroll_y: 400.0,
         velocity_y: 0.0,

@@ -20,9 +20,11 @@ use uv_core::{
 use uv_ml::ExecutionProviderPreference;
 
 use crate::grid::{
-    CardHit, CardHitRegions, CommandPalette, MAX_ZOOM_PX, MIN_ZOOM_PX, SortBy, SortOrder, UvRect,
-    ViewMode, ZoomScale, calculate_photo_display_size, clamp_photo_zoom, clamp_zoom_px, cover_uv,
-    hit_test_card, should_use_high_res_thumb,
+    CardHit, CardHitRegions, CommandPalette, GridKey, GridKeyOutcome, GridLayout, GridMetrics,
+    MAX_ZOOM_PX, MIN_ZOOM_PX, NavKey, SelectionState, SortBy, SortOrder, TypeAheadState, UvRect,
+    ViewMode, ZoomScale, apply_grid_key, calculate_photo_display_size, clamp_photo_zoom,
+    clamp_zoom_px, cover_uv, digit_rating, hit_test_card, should_use_high_res_thumb,
+    type_ahead_jump,
 };
 use crate::player::{MomentMarker, VideoPlayerController, active_segment_index};
 use crate::review::{EvalReviewSet, MAX_GRADE, grade_label};
@@ -366,6 +368,12 @@ fn asset_cover_uv(asset: &CatalogAsset, cell_w: f32, cell_h: f32) -> UvRect {
     cover_uv(cell_w / cell_h, asset_image_aspect(asset))
 }
 
+/// `true` only when the focused widget is a text edit (not a button/combo).
+fn text_field_has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+}
+
 /// Converts an `egui` rectangle into the pure `GridRect` used by hit-testing.
 fn grid_rect_from_egui(rect: egui::Rect) -> crate::grid::GridRect {
     crate::grid::GridRect {
@@ -531,6 +539,10 @@ pub struct UltraVisionGui {
     selected_assets: HashSet<AssetId>,
     primary_selected: Option<AssetId>,
     selection_anchor: Option<usize>,
+    /// F5.3: type-ahead prefix with an injectable clock.
+    type_ahead: TypeAheadState,
+    /// F5.3: absolute scroll offset applied for exactly one frame after keyboard navigation.
+    pending_scroll_offset: Option<f32>,
 
     /// F4.6: live stage/rate/ETA of the running scan, mirrored from `UiSnapshot::progress`.
     scan_progress: ProgressView,
@@ -615,6 +627,8 @@ impl UltraVisionGui {
             selected_assets: HashSet::new(),
             primary_selected: None,
             selection_anchor: None,
+            type_ahead: TypeAheadState::default(),
+            pending_scroll_offset: None,
             scan_progress: ProgressView::default(),
             toast_message: None,
             tag_draft: String::new(),
@@ -1399,6 +1413,12 @@ impl UltraVisionGui {
                 self.palette.open = false;
             } else if self.player_modal.is_some() {
                 self.player_modal = None;
+            } else if !text_field_has_focus(ctx) {
+                // F5.3: Escape clears the grid selection when no panel/modal consumed it.
+                self.selected_assets.clear();
+                self.primary_selected = None;
+                self.selection_anchor = None;
+                self.type_ahead.clear();
             }
         }
     }
@@ -2628,6 +2648,7 @@ impl UltraVisionGui {
         ctrl: bool,
         shift: bool,
     ) {
+        self.type_ahead.clear();
         if shift && !items.is_empty() {
             let anchor = self
                 .selection_anchor
@@ -2657,6 +2678,7 @@ impl UltraVisionGui {
 
     /// Overlay action: toggles the card in the selection without opening it.
     fn toggle_asset_selection(&mut self, asset: &CatalogAsset, flat_idx: usize) {
+        self.type_ahead.clear();
         if !self.selected_assets.remove(&asset.id) {
             self.selected_assets.insert(asset.id);
         }
@@ -2742,6 +2764,273 @@ impl UltraVisionGui {
         );
 
         (Some(favorite_rect), Some(select_rect))
+    }
+
+    /// Mirrors the asset-id selection into the index-based [`SelectionState`] used by navigation.
+    fn nav_selection_from(&self, items: &[CatalogAsset]) -> SelectionState {
+        let mut nav = SelectionState::default();
+        for (index, asset) in items.iter().enumerate() {
+            if self.selected_assets.contains(&asset.id) {
+                nav.selected.insert(index);
+            }
+            if self.primary_selected == Some(asset.id) {
+                nav.focused = Some(index);
+            }
+        }
+        nav.anchor = self.selection_anchor.filter(|index| *index < items.len());
+        if nav.focused.is_none() {
+            nav.focused = nav.anchor;
+        }
+        nav
+    }
+
+    /// Writes the index-based selection back into the asset-id state used by the views.
+    fn apply_nav_selection(&mut self, nav: &SelectionState, items: &[CatalogAsset]) {
+        self.selected_assets.clear();
+        for index in &nav.selected {
+            if let Some(asset) = items.get(*index) {
+                self.selected_assets.insert(asset.id);
+            }
+        }
+        self.primary_selected = nav
+            .focused
+            .and_then(|index| items.get(index))
+            .map(|asset| asset.id);
+        self.selection_anchor = nav.anchor;
+    }
+
+    /// Builds a layout whose columns/row pitch match the rendered grid exactly.
+    fn nav_layout(
+        &self,
+        cols: usize,
+        cell_width: f32,
+        row_pitch: f32,
+        viewport_height: f32,
+    ) -> GridLayout {
+        let gap = 10.0_f32;
+        let cell_width = cell_width.max(1.0);
+        let metrics = GridMetrics {
+            cell_width,
+            cell_height: (row_pitch - gap).max(1.0),
+            gap,
+        };
+        // Force `columns()` to the rendered column count.
+        let viewport_width = cols as f32 * (cell_width + gap) + gap;
+        GridLayout::with_metrics(viewport_width, viewport_height.max(1.0), metrics)
+    }
+
+    /// Queues a one-frame absolute scroll offset that keeps `index` visible.
+    fn queue_scroll_to_index(
+        &mut self,
+        index: usize,
+        cols: usize,
+        row_pitch: f32,
+        viewport_height: f32,
+        item_count: usize,
+    ) {
+        if cols == 0 || item_count == 0 {
+            return;
+        }
+        let rows = item_count.div_ceil(cols);
+        let max_offset = (rows as f32 * row_pitch - viewport_height).max(0.0);
+        let row = index / cols;
+        self.pending_scroll_offset = Some((row as f32 * row_pitch).clamp(0.0, max_offset));
+    }
+
+    /// F5.3: full keyboard navigation for the grid (skipped while a text field has focus).
+    fn handle_grid_keys(
+        &mut self,
+        ctx: &egui::Context,
+        items: &[CatalogAsset],
+        cols: usize,
+        cell_width: f32,
+        row_pitch: f32,
+        viewport_height: f32,
+    ) {
+        if items.is_empty()
+            || self.player_modal.is_some()
+            || self.palette.open
+            || self.confirmation.is_some()
+        {
+            return;
+        }
+        // Never steal keys from a focused text field (search, palette, drafts...).
+        if text_field_has_focus(ctx) {
+            return;
+        }
+
+        let (shift, ctrl, alt) = ctx.input(|input| {
+            (
+                input.modifiers.shift,
+                input.modifiers.ctrl || input.modifiers.command,
+                input.modifiers.alt,
+            )
+        });
+        let nav_key = ctx.input(|input| {
+            if input.key_pressed(egui::Key::ArrowLeft) {
+                Some(NavKey::Left)
+            } else if input.key_pressed(egui::Key::ArrowRight) {
+                Some(NavKey::Right)
+            } else if input.key_pressed(egui::Key::ArrowUp) {
+                Some(NavKey::Up)
+            } else if input.key_pressed(egui::Key::ArrowDown) {
+                Some(NavKey::Down)
+            } else if input.key_pressed(egui::Key::Home) {
+                Some(NavKey::Home)
+            } else if input.key_pressed(egui::Key::End) {
+                Some(NavKey::End)
+            } else if input.key_pressed(egui::Key::PageUp) {
+                Some(NavKey::PageUp)
+            } else if input.key_pressed(egui::Key::PageDown) {
+                Some(NavKey::PageDown)
+            } else {
+                None
+            }
+        });
+
+        let mut nav = self.nav_selection_from(items);
+        let mut layout = self.nav_layout(cols, cell_width, row_pitch, viewport_height);
+
+        if let Some(key) = nav_key {
+            let outcome = apply_grid_key(
+                GridKey::Navigate(key),
+                &mut nav,
+                &mut layout,
+                items.len(),
+                shift,
+                ctrl && !shift,
+            );
+            if let GridKeyOutcome::Navigated(index) = outcome {
+                self.queue_scroll_to_index(index, cols, row_pitch, viewport_height, items.len());
+                self.apply_nav_selection(&nav, items);
+            }
+            return;
+        }
+
+        if ctrl && !alt && ctx.input(|input| input.key_pressed(egui::Key::A)) {
+            apply_grid_key(
+                GridKey::SelectAll,
+                &mut nav,
+                &mut layout,
+                items.len(),
+                false,
+                false,
+            );
+            self.apply_nav_selection(&nav, items);
+            return;
+        }
+
+        if ctx.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        }) {
+            if let GridKeyOutcome::Open(index) = apply_grid_key(
+                GridKey::Open,
+                &mut nav,
+                &mut layout,
+                items.len(),
+                false,
+                false,
+            ) && let Some(asset) = items.get(index)
+            {
+                let jump = self
+                    .search_state
+                    .hits_by_asset
+                    .get(&asset.id)
+                    .and_then(|moment| moment.start_ms);
+                self.open_player_modal(asset, jump);
+            }
+            return;
+        }
+
+        if !ctrl && !alt && ctx.input(|input| input.key_pressed(egui::Key::F)) {
+            if let GridKeyOutcome::Favorite(index) = apply_grid_key(
+                GridKey::Favorite,
+                &mut nav,
+                &mut layout,
+                items.len(),
+                false,
+                false,
+            ) && let Some(asset) = items.get(index)
+            {
+                let _ = self
+                    .service
+                    .send(AppCommand::ToggleFavorite { asset: asset.id });
+            }
+            return;
+        }
+
+        if !ctrl && !alt {
+            let digit = ctx.input(|input| {
+                [
+                    (egui::Key::Num0, '0'),
+                    (egui::Key::Num1, '1'),
+                    (egui::Key::Num2, '2'),
+                    (egui::Key::Num3, '3'),
+                    (egui::Key::Num4, '4'),
+                    (egui::Key::Num5, '5'),
+                ]
+                .into_iter()
+                .find_map(|(key, digit)| input.key_pressed(key).then_some(digit))
+            });
+            if let Some(digit) = digit
+                && let Some(rating) = digit_rating(digit)
+                && let GridKeyOutcome::Rating(index, rating) = apply_grid_key(
+                    GridKey::Rating(rating),
+                    &mut nav,
+                    &mut layout,
+                    items.len(),
+                    false,
+                    false,
+                )
+                && let Some(asset) = items.get(index)
+            {
+                let _ = self.service.send(AppCommand::SetRating {
+                    asset: asset.id,
+                    rating: i32::from(rating),
+                });
+                return;
+            }
+        }
+
+        // Type-ahead: printable text, 800 ms window, matched against the file names.
+        if !ctrl && !alt {
+            let texts = ctx.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::Text(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let mut typed = false;
+            for text in texts {
+                for character in text.chars() {
+                    if character.is_control() || character.is_whitespace() {
+                        continue;
+                    }
+                    self.type_ahead.push(character, Instant::now());
+                    typed = true;
+                }
+            }
+            if typed && !self.type_ahead.buffer().is_empty() {
+                let labels: Vec<&str> =
+                    items.iter().map(|asset| asset.file_name.as_str()).collect();
+                if let Some(index) =
+                    type_ahead_jump(&labels, self.type_ahead.buffer(), &mut nav, &mut layout)
+                {
+                    self.queue_scroll_to_index(
+                        index,
+                        cols,
+                        row_pitch,
+                        viewport_height,
+                        items.len(),
+                    );
+                    self.apply_nav_selection(&nav, items);
+                }
+            }
+        }
     }
 
     fn render_virtual_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -2864,215 +3153,238 @@ impl UltraVisionGui {
 
         let mut open_modal_for: Option<(CatalogAsset, Option<TsMs>)> = None;
 
+        // F5.3: keyboard navigation uses the same columns and row pitch as the rendered grid.
+        let spacing_y = ui.spacing().item_spacing.y;
+        let (nav_cols, nav_cell_w, nav_row_pitch) = match self.view_mode {
+            ViewMode::DetailedList => (1, ui.available_width().max(1.0), 54.0 + spacing_y),
+            ViewMode::ProportionalGrid => {
+                let cell_w = self.thumb_size_px;
+                let gap = 12.0_f32;
+                let avail_w = ui.available_width().max(cell_w + gap);
+                let cols = ((avail_w / (cell_w + gap)).floor() as usize).max(1);
+                (cols, cell_w, cell_w * 0.85 + 54.0 + spacing_y)
+            }
+            ViewMode::SquareGrid => {
+                let cell_w = self.thumb_size_px;
+                let gap = 10.0_f32;
+                let avail_w = ui.available_width().max(cell_w + gap);
+                let cols = ((avail_w / (cell_w + gap)).floor() as usize).max(1);
+                (cols, cell_w, cell_w + 54.0 + spacing_y)
+            }
+        };
+        self.handle_grid_keys(
+            ctx,
+            &items,
+            nav_cols,
+            nav_cell_w,
+            nav_row_pitch,
+            grid_height,
+        );
+
         match self.view_mode {
             ViewMode::DetailedList => {
                 let row_height = 54.0f32;
-                egui::ScrollArea::vertical()
+                let mut area = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .max_height(grid_height)
-                    .show_rows(ui, row_height, items.len(), |ui, row_range| {
-                        for idx in row_range {
-                            let asset = &items[idx];
-                            let is_selected = self.selected_assets.contains(&asset.id);
-                            let bg_color = if is_selected {
-                                Color32::from_rgb(30, 58, 138)
-                            } else if idx % 2 == 0 {
-                                Color32::from_rgb(20, 25, 34)
+                    .max_height(grid_height);
+                if let Some(offset) = self.pending_scroll_offset.take() {
+                    area = area.vertical_scroll_offset(offset);
+                }
+                area.show_rows(ui, row_height, items.len(), |ui, row_range| {
+                    for idx in row_range {
+                        let asset = &items[idx];
+                        let is_selected = self.selected_assets.contains(&asset.id);
+                        let bg_color = if is_selected {
+                            Color32::from_rgb(30, 58, 138)
+                        } else if idx % 2 == 0 {
+                            Color32::from_rgb(20, 25, 34)
+                        } else {
+                            Color32::from_rgb(16, 20, 28)
+                        };
+
+                        let frame_resp = egui::Frame::group(ui.style())
+                            .fill(bg_color)
+                            .stroke(if is_selected {
+                                Stroke::new(1.5_f32, Color32::from_rgb(96, 165, 250))
                             } else {
-                                Color32::from_rgb(16, 20, 28)
-                            };
-
-                            let frame_resp = egui::Frame::group(ui.style())
-                                .fill(bg_color)
-                                .stroke(if is_selected {
-                                    Stroke::new(1.5_f32, Color32::from_rgb(96, 165, 250))
-                                } else {
-                                    Stroke::NONE
-                                })
-                                .corner_radius(4)
-                                .inner_margin(4.0)
-                                .show(ui, |ui| {
-                                    ui.set_height(row_height - 8.0);
-                                    ui.horizontal(|ui| {
-                                        // Small 42x42 thumbnail
-                                        let thumb_size = Vec2::new(42.0, 42.0);
-                                        let (thumb_rect, _) = ui
-                                            .allocate_exact_size(thumb_size, egui::Sense::hover());
-                                        let tex_id = self.resolve_asset_thumb(asset, 42.0);
-                                        if let Some(tid) = tex_id {
-                                            let uv = asset_cover_uv(asset, 42.0, 42.0);
-                                            paint_cover_texture(
-                                                ui,
-                                                tid,
-                                                thumb_rect,
-                                                uv,
-                                                CornerRadius::same(4),
-                                            );
-                                        } else {
-                                            let bg = asset
-                                                .dominant_color
-                                                .as_deref()
-                                                .and_then(parse_hex_rgb)
-                                                .map_or(
-                                                    Color32::from_rgb(34, 42, 58),
-                                                    |(r, g, b)| Color32::from_rgb(r, g, b),
-                                                );
-                                            ui.painter().rect_filled(thumb_rect, 4.0, bg);
-                                            let icon = match asset.kind {
-                                                AssetKind::Photo => "📷",
-                                                AssetKind::Video => "🎬",
-                                                AssetKind::Audio => "🎵",
-                                                AssetKind::Other => "📄",
-                                            };
-                                            ui.painter().text(
-                                                thumb_rect.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                icon,
-                                                egui::FontId::proportional(18.0),
-                                                Color32::WHITE,
-                                            );
-                                        }
-
-                                        ui.add_space(6.0);
-                                        // File name and resolution/duration
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&asset.file_name)
-                                                        .strong()
-                                                        .size(13.0),
-                                                );
-                                                if asset.favorite {
-                                                    ui.label(
-                                                        RichText::new("⭐").color(Color32::GOLD),
-                                                    );
-                                                }
-                                                if asset.is_best_shot {
-                                                    ui.label(
-                                                        RichText::new("✨ Melhor").small().color(
-                                                            Color32::from_rgb(134, 239, 172),
-                                                        ),
-                                                    );
-                                                }
+                                Stroke::NONE
+                            })
+                            .corner_radius(4)
+                            .inner_margin(4.0)
+                            .show(ui, |ui| {
+                                ui.set_height(row_height - 8.0);
+                                ui.horizontal(|ui| {
+                                    // Small 42x42 thumbnail
+                                    let thumb_size = Vec2::new(42.0, 42.0);
+                                    let (thumb_rect, _) =
+                                        ui.allocate_exact_size(thumb_size, egui::Sense::hover());
+                                    let tex_id = self.resolve_asset_thumb(asset, 42.0);
+                                    if let Some(tid) = tex_id {
+                                        let uv = asset_cover_uv(asset, 42.0, 42.0);
+                                        paint_cover_texture(
+                                            ui,
+                                            tid,
+                                            thumb_rect,
+                                            uv,
+                                            CornerRadius::same(4),
+                                        );
+                                    } else {
+                                        let bg = asset
+                                            .dominant_color
+                                            .as_deref()
+                                            .and_then(parse_hex_rgb)
+                                            .map_or(Color32::from_rgb(34, 42, 58), |(r, g, b)| {
+                                                Color32::from_rgb(r, g, b)
                                             });
+                                        ui.painter().rect_filled(thumb_rect, 4.0, bg);
+                                        let icon = match asset.kind {
+                                            AssetKind::Photo => "📷",
+                                            AssetKind::Video => "🎬",
+                                            AssetKind::Audio => "🎵",
+                                            AssetKind::Other => "📄",
+                                        };
+                                        ui.painter().text(
+                                            thumb_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            icon,
+                                            egui::FontId::proportional(18.0),
+                                            Color32::WHITE,
+                                        );
+                                    }
 
-                                            ui.horizontal(|ui| {
-                                                if let (Some(w), Some(h)) =
-                                                    (asset.width, asset.height)
-                                                {
-                                                    ui.label(
-                                                        RichText::new(format!("{w}×{h}"))
-                                                            .small()
-                                                            .color(Color32::GRAY),
-                                                    );
-                                                }
-                                                if let Some(dur) = asset.duration_ms {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "• {}",
-                                                            format_ts_ms(dur)
-                                                        ))
+                                    ui.add_space(6.0);
+                                    // File name and resolution/duration
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&asset.file_name).strong().size(13.0),
+                                            );
+                                            if asset.favorite {
+                                                ui.label(RichText::new("⭐").color(Color32::GOLD));
+                                            }
+                                            if asset.is_best_shot {
+                                                ui.label(
+                                                    RichText::new("✨ Melhor")
                                                         .small()
-                                                        .color(Color32::GRAY),
-                                                    );
-                                                }
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "• {}",
-                                                        format_file_size(asset.file_size_bytes)
-                                                    ))
-                                                    .small()
-                                                    .color(Color32::GRAY),
+                                                        .color(Color32::from_rgb(134, 239, 172)),
                                                 );
-                                                let date_ts = asset
-                                                    .captured_at_ms
-                                                    .unwrap_or(asset.modified_at_ms);
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "• {}",
-                                                        format_unix_timestamp_ms(date_ts)
-                                                    ))
-                                                    .small()
-                                                    .color(Color32::GRAY),
-                                                );
-                                            });
+                                            }
                                         });
 
-                                        // Rating stars and caption preview
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if asset.rating > 0 {
-                                                    ui.label(
-                                                        RichText::new(format!("{}★", asset.rating))
-                                                            .color(Color32::from_rgb(250, 204, 21)),
-                                                    );
-                                                }
-                                                if let Some(caption) = &asset.ai_caption {
-                                                    let preview = caption_preview(caption);
-                                                    ui.label(
-                                                        RichText::new(preview)
-                                                            .italics()
-                                                            .small()
-                                                            .color(Color32::from_rgb(
-                                                                147, 197, 253,
-                                                            )),
-                                                    );
-                                                } else if !asset.ai_tags.is_empty() {
-                                                    let tag_str = asset
-                                                        .ai_tags
-                                                        .iter()
-                                                        .take(3)
-                                                        .map(|t| format!("#{t}"))
-                                                        .collect::<Vec<_>>()
-                                                        .join(" ");
-                                                    ui.label(
-                                                        RichText::new(tag_str).small().color(
-                                                            Color32::from_rgb(147, 197, 253),
-                                                        ),
-                                                    );
-                                                }
-                                            },
-                                        );
+                                        ui.horizontal(|ui| {
+                                            if let (Some(w), Some(h)) = (asset.width, asset.height)
+                                            {
+                                                ui.label(
+                                                    RichText::new(format!("{w}×{h}"))
+                                                        .small()
+                                                        .color(Color32::GRAY),
+                                                );
+                                            }
+                                            if let Some(dur) = asset.duration_ms {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "• {}",
+                                                        format_ts_ms(dur)
+                                                    ))
+                                                    .small()
+                                                    .color(Color32::GRAY),
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "• {}",
+                                                    format_file_size(asset.file_size_bytes)
+                                                ))
+                                                .small()
+                                                .color(Color32::GRAY),
+                                            );
+                                            let date_ts = asset
+                                                .captured_at_ms
+                                                .unwrap_or(asset.modified_at_ms);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "• {}",
+                                                    format_unix_timestamp_ms(date_ts)
+                                                ))
+                                                .small()
+                                                .color(Color32::GRAY),
+                                            );
+                                        });
                                     });
-                                });
 
-                            let row_resp = frame_resp.response.interact(egui::Sense::click());
-                            if row_resp.clicked() {
-                                let (ctrl, shift) =
-                                    ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
-                                if shift && let Some(anchor) = self.selection_anchor {
-                                    let (lo, hi) = if anchor <= idx {
-                                        (anchor, idx)
-                                    } else {
-                                        (idx, anchor)
-                                    };
-                                    self.selected_assets.clear();
-                                    for item in &items[lo..=hi] {
-                                        self.selected_assets.insert(item.id);
-                                    }
-                                } else if ctrl {
-                                    if !self.selected_assets.remove(&asset.id) {
-                                        self.selected_assets.insert(asset.id);
-                                    }
-                                    self.selection_anchor = Some(idx);
+                                    // Rating stars and caption preview
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if asset.rating > 0 {
+                                                ui.label(
+                                                    RichText::new(format!("{}★", asset.rating))
+                                                        .color(Color32::from_rgb(250, 204, 21)),
+                                                );
+                                            }
+                                            if let Some(caption) = &asset.ai_caption {
+                                                let preview = caption_preview(caption);
+                                                ui.label(
+                                                    RichText::new(preview)
+                                                        .italics()
+                                                        .small()
+                                                        .color(Color32::from_rgb(147, 197, 253)),
+                                                );
+                                            } else if !asset.ai_tags.is_empty() {
+                                                let tag_str = asset
+                                                    .ai_tags
+                                                    .iter()
+                                                    .take(3)
+                                                    .map(|t| format!("#{t}"))
+                                                    .collect::<Vec<_>>()
+                                                    .join(" ");
+                                                ui.label(
+                                                    RichText::new(tag_str)
+                                                        .small()
+                                                        .color(Color32::from_rgb(147, 197, 253)),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+
+                        let row_resp = frame_resp.response.interact(egui::Sense::click());
+                        if row_resp.clicked() {
+                            let (ctrl, shift) =
+                                ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                            if shift && let Some(anchor) = self.selection_anchor {
+                                let (lo, hi) = if anchor <= idx {
+                                    (anchor, idx)
                                 } else {
-                                    self.selected_assets.clear();
-                                    self.selected_assets.insert(asset.id);
-                                    self.selection_anchor = Some(idx);
+                                    (idx, anchor)
+                                };
+                                self.selected_assets.clear();
+                                for item in &items[lo..=hi] {
+                                    self.selected_assets.insert(item.id);
                                 }
-                                self.primary_selected = Some(asset.id);
+                            } else if ctrl {
+                                if !self.selected_assets.remove(&asset.id) {
+                                    self.selected_assets.insert(asset.id);
+                                }
+                                self.selection_anchor = Some(idx);
+                            } else {
+                                self.selected_assets.clear();
+                                self.selected_assets.insert(asset.id);
+                                self.selection_anchor = Some(idx);
                             }
-                            if row_resp.double_clicked() {
-                                let jump = self
-                                    .search_state
-                                    .hits_by_asset
-                                    .get(&asset.id)
-                                    .and_then(|m| m.start_ms);
-                                open_modal_for = Some((asset.clone(), jump));
-                            }
+                            self.primary_selected = Some(asset.id);
                         }
-                    });
+                        if row_resp.double_clicked() {
+                            let jump = self
+                                .search_state
+                                .hits_by_asset
+                                .get(&asset.id)
+                                .and_then(|m| m.start_ms);
+                            open_modal_for = Some((asset.clone(), jump));
+                        }
+                    }
+                });
             }
 
             ViewMode::ProportionalGrid => {
@@ -3085,228 +3397,223 @@ impl UltraVisionGui {
                 let row_height = max_thumb_h + 54.0;
                 let total_rows = items.len().div_ceil(cols);
 
-                egui::ScrollArea::vertical()
+                let mut area = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .max_height(grid_height)
-                    .show_rows(ui, row_height, total_rows, |ui, row_range| {
-                        for row in row_range {
-                            ui.horizontal(|ui| {
-                                let start = row * cols;
-                                let end = (start + cols).min(items.len());
-                                for (offset, asset) in items[start..end].iter().enumerate() {
-                                    let flat_idx = start + offset;
-                                    let is_selected = self.selected_assets.contains(&asset.id);
-                                    let is_focused = self.primary_selected == Some(asset.id);
-                                    let card_bg = if is_selected {
-                                        theme.colors.selection
-                                    } else {
-                                        theme.colors.surface
-                                    };
-                                    let border = if is_selected {
-                                        Stroke::new(2.0_f32, theme.colors.accent)
-                                    } else {
-                                        Stroke::new(1.0_f32, theme.colors.border)
-                                    };
+                    .max_height(grid_height);
+                if let Some(offset) = self.pending_scroll_offset.take() {
+                    area = area.vertical_scroll_offset(offset);
+                }
+                area.show_rows(ui, row_height, total_rows, |ui, row_range| {
+                    for row in row_range {
+                        ui.horizontal(|ui| {
+                            let start = row * cols;
+                            let end = (start + cols).min(items.len());
+                            for (offset, asset) in items[start..end].iter().enumerate() {
+                                let flat_idx = start + offset;
+                                let is_selected = self.selected_assets.contains(&asset.id);
+                                let is_focused = self.primary_selected == Some(asset.id);
+                                let card_bg = if is_selected {
+                                    theme.colors.selection
+                                } else {
+                                    theme.colors.surface
+                                };
+                                let border = if is_selected {
+                                    Stroke::new(2.0_f32, theme.colors.accent)
+                                } else {
+                                    Stroke::new(1.0_f32, theme.colors.border)
+                                };
 
-                                    let frame_resp = egui::Frame::group(ui.style())
-                                        .fill(card_bg)
-                                        .stroke(border)
-                                        .corner_radius(theme.radii.card())
-                                        .inner_margin(theme.spacing.xs + 2.0)
-                                        .show(ui, |ui| {
-                                            ui.set_width(cell_w - 14.0);
-                                            ui.set_height(row_height - 16.0);
+                                let frame_resp = egui::Frame::group(ui.style())
+                                    .fill(card_bg)
+                                    .stroke(border)
+                                    .corner_radius(theme.radii.card())
+                                    .inner_margin(theme.spacing.xs + 2.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(cell_w - 14.0);
+                                        ui.set_height(row_height - 16.0);
 
-                                            // Calculate proportional image size without awkward cropping
-                                            let ar = asset.aspect_ratio.unwrap_or_else(|| {
-                                                if let (Some(w), Some(h)) =
-                                                    (asset.width, asset.height)
-                                                {
-                                                    (w as f32 / (h.max(1) as f32)).clamp(0.4, 2.5)
-                                                } else {
-                                                    1.33
-                                                }
-                                            });
-                                            let max_w = cell_w - 18.0;
-                                            let max_h = max_thumb_h - 10.0;
-                                            let (img_w, img_h) = if max_w / max_h > ar {
-                                                (max_h * ar, max_h)
+                                        // Calculate proportional image size without awkward cropping
+                                        let ar = asset.aspect_ratio.unwrap_or_else(|| {
+                                            if let (Some(w), Some(h)) = (asset.width, asset.height)
+                                            {
+                                                (w as f32 / (h.max(1) as f32)).clamp(0.4, 2.5)
                                             } else {
-                                                (max_w, max_w / ar)
-                                            };
+                                                1.33
+                                            }
+                                        });
+                                        let max_w = cell_w - 18.0;
+                                        let max_h = max_thumb_h - 10.0;
+                                        let (img_w, img_h) = if max_w / max_h > ar {
+                                            (max_h * ar, max_h)
+                                        } else {
+                                            (max_w, max_w / ar)
+                                        };
 
-                                            let (box_rect, _box_resp) = ui.allocate_exact_size(
-                                                Vec2::new(max_w, max_h),
-                                                egui::Sense::hover(),
-                                            );
-                                            let img_center = box_rect.center();
-                                            let img_rect = egui::Rect::from_center_size(
-                                                img_center,
-                                                Vec2::new(img_w, img_h),
-                                            );
+                                        let (box_rect, _box_resp) = ui.allocate_exact_size(
+                                            Vec2::new(max_w, max_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        let img_center = box_rect.center();
+                                        let img_rect = egui::Rect::from_center_size(
+                                            img_center,
+                                            Vec2::new(img_w, img_h),
+                                        );
 
-                                            let tex_id =
-                                                self.resolve_asset_thumb(asset, self.thumb_size_px);
-                                            if let Some(tid) = tex_id {
-                                                paint_cover_texture(
-                                                    ui,
-                                                    tid,
-                                                    img_rect,
-                                                    UvRect::FULL,
-                                                    CornerRadius::same(6),
+                                        let tex_id =
+                                            self.resolve_asset_thumb(asset, self.thumb_size_px);
+                                        if let Some(tid) = tex_id {
+                                            paint_cover_texture(
+                                                ui,
+                                                tid,
+                                                img_rect,
+                                                UvRect::FULL,
+                                                CornerRadius::same(6),
+                                            );
+                                        } else {
+                                            let bg = asset
+                                                .dominant_color
+                                                .as_deref()
+                                                .and_then(parse_hex_rgb)
+                                                .map_or(
+                                                    Color32::from_rgb(34, 42, 58),
+                                                    |(r, g, b)| Color32::from_rgb(r, g, b),
                                                 );
-                                            } else {
-                                                let bg = asset
-                                                    .dominant_color
-                                                    .as_deref()
-                                                    .and_then(parse_hex_rgb)
-                                                    .map_or(
-                                                        Color32::from_rgb(34, 42, 58),
-                                                        |(r, g, b)| Color32::from_rgb(r, g, b),
-                                                    );
-                                                ui.painter().rect_filled(img_rect, 6.0, bg);
-                                                if asset.preview_unavailable {
-                                                    ui.painter().text(
-                                                        img_rect.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        "sem preview",
-                                                        egui::FontId::proportional(11.0),
-                                                        Color32::from_rgb(250, 204, 21),
-                                                    );
-                                                }
-                                                let icon = match asset.kind {
-                                                    AssetKind::Photo => "📷",
-                                                    AssetKind::Video => "🎬",
-                                                    AssetKind::Audio => "🎵",
-                                                    AssetKind::Other => "📄",
-                                                };
+                                            ui.painter().rect_filled(img_rect, 6.0, bg);
+                                            if asset.preview_unavailable {
                                                 ui.painter().text(
                                                     img_rect.center(),
                                                     egui::Align2::CENTER_CENTER,
-                                                    icon,
-                                                    egui::FontId::proportional(28.0),
-                                                    Color32::WHITE,
-                                                );
-                                            }
-
-                                            // Badges
-                                            if asset.favorite {
-                                                ui.painter().text(
-                                                    img_rect.right_top() + egui::vec2(-6.0, 6.0),
-                                                    egui::Align2::RIGHT_TOP,
-                                                    "⭐",
-                                                    egui::FontId::proportional(14.0),
-                                                    Color32::GOLD,
-                                                );
-                                            }
-                                            if let Some(dur) = asset.duration_ms {
-                                                ui.painter().text(
-                                                    img_rect.right_bottom()
-                                                        + egui::vec2(-6.0, -4.0),
-                                                    egui::Align2::RIGHT_BOTTOM,
-                                                    format_ts_ms(dur),
+                                                    "sem preview",
                                                     egui::FontId::proportional(11.0),
-                                                    Color32::WHITE,
+                                                    Color32::from_rgb(250, 204, 21),
                                                 );
                                             }
-                                            if asset.is_best_shot {
-                                                ui.painter().text(
-                                                    img_rect.left_top() + egui::vec2(6.0, 6.0),
-                                                    egui::Align2::LEFT_TOP,
-                                                    "✨ Melhor",
-                                                    egui::FontId::proportional(11.0),
-                                                    theme.colors.success,
-                                                );
-                                            }
+                                            let icon = match asset.kind {
+                                                AssetKind::Photo => "📷",
+                                                AssetKind::Video => "🎬",
+                                                AssetKind::Audio => "🎵",
+                                                AssetKind::Other => "📄",
+                                            };
+                                            ui.painter().text(
+                                                img_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                icon,
+                                                egui::FontId::proportional(28.0),
+                                                Color32::WHITE,
+                                            );
+                                        }
 
-                                            let (favorite_rect, select_rect) = self
-                                                .paint_card_overlay(
-                                                    ui,
-                                                    img_rect,
-                                                    asset,
-                                                    is_selected || is_focused,
-                                                    &theme,
-                                                );
+                                        // Badges
+                                        if asset.favorite {
+                                            ui.painter().text(
+                                                img_rect.right_top() + egui::vec2(-6.0, 6.0),
+                                                egui::Align2::RIGHT_TOP,
+                                                "⭐",
+                                                egui::FontId::proportional(14.0),
+                                                Color32::GOLD,
+                                            );
+                                        }
+                                        if let Some(dur) = asset.duration_ms {
+                                            ui.painter().text(
+                                                img_rect.right_bottom() + egui::vec2(-6.0, -4.0),
+                                                egui::Align2::RIGHT_BOTTOM,
+                                                format_ts_ms(dur),
+                                                egui::FontId::proportional(11.0),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                        if asset.is_best_shot {
+                                            ui.painter().text(
+                                                img_rect.left_top() + egui::vec2(6.0, 6.0),
+                                                egui::Align2::LEFT_TOP,
+                                                "✨ Melhor",
+                                                egui::FontId::proportional(11.0),
+                                                theme.colors.success,
+                                            );
+                                        }
 
-                                            ui.add_space(2.0);
+                                        let (favorite_rect, select_rect) = self.paint_card_overlay(
+                                            ui,
+                                            img_rect,
+                                            asset,
+                                            is_selected || is_focused,
+                                            &theme,
+                                        );
+
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&asset.file_name).small(),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if let Some(moment) =
+                                            self.search_state.hits_by_asset.get(&asset.id)
+                                            && let Some(first_ev) = moment.evidence.first()
+                                        {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(&asset.file_name).small(),
+                                                    RichText::new(format_evidence_chip(first_ev))
+                                                        .small()
+                                                        .color(Color32::from_rgb(147, 197, 253)),
                                                 )
                                                 .truncate(),
                                             );
-                                            if let Some(moment) =
-                                                self.search_state.hits_by_asset.get(&asset.id)
-                                                && let Some(first_ev) = moment.evidence.first()
-                                            {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format_evidence_chip(
-                                                            first_ev,
-                                                        ))
-                                                        .small()
-                                                        .color(Color32::from_rgb(147, 197, 253)),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            }
-                                            (favorite_rect, select_rect)
-                                        });
-
-                                    let card_resp =
-                                        frame_resp.response.interact(egui::Sense::click());
-                                    let (favorite_rect, select_rect) = frame_resp.inner;
-                                    let regions = CardHitRegions {
-                                        card: grid_rect_from_egui(card_resp.rect),
-                                        favorite: favorite_rect.map_or(
-                                            grid_rect_from_egui(egui::Rect::NOTHING),
-                                            grid_rect_from_egui,
-                                        ),
-                                        select: select_rect.map_or(
-                                            grid_rect_from_egui(egui::Rect::NOTHING),
-                                            grid_rect_from_egui,
-                                        ),
-                                    };
-                                    let hit = ctx.input(|i| {
-                                        i.pointer.interact_pos().map_or(CardHit::None, |pos| {
-                                            hit_test_card(pos.x, pos.y, &regions)
-                                        })
-                                    });
-                                    if card_resp.clicked() || card_resp.double_clicked() {
-                                        match hit {
-                                            CardHit::Favorite => {
-                                                let _ =
-                                                    self.service.send(AppCommand::ToggleFavorite {
-                                                        asset: asset.id,
-                                                    });
-                                            }
-                                            CardHit::ToggleSelection => {
-                                                self.toggle_asset_selection(asset, flat_idx);
-                                            }
-                                            CardHit::Card if card_resp.double_clicked() => {
-                                                let jump = self
-                                                    .search_state
-                                                    .hits_by_asset
-                                                    .get(&asset.id)
-                                                    .and_then(|m| m.start_ms);
-                                                open_modal_for = Some((asset.clone(), jump));
-                                            }
-                                            CardHit::Card => {
-                                                let (ctrl, shift) = ctx.input(|i| {
-                                                    (i.modifiers.ctrl, i.modifiers.shift)
-                                                });
-                                                self.select_asset_at(
-                                                    asset, flat_idx, &items, ctrl, shift,
-                                                );
-                                            }
-                                            CardHit::None => {}
                                         }
+                                        (favorite_rect, select_rect)
+                                    });
+
+                                let card_resp = frame_resp.response.interact(egui::Sense::click());
+                                let (favorite_rect, select_rect) = frame_resp.inner;
+                                let regions = CardHitRegions {
+                                    card: grid_rect_from_egui(card_resp.rect),
+                                    favorite: favorite_rect.map_or(
+                                        grid_rect_from_egui(egui::Rect::NOTHING),
+                                        grid_rect_from_egui,
+                                    ),
+                                    select: select_rect.map_or(
+                                        grid_rect_from_egui(egui::Rect::NOTHING),
+                                        grid_rect_from_egui,
+                                    ),
+                                };
+                                let hit = ctx.input(|i| {
+                                    i.pointer.interact_pos().map_or(CardHit::None, |pos| {
+                                        hit_test_card(pos.x, pos.y, &regions)
+                                    })
+                                });
+                                if card_resp.clicked() || card_resp.double_clicked() {
+                                    match hit {
+                                        CardHit::Favorite => {
+                                            let _ = self.service.send(AppCommand::ToggleFavorite {
+                                                asset: asset.id,
+                                            });
+                                        }
+                                        CardHit::ToggleSelection => {
+                                            self.toggle_asset_selection(asset, flat_idx);
+                                        }
+                                        CardHit::Card if card_resp.double_clicked() => {
+                                            let jump = self
+                                                .search_state
+                                                .hits_by_asset
+                                                .get(&asset.id)
+                                                .and_then(|m| m.start_ms);
+                                            open_modal_for = Some((asset.clone(), jump));
+                                        }
+                                        CardHit::Card => {
+                                            let (ctrl, shift) = ctx
+                                                .input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                            self.select_asset_at(
+                                                asset, flat_idx, &items, ctrl, shift,
+                                            );
+                                        }
+                                        CardHit::None => {}
                                     }
                                 }
-                            });
-                            ui.add_space(6.0);
-                        }
-                    });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
             }
 
             ViewMode::SquareGrid => {
@@ -3319,198 +3626,192 @@ impl UltraVisionGui {
                 let total_rows = items.len().div_ceil(cols);
                 let image_side = cell_w - 18.0;
 
-                egui::ScrollArea::vertical()
+                let mut area = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .max_height(grid_height)
-                    .show_rows(ui, row_height, total_rows, |ui, row_range| {
-                        for row in row_range {
-                            ui.horizontal(|ui| {
-                                let start = row * cols;
-                                let end = (start + cols).min(items.len());
-                                for (offset, asset) in items[start..end].iter().enumerate() {
-                                    let flat_idx = start + offset;
-                                    let is_selected = self.selected_assets.contains(&asset.id);
-                                    let is_focused = self.primary_selected == Some(asset.id);
-                                    let card_bg = if is_selected {
-                                        theme.colors.selection
-                                    } else {
-                                        theme.colors.surface
-                                    };
-                                    let border = if is_selected {
-                                        Stroke::new(2.0_f32, theme.colors.accent)
-                                    } else {
-                                        Stroke::new(1.0_f32, theme.colors.border)
-                                    };
+                    .max_height(grid_height);
+                if let Some(offset) = self.pending_scroll_offset.take() {
+                    area = area.vertical_scroll_offset(offset);
+                }
+                area.show_rows(ui, row_height, total_rows, |ui, row_range| {
+                    for row in row_range {
+                        ui.horizontal(|ui| {
+                            let start = row * cols;
+                            let end = (start + cols).min(items.len());
+                            for (offset, asset) in items[start..end].iter().enumerate() {
+                                let flat_idx = start + offset;
+                                let is_selected = self.selected_assets.contains(&asset.id);
+                                let is_focused = self.primary_selected == Some(asset.id);
+                                let card_bg = if is_selected {
+                                    theme.colors.selection
+                                } else {
+                                    theme.colors.surface
+                                };
+                                let border = if is_selected {
+                                    Stroke::new(2.0_f32, theme.colors.accent)
+                                } else {
+                                    Stroke::new(1.0_f32, theme.colors.border)
+                                };
 
-                                    let frame_resp = egui::Frame::group(ui.style())
-                                        .fill(card_bg)
-                                        .stroke(border)
-                                        .corner_radius(theme.radii.card())
-                                        .inner_margin(theme.spacing.xs + 2.0)
-                                        .show(ui, |ui| {
-                                            ui.set_width(cell_w - 14.0);
-                                            ui.set_height(row_height - 16.0);
+                                let frame_resp = egui::Frame::group(ui.style())
+                                    .fill(card_bg)
+                                    .stroke(border)
+                                    .corner_radius(theme.radii.card())
+                                    .inner_margin(theme.spacing.xs + 2.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(cell_w - 14.0);
+                                        ui.set_height(row_height - 16.0);
 
-                                            let tex_id =
-                                                self.resolve_asset_thumb(asset, self.thumb_size_px);
-                                            let (img_rect, _img_resp) = ui.allocate_exact_size(
-                                                Vec2::splat(image_side),
-                                                egui::Sense::hover(),
-                                            );
-                                            let radius = theme.radii.card();
-                                            if let Some(tid) = tex_id {
-                                                let uv =
-                                                    asset_cover_uv(asset, image_side, image_side);
-                                                paint_cover_texture(ui, tid, img_rect, uv, radius);
-                                            } else {
-                                                let bg = asset
-                                                    .dominant_color
-                                                    .as_deref()
-                                                    .and_then(parse_hex_rgb)
-                                                    .map_or(
-                                                        theme.colors.surface_hover,
-                                                        |(r, g, b)| Color32::from_rgb(r, g, b),
-                                                    );
-                                                ui.painter().rect_filled(img_rect, radius, bg);
-                                                if asset.preview_unavailable {
-                                                    ui.painter().text(
-                                                        img_rect.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        "sem preview",
-                                                        egui::FontId::proportional(11.0),
-                                                        theme.colors.warning,
-                                                    );
-                                                }
-                                                let icon = match asset.kind {
-                                                    AssetKind::Photo => "📷",
-                                                    AssetKind::Video => "🎬",
-                                                    AssetKind::Audio => "🎵",
-                                                    AssetKind::Other => "📄",
-                                                };
+                                        let tex_id =
+                                            self.resolve_asset_thumb(asset, self.thumb_size_px);
+                                        let (img_rect, _img_resp) = ui.allocate_exact_size(
+                                            Vec2::splat(image_side),
+                                            egui::Sense::hover(),
+                                        );
+                                        let radius = theme.radii.card();
+                                        if let Some(tid) = tex_id {
+                                            let uv = asset_cover_uv(asset, image_side, image_side);
+                                            paint_cover_texture(ui, tid, img_rect, uv, radius);
+                                        } else {
+                                            let bg = asset
+                                                .dominant_color
+                                                .as_deref()
+                                                .and_then(parse_hex_rgb)
+                                                .map_or(theme.colors.surface_hover, |(r, g, b)| {
+                                                    Color32::from_rgb(r, g, b)
+                                                });
+                                            ui.painter().rect_filled(img_rect, radius, bg);
+                                            if asset.preview_unavailable {
                                                 ui.painter().text(
                                                     img_rect.center(),
                                                     egui::Align2::CENTER_CENTER,
-                                                    icon,
-                                                    egui::FontId::proportional(28.0),
-                                                    theme.colors.text,
+                                                    "sem preview",
+                                                    egui::FontId::proportional(11.0),
+                                                    theme.colors.warning,
                                                 );
                                             }
-                                            // Subtle border so the cover crop reads as a card.
-                                            ui.painter().rect_stroke(
-                                                img_rect,
-                                                radius,
-                                                Stroke::new(1.0_f32, theme.colors.border),
-                                                egui::StrokeKind::Inside,
+                                            let icon = match asset.kind {
+                                                AssetKind::Photo => "📷",
+                                                AssetKind::Video => "🎬",
+                                                AssetKind::Audio => "🎵",
+                                                AssetKind::Other => "📄",
+                                            };
+                                            ui.painter().text(
+                                                img_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                icon,
+                                                egui::FontId::proportional(28.0),
+                                                theme.colors.text,
                                             );
+                                        }
+                                        // Subtle border so the cover crop reads as a card.
+                                        ui.painter().rect_stroke(
+                                            img_rect,
+                                            radius,
+                                            Stroke::new(1.0_f32, theme.colors.border),
+                                            egui::StrokeKind::Inside,
+                                        );
 
-                                            if let Some(dur) = asset.duration_ms {
-                                                ui.painter().text(
-                                                    img_rect.right_bottom()
-                                                        + egui::vec2(-6.0, -4.0),
-                                                    egui::Align2::RIGHT_BOTTOM,
-                                                    format_ts_ms(dur),
-                                                    egui::FontId::proportional(11.0),
-                                                    theme.colors.text,
-                                                );
-                                            }
-                                            if asset.is_best_shot {
-                                                ui.painter().text(
-                                                    img_rect.left_bottom() + egui::vec2(6.0, -4.0),
-                                                    egui::Align2::LEFT_BOTTOM,
-                                                    "✨ Melhor",
-                                                    egui::FontId::proportional(11.0),
-                                                    theme.colors.success,
-                                                );
-                                            }
+                                        if let Some(dur) = asset.duration_ms {
+                                            ui.painter().text(
+                                                img_rect.right_bottom() + egui::vec2(-6.0, -4.0),
+                                                egui::Align2::RIGHT_BOTTOM,
+                                                format_ts_ms(dur),
+                                                egui::FontId::proportional(11.0),
+                                                theme.colors.text,
+                                            );
+                                        }
+                                        if asset.is_best_shot {
+                                            ui.painter().text(
+                                                img_rect.left_bottom() + egui::vec2(6.0, -4.0),
+                                                egui::Align2::LEFT_BOTTOM,
+                                                "✨ Melhor",
+                                                egui::FontId::proportional(11.0),
+                                                theme.colors.success,
+                                            );
+                                        }
 
-                                            let (favorite_rect, select_rect) = self
-                                                .paint_card_overlay(
-                                                    ui,
-                                                    img_rect,
-                                                    asset,
-                                                    is_selected || is_focused,
-                                                    &theme,
-                                                );
+                                        let (favorite_rect, select_rect) = self.paint_card_overlay(
+                                            ui,
+                                            img_rect,
+                                            asset,
+                                            is_selected || is_focused,
+                                            &theme,
+                                        );
 
-                                            ui.add_space(2.0);
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&asset.file_name).small(),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if let Some(moment) =
+                                            self.search_state.hits_by_asset.get(&asset.id)
+                                            && let Some(first_ev) = moment.evidence.first()
+                                        {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(&asset.file_name).small(),
+                                                    RichText::new(format_evidence_chip(first_ev))
+                                                        .small()
+                                                        .color(theme.colors.accent),
                                                 )
                                                 .truncate(),
                                             );
-                                            if let Some(moment) =
-                                                self.search_state.hits_by_asset.get(&asset.id)
-                                                && let Some(first_ev) = moment.evidence.first()
-                                            {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format_evidence_chip(
-                                                            first_ev,
-                                                        ))
-                                                        .small()
-                                                        .color(theme.colors.accent),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            }
-                                            (favorite_rect, select_rect)
-                                        });
-
-                                    let card_resp =
-                                        frame_resp.response.interact(egui::Sense::click());
-                                    let (favorite_rect, select_rect) = frame_resp.inner;
-                                    let regions = CardHitRegions {
-                                        card: grid_rect_from_egui(card_resp.rect),
-                                        favorite: favorite_rect.map_or(
-                                            grid_rect_from_egui(egui::Rect::NOTHING),
-                                            grid_rect_from_egui,
-                                        ),
-                                        select: select_rect.map_or(
-                                            grid_rect_from_egui(egui::Rect::NOTHING),
-                                            grid_rect_from_egui,
-                                        ),
-                                    };
-                                    let hit = ctx.input(|i| {
-                                        i.pointer.interact_pos().map_or(CardHit::None, |pos| {
-                                            hit_test_card(pos.x, pos.y, &regions)
-                                        })
-                                    });
-                                    if card_resp.clicked() || card_resp.double_clicked() {
-                                        match hit {
-                                            CardHit::Favorite => {
-                                                let _ =
-                                                    self.service.send(AppCommand::ToggleFavorite {
-                                                        asset: asset.id,
-                                                    });
-                                            }
-                                            CardHit::ToggleSelection => {
-                                                self.toggle_asset_selection(asset, flat_idx);
-                                            }
-                                            CardHit::Card if card_resp.double_clicked() => {
-                                                let jump = self
-                                                    .search_state
-                                                    .hits_by_asset
-                                                    .get(&asset.id)
-                                                    .and_then(|m| m.start_ms);
-                                                open_modal_for = Some((asset.clone(), jump));
-                                            }
-                                            CardHit::Card => {
-                                                let (ctrl, shift) = ctx.input(|i| {
-                                                    (i.modifiers.ctrl, i.modifiers.shift)
-                                                });
-                                                self.select_asset_at(
-                                                    asset, flat_idx, &items, ctrl, shift,
-                                                );
-                                            }
-                                            CardHit::None => {}
                                         }
+                                        (favorite_rect, select_rect)
+                                    });
+
+                                let card_resp = frame_resp.response.interact(egui::Sense::click());
+                                let (favorite_rect, select_rect) = frame_resp.inner;
+                                let regions = CardHitRegions {
+                                    card: grid_rect_from_egui(card_resp.rect),
+                                    favorite: favorite_rect.map_or(
+                                        grid_rect_from_egui(egui::Rect::NOTHING),
+                                        grid_rect_from_egui,
+                                    ),
+                                    select: select_rect.map_or(
+                                        grid_rect_from_egui(egui::Rect::NOTHING),
+                                        grid_rect_from_egui,
+                                    ),
+                                };
+                                let hit = ctx.input(|i| {
+                                    i.pointer.interact_pos().map_or(CardHit::None, |pos| {
+                                        hit_test_card(pos.x, pos.y, &regions)
+                                    })
+                                });
+                                if card_resp.clicked() || card_resp.double_clicked() {
+                                    match hit {
+                                        CardHit::Favorite => {
+                                            let _ = self.service.send(AppCommand::ToggleFavorite {
+                                                asset: asset.id,
+                                            });
+                                        }
+                                        CardHit::ToggleSelection => {
+                                            self.toggle_asset_selection(asset, flat_idx);
+                                        }
+                                        CardHit::Card if card_resp.double_clicked() => {
+                                            let jump = self
+                                                .search_state
+                                                .hits_by_asset
+                                                .get(&asset.id)
+                                                .and_then(|m| m.start_ms);
+                                            open_modal_for = Some((asset.clone(), jump));
+                                        }
+                                        CardHit::Card => {
+                                            let (ctrl, shift) = ctx
+                                                .input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                            self.select_asset_at(
+                                                asset, flat_idx, &items, ctrl, shift,
+                                            );
+                                        }
+                                        CardHit::None => {}
                                     }
                                 }
-                            });
-                            ui.add_space(6.0);
-                        }
-                    });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
             }
         }
 
