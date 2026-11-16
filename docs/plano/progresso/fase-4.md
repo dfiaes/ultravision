@@ -13,6 +13,7 @@
 | F4.9 | Perfilhar e recuperar a taxa de ingestão: 1.000 fotos em 493,6 s (2,03 img/s) com o pipeline novo vs 14,15 img/s da linha de base; medir com provider GPU, separar custo de tag/caption e reduzir overhead por job | S | pendente | — | — | — |
 | F4.10 | Fast lane: no máximo 1 job pesado em voo, deixando a janela para o passo rápido; progresso mostra “N prontas” antes do enriquecimento | S | feito | df067e6 | `max_heavy_inflight`; `ready_assets`; testes; `xtask ci` verde | Enriquecimento continua lento; batching em F4.11 |
 | F4.11 | Lote por estágio: agrupar todos os jobs do mesmo modelo (cenas→keyframes→VAD→caption→tag→OCR→rostos→ASR) para evitar recarregar o modelo a cada asset | S | feito | 0d2a63e | `lease_next_in_class` ordena por etapa; testes de pipeline verdes | Batch tensorial de imagens fica para F4.12 |
+| F4.12 | Batch tensorial: N imagens por chamada ONNX no encoder do SigLIP/Florence e OCR, com `batch_size` limitado pelo orçamento de VRAM e fallback para 1 quando o modelo não aceitar lote | S | pendente | — | — | — |
 
 ## Aceite
 
