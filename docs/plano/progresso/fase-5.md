@@ -16,6 +16,7 @@
 | F5.12 | Pessoas: nomear inline; duplicatas: comparar, manter melhor, ignorar grupo; pastas inteligentes: editar e remover | S | feito | 01e945a | nome inline; manter melhor/ignorar persistido; smart folders; testes | Duplicatas recalculadas só em scan/rebuild; undo JSON só na sessão |
 | F5.13 | Cabeçalho responsivo com menu de overflow; agrupamento por data com cabeçalho fixo | S | feito | bfee619 | `header_layout`; datas dia/mês/ano; sticky; testes puros | Sem data de captura vai para “Sem data” |
 | F5.14 | Onboarding e modo degradado: primeira execução, escolha de biblioteca, provisionamento de modelos, aviso claro quando IA está indisponível e o que fazer | S | feito | bc2beec | `app_state.json`; tela inicial; “continuar sem IA”; aviso degradado; testes | “Continuar sem IA” não anexa raiz/scan |
+| F5.15 | Normalizar caminhos `\\?\`/`//?/` no catálogo, DB, UI e Explorer; permitir começar sem raiz e notificar falha ao anexar; corrigir scoring de tags personalizadas em 256d | S | feito | 58d595b | `normalize_local_path`; teste de round-trip; `xtask ci` verde | Corrige miniaturas/abrir/Explorer e onboarding |
 
 ## Aceite
 
