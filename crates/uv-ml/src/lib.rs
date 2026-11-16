@@ -37,8 +37,8 @@ pub use embed_gemma2::{
 pub use face::{ARCFACE_DIM, ArcFaceEncoder, ScrfdFaceDetector};
 pub use manager::{
     DEFAULT_IDLE_TIMEOUT, DEFAULT_VRAM_BUDGET_BYTES, ManagerDiagnostics, ModelLoadPolicy,
-    ModelManagerConfig, ModelRuntimeInfo, OrtModelManager, default_role_vram_bytes,
-    is_heavy_gpu_role,
+    ModelManagerConfig, ModelRuntimeInfo, OrtModelManager, VRAM_OVERHEAD_PERCENT, VramStats,
+    apply_vram_overhead, default_role_vram_bytes, is_heavy_gpu_role,
 };
 pub use manifest::{
     DEFAULT_BASELINE_DTYPE, FileDigests, MANIFEST_SCHEMA_VERSION, ManifestError, ManifestFile,

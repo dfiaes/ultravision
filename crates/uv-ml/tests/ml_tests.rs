@@ -16,14 +16,15 @@ use uv_ml::{
     ARCFACE_DIM, ArcFaceEncoder, BgeReranker, CaptionSource, DEFAULT_IDLE_TIMEOUT,
     DEFAULT_LOGIT_BIAS, DEFAULT_LOGIT_SCALE, DEFAULT_TAG_SCORE_THRESHOLD,
     DEFAULT_VRAM_BUDGET_BYTES, EmbeddingGemma2Embedder, ExecutionProviderKind,
-    ExecutionProviderPreference, LoadedOrtFlavor, ManifestError, ManifestFile, ManifestModel,
-    ModelCalibration, ModelLoadPolicy, ModelManagerConfig, ModelManifest, ModelVariant,
-    OrtModelManager, ParakeetTranscriber, PpOcrRecognizer, ProvisionAction, ProvisionOptions,
-    SIGLIP2_CALIBRATION_VERSION, ScrfdFaceDetector, SiglipVariant, SileroVadDetector, TagEvidence,
-    TagScore, UncensoredCaptioner, VLM_FREE_TAG_WEIGHT, caption_confidence, compute_file_digests,
-    detect_nvidia_cuda_hardware, download_file_resumable, ensure_models_provisioned,
-    extract_matching_dlls_from_zip, format_gemma2_prompt, inspect_cuda_runtime, loaded_ort_flavor,
-    normalize_tag_key,
+    ExecutionProviderPreference, LoadedOrtFlavor, MANIFEST_SCHEMA_VERSION, ManifestError,
+    ManifestFile, ManifestModel, ModelCalibration, ModelLoadPolicy, ModelManagerConfig,
+    ModelManifest, ModelVariant, OrtModelManager, ParakeetTranscriber, PpOcrRecognizer,
+    ProvisionAction, ProvisionOptions, SIGLIP2_CALIBRATION_VERSION, ScrfdFaceDetector,
+    SiglipVariant, SileroVadDetector, TagEvidence, TagScore, UncensoredCaptioner,
+    VLM_FREE_TAG_WEIGHT, VRAM_OVERHEAD_PERCENT, apply_vram_overhead, caption_confidence,
+    compute_file_digests, detect_nvidia_cuda_hardware, download_file_resumable,
+    ensure_models_provisioned, extract_matching_dlls_from_zip, format_gemma2_prompt,
+    inspect_cuda_runtime, loaded_ort_flavor, normalize_tag_key,
     ort_runtime::{ep_fallback_chain, inspect_cuda_runtime_in_dir},
     render_ascii_text_rgba, siglip_model_id, siglip_score,
 };
@@ -398,10 +399,15 @@ fn calibrated_tag_scores_and_confidence_are_evidence_based() {
 
 #[test]
 fn model_manager_enforces_vram_budget_resident_roles_and_lru_eviction() {
+    const MIB: u64 = 1024 * 1024;
     let mut role_vram_overrides = std::collections::HashMap::new();
-    role_vram_overrides.insert(ModelRole::Vad, 900 * 1024 * 1024);
+    role_vram_overrides.insert(ModelRole::Vad, 900 * MIB);
+    role_vram_overrides.insert(ModelRole::EmbedText, 650 * MIB);
+    role_vram_overrides.insert(ModelRole::Rerank, 550 * MIB);
+    role_vram_overrides.insert(ModelRole::EmbedVision, 900 * MIB);
+    role_vram_overrides.insert(ModelRole::EmbedAudio, 800 * MIB);
     let cfg = ModelManagerConfig {
-        vram_budget_bytes: 2_200 * 1024 * 1024, // 2200 MiB (resident EmbedText+Rerank = 1200 MiB)
+        vram_budget_bytes: 2_200 * MIB, // 2200 MiB (resident EmbedText+Rerank = 1200 MiB)
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         role_vram_overrides,
         ..Default::default()
@@ -410,7 +416,7 @@ fn model_manager_enforces_vram_budget_resident_roles_and_lru_eviction() {
         ModelManagerConfig::default().vram_budget_bytes,
         DEFAULT_VRAM_BUDGET_BYTES
     );
-    assert_eq!(DEFAULT_VRAM_BUDGET_BYTES, 6 * 1024 * 1024 * 1024);
+    assert_eq!(DEFAULT_VRAM_BUDGET_BYTES, 5 * 1024 * 1024 * 1024);
 
     let manager = OrtModelManager::new(cfg);
     manager.preload_resident().unwrap();
@@ -419,7 +425,7 @@ fn model_manager_enforces_vram_budget_resident_roles_and_lru_eviction() {
     // 1200 + 900 (EmbedVision) = 2100 <= 2200 MiB -> fits!
     {
         let _vision = manager.acquire_at(ModelRole::EmbedVision, t0).unwrap();
-        assert_eq!(manager.stats().resident_bytes, 2_100 * 1024 * 1024);
+        assert_eq!(manager.stats().resident_bytes, 2_100 * MIB);
         // Non-blocking try_acquire on another heavy GPU role returns Ok(None) while busy.
         assert!(manager.try_acquire(ModelRole::Ocr).unwrap().is_none());
     }
@@ -436,7 +442,7 @@ fn model_manager_enforces_vram_budget_resident_roles_and_lru_eviction() {
         assert!(diag.stats.resident_roles.contains(&ModelRole::Rerank));
         assert!(diag.stats.resident_roles.contains(&ModelRole::EmbedAudio));
         assert!(!diag.stats.resident_roles.contains(&ModelRole::EmbedVision));
-        assert_eq!(diag.stats.resident_bytes, 2_000 * 1024 * 1024);
+        assert_eq!(diag.stats.resident_bytes, 2_000 * MIB);
 
         // Acquiring Vad (overridden to 900 MiB, non-heavy-GPU) while EmbedAudio is actively leased
         // needs 2000 + 900 > 2200 and cannot evict EmbedAudio -> must fail with VramExhausted!
@@ -445,6 +451,277 @@ fn model_manager_enforces_vram_budget_resident_roles_and_lru_eviction() {
             .err()
             .expect("must exhaust VRAM when active lease blocks eviction");
         assert!(matches!(err, uv_core::UvError::VramExhausted));
+    }
+}
+
+#[test]
+fn vram_budget_evicts_the_idle_lru_heavy_model_first() {
+    const MIB: u64 = 1024 * 1024;
+    let mut role_vram_overrides = std::collections::HashMap::new();
+    role_vram_overrides.insert(ModelRole::Ocr, 400 * MIB);
+    role_vram_overrides.insert(ModelRole::Face, 400 * MIB);
+    role_vram_overrides.insert(ModelRole::Vlm, 600 * MIB);
+
+    let manager = OrtModelManager::new(ModelManagerConfig {
+        vram_budget_bytes: 700 * MIB,
+        ep_preference: ExecutionProviderPreference::Cpu,
+        role_vram_overrides,
+        ..Default::default()
+    });
+
+    let t0 = Instant::now();
+    // Ocr loads alone and stays cached after the lease is released.
+    {
+        let _ocr = manager.acquire_at(ModelRole::Ocr, t0).unwrap();
+        assert_eq!(manager.vram_stats().current_estimated_vram_bytes, 400 * MIB);
+    }
+
+    // Face needs 400 MiB: 400 + 400 > 700 -> the idle Ocr slot (LRU) is unloaded.
+    {
+        let _face = manager
+            .acquire_at(ModelRole::Face, t0 + Duration::from_secs(1))
+            .unwrap();
+        let stats = manager.vram_stats();
+        assert_eq!(stats.current_estimated_vram_bytes, 400 * MIB);
+        assert_eq!(stats.eviction_count, 1);
+        let resident = manager.stats().resident_roles;
+        assert!(resident.contains(&ModelRole::Face));
+        assert!(!resident.contains(&ModelRole::Ocr));
+    }
+
+    // Vlm alone (600 MiB) fits but needs Face (idle, 400 MiB) gone: 400 + 600 > 700.
+    {
+        let _vlm = manager
+            .acquire_at(ModelRole::Vlm, t0 + Duration::from_secs(2))
+            .unwrap();
+        let stats = manager.vram_stats();
+        assert_eq!(stats.current_estimated_vram_bytes, 600 * MIB);
+        assert_eq!(stats.eviction_count, 2);
+        assert!(!manager.stats().resident_roles.contains(&ModelRole::Face));
+    }
+}
+
+#[test]
+fn vram_budget_never_evicts_a_model_with_an_active_lease() {
+    const MIB: u64 = 1024 * 1024;
+    let mut role_vram_overrides = std::collections::HashMap::new();
+    role_vram_overrides.insert(ModelRole::Face, 400 * MIB);
+    role_vram_overrides.insert(ModelRole::Vad, 400 * MIB);
+
+    let manager = OrtModelManager::new(ModelManagerConfig {
+        vram_budget_bytes: 600 * MIB,
+        ep_preference: ExecutionProviderPreference::Cpu,
+        role_vram_overrides,
+        ..Default::default()
+    });
+
+    let t0 = Instant::now();
+    let face = manager.acquire_at(ModelRole::Face, t0).unwrap();
+    assert_eq!(manager.vram_stats().current_estimated_vram_bytes, 400 * MIB);
+
+    // Vad (not heavy) needs 400 MiB; Face is idle-sized but still leased, so it cannot be
+    // unloaded and the budget is exhausted instead.
+    let err = manager
+        .acquire_at(ModelRole::Vad, t0 + Duration::from_secs(1))
+        .err()
+        .expect("an active lease must block eviction");
+    assert!(matches!(err, uv_core::UvError::VramExhausted));
+    assert!(manager.stats().resident_roles.contains(&ModelRole::Face));
+    assert_eq!(manager.vram_stats().current_estimated_vram_bytes, 400 * MIB);
+    assert_eq!(manager.vram_stats().eviction_count, 0);
+    drop(face);
+}
+
+#[test]
+fn vram_stats_track_current_and_peak_estimates_across_load_and_unload() {
+    const MIB: u64 = 1024 * 1024;
+    let mut role_vram_overrides = std::collections::HashMap::new();
+    role_vram_overrides.insert(ModelRole::Ocr, 300 * MIB);
+    role_vram_overrides.insert(ModelRole::Face, 500 * MIB);
+
+    let manager = OrtModelManager::new(ModelManagerConfig {
+        vram_budget_bytes: 2_048 * MIB,
+        ep_preference: ExecutionProviderPreference::Cpu,
+        role_vram_overrides,
+        ..Default::default()
+    });
+    assert_eq!(manager.vram_stats().current_estimated_vram_bytes, 0);
+    assert_eq!(manager.vram_stats().peak_estimated_vram_bytes, 0);
+
+    let t0 = Instant::now();
+    drop(manager.acquire_at(ModelRole::Ocr, t0).unwrap());
+    let stats = manager.vram_stats();
+    assert_eq!(stats.current_estimated_vram_bytes, 300 * MIB);
+    assert_eq!(stats.peak_estimated_vram_bytes, 300 * MIB);
+
+    // Face fits next to the idle Ocr slot: both stay loaded.
+    drop(
+        manager
+            .acquire_at(ModelRole::Face, t0 + Duration::from_secs(1))
+            .unwrap(),
+    );
+    let stats = manager.vram_stats();
+    assert_eq!(stats.current_estimated_vram_bytes, 800 * MIB);
+    assert_eq!(stats.peak_estimated_vram_bytes, 800 * MIB);
+    assert_eq!(stats.eviction_count, 0);
+
+    manager.unload_all().unwrap();
+    let stats = manager.vram_stats();
+    assert_eq!(stats.current_estimated_vram_bytes, 0);
+    assert_eq!(stats.peak_estimated_vram_bytes, 800 * MIB);
+}
+
+#[test]
+fn vram_estimate_uses_manifest_weight_bytes_and_skips_unknown_sizes() {
+    const MIB: u64 = 1024 * 1024;
+    let ocr_bytes = 100 * MIB;
+    let manifest = ModelManifest {
+        schema: MANIFEST_SCHEMA_VERSION,
+        models: vec![test_manifest_model(
+            model_ids::OCR_PPOCRV6_SMALL.as_str(),
+            "ocr",
+            vec![
+                test_manifest_file("ocr/rec.onnx", ocr_bytes),
+                test_manifest_file("ocr/dict.txt", 2 * MIB),
+            ],
+        )],
+    };
+    let config = ModelManagerConfig {
+        manifest: Some(manifest),
+        models_dir: Some(PathBuf::from("models-not-needed-for-the-estimate")),
+        ep_preference: ExecutionProviderPreference::Cpu,
+        ..Default::default()
+    };
+
+    // Only `.onnx` weights are priced, with the documented overhead factor.
+    assert_eq!(
+        config.estimated_vram_bytes(ModelRole::Ocr),
+        Some(apply_vram_overhead(ocr_bytes))
+    );
+    assert_eq!(config.estimated_vram_bytes(ModelRole::Ocr), Some(115 * MIB));
+    assert_eq!(VRAM_OVERHEAD_PERCENT, 115);
+    assert_eq!(apply_vram_overhead(100), 115);
+
+    // Roles with no manifest entry have no trustworthy size and are not counted.
+    assert_eq!(config.estimated_vram_bytes(ModelRole::Asr), None);
+    assert_eq!(config.estimated_vram_bytes(ModelRole::Vlm), None);
+}
+
+#[test]
+fn model_without_manifest_size_is_not_counted_and_does_not_break_the_budget() {
+    let temp = TempTestDir::new("vram-unknown-size");
+    let manifest = ModelManifest {
+        schema: MANIFEST_SCHEMA_VERSION,
+        models: vec![test_manifest_model(
+            model_ids::OCR_PPOCRV6_SMALL.as_str(),
+            "ocr",
+            vec![test_manifest_file("ocr/dict.txt", 1024)],
+        )],
+    };
+    let config = ModelManagerConfig {
+        // A budget of one byte would reject any real weight file.
+        vram_budget_bytes: 1,
+        manifest: Some(manifest),
+        models_dir: Some(temp.path().to_path_buf()),
+        ep_preference: ExecutionProviderPreference::Cpu,
+        ..Default::default()
+    };
+    assert_eq!(config.estimated_vram_bytes(ModelRole::Ocr), None);
+
+    let manager = OrtModelManager::new(config);
+    let guard = manager
+        .acquire_at(ModelRole::Ocr, Instant::now())
+        .expect("an unknown size must not block loading");
+    assert!(manager.stats().resident_roles.contains(&ModelRole::Ocr));
+    assert_eq!(manager.vram_stats().current_estimated_vram_bytes, 0);
+    assert_eq!(manager.vram_stats().peak_estimated_vram_bytes, 0);
+    drop(guard);
+}
+
+#[test]
+fn vram_budget_refuses_oversized_models_on_gpu_and_fail_opens_on_cpu() {
+    const MIB: u64 = 1024 * 1024;
+    let mut role_vram_overrides = std::collections::HashMap::new();
+    role_vram_overrides.insert(ModelRole::Vlm, 900 * MIB);
+
+    let gpu_manager = OrtModelManager::new(ModelManagerConfig {
+        vram_budget_bytes: 512 * MIB,
+        ep_preference: ExecutionProviderPreference::DirectML,
+        role_vram_overrides: role_vram_overrides.clone(),
+        ..Default::default()
+    });
+    let err = gpu_manager
+        .acquire_at(ModelRole::Vlm, Instant::now())
+        .err()
+        .expect("a model larger than the budget must be refused on a GPU provider");
+    assert!(matches!(err, uv_core::UvError::VramExhausted));
+    assert!(gpu_manager.stats().resident_roles.is_empty());
+    assert_eq!(gpu_manager.vram_stats().current_estimated_vram_bytes, 0);
+
+    let cpu_manager = OrtModelManager::new(ModelManagerConfig {
+        vram_budget_bytes: 512 * MIB,
+        ep_preference: ExecutionProviderPreference::Cpu,
+        role_vram_overrides,
+        ..Default::default()
+    });
+    let guard = cpu_manager
+        .acquire_at(ModelRole::Vlm, Instant::now())
+        .expect("CPU execution does not consume VRAM and must fail open");
+    assert!(cpu_manager.stats().resident_roles.contains(&ModelRole::Vlm));
+    assert_eq!(
+        cpu_manager.vram_stats().current_estimated_vram_bytes,
+        900 * MIB
+    );
+    drop(guard);
+}
+
+#[test]
+fn model_manager_default_config_is_conservative_for_6gb_cards() {
+    let config = ModelManagerConfig::default();
+    assert_eq!(DEFAULT_VRAM_BUDGET_BYTES, 5 * 1024 * 1024 * 1024);
+    assert_eq!(config.vram_budget_bytes, DEFAULT_VRAM_BUDGET_BYTES);
+    assert_eq!(config.max_concurrent_heavy_jobs, 1);
+    assert!(config.is_heavy(ModelRole::EmbedVision));
+    assert!(config.is_heavy(ModelRole::Asr));
+    assert!(config.is_heavy(ModelRole::Ocr));
+    assert!(config.is_heavy(ModelRole::Face));
+    assert!(config.is_heavy(ModelRole::Vlm));
+    assert!(!config.is_heavy(ModelRole::EmbedText));
+    assert!(!config.is_heavy(ModelRole::Rerank));
+
+    let manager = OrtModelManager::new(config);
+    let diag = manager.diagnostics();
+    assert_eq!(diag.max_concurrent_heavy_jobs, 1);
+}
+
+fn test_manifest_file(path: &str, bytes: u64) -> ManifestFile {
+    ManifestFile {
+        path: path.to_owned(),
+        bytes,
+        sha256: "0".repeat(64),
+        blake3: None,
+        url: None,
+    }
+}
+
+fn test_manifest_model(id: &str, role: &str, files: Vec<ManifestFile>) -> ManifestModel {
+    ManifestModel {
+        id: id.to_owned(),
+        role: role.to_owned(),
+        name: id.to_owned(),
+        version: "1.0".to_owned(),
+        family: None,
+        dim: None,
+        search_dim: None,
+        dtype: Some("int8".to_owned()),
+        license: "test-only".to_owned(),
+        max_tokens: None,
+        prefixes: None,
+        input: None,
+        languages: None,
+        files,
+        variants: Vec::new(),
+        calibration: None,
     }
 }
 
