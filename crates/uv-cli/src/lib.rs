@@ -11,9 +11,10 @@ pub mod report;
 
 pub use cli::{
     BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
-    CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbRestoreArgs,
-    DuplicatesArgs, EvalArgs, EvalBuildArgs, EvalCommand, EvalFreezeArgs, EvalRunArgs, EvalSplit,
-    ExportJsonArgs, ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
+    CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
+    DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalBuildArgs, EvalCommand, EvalFreezeArgs,
+    EvalRunArgs, EvalSplit, ExportJsonArgs, ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs,
+    SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,
@@ -35,7 +36,8 @@ pub use import_json::{
     resolve_db_path, run_import_json,
 };
 pub use library_ops::{
-    DbBackupOut, DbRestoreOut, ExportJsonOut, run_db_backup, run_db_restore, run_export_json,
+    DbBackupOut, DbResetOut, DbRestoreOut, ExportJsonOut, run_db_backup, run_db_reset,
+    run_db_restore, run_export_json,
 };
 pub use metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
 pub use report::{

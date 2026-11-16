@@ -60,6 +60,22 @@ pub enum DbCommand {
     Backup(DbBackupArgs),
     /// Validate a backup file and atomically restore it into a library (F2.9).
     Restore(DbRestoreArgs),
+    /// Delete the library database/export/cache and start from an empty catalog (F5.18).
+    Reset(DbResetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DbResetArgs {
+    #[arg(long)]
+    pub library: PathBuf,
+    /// Required: the reset permanently deletes the catalog, export and (by default) the cache.
+    #[arg(long)]
+    pub force: bool,
+    /// Keep the content-addressed thumbnail cache on disk.
+    #[arg(long)]
+    pub keep_cache: bool,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

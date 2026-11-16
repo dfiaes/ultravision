@@ -28,7 +28,7 @@ use uv_app::service::CatalogDbStore;
 use uv_core::{AssetId, UvError};
 use uv_db::{db_check, open_in_memory, open_ro, open_rw};
 
-use crate::cli::{DbBackupArgs, DbRestoreArgs, ExportJsonArgs};
+use crate::cli::{DbBackupArgs, DbResetArgs, DbRestoreArgs, ExportJsonArgs};
 use crate::fixtures::resolve_library_paths;
 
 /// Report produced by `uv-cli db backup`.
@@ -53,6 +53,70 @@ pub struct DbRestoreOut {
     pub foreign_keys_ok: bool,
     pub schema_version: u32,
     pub journal_mode: String,
+}
+
+/// Report produced by `uv-cli db reset` (F5.18).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbResetOut {
+    pub library_db: String,
+    pub removed_files: Vec<String>,
+    pub cache_removed: bool,
+    pub schema_version: u32,
+    pub integrity_ok: bool,
+    pub foreign_keys_ok: bool,
+}
+
+/// Deletes the catalog, export and (optionally) the cache, then creates an empty schema.
+///
+/// This is the explicit "start over" path: it requires `--force`, never touches the original
+/// media files, and reports every file it removed.
+pub fn run_db_reset(args: &DbResetArgs) -> Result<DbResetOut, UvError> {
+    if !args.force {
+        return Err(UvError::InvalidInput(
+            "db reset apaga o catálogo e o cache; repita com --force".to_owned(),
+        ));
+    }
+    let (db_path, cache_dir) = resolve_library_paths(&args.library);
+    let lib_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+
+    let mut candidates: Vec<PathBuf> = vec![
+        db_path.clone(),
+        PathBuf::from(format!("{}-wal", db_path.display())),
+        PathBuf::from(format!("{}-shm", db_path.display())),
+        lib_dir.join("library.json"),
+        lib_dir.join("reindex-report.json"),
+        lib_dir.join("duplicate_choices.json"),
+    ];
+    for index in 1..=3 {
+        candidates.push(lib_dir.join(format!("library.json.bak{index}")));
+    }
+
+    let mut removed_files = Vec::new();
+    for path in candidates {
+        if path.is_file() {
+            fs::remove_file(&path)?;
+            removed_files.push(path.to_string_lossy().into_owned());
+        }
+    }
+
+    let cache_removed = if !args.keep_cache && cache_dir.is_dir() {
+        fs::remove_dir_all(&cache_dir)?;
+        true
+    } else {
+        false
+    };
+
+    fs::create_dir_all(lib_dir)?;
+    let conn = open_rw(&db_path)?;
+    let report = db_check(&conn)?;
+    Ok(DbResetOut {
+        library_db: db_path.to_string_lossy().into_owned(),
+        removed_files,
+        cache_removed,
+        schema_version: report.schema_version,
+        integrity_ok: report.integrity_ok,
+        foreign_keys_ok: report.foreign_keys_ok,
+    })
 }
 
 /// Report produced by `uv-cli export-json`.

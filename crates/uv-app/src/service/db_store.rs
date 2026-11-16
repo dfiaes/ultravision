@@ -345,6 +345,27 @@ impl CatalogDbStore {
                 }
             }
         }
+        // Last-resort recovery for a library whose metadata/volumes were lost: rebuild the roots
+        // from the asset volume ids (`root:<path>`) so the next save does not move every asset to
+        // `vol-unrooted` and fail the foreign key.
+        if roots.is_empty() {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT volume_id FROM assets WHERE volume_id LIKE 'root:%'")
+                .map_err(db_err)?;
+            let ids = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            for id in ids {
+                if let Some(root) = id.strip_prefix(VOLUME_ROOT_PREFIX) {
+                    let root = normalize_local_path(std::path::Path::new(root));
+                    if !roots.contains(&root) {
+                        roots.push(root);
+                    }
+                }
+            }
+        }
 
         let mut assets = Vec::new();
         let mut detached_assets = Vec::new();
@@ -627,6 +648,7 @@ fn write_full_catalog(
     let keep: Vec<String> = roots.iter().map(|root| root_volume_id(root)).collect();
     VolumeRepo::delete_unused_root_volumes(conn, &keep)?;
     upsert_fixed_volume(conn, VOLUME_DETACHED, "detached", None)?;
+    upsert_fixed_volume(conn, VOLUME_UNROOTED, "unrooted", None)?;
 
     // People are name-keyed in `uv-db`; the F2.3 importer remaps ids the same way.
     let mut people_map: HashMap<PersonId, PersonId> = HashMap::new();
@@ -722,6 +744,7 @@ fn write_asset_subset(
         upsert_volume(conn, root)?;
     }
     upsert_fixed_volume(conn, VOLUME_DETACHED, "detached", None)?;
+    upsert_fixed_volume(conn, VOLUME_UNROOTED, "unrooted", None)?;
 
     let mut people_map: HashMap<PersonId, PersonId> = HashMap::new();
     for (person_id, name) in people {

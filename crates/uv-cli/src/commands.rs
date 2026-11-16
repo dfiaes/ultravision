@@ -34,7 +34,7 @@ use crate::fixtures::{
     ensure_photos_fixture, ensure_queries_and_golden, load_labeled_queries, resolve_library_paths,
 };
 use crate::import_json::{ImportJsonOut, run_import_json};
-use crate::library_ops::{run_db_backup, run_db_restore, run_export_json};
+use crate::library_ops::{run_db_backup, run_db_reset, run_db_restore, run_export_json};
 use crate::metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
 use crate::report::{
     BuildEnvInfo, M0BenchmarkSuiteReport, render_eval_markdown, render_suite_markdown,
@@ -259,6 +259,22 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                         out.foreign_keys_ok,
                         out.schema_version,
                         out.journal_mode
+                    );
+                }
+            }
+            DbCommand::Reset(args) => {
+                let out = run_db_reset(&args)?;
+                if args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    println!(
+                        "db reset {}: removed {} file(s), cache_removed={}, integrity={} foreign_keys={} schema_v={}",
+                        out.library_db,
+                        out.removed_files.len(),
+                        out.cache_removed,
+                        out.integrity_ok,
+                        out.foreign_keys_ok,
+                        out.schema_version
                     );
                 }
             }

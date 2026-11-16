@@ -10,11 +10,11 @@ use uv_app::service::{
 };
 use uv_cli::{
     BenchIngestArgs, BenchSearchArgs, BenchThumbsArgs, CliSearchMode, DbBackupArgs, DbCheckArgs,
-    DbRestoreArgs, DuplicatesArgs, EvalArgs, ExportJsonArgs, ImportJsonArgs, IndexArgs,
-    LabeledQuery, PeopleArgs, SearchArgs, SetupArgs, default_100_labeled_queries,
+    DbResetArgs, DbRestoreArgs, DuplicatesArgs, EvalArgs, ExportJsonArgs, ImportJsonArgs,
+    IndexArgs, LabeledQuery, PeopleArgs, SearchArgs, SetupArgs, default_100_labeled_queries,
     ensure_photos_fixture, expected_rel_path, run_bench_ingest, run_bench_search, run_bench_thumbs,
-    run_db_backup, run_db_check, run_db_restore, run_duplicates, run_eval, run_export_json,
-    run_import_json, run_index, run_people, run_search, run_setup,
+    run_db_backup, run_db_check, run_db_reset, run_db_restore, run_duplicates, run_eval,
+    run_export_json, run_import_json, run_index, run_people, run_search, run_setup,
 };
 use uv_core::{AssetKind, LibraryId};
 
@@ -1277,4 +1277,40 @@ fn export_json_round_trip_and_db_backup_restore() {
     .unwrap();
     assert_eq!(reexport.assets, 2);
     assert_eq!(reexport.stages, 14);
+}
+
+#[test]
+fn db_reset_clears_catalog_export_and_cache() {
+    let tmp = TempDirGuard::new("reset");
+    let library = tmp.path().join("library");
+    fs::create_dir_all(library.join("cache")).unwrap();
+    fs::write(library.join("cache").join("x.webp"), b"x").unwrap();
+    fs::write(library.join("library.json"), "{}").unwrap();
+    uv_db::open_rw(&library.join("library.db")).unwrap();
+
+    let out = run_db_reset(&DbResetArgs {
+        library: library.clone(),
+        force: true,
+        keep_cache: false,
+        json: true,
+    })
+    .unwrap();
+    assert!(out.integrity_ok && out.foreign_keys_ok);
+    assert!(out.cache_removed);
+    assert!(!library.join("library.json").is_file());
+    assert!(!library.join("cache").is_dir());
+
+    let conn = uv_db::open_ro(&library.join("library.db")).unwrap();
+    let assets: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(assets, 0, "reset must leave an empty catalog");
+
+    let refused = run_db_reset(&DbResetArgs {
+        library,
+        force: false,
+        keep_cache: false,
+        json: true,
+    });
+    assert!(refused.is_err(), "reset without --force must be refused");
 }
