@@ -989,3 +989,89 @@ fn paused_library_does_not_lease_and_resume_continues_from_the_queue() {
 
     reopened.shutdown().expect("shutdown reopened service");
 }
+
+/// F4.6: the progress line names the stage the pipeline is really running, propagates the measured
+/// fields into `UiSnapshot::progress` and never leaves a frozen ETA after the scan completes.
+#[test]
+fn scan_progress_reports_stage_and_clears_eta_on_completion() {
+    let workspace = TempWorkspace::new("progress");
+    let (service, root, lib_dir) = open_empty_db_library(&workspace);
+    let db_path = lib_dir.join("library.db");
+
+    write_png(&root.join("um.png"), 31);
+    write_png(&root.join("dois.png"), 32);
+    service.drain_events();
+    service
+        .send(AppCommand::ScanNow {
+            library: LibraryId::new("lib-1"),
+        })
+        .expect("send scan now");
+
+    let events = collect_events_until(&service, Duration::from_secs(60), |events| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                AppEvent::ScanProgress {
+                    done: 2,
+                    total: 2,
+                    ..
+                }
+            )
+        })
+    });
+
+    // The stage is the pipeline's own `JobStarted` class/kind, never a fixed UI label.
+    let stages: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::ScanProgress {
+                stage: Some(stage), ..
+            } => Some(stage.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        stages
+            .iter()
+            .any(|stage| stage.starts_with("Rápido: ") || stage.starts_with("Pesado: ")),
+        "the scan must report the pipeline stage: {events:?}"
+    );
+
+    // A running tick carries the measured fields (rate/ETA stay `None` until a real sample exists).
+    let running = events
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::ScanProgress {
+                done,
+                total,
+                stage,
+                elapsed_ms,
+                ..
+            } if done < total => Some((stage.clone(), *elapsed_ms)),
+            _ => None,
+        })
+        .expect("a running tick");
+    assert!(running.0.is_some(), "a running tick must name its stage");
+
+    wait_until(Duration::from_secs(30), "the scan to finish", || {
+        let progress = service.snapshot().progress;
+        !progress.active && progress.done == 2
+    });
+    let snapshot = service.snapshot();
+    assert_eq!(
+        snapshot.progress.total, 2,
+        "snapshot must mirror the totals"
+    );
+    assert_eq!(
+        snapshot.progress.eta_ms, None,
+        "a finished scan must not keep an ETA: {:?}",
+        snapshot.progress
+    );
+    assert_eq!(snapshot.progress.rate_per_sec, None);
+    assert!(!snapshot.progress.active);
+    wait_until(Duration::from_secs(30), "the queue to drain", || {
+        db_counts(&db_path).pending_jobs == 0
+    });
+
+    service.shutdown().expect("shutdown service");
+}

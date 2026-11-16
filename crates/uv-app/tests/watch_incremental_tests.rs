@@ -177,6 +177,7 @@ fn batch_reports(events: &[AppEvent]) -> Vec<(u64, u64)> {
                 done,
                 total,
                 current: Some(text),
+                ..
             } if text.starts_with(BATCH_PREFIX) => Some((*done, *total)),
             _ => None,
         })

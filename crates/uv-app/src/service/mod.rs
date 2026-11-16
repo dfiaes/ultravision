@@ -30,7 +30,9 @@ use uv_db::{
     PersonMergeRepo, WriterConfig, WriterQueueStats,
 };
 use uv_index::SqliteVecIndex;
-use uv_ingest::{IngestConfig, IngestOrchestrator, IngestProfile, IngestStats, scan_directory};
+use uv_ingest::{
+    IngestConfig, IngestOrchestrator, IngestProfile, IngestStats, StageClass, scan_directory,
+};
 use uv_media::{
     DefaultMediaProbe, DefaultThumbnailer, FfmpegSceneDetector, content_addressed_rel_path,
     content_hash, hamming_distance_i64, phash_file,
@@ -48,6 +50,7 @@ use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, t
 
 mod db_store;
 mod persistence;
+mod progress;
 mod stages;
 mod watch;
 
@@ -56,6 +59,7 @@ pub use db_store::{
     SCENE_DETECTOR_FALLBACK, SaveStats, backfill_adult_scores,
 };
 use persistence::*;
+pub use progress::*;
 pub use stages::*;
 use watch::{WatchEventBuffer, debounce_from_ms, is_media_event, resolve_roots, root_for_path};
 
@@ -476,6 +480,8 @@ pub struct UiSnapshot {
     /// F3.9: merge undo log, most recent first. DB libraries load it from `person_merges`;
     /// JSON-only libraries keep it for the session only (documented limitation).
     pub person_merges: Vec<PersonMergeRecord>,
+    /// F4.6: stage, rate and ETA of the running scan/reindex/watcher batch.
+    pub progress: ProgressView,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1112,6 +1118,13 @@ enum ServiceExtraCmd {
         total: u64,
         rel_path: Option<String>,
     },
+    /// F4.6: stage/class reported by the pipeline (`JobStarted`), so the progress line names the
+    /// stage that is really running instead of a fixed label.
+    ScanStage {
+        library_dir: PathBuf,
+        generation: u64,
+        stage: String,
+    },
     /// F4.2: the fast pass of one asset finished; it can be shown in the grid even with heavy
     /// stages still queued.
     ScanAssetReady {
@@ -1627,16 +1640,37 @@ impl ProgressSink for ScanProgressBridge {
     }
 
     fn pipeline_event(&self, event: PipelineEvent<'_>) {
-        // F4.2: the asset can enter the grid as soon as its fast pass is done; the heavy stages
-        // keep running in the background.
-        if let PipelineEvent::AssetReady { asset, .. } = event {
-            let _ = self.extra_tx.send(ServiceExtraCmd::ScanAssetReady {
-                library_dir: self.library_dir.clone(),
-                generation: self.generation,
-                asset_id: asset,
-            });
+        match event {
+            // F4.2: the asset can enter the grid as soon as its fast pass is done; the heavy stages
+            // keep running in the background.
+            PipelineEvent::AssetReady { asset, .. } => {
+                let _ = self.extra_tx.send(ServiceExtraCmd::ScanAssetReady {
+                    library_dir: self.library_dir.clone(),
+                    generation: self.generation,
+                    asset_id: asset,
+                });
+            }
+            // F4.6: the stage shown by the UI is the one the pipeline is really running.
+            PipelineEvent::JobStarted { kind, .. } => {
+                let _ = self.extra_tx.send(ServiceExtraCmd::ScanStage {
+                    library_dir: self.library_dir.clone(),
+                    generation: self.generation,
+                    stage: stage_label(kind),
+                });
+            }
+            PipelineEvent::JobFinished { .. } => {}
         }
     }
+}
+
+/// F4.6: human label of a pipeline job — its `StageClass` plus the `jobs.kind`.
+fn stage_label(kind: &str) -> String {
+    let class = match StageClass::of(kind) {
+        StageClass::Fast => "Rápido",
+        StageClass::Heavy => "Pesado",
+        StageClass::Maintenance => "Manutenção",
+    };
+    format!("{class}: {kind}")
 }
 
 /// Forwards a batch quality reindex's progress to the actor (F3.10).
@@ -1655,6 +1689,17 @@ impl ProgressSink for ReindexProgressBridge {
             total,
             rel_path: message.map(str::to_owned),
         });
+    }
+
+    fn pipeline_event(&self, event: PipelineEvent<'_>) {
+        // F4.6: a reindex runs the same job queue, so its stage is reported the same way.
+        if let PipelineEvent::JobStarted { kind, .. } = event {
+            let _ = self.extra_tx.send(ServiceExtraCmd::ScanStage {
+                library_dir: self.library_dir.clone(),
+                generation: self.generation,
+                stage: stage_label(kind),
+            });
+        }
     }
 }
 
@@ -1752,6 +1797,12 @@ struct ServiceActor {
     person_merges: Vec<PersonMergeRecord>,
     /// F3.9: next session-only merge id for JSON libraries.
     next_merge_id: i64,
+    /// F4.6: stage label of the last job the pipeline started.
+    scan_stage: Option<String>,
+    /// F4.6: sliding-window rate/ETA of the running scan.
+    scan_progress: ScanProgressTracker,
+    /// F4.6: last progress published, mirrored into `UiSnapshot::progress`.
+    progress: ProgressView,
 }
 
 impl ServiceActor {
@@ -1827,6 +1878,9 @@ impl ServiceActor {
             reindex_report: None,
             person_merges: Vec::new(),
             next_merge_id: 1,
+            scan_stage: None,
+            scan_progress: ScanProgressTracker::new(),
+            progress: ProgressView::default(),
         }
     }
 
@@ -2019,6 +2073,8 @@ impl ServiceActor {
         self.reindex_report = None;
         self.person_merges.clear();
         self.next_merge_id = 1;
+        // F4.6: progress belongs to the library being left behind.
+        self.finish_scan_progress();
         // F2.12: close the library's single writer before the next open creates a new one. The
         // catalog store and the DB pipeline hold the same actor, so it is shut down exactly once.
         self.close_db_writer();
@@ -2368,11 +2424,10 @@ impl ServiceActor {
                 let _ = self
                     .shell
                     .set_tray(uv_core::TrayState::Indexing { done, total });
-                self.emit(AppEvent::ScanProgress {
-                    done,
-                    total,
-                    current: Some(rel_path),
-                });
+                // F4.6: the legacy path has no job queue, so its stage is the phase it is really
+                // in (per-file ingest) and the rate/ETA come from the measured ticks.
+                self.scan_stage = Some("Indexação".to_owned());
+                self.publish_scan_progress(done, total, Some(rel_path));
             }
             ServiceExtraCmd::ScanAssetEnriched {
                 library_dir,
@@ -2420,11 +2475,23 @@ impl ServiceActor {
                 let _ = self
                     .shell
                     .set_tray(uv_core::TrayState::Indexing { done, total });
-                self.emit(AppEvent::ScanProgress {
-                    done,
-                    total,
-                    current: rel_path,
-                });
+                self.publish_scan_progress(done, total, rel_path);
+            }
+            ServiceExtraCmd::ScanStage {
+                library_dir,
+                generation,
+                stage,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
+                    return;
+                }
+                // Only patch the snapshot when the stage really changed: a scan starts one job per
+                // stage per asset, so the same label repeats for hundreds of ticks.
+                if self.scan_stage.as_deref() != Some(stage.as_str()) {
+                    self.scan_stage = Some(stage);
+                    self.progress.stage = self.scan_stage.clone();
+                    self.store_progress_snapshot();
+                }
             }
             ServiceExtraCmd::ScanAssetReady {
                 library_dir,
@@ -2487,11 +2554,7 @@ impl ServiceActor {
                 let _ = self
                     .shell
                     .set_tray(uv_core::TrayState::Indexing { done, total });
-                self.emit(AppEvent::ScanProgress {
-                    done,
-                    total,
-                    current: rel_path,
-                });
+                self.publish_scan_progress(done, total, rel_path);
             }
             ServiceExtraCmd::ReindexFinished {
                 library_dir,
@@ -2522,11 +2585,8 @@ impl ServiceActor {
                 let done = u64::try_from(report.assets_reprocessed).unwrap_or(u64::MAX);
                 let total = u64::try_from(report.assets_selected.max(report.assets_reprocessed))
                     .unwrap_or(u64::MAX);
-                self.emit(AppEvent::ScanProgress {
-                    done,
-                    total,
-                    current: Some(summary),
-                });
+                self.publish_scan_progress(done, total, Some(summary));
+                self.finish_scan_progress();
             }
             ServiceExtraCmd::ScanStopped {
                 library_dir,
@@ -2540,6 +2600,8 @@ impl ServiceActor {
                 self.dirty_since = None;
                 self.persist_catalog_or_report();
                 self.recompute_unused_cache_bytes();
+                // F4.6: a stopped scan must not leave a frozen ETA behind.
+                self.finish_scan_progress();
                 self.sync_snapshot();
             }
             ServiceExtraCmd::ScanIdle {
@@ -2552,6 +2614,8 @@ impl ServiceActor {
                 self.active_scan_cancel = None;
                 self.scan_worker = None;
                 let _ = self.shell.set_tray(uv_core::TrayState::Idle);
+                // F4.6: nothing is running, so the last rate/ETA are dropped.
+                self.finish_scan_progress();
             }
             ServiceExtraCmd::ScanCompleted {
                 library_dir,
@@ -2563,6 +2627,9 @@ impl ServiceActor {
                 self.active_scan_cancel = None;
                 self.scan_worker = None;
                 self.dirty_since = None;
+                // F4.6: the run is over; keep the last counters for the summary line but drop the
+                // rate/ETA so the UI never shows a frozen estimate.
+                self.finish_scan_progress();
 
                 // F2.8: with `library.db` the orchestrator already wrote everything to the DB, so
                 // completion reloads the projection (catalog + first grid page) instead of
@@ -2633,13 +2700,17 @@ impl ServiceActor {
                 self.sync_snapshot();
                 self.export_json_backup_now();
                 let _ = self.shell.set_tray(uv_core::TrayState::Idle);
-                self.emit(AppEvent::ScanProgress {
-                    done: processed,
-                    total: processed,
-                    current: Some(format!(
+                // F4.6: an incremental batch has no rate/ETA (it is one completed batch, not a
+                // long run), so the stage names the watcher and the estimate stays `None`.
+                self.scan_stage = Some("Monitor".to_owned());
+                self.publish_scan_progress(
+                    processed,
+                    processed,
+                    Some(format!(
                         "Monitor: {processed} caminho(s) — {added} novo(s), {modified} alterado(s), {moved} renomeado(s), {removed} ausente(s)"
                     )),
-                });
+                );
+                self.finish_scan_progress();
                 // The batch may have arrived while another scan finished; nothing else is pending
                 // unless new events showed up after the batch was taken.
                 self.flush_watch_buffer();
@@ -2850,6 +2921,59 @@ impl ServiceActor {
         Ok((count, has_more))
     }
 
+    /// F4.6: starts the progress clock of a new run and clears rate/ETA of the previous one.
+    fn begin_scan_progress(&mut self, stage: &str) {
+        self.scan_stage = Some(stage.to_owned());
+        self.scan_progress.begin(Instant::now());
+        self.progress = ProgressView {
+            stage: self.scan_stage.clone(),
+            active: true,
+            ..ProgressView::default()
+        };
+        self.store_progress_snapshot();
+    }
+
+    /// F4.6: publishes one progress tick with the measured rate/ETA.
+    ///
+    /// The event carries the same numbers the snapshot holds, and the snapshot is patched under a
+    /// short write lock (never a full `sync_snapshot`), so a tick does not block the actor.
+    fn publish_scan_progress(&mut self, done: u64, total: u64, current: Option<String>) {
+        let estimate = self.scan_progress.observe(Instant::now(), done, total);
+        self.progress = ProgressView::from_estimate(
+            self.scan_stage.as_deref(),
+            done,
+            total,
+            current.clone(),
+            estimate,
+        );
+        self.store_progress_snapshot();
+        let _ = self.event_tx.send(AppEvent::ScanProgress {
+            done,
+            total,
+            current,
+            stage: self.progress.stage.clone(),
+            rate_per_sec: estimate.rate_per_sec,
+            eta_ms: estimate.eta_ms,
+            elapsed_ms: estimate.elapsed_ms,
+        });
+    }
+
+    /// F4.6: the run finished — rate/ETA are dropped so the UI never shows a frozen estimate.
+    fn finish_scan_progress(&mut self) {
+        self.scan_progress.finish();
+        self.scan_stage = None;
+        self.progress = std::mem::take(&mut self.progress).finished();
+        self.store_progress_snapshot();
+    }
+
+    /// F4.6: mirrors the live progress into the snapshot without rebuilding the catalog view.
+    fn store_progress_snapshot(&self) {
+        self.snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .progress = self.progress.clone();
+    }
+
     fn sync_snapshot(&self) {
         self.catalog_revision.fetch_add(1, Ordering::Relaxed);
         let mut snap = self
@@ -2887,6 +3011,7 @@ impl ServiceActor {
         snap.face_recluster_report = self.face_recluster_report.clone();
         snap.reindex_report = self.reindex_report.clone();
         snap.person_merges = self.person_merges.clone();
+        snap.progress = self.progress.clone();
     }
 
     fn create_library(&mut self, path: &Path, name: &str) -> Result<(), UvError> {
@@ -3380,6 +3505,9 @@ impl ServiceActor {
 
         let cancel = CancelToken::new();
         self.active_scan_cancel = Some(cancel.clone());
+        // F4.6: a new scan restarts the progress clock; the directory walk is the first real phase
+        // and the pipeline replaces it as soon as it starts a job.
+        self.begin_scan_progress("Varredura");
 
         let event_tx = self.event_tx.clone();
         let extra_tx = self.extra_tx.clone();
@@ -3714,6 +3842,8 @@ impl ServiceActor {
 
         let cancel = CancelToken::new();
         self.active_scan_cancel = Some(cancel.clone());
+        // F4.6: a new scan restarts the progress clock and clears the previous rate/ETA.
+        self.begin_scan_progress("Varredura");
 
         let extra_tx = self.extra_tx.clone();
         let event_tx = self.event_tx.clone();
@@ -3843,6 +3973,8 @@ impl ServiceActor {
         let generation = self.scan_generation;
         let cancel = CancelToken::new();
         self.active_scan_cancel = Some(cancel.clone());
+        // F4.6: the reindex is a maintenance run; its jobs report their own stage.
+        self.begin_scan_progress("Manutenção");
 
         let extra_tx = self.extra_tx.clone();
         let event_tx = self.event_tx.clone();
@@ -4008,6 +4140,8 @@ impl ServiceActor {
         let generation = self.scan_generation;
         let cancel = CancelToken::new();
         self.active_scan_cancel = Some(cancel.clone());
+        // F4.6: resuming pending jobs is its own run; rate/ETA start from scratch.
+        self.begin_scan_progress("Retomada");
 
         let extra_tx = self.extra_tx.clone();
         let event_tx = self.event_tx.clone();
@@ -5901,17 +6035,20 @@ impl ServiceActor {
         self.refresh_paged_assets(None);
         self.face_recluster_report = Some(report.clone());
         self.sync_snapshot();
-        self.emit(AppEvent::ScanProgress {
-            done: faces_total as u64,
-            total: faces_total as u64,
-            current: Some(format!(
+        // F4.6: the batch is already over; the line names its stage and carries no rate/ETA.
+        self.scan_stage = Some("Manutenção: rostos".to_owned());
+        self.publish_scan_progress(
+            faces_total as u64,
+            faces_total as u64,
+            Some(format!(
                 "Rostos: {} de {} agrupados, {} filtrados por qualidade, {} sugestão(ões) de fusão",
                 report.faces_clustered,
                 report.faces_total,
                 report.faces_filtered,
                 report.merge_suggestions
             )),
-        });
+        );
+        self.finish_scan_progress();
         Ok(())
     }
 
@@ -8513,5 +8650,96 @@ mod model_runtime_inventory_tests {
         let deps: DependencyStatus = serde_json::from_value(serde_json::Value::Object(legacy))
             .expect("legacy dependency status");
         assert!(deps.providers_in_use.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod progress_service_tests {
+    use super::*;
+    use uv_ingest::job_kinds;
+
+    /// F4.6: synthetic ticks fed through the same estimator/view the actor uses produce a positive
+    /// rate and a finite ETA; finishing the run drops both (no frozen estimate).
+    #[test]
+    fn synthetic_ticks_measure_rate_and_eta_then_clear_them_on_finish() {
+        let base = Instant::now();
+        let mut tracker = ScanProgressTracker::new();
+        tracker.begin(base);
+
+        let first = ProgressView::from_estimate(
+            Some("Rápido: thumb"),
+            0,
+            100,
+            None,
+            tracker.observe(base, 0, 100),
+        );
+        assert_eq!(first.rate_per_sec, None, "one sample is not a measurement");
+        assert_eq!(first.eta_ms, None);
+        assert!(first.active);
+
+        let mid = ProgressView::from_estimate(
+            Some("Rápido: thumb"),
+            20,
+            100,
+            Some("fotos/a.png".to_owned()),
+            tracker.observe(base + Duration::from_secs(2), 20, 100),
+        );
+        let rate = mid.rate_per_sec.expect("2 s of samples is a valid window");
+        assert!(rate > 0.0, "rate = {rate}");
+        let eta = mid.eta_ms.expect("a measured rate yields a finite ETA");
+        assert!(eta > 0 && eta <= MAX_ETA_MS, "eta = {eta}");
+        assert_eq!(mid.elapsed_ms, 2_000);
+        assert_eq!(mid.stage.as_deref(), Some("Rápido: thumb"));
+        assert_eq!(mid.current.as_deref(), Some("fotos/a.png"));
+
+        let last = ProgressView::from_estimate(
+            Some("Pesado: caption"),
+            40,
+            100,
+            None,
+            tracker.observe(base + Duration::from_secs(3), 40, 100),
+        );
+        assert!(last.eta_ms.is_some());
+        assert!(last.active);
+
+        // Completion path of `finish_scan_progress`: no rate/ETA and no active bar.
+        tracker.finish();
+        let finished = last.finished();
+        assert_eq!(finished.rate_per_sec, None);
+        assert_eq!(finished.eta_ms, None);
+        assert!(!finished.active);
+    }
+
+    /// F4.6: a run without a known total never divides by zero and publishes no ETA.
+    #[test]
+    fn unknown_total_produces_no_eta() {
+        let base = Instant::now();
+        let mut tracker = ScanProgressTracker::new();
+        tracker.begin(base);
+        tracker.observe(base, 0, 0);
+        let view = ProgressView::from_estimate(
+            None,
+            0,
+            0,
+            None,
+            tracker.observe(base + Duration::from_secs(2), 0, 0),
+        );
+        assert_eq!(view.rate_per_sec, None);
+        assert_eq!(view.eta_ms, None);
+        assert!(!view.active);
+        assert!(!view.summary_line().is_empty());
+    }
+
+    /// F4.6: the stage label comes from the pipeline job class, not from a fixed UI label.
+    #[test]
+    fn stage_label_follows_the_job_class() {
+        assert_eq!(stage_label(job_kinds::THUMB), "Rápido: thumb");
+        assert_eq!(stage_label(job_kinds::CAPTION), "Pesado: caption");
+        assert_eq!(
+            stage_label(job_kinds::CLUSTER_FACES),
+            "Manutenção: cluster_faces"
+        );
+        // Unknown kinds are leased as Heavy by `StageClass::of`.
+        assert_eq!(stage_label("future_kind"), "Pesado: future_kind");
     }
 }

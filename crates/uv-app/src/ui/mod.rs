@@ -26,7 +26,7 @@ use crate::grid::{
 use crate::player::{MomentMarker, VideoPlayerController, active_segment_index};
 use crate::review::{EvalReviewSet, MAX_GRADE, grade_label};
 use crate::service::{
-    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, ModelInventoryItem,
+    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, ModelInventoryItem, ProgressView,
     RuntimeSettings, SmartFolder, UiSnapshot, default_app_data_dir, resolve_startup_library_dir,
 };
 
@@ -473,9 +473,8 @@ pub struct UltraVisionGui {
     primary_selected: Option<AssetId>,
     selection_anchor: Option<usize>,
 
-    scan_done: u64,
-    scan_total: u64,
-    scan_current: Option<String>,
+    /// F4.6: live stage/rate/ETA of the running scan, mirrored from `UiSnapshot::progress`.
+    scan_progress: ProgressView,
     toast_message: Option<(String, Instant)>,
 
     tag_draft: String,
@@ -556,9 +555,7 @@ impl UltraVisionGui {
             selected_assets: HashSet::new(),
             primary_selected: None,
             selection_anchor: None,
-            scan_done: 0,
-            scan_total: 0,
-            scan_current: None,
+            scan_progress: ProgressView::default(),
             toast_message: None,
             tag_draft: String::new(),
             person_rename_drafts: HashMap::new(),
@@ -623,9 +620,7 @@ impl UltraVisionGui {
                     self.people_search_filter.clear();
                     self.settings_draft = None;
                     self.paged_signature = None;
-                    self.scan_done = 0;
-                    self.scan_total = 0;
-                    self.scan_current = None;
+                    self.scan_progress = ProgressView::default();
                     self.thumb_pool.clear();
                     self.set_toast(format!(
                         "Biblioteca carregada ({} mídias).",
@@ -636,10 +631,21 @@ impl UltraVisionGui {
                     done,
                     total,
                     current,
+                    stage,
+                    rate_per_sec,
+                    eta_ms,
+                    elapsed_ms,
                 } => {
-                    self.scan_done = done;
-                    self.scan_total = total;
-                    self.scan_current = current;
+                    self.scan_progress = ProgressView {
+                        done,
+                        total,
+                        stage,
+                        current,
+                        rate_per_sec,
+                        eta_ms,
+                        elapsed_ms,
+                        active: done < total,
+                    };
                     if done == total {
                         need_snapshot = true;
                         self.set_toast(format!("Indexação concluída: {done}/{total} arquivos."));
@@ -728,8 +734,13 @@ impl UltraVisionGui {
                 }
             }
         }
-        if need_snapshot || self.scan_done < self.scan_total {
+        if need_snapshot || self.scan_progress.active {
             self.snapshot = self.service.snapshot();
+            // F4.6: the service clears `active` (and the rate/ETA) when a run finishes, even when
+            // its last tick was not 100% (failures/skips). Mirror it so the bar does not linger.
+            if !self.snapshot.progress.active {
+                self.scan_progress.active = false;
+            }
         }
     }
 
@@ -1816,16 +1827,25 @@ impl UltraVisionGui {
                     });
                 }
 
-                if self.scan_total > 0 && self.scan_done < self.scan_total {
+                if self.scan_progress.active && self.scan_progress.total > 0 {
                     ui.add_space(6.0);
-                    let frac = (self.scan_done as f32) / (self.scan_total.max(1) as f32);
+                    let done = self.scan_progress.done;
+                    let total = self.scan_progress.total;
+                    let frac = (done as f32) / (total.max(1) as f32);
                     let status_txt = if self.snapshot.paused {
-                        format!("⏸ Pausado {}/{}", self.scan_done, self.scan_total)
+                        format!("⏸ Pausado {done}/{total}")
                     } else {
-                        format!("Indexando {}/{}", self.scan_done, self.scan_total)
+                        format!("Indexando {done}/{total}")
                     };
                     ui.add(egui::ProgressBar::new(frac).text(status_txt));
-                    if let Some(curr) = &self.scan_current {
+                    // F4.6: "etapa · N/M · X arq/s · ETA mm:ss · decorrido mm:ss"; rate and ETA
+                    // read "calculando…" until a real sample window exists.
+                    ui.label(
+                        RichText::new(self.scan_progress.summary_line())
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                    if let Some(curr) = &self.scan_progress.current {
                         ui.label(RichText::new(curr).small().color(Color32::GRAY));
                     }
                 } else if self.snapshot.paused && !self.snapshot.roots.is_empty() {
@@ -5643,7 +5663,7 @@ impl eframe::App for UltraVisionGui {
         self.render_command_palette(ctx);
         self.render_confirmation_modal(ctx);
 
-        if self.scan_done < self.scan_total || self.search_state.in_flight {
+        if self.scan_progress.active || self.search_state.in_flight {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -5849,5 +5869,37 @@ mod tests {
         let mut edited = snap.runtime_settings.clone();
         edited.watch_directories_auto = false;
         assert!(!edited.watch_directories_auto);
+    }
+
+    /// F4.6: the sidebar renders exactly the fields the service propagated into the snapshot, and
+    /// an unknown total (0) neither panics nor shows an invented rate/ETA.
+    #[test]
+    fn progress_line_comes_from_the_snapshot_view() {
+        let snap = UiSnapshot {
+            progress: ProgressView {
+                done: 4,
+                total: 10,
+                stage: Some("Pesado: caption".to_owned()),
+                current: Some("fotos/b.png".to_owned()),
+                rate_per_sec: Some(2.5),
+                eta_ms: Some(2_400),
+                elapsed_ms: 1_000,
+                active: true,
+            },
+            ..Default::default()
+        };
+        let line = snap.progress.summary_line();
+        assert!(line.contains("Pesado: caption"), "{line}");
+        assert!(line.contains("4/10"), "{line}");
+        assert!(line.contains("2.5 arq/s"), "{line}");
+        assert!(line.contains("ETA 00:02"), "{line}");
+        assert!(line.contains("decorrido 00:01"), "{line}");
+
+        // Unknown total: no panic, no invented numbers.
+        let empty = UiSnapshot::default();
+        assert!(!empty.progress.active);
+        let line = empty.progress.summary_line();
+        assert!(line.contains("0/0"), "{line}");
+        assert!(line.contains("calculando…"), "{line}");
     }
 }

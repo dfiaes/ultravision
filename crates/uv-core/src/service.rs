@@ -386,6 +386,21 @@ pub enum AppEvent {
         done: u64,
         total: u64,
         current: Option<String>,
+        /// Stage/class the pipeline reported for this run (F4.6), e.g. `Rápido: thumb`.
+        ///
+        /// `None` when the producer has no stage to report; the UI never invents one.
+        #[serde(default)]
+        stage: Option<String>,
+        /// Measured rate in items per second (F4.6); `None` until a sample window exists.
+        #[serde(default)]
+        rate_per_sec: Option<f32>,
+        /// Measured remaining time in milliseconds (F4.6); `None` when the rate is unknown or the
+        /// run already finished, so the UI shows "calculando…" instead of a frozen estimate.
+        #[serde(default)]
+        eta_ms: Option<u64>,
+        /// Time elapsed since the run started, in milliseconds (F4.6).
+        #[serde(default)]
+        elapsed_ms: u64,
     },
     JobFailed {
         asset: Option<AssetId>,
