@@ -14,7 +14,7 @@ use uv_core::{
     PixelFormat, ProgressSink, Rect, RefKind, ReindexStageTally, RgbaImage, SceneDetector, SceneId,
     SceneOptions, SceneSpan, Space, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions,
     Transcriber, TsMs, UvError, VadDetector, VadOptions, VectorIndex, VectorItem, VideoDecoder,
-    VolumeKind, VolumeProvider, VolumeState, WatchEvent, WatchEventKind, model_ids,
+    VideoSession, VolumeKind, VolumeProvider, VolumeState, WatchEvent, WatchEventKind, model_ids,
 };
 use uv_db::{
     AssetRecord, AssetRepo, AssetStatus, CapturedSrc, DbHandle, DerivativeKind, DerivativeRepo,
@@ -1974,25 +1974,21 @@ impl IngestOrchestrator {
 
         for (scene_id, ts_ms) in &plan {
             cancel.check()?;
-            let rgba = match &batch {
-                Some(frames) => {
-                    let Ok(idx) = planned_ts.binary_search(ts_ms) else {
-                        continue;
-                    };
-                    match &frames[idx] {
-                        Some(rgba) => rgba.clone(),
-                        None => continue,
-                    }
-                }
-                None => {
-                    if session.seek(*ts_ms).is_err() {
-                        continue;
-                    }
-                    let Some(frame) = session.next_frame()? else {
-                        continue;
-                    };
-                    frame_ref_to_rgba(&frame)?
-                }
+            let batched = batch.as_ref().and_then(|frames| {
+                planned_ts
+                    .binary_search(ts_ms)
+                    .ok()
+                    .and_then(|idx| frames[idx].as_ref())
+            });
+            let rgba = match batched {
+                Some(rgba) => rgba.clone(),
+                // The batched pass has no frame for this timestamp (VFR gap or a duration
+                // mismatch): fall back to the per-timestamp path so a planned keyframe is never
+                // silently dropped.
+                None => match decode_frame_at(session.as_mut(), *ts_ms)? {
+                    Some(rgba) => rgba,
+                    None => continue,
+                },
             };
             let phash = phash_from_rgba(&rgba)?;
             if kept_hashes
@@ -3495,6 +3491,20 @@ fn asset_abs_path(root: &Path, rel_path: &str) -> PathBuf {
         }
     }
     path
+}
+
+/// Decodes the first frame at or after `ts_ms` through the session path (seek + next frame).
+fn decode_frame_at(
+    session: &mut dyn VideoSession,
+    ts_ms: TsMs,
+) -> Result<Option<RgbaImage>, UvError> {
+    if session.seek(ts_ms).is_err() {
+        return Ok(None);
+    }
+    match session.next_frame()? {
+        Some(frame) => Ok(Some(frame_ref_to_rgba(&frame)?)),
+        None => Ok(None),
+    }
 }
 
 fn frame_ref_to_rgba(frame: &FrameRef<'_>) -> Result<RgbaImage, UvError> {
