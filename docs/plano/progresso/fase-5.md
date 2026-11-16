@@ -12,7 +12,7 @@
 | F5.8 | Edição de tags de IA (remover, corrigir, promover a manual) e exportação XMP | S | pendente | — | — | — |
 | F5.9 | “Buscar similares” a partir de uma mídia | H | pendente | — | — | — |
 | F5.10 | Visualizador: pan por arrasto, zoom no cursor, fullscreen nativo, pré-carga dos vizinhos | S | pendente | — | — | — |
-| F5.11 | Player: saída de áudio, apresentação por PTS, volume, transcrição sincronizada | S | pendente | — | — | — |
+| F5.11 | Player: saída de áudio, apresentação por PTS, volume, transcrição sincronizada | S | feito | c775395 | `cpal` + `NullAudioSink`; PTS/drift <20 ms; volume/mudo; transcrição ativa; testes | Sem dispositivo toca em silêncio; velocidade ≠1 sem áudio |
 | F5.12 | Pessoas: nomear inline; duplicatas: comparar, manter melhor, ignorar grupo; pastas inteligentes: editar e remover | S | pendente | — | — | — |
 | F5.13 | Cabeçalho responsivo com menu de overflow; agrupamento por data com cabeçalho fixo | S | pendente | — | — | — |
 | F5.14 | Onboarding e modo degradado: primeira execução, escolha de biblioteca, provisionamento de modelos, aviso claro quando IA está indisponível e o que fazer | S | pendente | — | — | — |
