@@ -16,6 +16,7 @@ use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD,
     Evidence, LibraryId, Moment, PersonId, SearchMode, SearchRequest, SearchToken, TagId, TsMs,
 };
+use uv_search::normalize_ptbr;
 
 use uv_ml::ExecutionProviderPreference;
 
@@ -937,6 +938,261 @@ pub fn format_notification_time(at_ms: i64) -> String {
     )
 }
 
+// ---------------------------------------------------------------------------
+// F5.7 — facets and tag/person autocomplete
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacetKind {
+    Tag,
+    Person,
+    Year,
+}
+
+impl FacetKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tag => "Tags",
+            Self::Person => "Pessoas",
+            Self::Year => "Anos",
+        }
+    }
+}
+
+/// One facet value with the count of assets that carry it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FacetValue {
+    pub kind: FacetKind,
+    /// `TagId`, `PersonId` or the year, depending on `kind`.
+    pub key: i64,
+    pub label: String,
+    pub count: usize,
+}
+
+impl FacetValue {
+    /// Query token that applies this facet without typing (F5.7).
+    pub fn filter_token(&self) -> String {
+        match self.kind {
+            FacetKind::Tag => format!("tag:{}", self.label),
+            FacetKind::Person => format!("pessoa:{}", self.label),
+            FacetKind::Year => format!("ano:{}", self.label),
+        }
+    }
+}
+
+/// Facet counts of the whole library, ordered by count desc then name (F5.7).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facets {
+    pub tags: Vec<FacetValue>,
+    pub people: Vec<FacetValue>,
+    pub years: Vec<FacetValue>,
+}
+
+impl Facets {
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.people.is_empty() && self.years.is_empty()
+    }
+}
+
+/// Counts tags, people and years from the **whole catalog** (`UiSnapshot::assets`), not only the
+/// loaded keyset page. Each asset contributes at most once per value, and a tag/person that no
+/// longer exists in the catalog maps is not shown.
+pub fn compute_facets(
+    assets: &[CatalogAsset],
+    tags: &HashMap<TagId, String>,
+    people: &HashMap<PersonId, String>,
+) -> Facets {
+    let mut tag_counts: HashMap<TagId, usize> = HashMap::new();
+    let mut person_counts: HashMap<PersonId, usize> = HashMap::new();
+    let mut year_counts: HashMap<i32, usize> = HashMap::new();
+
+    for asset in assets {
+        let mut seen_tags = HashSet::new();
+        for tag in &asset.tags {
+            if seen_tags.insert(*tag) {
+                *tag_counts.entry(*tag).or_default() += 1;
+            }
+        }
+        let mut seen_people = HashSet::new();
+        for person in &asset.people {
+            if seen_people.insert(*person) {
+                *person_counts.entry(*person).or_default() += 1;
+            }
+        }
+        let timestamp = asset.captured_at_ms.unwrap_or(asset.modified_at_ms);
+        if timestamp > 0 {
+            *year_counts.entry(year_from_unix_ms(timestamp)).or_default() += 1;
+        }
+    }
+
+    let mut facets = Facets {
+        tags: tag_counts
+            .into_iter()
+            .filter_map(|(id, count)| {
+                tags.get(&id).map(|name| FacetValue {
+                    kind: FacetKind::Tag,
+                    key: id,
+                    label: name.clone(),
+                    count,
+                })
+            })
+            .collect(),
+        people: person_counts
+            .into_iter()
+            .filter_map(|(id, count)| {
+                people.get(&id).map(|name| FacetValue {
+                    kind: FacetKind::Person,
+                    key: id,
+                    label: name.clone(),
+                    count,
+                })
+            })
+            .collect(),
+        years: year_counts
+            .into_iter()
+            .map(|(year, count)| FacetValue {
+                kind: FacetKind::Year,
+                key: i64::from(year),
+                label: year.to_string(),
+                count,
+            })
+            .collect(),
+    };
+    sort_facets(&mut facets.tags);
+    sort_facets(&mut facets.people);
+    sort_facets(&mut facets.years);
+    facets
+}
+
+fn sort_facets(values: &mut [FacetValue]) {
+    values.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+}
+
+/// Civil year (UTC) of a Unix millisecond timestamp.
+pub fn year_from_unix_ms(unix_ms: i64) -> i32 {
+    let z = unix_ms.div_euclid(86_400_000) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let offset = if month <= 2 { 1 } else { 0 };
+    i32::try_from(year + offset).unwrap_or(1970)
+}
+
+/// `true` when the query already carries this facet token (used to render it as active).
+pub fn query_has_facet(query: &str, facet: &FacetValue) -> bool {
+    let normalized = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(" {normalized} ").contains(&format!(" {} ", facet.filter_token()))
+}
+
+/// Applies a facet click to the search query: appends the filter token, or removes it when it is
+/// already present (toggle). No typing required (F5.7).
+pub fn facet_query_after_click(query: &str, facet: &FacetValue) -> String {
+    let token = facet.filter_token();
+    let normalized = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    let padded = format!(" {normalized} ");
+    let needle = format!(" {token} ");
+    if padded.contains(&needle) {
+        padded
+            .replace(&needle, " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else if normalized.is_empty() {
+        token
+    } else {
+        format!("{normalized} {token}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutocompleteKind {
+    Tag,
+    Person,
+}
+
+/// The `tag:`/`pessoa:` (or `#`/`@`) prefix being typed at the end of the search box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutocompleteContext {
+    pub kind: AutocompleteKind,
+    pub prefix: String,
+    /// Byte offset where the token starts, so applying a suggestion can replace only the token.
+    pub token_start: usize,
+}
+
+/// Detects an autocomplete context only at the end of the text.
+///
+/// A trailing space closes the context: `tag:pra ` means the user already finished the token.
+pub fn autocomplete_context(text: &str) -> Option<AutocompleteContext> {
+    if text.is_empty() || text.chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let token_start = match text.rfind(char::is_whitespace) {
+        Some(index) => index + text[index..].chars().next().map_or(1, char::len_utf8),
+        None => 0,
+    };
+    let token = &text[token_start..];
+    let (kind, prefix) = if let Some(rest) = token.strip_prefix("tag:") {
+        (AutocompleteKind::Tag, rest)
+    } else if let Some(rest) = token.strip_prefix("pessoa:") {
+        (AutocompleteKind::Person, rest)
+    } else if let Some(rest) = token.strip_prefix("person:") {
+        (AutocompleteKind::Person, rest)
+    } else if let Some(rest) = token.strip_prefix('#') {
+        (AutocompleteKind::Tag, rest)
+    } else {
+        let rest = token.strip_prefix('@')?;
+        (AutocompleteKind::Person, rest)
+    };
+    Some(AutocompleteContext {
+        kind,
+        prefix: prefix.to_owned(),
+        token_start,
+    })
+}
+
+/// Existing values that start with `prefix`, already ordered by count desc then name.
+///
+/// Only values present in the catalog are suggested (F5.7): an unknown prefix yields an empty list.
+pub fn facet_suggestions(
+    facets: &Facets,
+    kind: AutocompleteKind,
+    prefix: &str,
+    limit: usize,
+) -> Vec<FacetValue> {
+    let needle = normalize_ptbr(prefix);
+    let values = match kind {
+        AutocompleteKind::Tag => &facets.tags,
+        AutocompleteKind::Person => &facets.people,
+    };
+    values
+        .iter()
+        .filter(|value| needle.is_empty() || normalize_ptbr(&value.label).starts_with(&needle))
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+/// Replaces the typed token with the canonical `tag:`/`pessoa:` form of the suggestion.
+pub fn apply_autocomplete(text: &str, context: &AutocompleteContext, label: &str) -> String {
+    let replacement = match context.kind {
+        AutocompleteKind::Tag => format!("tag:{label}"),
+        AutocompleteKind::Person => format!("pessoa:{label}"),
+    };
+    let mut out = String::from(&text[..context.token_start.min(text.len())]);
+    out.push_str(&replacement);
+    out.push(' ');
+    out
+}
+
 pub struct UltraVisionGui {
     service: AppService,
     snapshot: UiSnapshot,
@@ -990,6 +1246,12 @@ pub struct UltraVisionGui {
     show_notifications: bool,
     /// F5.4: card whose context menu is open and where it was invoked.
     context_menu: Option<CardContextMenu>,
+    /// F5.7: selected autocomplete row and whether Esc closed the popup for this query.
+    autocomplete_index: usize,
+    autocomplete_suppressed: bool,
+    /// F5.7: whole-library facet counts, recomputed whenever the catalog snapshot changes.
+    facets: Facets,
+    facets_dirty: bool,
     /// F5.4: "buscar similares" result set currently shown in the grid.
     similar_to: Option<AssetId>,
 
@@ -1081,6 +1343,10 @@ impl UltraVisionGui {
             notifications: NotificationCenter::default(),
             show_notifications: false,
             context_menu: None,
+            autocomplete_index: 0,
+            autocomplete_suppressed: false,
+            facets: Facets::default(),
+            facets_dirty: true,
             similar_to: None,
             tag_draft: String::new(),
             batch_tag_draft: String::new(),
@@ -1108,6 +1374,18 @@ impl UltraVisionGui {
 
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast_message = Some((msg.into(), Instant::now()));
+    }
+
+    /// Recomputes the whole-library facet counts when the catalog snapshot changed (F5.7).
+    fn ensure_facets(&mut self) {
+        if self.facets_dirty {
+            self.facets = compute_facets(
+                &self.snapshot.assets,
+                &self.snapshot.tags,
+                &self.snapshot.people_names,
+            );
+            self.facets_dirty = false;
+        }
     }
 
     fn notify(&mut self, severity: NotificationSeverity, message: impl Into<String>) -> u64 {
@@ -1438,6 +1716,9 @@ impl UltraVisionGui {
                     self.thumb_pool.clear();
                     self.similar_to = None;
                     self.context_menu = None;
+                    self.autocomplete_suppressed = false;
+                    self.autocomplete_index = 0;
+                    self.facets_dirty = true;
                     self.set_toast(format!(
                         "Biblioteca carregada ({} mídias).",
                         counts.total_assets
@@ -1571,6 +1852,7 @@ impl UltraVisionGui {
         }
         if need_snapshot || self.scan_progress.active {
             self.snapshot = self.service.snapshot();
+            self.facets_dirty = true;
             // F4.6: the service clears `active` (and the rate/ETA) when a run finishes, even when
             // its last tick was not 100% (failures/skips). Mirror it so the bar does not linger.
             if !self.snapshot.progress.active {
@@ -2230,8 +2512,120 @@ impl UltraVisionGui {
                     }
                     if resp.changed() {
                         self.search_pending_since = Some(Instant::now());
+                        self.autocomplete_index = 0;
+                        self.autocomplete_suppressed = false;
                     }
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+
+                    // F5.7: `tag:`/`pessoa:`/`#`/`@` suggestions from the real catalog values.
+                    let autocomplete = if resp.has_focus() && !self.autocomplete_suppressed {
+                        autocomplete_context(&self.search_query)
+                    } else {
+                        None
+                    };
+                    if autocomplete.is_some() {
+                        self.ensure_facets();
+                    }
+                    let suggestions = autocomplete.as_ref().map_or_else(Vec::new, |context| {
+                        facet_suggestions(&self.facets, context.kind, &context.prefix, 8)
+                    });
+                    let mut picked_suggestion: Option<usize> = None;
+                    let mut applied_suggestion = false;
+                    if resp.has_focus() && !suggestions.is_empty() {
+                        let (down, up, enter, escape) = ui.input(|input| {
+                            (
+                                input.key_pressed(egui::Key::ArrowDown),
+                                input.key_pressed(egui::Key::ArrowUp),
+                                input.key_pressed(egui::Key::Enter),
+                                input.key_pressed(egui::Key::Escape),
+                            )
+                        });
+                        if down {
+                            self.autocomplete_index =
+                                (self.autocomplete_index + 1) % suggestions.len();
+                        }
+                        if up {
+                            self.autocomplete_index = if self.autocomplete_index == 0 {
+                                suggestions.len() - 1
+                            } else {
+                                self.autocomplete_index - 1
+                            };
+                        }
+                        if escape {
+                            self.autocomplete_suppressed = true;
+                        }
+                        if enter {
+                            let index = self.autocomplete_index.min(suggestions.len() - 1);
+                            if let Some(context) = &autocomplete {
+                                self.search_query = apply_autocomplete(
+                                    &self.search_query,
+                                    context,
+                                    &suggestions[index].label,
+                                );
+                            }
+                            self.autocomplete_index = 0;
+                            self.trigger_search();
+                            applied_suggestion = true;
+                        }
+                    }
+
+                    if let Some(context) = &autocomplete
+                        && !self.autocomplete_suppressed
+                    {
+                        let popup_pos = resp.rect.left_bottom() + egui::vec2(0.0, 2.0);
+                        egui::Area::new(egui::Id::new("uv_search_autocomplete"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(popup_pos)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                    ui.set_min_width(resp.rect.width().max(240.0));
+                                    if suggestions.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Nenhum valor existente para {}:{}",
+                                                match context.kind {
+                                                    AutocompleteKind::Tag => "tag",
+                                                    AutocompleteKind::Person => "pessoa",
+                                                },
+                                                context.prefix
+                                            ))
+                                            .small()
+                                            .color(theme.colors.text_muted),
+                                        );
+                                    } else {
+                                        for (index, suggestion) in suggestions.iter().enumerate() {
+                                            let selected = index
+                                                == self
+                                                    .autocomplete_index
+                                                    .min(suggestions.len() - 1);
+                                            let label = format!(
+                                                "{}  ({} mídia(s))",
+                                                suggestion.label, suggestion.count
+                                            );
+                                            if ui.selectable_label(selected, label).clicked() {
+                                                picked_suggestion = Some(index);
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                    if let Some(index) = picked_suggestion
+                        && let Some(context) = &autocomplete
+                        && let Some(suggestion) = suggestions.get(index)
+                    {
+                        self.search_query = apply_autocomplete(
+                            &self.search_query,
+                            context,
+                            &suggestion.label,
+                        );
+                        self.autocomplete_index = 0;
+                        self.trigger_search();
+                        applied_suggestion = true;
+                    }
+                    if !applied_suggestion
+                        && resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
                         self.trigger_search();
                     }
 
@@ -2874,6 +3268,8 @@ impl UltraVisionGui {
                     });
                 }
 
+                self.render_facets_panel(ui);
+
                 if let Some(pid) = self.active_person_filter {
                     ui.separator();
                     let pname = self
@@ -2936,6 +3332,62 @@ impl UltraVisionGui {
                     });
                 }
             });
+    }
+
+    /// F5.7: whole-library facet panel. Clicking a value appends its filter token to the query.
+    fn render_facets_panel(&mut self, ui: &mut egui::Ui) {
+        self.ensure_facets();
+        if self.facets.is_empty() {
+            return;
+        }
+        let theme = self.theme;
+        let facets = self.facets.clone();
+        ui.separator();
+        ui.label(
+            RichText::new("FACETAS (biblioteca inteira)")
+                .small()
+                .strong()
+                .color(theme.colors.text_muted),
+        )
+        .on_hover_text(
+            "Contagens de toda a biblioteca (não apenas da página carregada). Clique para aplicar o filtro sem digitar.",
+        );
+
+        let mut clicked: Option<FacetValue> = None;
+        let groups = [
+            ("🏷 Tags", facets.tags.clone(), "uv_facet_tags", true),
+            (
+                "👤 Pessoas",
+                facets.people.clone(),
+                "uv_facet_people",
+                false,
+            ),
+            ("📅 Anos", facets.years.clone(), "uv_facet_years", false),
+        ];
+        for (title, values, salt, default_open) in groups {
+            egui::CollapsingHeader::new(format!("{title} ({})", values.len()))
+                .id_salt(salt)
+                .default_open(default_open)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(format!("{salt}_scroll"))
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            for facet in &values {
+                                let active = query_has_facet(&self.search_query, facet);
+                                let label = format!("{} ({})", facet.label, facet.count);
+                                if ui.selectable_label(active, label).clicked() {
+                                    clicked = Some(facet.clone());
+                                }
+                            }
+                        });
+                });
+        }
+        if let Some(facet) = clicked {
+            self.search_query = facet_query_after_click(&self.search_query, &facet);
+            self.autocomplete_suppressed = false;
+            self.trigger_search();
+        }
     }
 
     fn render_right_inspector(&mut self, ctx: &egui::Context) {
@@ -7976,5 +8428,225 @@ mod tests {
         assert!(center.active_toasts(10).is_empty());
         assert_eq!(center.len(), 1);
         assert!(center.history().next().is_some_and(|entry| entry.dismissed));
+    }
+
+    // -----------------------------------------------------------------------
+    // F5.7 — facets and autocomplete
+    // -----------------------------------------------------------------------
+
+    fn facet_asset(
+        id: AssetId,
+        tags: Vec<TagId>,
+        people: Vec<PersonId>,
+        captured_ms: i64,
+    ) -> CatalogAsset {
+        CatalogAsset {
+            id,
+            tags,
+            people,
+            captured_at_ms: Some(captured_ms),
+            modified_at_ms: captured_ms,
+            ..CatalogAsset::default()
+        }
+    }
+
+    #[test]
+    fn facets_count_tags_people_and_years() {
+        let tags: HashMap<TagId, String> = [(1, "praia".to_owned()), (2, "família".to_owned())]
+            .into_iter()
+            .collect();
+        let people: HashMap<PersonId, String> = [(10, "Ana".to_owned()), (20, "Bruno".to_owned())]
+            .into_iter()
+            .collect();
+        let assets = vec![
+            facet_asset(1, vec![1], vec![10], 1_704_067_200_000),
+            facet_asset(2, vec![1, 2], vec![10, 20], 1_704_067_200_000),
+            facet_asset(3, vec![2], vec![], 1_735_689_600_000),
+        ];
+        let facets = compute_facets(&assets, &tags, &people);
+        let tag_count = |name: &str| {
+            facets
+                .tags
+                .iter()
+                .find(|facet| facet.label == name)
+                .map(|facet| facet.count)
+        };
+        assert_eq!(tag_count("praia"), Some(2));
+        assert_eq!(tag_count("família"), Some(2));
+        let person_count = |name: &str| {
+            facets
+                .people
+                .iter()
+                .find(|facet| facet.label == name)
+                .map(|facet| facet.count)
+        };
+        assert_eq!(person_count("Ana"), Some(2));
+        assert_eq!(person_count("Bruno"), Some(1));
+        let year = |value: &str| {
+            facets
+                .years
+                .iter()
+                .find(|facet| facet.label == value)
+                .map(|facet| facet.count)
+        };
+        assert_eq!(year("2024"), Some(2));
+        assert_eq!(year("2025"), Some(1));
+        // Values not present in the catalog maps are never invented.
+        let empty_tags: HashMap<TagId, String> = HashMap::new();
+        let no_names = compute_facets(&assets, &empty_tags, &people);
+        assert!(no_names.tags.is_empty());
+    }
+
+    #[test]
+    fn facets_are_ordered_by_count_then_name() {
+        let tags: HashMap<TagId, String> = [
+            (1, "beta".to_owned()),
+            (2, "alfa".to_owned()),
+            (3, "gama".to_owned()),
+            (4, "delta".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let assets = vec![
+            facet_asset(1, vec![1, 2, 3], vec![], 1_704_067_200_000),
+            facet_asset(2, vec![1, 2, 4], vec![], 1_704_067_200_000),
+            facet_asset(3, vec![1, 4], vec![], 1_704_067_200_000),
+        ];
+        let facets = compute_facets(&assets, &tags, &HashMap::new());
+        let labels: Vec<&str> = facets
+            .tags
+            .iter()
+            .map(|facet| facet.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["beta", "alfa", "delta", "gama"]);
+    }
+
+    #[test]
+    fn clicking_a_facet_applies_and_toggles_its_filter() {
+        let tag = FacetValue {
+            kind: FacetKind::Tag,
+            key: 1,
+            label: "praia".to_owned(),
+            count: 3,
+        };
+        assert_eq!(facet_query_after_click("", &tag), "tag:praia");
+        assert_eq!(
+            facet_query_after_click("céu azul", &tag),
+            "céu azul tag:praia"
+        );
+        assert_eq!(
+            facet_query_after_click("céu azul tag:praia", &tag),
+            "céu azul"
+        );
+        assert!(query_has_facet("tag:praia", &tag));
+        assert!(!query_has_facet("tag:praia2", &tag));
+
+        let person = FacetValue {
+            kind: FacetKind::Person,
+            key: 10,
+            label: "Ana".to_owned(),
+            count: 1,
+        };
+        assert_eq!(facet_query_after_click("", &person), "pessoa:Ana");
+
+        let year = FacetValue {
+            kind: FacetKind::Year,
+            key: 2024,
+            label: "2024".to_owned(),
+            count: 2,
+        };
+        assert_eq!(facet_query_after_click("", &year), "ano:2024");
+    }
+
+    #[test]
+    fn autocomplete_detects_tag_and_person_prefixes() {
+        let tag = autocomplete_context("praia tag:pa").expect("tag context");
+        assert_eq!(tag.kind, AutocompleteKind::Tag);
+        assert_eq!(tag.prefix, "pa");
+
+        let person = autocomplete_context("pessoa:An").expect("person context");
+        assert_eq!(person.kind, AutocompleteKind::Person);
+        assert_eq!(person.prefix, "An");
+
+        let hash = autocomplete_context("#pr").expect("hash context");
+        assert_eq!(hash.kind, AutocompleteKind::Tag);
+        assert_eq!(hash.prefix, "pr");
+
+        let at = autocomplete_context("@An").expect("at context");
+        assert_eq!(at.kind, AutocompleteKind::Person);
+
+        assert!(autocomplete_context("praia").is_none());
+        assert!(autocomplete_context("").is_none());
+        // A trailing space closes the context: the token is complete.
+        assert!(autocomplete_context("tag:praia ").is_none());
+    }
+
+    #[test]
+    fn autocomplete_suggests_only_existing_values_by_prefix() {
+        let facets = Facets {
+            tags: vec![
+                FacetValue {
+                    kind: FacetKind::Tag,
+                    key: 1,
+                    label: "praia".to_owned(),
+                    count: 3,
+                },
+                FacetValue {
+                    kind: FacetKind::Tag,
+                    key: 2,
+                    label: "prado".to_owned(),
+                    count: 1,
+                },
+                FacetValue {
+                    kind: FacetKind::Tag,
+                    key: 3,
+                    label: "montanha".to_owned(),
+                    count: 5,
+                },
+            ],
+            people: vec![FacetValue {
+                kind: FacetKind::Person,
+                key: 10,
+                label: "Ana".to_owned(),
+                count: 2,
+            }],
+            years: Vec::new(),
+        };
+        let tags = facet_suggestions(&facets, AutocompleteKind::Tag, "pr", 8);
+        let labels: Vec<&str> = tags.iter().map(|facet| facet.label.as_str()).collect();
+        assert_eq!(labels, vec!["praia", "prado"]);
+        assert!(
+            facet_suggestions(&facets, AutocompleteKind::Tag, "zzz", 8).is_empty(),
+            "an unknown prefix must not invent values"
+        );
+        let people = facet_suggestions(&facets, AutocompleteKind::Person, "an", 8);
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].label, "Ana");
+        // Accent-insensitive prefix matching.
+        let accented = FacetValue {
+            kind: FacetKind::Tag,
+            key: 4,
+            label: "Praia Grande".to_owned(),
+            count: 1,
+        };
+        let accented_facets = Facets {
+            tags: vec![accented],
+            ..Facets::default()
+        };
+        assert_eq!(
+            facet_suggestions(&accented_facets, AutocompleteKind::Tag, "prá", 8).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn applying_autocomplete_replaces_only_the_typed_token() {
+        let context = autocomplete_context("céu azul tag:pr").expect("tag context");
+        assert_eq!(
+            apply_autocomplete("céu azul tag:pr", &context, "praia"),
+            "céu azul tag:praia "
+        );
+        let context = autocomplete_context("@An").expect("person context");
+        assert_eq!(apply_autocomplete("@An", &context, "Ana"), "pessoa:Ana ");
     }
 }
