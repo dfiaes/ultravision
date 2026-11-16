@@ -609,6 +609,244 @@ pub fn run_desktop_app() -> eframe::Result {
     )
 }
 
+/// Previous/next media around `current` in the filtered order (F5.10).
+#[must_use]
+pub fn viewer_neighbours(ids: &[AssetId], current: AssetId) -> (Option<AssetId>, Option<AssetId>) {
+    let Some(index) = ids.iter().position(|id| *id == current) else {
+        return (None, None);
+    };
+    (
+        index
+            .checked_sub(1)
+            .and_then(|previous| ids.get(previous))
+            .copied(),
+        ids.get(index + 1).copied(),
+    )
+}
+
+/// Rendered image size for a viewer zoom factor (`<= 0.0` means fit-to-viewport).
+#[must_use]
+pub fn viewer_display_size(zoom: f32, orig: Vec2, viewport: Vec2) -> Vec2 {
+    let (width, height) = calculate_photo_display_size(
+        viewport.x,
+        viewport.y,
+        orig.x.max(1.0) as u32,
+        orig.y.max(1.0) as u32,
+        zoom,
+    );
+    Vec2::new(width, height)
+}
+
+/// Keeps the image from being dragged completely out of the viewport (F5.10).
+///
+/// When the image is smaller than the viewport it is centered (pan zero); otherwise the pan is
+/// clamped so at least half of the viewport always overlaps real image pixels.
+#[must_use]
+pub fn clamp_viewer_pan(pan: Vec2, display: Vec2, viewport: Vec2) -> Vec2 {
+    let max_x = ((display.x - viewport.x) * 0.5).max(0.0);
+    let max_y = ((display.y - viewport.y) * 0.5).max(0.0);
+    Vec2::new(pan.x.clamp(-max_x, max_x), pan.y.clamp(-max_y, max_y))
+}
+
+/// Cursor-anchored zoom math (F5.10).
+///
+/// The image point under `cursor` stays under the cursor after the zoom: the returned pan is the
+/// offset that preserves `(cursor - center - pan) / display` before and after the scale change.
+/// `scroll_delta > 0` zooms in; the result is clamped to the photo zoom limits and the pan is
+/// clamped to the viewport.
+#[must_use]
+pub fn zoom_at_cursor(
+    zoom: f32,
+    pan: Vec2,
+    cursor: egui::Pos2,
+    center: egui::Pos2,
+    scroll_delta: f32,
+    orig: Vec2,
+    viewport: Vec2,
+) -> (f32, Vec2) {
+    let current = viewer_display_size(zoom, orig, viewport);
+    let factor = (scroll_delta * 0.0015).exp();
+    let next_zoom = if zoom <= 0.0 {
+        // Fit mode has no meaningful "factor": derive it from the fit scale.
+        clamp_photo_zoom((current.x * factor / orig.x.max(1.0)).max(f32::MIN_POSITIVE))
+    } else {
+        clamp_photo_zoom(zoom * factor)
+    };
+    let next_display = viewer_display_size(next_zoom, orig, viewport);
+    let anchor = Vec2::new(
+        (cursor.x - center.x - pan.x) / current.x.max(1.0),
+        (cursor.y - center.y - pan.y) / current.y.max(1.0),
+    );
+    let next_pan = Vec2::new(
+        cursor.x - center.x - anchor.x * next_display.x,
+        cursor.y - center.y - anchor.y * next_display.y,
+    );
+    (
+        next_zoom,
+        clamp_viewer_pan(next_pan, next_display, viewport),
+    )
+}
+
+/// Small LRU order used by the viewer prefetch cache (F5.10).
+#[derive(Clone, Debug)]
+pub struct LruOrder {
+    order: VecDeque<AssetId>,
+    capacity: usize,
+}
+
+impl LruOrder {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Marks `id` as most recently used when present.
+    pub fn touch(&mut self, id: AssetId) {
+        if let Some(index) = self.order.iter().position(|existing| *existing == id)
+            && let Some(existing) = self.order.remove(index)
+        {
+            self.order.push_back(existing);
+        }
+    }
+
+    /// Inserts `id` as most recently used and returns the evicted id, if any.
+    pub fn insert(&mut self, id: AssetId) -> Option<AssetId> {
+        if self.order.contains(&id) {
+            self.touch(id);
+            return None;
+        }
+        self.order.push_back(id);
+        if self.order.len() > self.capacity {
+            self.order.pop_front()
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn contains(&self, id: AssetId) -> bool {
+        self.order.contains(&id)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+struct ViewerPrefetchRequest {
+    asset: AssetId,
+    path: PathBuf,
+}
+
+struct ViewerPrefetchResponse {
+    asset: AssetId,
+    image: Option<ColorImage>,
+}
+
+/// Background LRU cache of neighbour previews for the viewer (F5.10).
+///
+/// Decoding happens on a worker thread; the UI only uploads finished textures when it polls, so
+/// switching media never blocks on `image::open`.
+struct ViewerCache {
+    req_tx: Sender<ViewerPrefetchRequest>,
+    resp_rx: Receiver<ViewerPrefetchResponse>,
+    entries: HashMap<AssetId, (TextureHandle, Vec2)>,
+    lru: LruOrder,
+    in_flight: HashSet<AssetId>,
+}
+
+impl ViewerCache {
+    fn new(ctx: egui::Context, capacity: usize) -> Self {
+        let (req_tx, req_rx) = flume::unbounded::<ViewerPrefetchRequest>();
+        let (resp_tx, resp_rx) = flume::unbounded::<ViewerPrefetchResponse>();
+        for worker in 0..2 {
+            let req_rx = req_rx.clone();
+            let resp_tx = resp_tx.clone();
+            let ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("uv-viewer-prefetch-{worker}"))
+                .spawn(move || {
+                    while let Ok(req) = req_rx.recv() {
+                        let image = image::open(&req.path).ok().map(|image| {
+                            let rgba = image.to_rgba8();
+                            let (width, height) = rgba.dimensions();
+                            let max_edge = width.max(height);
+                            let rgba = if max_edge > 2048 {
+                                image::imageops::resize(
+                                    &rgba,
+                                    (width as u64 * 2048 / max_edge as u64) as u32,
+                                    (height as u64 * 2048 / max_edge as u64) as u32,
+                                    image::imageops::FilterType::Triangle,
+                                )
+                            } else {
+                                rgba
+                            };
+                            ColorImage::from_rgba_unmultiplied(
+                                [rgba.width() as usize, rgba.height() as usize],
+                                rgba.as_raw(),
+                            )
+                        });
+                        let _ = resp_tx.send(ViewerPrefetchResponse {
+                            asset: req.asset,
+                            image,
+                        });
+                        ctx.request_repaint();
+                    }
+                });
+        }
+        Self {
+            req_tx,
+            resp_rx,
+            entries: HashMap::new(),
+            lru: LruOrder::new(capacity),
+            in_flight: HashSet::new(),
+        }
+    }
+
+    fn request(&mut self, asset: AssetId, path: PathBuf) {
+        if self.entries.contains_key(&asset) || self.in_flight.contains(&asset) || !path.is_file() {
+            return;
+        }
+        self.in_flight.insert(asset);
+        let _ = self.req_tx.send(ViewerPrefetchRequest { asset, path });
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(response) = self.resp_rx.try_recv() {
+            self.in_flight.remove(&response.asset);
+            let Some(image) = response.image else {
+                continue;
+            };
+            let size = Vec2::new(image.size[0] as f32, image.size[1] as f32);
+            let texture = ctx.load_texture(
+                format!("viewer_prefetch_{}", response.asset),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            self.entries.insert(response.asset, (texture, size));
+            if let Some(evicted) = self.lru.insert(response.asset) {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    fn get(&mut self, asset: AssetId) -> Option<(TextureHandle, Vec2)> {
+        let (texture, size) = self.entries.get(&asset)?;
+        let value = (texture.clone(), *size);
+        self.lru.touch(asset);
+        Some(value)
+    }
+}
+
 struct PlayerModalState {
     asset_id: AssetId,
     controller: Option<VideoPlayerController>,
@@ -617,7 +855,12 @@ struct PlayerModalState {
     last_frame_ts: i64,
     last_tick: Instant,
     zoom_factor: f32,
-    is_maximized: bool,
+    /// F5.10: image offset in viewport pixels (zero centers the image).
+    pan: Vec2,
+    /// F5.10: native OS fullscreen, restored when the viewer closes.
+    is_fullscreen: bool,
+    /// F5.10: background neighbour previews (previous/next) with an LRU bound.
+    prefetch: Option<ViewerCache>,
     status_note: Option<String>,
     /// F5.11: transcript segment highlighted last frame, so the list only auto-scrolls on change.
     last_active_segment: Option<usize>,
@@ -2457,7 +2700,9 @@ impl UltraVisionGui {
             last_frame_ts: -1,
             last_tick: Instant::now(),
             zoom_factor: 0.0,
-            is_maximized: false,
+            pan: Vec2::ZERO,
+            is_fullscreen: false,
+            prefetch: None,
             status_note,
             last_active_segment: None,
         });
@@ -2469,6 +2714,8 @@ impl UltraVisionGui {
         modal.photo_texture = None;
         modal.last_frame_ts = -1;
         modal.last_tick = Instant::now();
+        modal.zoom_factor = 0.0;
+        modal.pan = Vec2::ZERO;
         modal.status_note = None;
         modal.last_active_segment = None;
 
@@ -2586,6 +2833,20 @@ impl UltraVisionGui {
         Some(cache.join(rel_str))
     }
 
+    /// File the viewer prefetch worker should decode for `asset` (F5.10).
+    ///
+    /// Prefers the 1024px derivative (cheap and already cached on disk) and falls back to the
+    /// original when no thumbnail exists.
+    fn viewer_prefetch_path(&self, asset: &CatalogAsset) -> PathBuf {
+        self.resolve_thumb_path(asset.thumb_1024_path.as_deref())
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                self.resolve_thumb_path(asset.thumb_256_path.as_deref())
+                    .filter(|path| path.is_file())
+            })
+            .unwrap_or_else(|| asset.path.clone())
+    }
+
     fn pick_and_add_folder(&mut self) {
         if let Some(folder) = rfd::FileDialog::new()
             .set_title("Selecionar Pasta de Fotos, Vídeos ou Áudios")
@@ -2653,8 +2914,14 @@ impl UltraVisionGui {
                 self.context_menu = None;
             } else if self.palette.open {
                 self.palette.open = false;
-            } else if self.player_modal.is_some() {
-                self.player_modal = None;
+            } else if let Some(modal) = self.player_modal.as_mut() {
+                // F5.10: Esc leaves native fullscreen before it closes the viewer.
+                if modal.is_fullscreen {
+                    modal.is_fullscreen = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                } else {
+                    self.player_modal = None;
+                }
             } else if !text_field_has_focus(ctx) {
                 // F5.3: Escape clears the grid selection when no panel/modal consumed it.
                 self.selected_assets.clear();
@@ -7488,9 +7755,12 @@ impl UltraVisionGui {
         let has_next = current_idx.is_some_and(|idx| idx + 1 < total_count);
 
         let wants_kb = ctx.wants_keyboard_input();
-        let f_pressed = !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::F));
-        if f_pressed {
-            modal.is_maximized = !modal.is_maximized;
+        // F5.10: F and F11 toggle native fullscreen; leaving it restores the previous window.
+        let fullscreen_pressed = !wants_kb
+            && ctx.input(|i| i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11));
+        if fullscreen_pressed {
+            modal.is_fullscreen = !modal.is_fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(modal.is_fullscreen));
         }
 
         let left_pressed = !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft));
@@ -7532,12 +7802,37 @@ impl UltraVisionGui {
             .find(|a| a.id == modal.asset_id)
             .cloned()
         else {
+            if modal.is_fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
             return;
         };
 
         let current_idx = filtered_ids.iter().position(|&id| id == modal.asset_id);
         let has_prev = current_idx.is_some_and(|idx| idx > 0);
         let has_next = current_idx.is_some_and(|idx| idx + 1 < total_count);
+
+        // F5.10: preload the previous/next media in the background and upload finished previews.
+        if modal.prefetch.is_none() {
+            modal.prefetch = Some(ViewerCache::new(ctx.clone(), 4));
+        }
+        if let Some(prefetch) = modal.prefetch.as_mut() {
+            prefetch.poll(ctx);
+        }
+        let (previous_id, next_id) = viewer_neighbours(&filtered_ids, modal.asset_id);
+        for neighbour in [previous_id, next_id].into_iter().flatten() {
+            if let Some(target) = self
+                .snapshot
+                .assets
+                .iter()
+                .find(|candidate| candidate.id == neighbour)
+            {
+                let path = self.viewer_prefetch_path(target);
+                if let Some(prefetch) = modal.prefetch.as_mut() {
+                    prefetch.request(neighbour, path);
+                }
+            }
+        }
 
         let mut keep_open = true;
         let title = format!("Visualizador & Player — {}", asset.file_name);
@@ -7546,7 +7841,7 @@ impl UltraVisionGui {
             .open(&mut keep_open)
             .collapsible(false);
 
-        if modal.is_maximized {
+        if modal.is_fullscreen {
             window = window
                 .fixed_pos(screen_rect.min)
                 .fixed_size(screen_rect.size())
@@ -7592,17 +7887,20 @@ impl UltraVisionGui {
 
                 ui.separator();
 
-                let max_label = if modal.is_maximized {
-                    "🗗 Restaurar (F)"
+                let max_label = if modal.is_fullscreen {
+                    "🗗 Restaurar (F/F11)"
                 } else {
-                    "⛶ Tela Cheia (F)"
+                    "⛶ Tela Cheia (F/F11)"
                 };
                 if ui
                     .button(max_label)
-                    .on_hover_text("Alternar modo tela cheia / maximizado (atalho: F)")
+                    .on_hover_text("Fullscreen nativo do sistema; Esc sai do fullscreen antes de fechar")
                     .clicked()
                 {
-                    modal.is_maximized = !modal.is_maximized;
+                    modal.is_fullscreen = !modal.is_fullscreen;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                        modal.is_fullscreen,
+                    ));
                 }
 
                 ui.separator();
@@ -7830,6 +8128,13 @@ impl UltraVisionGui {
                 });
             } else {
                 // High-resolution photo viewer (asset.path -> thumb_1024 -> thumb_256)
+                // F5.10: a prefetched neighbour texture is already decoded and ready.
+                if modal.photo_texture.is_none()
+                    && let Some((texture, _)) =
+                        modal.prefetch.as_mut().and_then(|cache| cache.get(asset.id))
+                {
+                    modal.photo_texture = Some(texture);
+                }
                 if modal.photo_texture.is_none() {
                     let mut opened_img = None;
                     if asset.path.is_file()
@@ -7875,6 +8180,7 @@ impl UltraVisionGui {
                         .clicked()
                     {
                         modal.zoom_factor = 0.0;
+                        modal.pan = Vec2::ZERO;
                     }
                     let is_1to1 = (modal.zoom_factor - 1.0).abs() < 0.01;
                     if ui
@@ -7883,6 +8189,7 @@ impl UltraVisionGui {
                         .clicked()
                     {
                         modal.zoom_factor = 1.0;
+                        modal.pan = Vec2::ZERO;
                     }
 
                     ui.label("Zoom:");
@@ -7900,6 +8207,7 @@ impl UltraVisionGui {
                         .changed()
                     {
                         modal.zoom_factor = clamp_photo_zoom(current_pct / 100.0);
+                        modal.pan = Vec2::ZERO;
                     }
 
                     if let (Some(w), Some(h)) = (asset.width, asset.height) {
@@ -7914,39 +8222,67 @@ impl UltraVisionGui {
 
                 if let Some(tex) = &modal.photo_texture {
                     let tex_size = tex.size_vec2();
-                    let orig_w = asset.width.unwrap_or(tex_size.x as u32);
-                    let orig_h = asset.height.unwrap_or(tex_size.y as u32);
-                    let container_size = ui.available_size();
-
-                    let (disp_w, disp_h) = calculate_photo_display_size(
-                        container_size.x,
-                        container_size.y,
-                        orig_w,
-                        orig_h,
-                        modal.zoom_factor,
+                    let orig = Vec2::new(
+                        asset.width.unwrap_or(tex_size.x as u32).max(1) as f32,
+                        asset.height.unwrap_or(tex_size.y as u32).max(1) as f32,
                     );
+                    let available = ui.available_size();
+                    let viewport = Vec2::new(available.x.max(64.0), available.y.max(64.0));
+                    let (rect, response) =
+                        ui.allocate_exact_size(viewport, egui::Sense::click_and_drag());
+                    let center = rect.center();
 
-                    egui::ScrollArea::both()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let img_widget =
-                                egui::Image::new(tex).fit_to_exact_size(Vec2::new(disp_w, disp_h));
-                            let resp = ui.add(img_widget);
+                    // F5.10: plain scroll zooms at the cursor, keeping that image point fixed.
+                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                    if response.hovered() && scroll_y.abs() > 0.1 {
+                        let cursor = ui
+                            .input(|i| i.pointer.hover_pos())
+                            .unwrap_or(center);
+                        let (zoom, pan) = zoom_at_cursor(
+                            modal.zoom_factor,
+                            modal.pan,
+                            cursor,
+                            center,
+                            scroll_y,
+                            orig,
+                            viewport,
+                        );
+                        modal.zoom_factor = zoom;
+                        modal.pan = pan;
+                        ctx.request_repaint();
+                    }
 
-                            // Ctrl+Scroll / Mouse wheel zoom over photo area
-                            let (scroll_y, ctrl_down) =
-                                ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl));
-                            if (ctrl_down || resp.hovered()) && scroll_y.abs() > 0.1 && ctrl_down {
-                                let old_factor = if modal.zoom_factor <= 0.0 {
-                                    (disp_w / (orig_w as f32).max(1.0)).clamp(0.5, 4.0)
-                                } else {
-                                    modal.zoom_factor
-                                };
-                                modal.zoom_factor =
-                                    clamp_photo_zoom(old_factor * (1.0 + scroll_y * 0.003));
-                                ctx.request_repaint();
-                            }
-                        });
+                    // F5.10: drag with the left or middle mouse button to pan.
+                    if response.dragged() {
+                        modal.pan += response.drag_delta();
+                    } else if response.hovered()
+                        && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle))
+                    {
+                        modal.pan += ui.input(|i| i.pointer.delta());
+                    }
+
+                    // F5.10: double click toggles 1:1 / fit.
+                    if response.double_clicked() {
+                        modal.zoom_factor = if modal.zoom_factor <= 0.0 { 1.0 } else { 0.0 };
+                        modal.pan = Vec2::ZERO;
+                    }
+
+                    let display = viewer_display_size(modal.zoom_factor, orig, viewport);
+                    modal.pan = clamp_viewer_pan(modal.pan, display, viewport);
+                    let image_rect = egui::Rect::from_center_size(center + modal.pan, display);
+                    ui.painter().with_clip_rect(rect).image(
+                        tex.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().text(
+                        rect.left_bottom() + egui::vec2(8.0, -6.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        "Arraste para mover · scroll amplia no cursor · duplo clique alterna 1:1/Ajustar",
+                        egui::FontId::proportional(11.0),
+                        self.theme.colors.text_muted,
+                    );
                 } else {
                     ui.label("Não foi possível decodificar a imagem para preview.");
                 }
@@ -7967,6 +8303,9 @@ impl UltraVisionGui {
 
         if keep_open {
             self.player_modal = Some(modal);
+        } else if modal.is_fullscreen {
+            // F5.10: leaving the viewer always restores the native window.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
     }
 
@@ -9061,6 +9400,73 @@ mod tests {
             score: 0.9,
         });
         assert_eq!(chip_jump(AssetKind::Video, &untimed), ChipJump::Open);
+    }
+
+    /// F5.10: previous/next follow the filtered order, with no wrap-around.
+    #[test]
+    fn viewer_neighbours_select_previous_and_next() {
+        let ids = vec![10, 20, 30];
+        assert_eq!(viewer_neighbours(&ids, 20), (Some(10), Some(30)));
+        assert_eq!(viewer_neighbours(&ids, 10), (None, Some(20)));
+        assert_eq!(viewer_neighbours(&ids, 30), (Some(20), None));
+        assert_eq!(viewer_neighbours(&ids, 99), (None, None));
+        assert_eq!(viewer_neighbours(&[], 10), (None, None));
+    }
+
+    /// F5.10: the image point under the cursor must not move when the wheel zooms.
+    #[test]
+    fn viewer_zoom_keeps_the_cursor_anchor() {
+        let orig = Vec2::new(1000.0, 500.0);
+        let viewport = Vec2::new(500.0, 500.0);
+        let center = egui::pos2(250.0, 250.0);
+        let cursor = egui::pos2(350.0, 250.0);
+
+        let before = viewer_display_size(0.0, orig, viewport);
+        let anchor_before = Vec2::new(
+            (cursor.x - center.x) / before.x,
+            (cursor.y - center.y) / before.y,
+        );
+        let (zoom, pan) = zoom_at_cursor(0.0, Vec2::ZERO, cursor, center, 200.0, orig, viewport);
+        assert!(zoom > 0.0, "fit mode must switch to an explicit zoom");
+        let after = viewer_display_size(zoom, orig, viewport);
+        let anchor_after = Vec2::new(
+            (cursor.x - center.x - pan.x) / after.x,
+            (cursor.y - center.y - pan.y) / after.y,
+        );
+        assert!((anchor_before.x - anchor_after.x).abs() < 1e-4);
+        assert!((anchor_before.y - anchor_after.y).abs() < 1e-4);
+        assert!(after.x > before.x, "positive scroll must zoom in");
+    }
+
+    /// F5.10: pan cannot push the image completely out of the viewport.
+    #[test]
+    fn viewer_pan_is_clamped_to_keep_the_image_visible() {
+        let display = Vec2::new(1000.0, 800.0);
+        let viewport = Vec2::new(500.0, 400.0);
+        assert_eq!(
+            clamp_viewer_pan(Vec2::new(900.0, -900.0), display, viewport),
+            Vec2::new(250.0, -200.0)
+        );
+        // A fit image is centered: no pan is allowed.
+        assert_eq!(
+            clamp_viewer_pan(Vec2::new(50.0, 50.0), Vec2::new(400.0, 300.0), viewport),
+            Vec2::ZERO
+        );
+    }
+
+    /// F5.10: the prefetch cache is bounded and evicts the least recently used neighbour.
+    #[test]
+    fn viewer_lru_evicts_the_least_recently_used() {
+        let mut lru = LruOrder::new(2);
+        assert_eq!(lru.insert(1), None);
+        assert_eq!(lru.insert(2), None);
+        lru.touch(1);
+        assert_eq!(lru.insert(3), Some(2));
+
+        assert!(lru.contains(1));
+        assert!(lru.contains(3));
+        assert!(!lru.contains(2));
+        assert_eq!(lru.len(), 2);
     }
 
     /// F5.6: repeated rows of the same channel at the same timestamp are one chip.
