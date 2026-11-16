@@ -86,13 +86,13 @@ O script [`installer/build-installer.ps1`](installer/build-installer.ps1) gera a
 | Offline CUDA | `dist\UltraVision-Setup-CUDA.exe` | 2.608,03 MB | Modelos + runtime CUDA 13/cuDNN 9 |
 | Online | `dist\UltraVision-Setup-Online.exe` | 20,86 MB | Instalador leve; baixa modelos no setup |
 
-Artefatos gerados em 2026-11-16 com a versão **1.0.1** (não assinados, D22):
+Artefatos gerados em 2026-11-16 com a versão **1.0.2** (não assinados, D22):
 
 | Arquivo | SHA-256 |
 |---|---|
-| `UltraVision-Setup.exe` | `7BC7B7A6AAEEDF84F200172E3813A686961A627A47698C02A17582C66DB22597` |
-| `UltraVision-Setup-CUDA.exe` | `88FA365EF0359C52842877BC173AC8FFD9086E84D649528F73EDFFFC9955EE82` |
-| `UltraVision-Setup-Online.exe` | `1F9FC89C6336F9C2C1C92B0A685CEAB259A6FAFA5AA9C1DF9935E844BDC0A024` |
+| `UltraVision-Setup.exe` | `86A93A0B45AE2FAAA5DA122F3AFD5E66B35013F60AF67B6640A1E0BBFED6A617` |
+| `UltraVision-Setup-CUDA.exe` | `45057FC4D0BAEE28ACA950B1A767220EBC30494F0E00E0380FD98DB6CF076BE3` |
+| `UltraVision-Setup-Online.exe` | `B80253B587DFDEB5E4F170239B358FFDA0C1D0231D09FAAD43CD3722F5A804F3` |
 
 ## Desenvolvimento e verificação
 

@@ -124,13 +124,13 @@ testes de keyset, matriz e concorrência. A linha de base da F3.1 também depend
 - Player: velocidade ≠ 1.0 reproduz sem áudio; fullscreen não é testável headless.
 - Instaladores v1.0.0 são **não assinados** (D22): o SmartScreen pode avisar.
 
-## Artefatos v1.0.1 (2026-11-16)
+## Artefatos v1.0.2 (2026-11-16)
 
 | Variante | Arquivo | Tamanho | SHA-256 |
 |---|---|---:|---|
-| Offline DirectML + CPU | `dist/UltraVision-Setup.exe` | 1.515,92 MB | `7BC7B7A6AAEEDF84F200172E3813A686961A627A47698C02A17582C66DB22597` |
-| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.608,03 MB | `88FA365EF0359C52842877BC173AC8FFD9086E84D649528F73EDFFFC9955EE82` |
-| Online | `dist/UltraVision-Setup-Online.exe` | 20,86 MB | `1F9FC89C6336F9C2C1C92B0A685CEAB259A6FAFA5AA9C1DF9935E844BDC0A024` |
+| Offline DirectML + CPU | `dist/UltraVision-Setup.exe` | 1.515,92 MB | `86A93A0B45AE2FAAA5DA122F3AFD5E66B35013F60AF67B6640A1E0BBFED6A617` |
+| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.608,03 MB | `45057FC4D0BAEE28ACA950B1A767220EBC30494F0E00E0380FD98DB6CF076BE3` |
+| Online | `dist/UltraVision-Setup-Online.exe` | 20,86 MB | `B80253B587DFDEB5E4F170239B358FFDA0C1D0231D09FAAD43CD3722F5A804F3` |
 
 Não assinados (D22): o SmartScreen pode avisar. Os instaladores preservam `%LOCALAPPDATA%\UltraVision`
 e atualizam versões anteriores in-place.
