@@ -461,6 +461,14 @@ pub enum AppEvent {
     AssetUpdated {
         asset: AssetId,
     },
+    /// One or more people merges were recorded and can be undone (F5.5).
+    ///
+    /// `merge_ids` are the `person_merges` ids (DB mode) or session ids (JSON mode) in the order
+    /// they were recorded, so the UI can offer "Desfazer" with the exact records of this action.
+    PersonMerged {
+        library: LibraryId,
+        merge_ids: Vec<i64>,
+    },
     /// A free-text custom tag was created or updated (F3.4).
     CustomTagSaved {
         library: LibraryId,

@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, Vec2,
@@ -14,7 +14,7 @@ use eframe::egui::{
 use flume::{Receiver, Sender};
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD,
-    Evidence, Moment, PersonId, SearchMode, SearchRequest, SearchToken, TagId, TsMs,
+    Evidence, LibraryId, Moment, PersonId, SearchMode, SearchRequest, SearchToken, TagId, TsMs,
 };
 
 use uv_ml::ExecutionProviderPreference;
@@ -614,6 +614,329 @@ struct CardContextMenu {
     pos: egui::Pos2,
 }
 
+// ---------------------------------------------------------------------------
+// F5.5 — notifications with severity, history and undo
+// ---------------------------------------------------------------------------
+
+/// How loud a notification is (F5.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationSeverity {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl NotificationSeverity {
+    pub const ALL: [Self; 4] = [Self::Info, Self::Success, Self::Warning, Self::Error];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Info => "Info",
+            Self::Success => "Sucesso",
+            Self::Warning => "Aviso",
+            Self::Error => "Erro",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Info => "ℹ",
+            Self::Success => "✓",
+            Self::Warning => "⚠",
+            Self::Error => "✖",
+        }
+    }
+
+    fn color(self, theme: &ThemeTokens) -> Color32 {
+        match self {
+            Self::Info => theme.colors.accent,
+            Self::Success => theme.colors.success,
+            Self::Warning => theme.colors.warning,
+            Self::Error => theme.colors.danger,
+        }
+    }
+}
+
+/// Inverse action kept by the notification center so a user action can be undone (F5.5).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UndoAction {
+    /// Restores the previous rating of every asset the action changed.
+    Rating { previous: Vec<(AssetId, i32)> },
+    /// Restores the previous favorite state of every asset the action changed.
+    Favorite { previous: Vec<(AssetId, bool)> },
+    /// Inverts a tag add (`added: true`) or a tag removal (`added: false`).
+    Tags {
+        changes: Vec<(AssetId, TagId)>,
+        added: bool,
+    },
+    /// Undoes one or more recorded people merges.
+    Merge {
+        library: LibraryId,
+        merge_ids: Vec<i64>,
+    },
+}
+
+impl UndoAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Rating { .. } => "nota",
+            Self::Favorite { .. } => "favorito",
+            Self::Tags { .. } => "tags",
+            Self::Merge { .. } => "fusão de pessoas",
+        }
+    }
+
+    /// Commands that restore the previous state, newest merge first.
+    pub fn commands(&self) -> Vec<AppCommand> {
+        match self {
+            Self::Rating { previous } => previous
+                .iter()
+                .map(|(asset, rating)| AppCommand::SetRating {
+                    asset: *asset,
+                    rating: *rating,
+                })
+                .collect(),
+            Self::Favorite { previous } => {
+                let mut favorites = Vec::new();
+                let mut unfavorites = Vec::new();
+                for (asset, favorite) in previous {
+                    if *favorite {
+                        favorites.push(*asset);
+                    } else {
+                        unfavorites.push(*asset);
+                    }
+                }
+                let mut commands = Vec::new();
+                if !favorites.is_empty() {
+                    commands.push(AppCommand::SetFavoriteMany {
+                        assets: favorites,
+                        favorite: true,
+                    });
+                }
+                if !unfavorites.is_empty() {
+                    commands.push(AppCommand::SetFavoriteMany {
+                        assets: unfavorites,
+                        favorite: false,
+                    });
+                }
+                commands
+            }
+            Self::Tags { changes, added } => {
+                let mut by_tag: HashMap<TagId, Vec<AssetId>> = HashMap::new();
+                for (asset, tag) in changes {
+                    by_tag.entry(*tag).or_default().push(*asset);
+                }
+                by_tag
+                    .into_iter()
+                    .map(|(tag, assets)| {
+                        if *added {
+                            AppCommand::UntagAssets { assets, tag }
+                        } else {
+                            AppCommand::TagAssets { assets, tag }
+                        }
+                    })
+                    .collect()
+            }
+            Self::Merge { library, merge_ids } => merge_ids
+                .iter()
+                .rev()
+                .map(|merge_id| AppCommand::UndoMerge {
+                    library: library.clone(),
+                    merge_id: *merge_id,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Notification {
+    pub id: u64,
+    pub severity: NotificationSeverity,
+    pub message: String,
+    /// UTC milliseconds, for the "HH:MM:SS" timestamp in the history.
+    pub at_ms: i64,
+    /// Monotonic clock used for the toast lifetime.
+    pub at: Instant,
+    /// Undo entry referenced by this notification, when one exists.
+    pub undo: Option<u64>,
+    pub dismissed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct UndoEntry {
+    id: u64,
+    action: UndoAction,
+}
+
+/// Bounded in-memory notification history plus the LIFO undo stack (F5.5).
+///
+/// Persistence is intentionally out of scope: closing the app drops the history and the undo
+/// stack. Actions that change data keep their inverse snapshot until the entry is undone or the
+/// stack is trimmed (50 entries).
+#[derive(Debug)]
+pub struct NotificationCenter {
+    entries: VecDeque<Notification>,
+    undo: VecDeque<UndoEntry>,
+    next_notification_id: u64,
+    next_undo_id: u64,
+}
+
+/// Maximum number of notifications kept in the history (F5.5).
+pub const NOTIFICATION_HISTORY_LIMIT: usize = 50;
+/// Maximum number of undo entries kept in the LIFO stack (F5.5).
+pub const UNDO_STACK_LIMIT: usize = 50;
+/// How long a toast stays on screen; the history keeps the entry regardless.
+const TOAST_LIFETIME: Duration = Duration::from_secs(12);
+
+impl Default for NotificationCenter {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            undo: VecDeque::new(),
+            next_notification_id: 1,
+            next_undo_id: 1,
+        }
+    }
+}
+
+impl NotificationCenter {
+    pub fn push(&mut self, severity: NotificationSeverity, message: impl Into<String>) -> u64 {
+        self.push_internal(severity, message.into(), None)
+    }
+
+    /// Pushes a notification that carries an inverse action ("Desfazer").
+    pub fn push_with_undo(
+        &mut self,
+        severity: NotificationSeverity,
+        message: impl Into<String>,
+        action: UndoAction,
+    ) -> u64 {
+        let undo_id = self.next_undo_id;
+        self.next_undo_id += 1;
+        self.undo.push_back(UndoEntry {
+            id: undo_id,
+            action,
+        });
+        while self.undo.len() > UNDO_STACK_LIMIT {
+            self.undo.pop_front();
+        }
+        self.push_internal(severity, message.into(), Some(undo_id))
+    }
+
+    fn push_internal(
+        &mut self,
+        severity: NotificationSeverity,
+        message: String,
+        undo: Option<u64>,
+    ) -> u64 {
+        let id = self.next_notification_id;
+        self.next_notification_id += 1;
+        self.entries.push_back(Notification {
+            id,
+            severity,
+            message,
+            at_ms: unix_now_ms(),
+            at: Instant::now(),
+            undo,
+            dismissed: false,
+        });
+        while self.entries.len() > NOTIFICATION_HISTORY_LIMIT {
+            self.entries.pop_front();
+        }
+        id
+    }
+
+    /// Hides one notification from the toast area. The history keeps it.
+    pub fn dismiss(&mut self, id: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.dismissed = true;
+        }
+    }
+
+    /// Undoes the action attached to `notification_id`, if it is still in the stack.
+    pub fn undo_for(&mut self, notification_id: u64) -> Option<UndoAction> {
+        let undo_id = self
+            .entries
+            .iter()
+            .find(|entry| entry.id == notification_id)?
+            .undo?;
+        let position = self.undo.iter().position(|entry| entry.id == undo_id)?;
+        let entry = self.undo.remove(position)?;
+        if let Some(notification) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == notification_id)
+        {
+            notification.undo = None;
+            notification.dismissed = true;
+        }
+        Some(entry.action)
+    }
+
+    /// Pops the most recent undo entry (LIFO). Used by Ctrl+Z and the global undo button.
+    pub fn pop_undo(&mut self) -> Option<UndoAction> {
+        let entry = self.undo.pop_back()?;
+        for notification in &mut self.entries {
+            if notification.undo == Some(entry.id) {
+                notification.undo = None;
+                notification.dismissed = true;
+            }
+        }
+        Some(entry.action)
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Newest first, including dismissed entries (history view).
+    pub fn history(&self) -> impl DoubleEndedIterator<Item = &Notification> {
+        self.entries.iter().rev()
+    }
+
+    /// Newest first, excluding dismissed and expired entries (toast view).
+    pub fn active_toasts(&self, max: usize) -> Vec<&Notification> {
+        let mut toasts: Vec<&Notification> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| !entry.dismissed && entry.at.elapsed() < TOAST_LIFETIME)
+            .take(max)
+            .collect();
+        toasts.truncate(max);
+        toasts
+    }
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// "HH:MM:SS" for a notification timestamp (UTC), without inventing a local timezone.
+pub fn format_notification_time(at_ms: i64) -> String {
+    let seconds = at_ms.div_euclid(1000);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60
+    )
+}
+
 pub struct UltraVisionGui {
     service: AppService,
     snapshot: UiSnapshot,
@@ -662,6 +985,9 @@ pub struct UltraVisionGui {
     /// F4.6: live stage/rate/ETA of the running scan, mirrored from `UiSnapshot::progress`.
     scan_progress: ProgressView,
     toast_message: Option<(String, Instant)>,
+    /// F5.5: severity, bounded history and the LIFO undo stack.
+    notifications: NotificationCenter,
+    show_notifications: bool,
     /// F5.4: card whose context menu is open and where it was invoked.
     context_menu: Option<CardContextMenu>,
     /// F5.4: "buscar similares" result set currently shown in the grid.
@@ -752,6 +1078,8 @@ impl UltraVisionGui {
             pending_scroll_offset: None,
             scan_progress: ProgressView::default(),
             toast_message: None,
+            notifications: NotificationCenter::default(),
+            show_notifications: false,
             context_menu: None,
             similar_to: None,
             tag_draft: String::new(),
@@ -782,25 +1110,75 @@ impl UltraVisionGui {
         self.toast_message = Some((msg.into(), Instant::now()));
     }
 
-    /// Sets the same rating on the selection (F5.4).
-    fn set_rating_many(&mut self, assets: Vec<AssetId>, rating: i32) {
-        if assets.is_empty() {
-            return;
-        }
-        let _ = self.service.send(AppCommand::SetRatingMany {
-            assets,
-            rating: rating.clamp(0, 5),
-        });
+    fn notify(&mut self, severity: NotificationSeverity, message: impl Into<String>) -> u64 {
+        self.notifications.push(severity, message)
     }
 
-    /// Sets an explicit favorite state on the selection (F5.4).
-    fn set_favorite_many(&mut self, assets: Vec<AssetId>, favorite: bool) {
-        if assets.is_empty() {
+    /// Sets a rating and keeps the inverse snapshot for the notification undo (F5.5).
+    fn set_rating_many(&mut self, assets: Vec<AssetId>, rating: i32) {
+        let rating = rating.clamp(0, 5);
+        let previous: Vec<(AssetId, i32)> = assets
+            .iter()
+            .filter_map(|id| self.find_asset(*id).map(|asset| (*id, asset.rating)))
+            .filter(|(_, previous)| *previous != rating)
+            .collect();
+        if previous.is_empty() {
+            self.notify(
+                NotificationSeverity::Info,
+                "Nenhuma nota alterada (as mídias já estavam nesse valor).",
+            );
             return;
         }
-        let _ = self
-            .service
-            .send(AppCommand::SetFavoriteMany { assets, favorite });
+        let changed: Vec<AssetId> = previous.iter().map(|(id, _)| *id).collect();
+        let _ = self.service.send(AppCommand::SetRatingMany {
+            assets: changed.clone(),
+            rating,
+        });
+        let message = if changed.len() == 1 {
+            format!("Nota definida como {rating}★.")
+        } else {
+            format!("Nota {rating}★ aplicada a {} mídias.", changed.len())
+        };
+        self.notifications.push_with_undo(
+            NotificationSeverity::Success,
+            message,
+            UndoAction::Rating { previous },
+        );
+    }
+
+    /// Sets an explicit favorite state on many assets, with undo (F5.5).
+    fn set_favorite_many(&mut self, assets: Vec<AssetId>, favorite: bool) {
+        let previous: Vec<(AssetId, bool)> = assets
+            .iter()
+            .filter_map(|id| self.find_asset(*id).map(|asset| (*id, asset.favorite)))
+            .filter(|(_, previous)| *previous != favorite)
+            .collect();
+        if previous.is_empty() {
+            self.notify(
+                NotificationSeverity::Info,
+                if favorite {
+                    "As mídias selecionadas já são favoritas."
+                } else {
+                    "As mídias selecionadas já não são favoritas."
+                },
+            );
+            return;
+        }
+        let changed: Vec<AssetId> = previous.iter().map(|(id, _)| *id).collect();
+        let _ = self.service.send(AppCommand::SetFavoriteMany {
+            assets: changed.clone(),
+            favorite,
+        });
+        let message = if favorite {
+            format!("{} mídia(s) marcada(s) como favorita(s).", changed.len())
+        } else {
+            format!("{} mídia(s) desmarcada(s) como favorita(s).", changed.len())
+        };
+        self.notifications.push_with_undo(
+            NotificationSeverity::Success,
+            message,
+            UndoAction::Favorite { previous },
+        );
     }
 
     /// Toggles the favorite state: a fully favorite selection is cleared, anything else is set.
@@ -811,18 +1189,47 @@ impl UltraVisionGui {
         self.set_favorite_many(assets, !all_favorite);
     }
 
-    /// Adds one existing tag to the selection (F5.4).
+    /// Adds one existing tag to many assets, keeping the inverse for undo (F5.5).
     fn add_tag_many(&mut self, assets: Vec<AssetId>, tag: TagId) {
-        if assets.is_empty() {
+        let name = self
+            .snapshot
+            .tags
+            .get(&tag)
+            .cloned()
+            .unwrap_or_else(|| format!("#{tag}"));
+        let changes: Vec<(AssetId, TagId)> = assets
+            .iter()
+            .filter(|id| {
+                self.find_asset(**id)
+                    .is_some_and(|asset| !asset.tags.contains(&tag))
+            })
+            .map(|id| (*id, tag))
+            .collect();
+        if changes.is_empty() {
+            self.notify(
+                NotificationSeverity::Info,
+                format!("A tag #{name} já estava aplicada."),
+            );
             return;
         }
-        let _ = self.service.send(AppCommand::TagAssets { assets, tag });
+        let ids: Vec<AssetId> = changes.iter().map(|(id, _)| *id).collect();
+        let _ = self
+            .service
+            .send(AppCommand::TagAssets { assets: ids, tag });
+        self.notifications.push_with_undo(
+            NotificationSeverity::Success,
+            format!("Tag #{name} aplicada a {} mídia(s).", changes.len()),
+            UndoAction::Tags {
+                changes,
+                added: true,
+            },
+        );
     }
 
-    /// Creates the tag when needed and applies it to the selection (F5.4).
+    /// Creates the tag when needed and applies it to `assets`, with undo (F5.5).
     fn add_tag_by_name_many(&mut self, assets: Vec<AssetId>, name: &str) {
         let name = name.trim();
-        if name.is_empty() || assets.is_empty() {
+        if name.is_empty() {
             return;
         }
         let existing = self
@@ -841,15 +1248,70 @@ impl UltraVisionGui {
             // the next id, which is exactly what the snapshot predicts here.
             self.snapshot.tags.keys().max().copied().unwrap_or(0) + 1
         };
-        self.add_tag_many(assets, tag);
-    }
-
-    /// Removes one tag from the selection (F5.4).
-    fn remove_tag_many(&mut self, assets: Vec<AssetId>, tag: TagId) {
-        if assets.is_empty() {
+        let changes: Vec<(AssetId, TagId)> = assets
+            .iter()
+            .filter(|id| {
+                self.find_asset(**id)
+                    .is_some_and(|asset| !asset.tags.contains(&tag))
+            })
+            .map(|id| (*id, tag))
+            .collect();
+        if changes.is_empty() {
+            self.notify(
+                NotificationSeverity::Info,
+                format!("A tag #{name} já estava aplicada."),
+            );
             return;
         }
-        let _ = self.service.send(AppCommand::UntagAssets { assets, tag });
+        let ids: Vec<AssetId> = changes.iter().map(|(id, _)| *id).collect();
+        let _ = self
+            .service
+            .send(AppCommand::TagAssets { assets: ids, tag });
+        self.notifications.push_with_undo(
+            NotificationSeverity::Success,
+            format!("Tag #{name} aplicada a {} mídia(s).", changes.len()),
+            UndoAction::Tags {
+                changes,
+                added: true,
+            },
+        );
+    }
+
+    /// Removes one tag from many assets, keeping the inverse for undo (F5.5).
+    fn remove_tag_many(&mut self, assets: Vec<AssetId>, tag: TagId) {
+        let name = self
+            .snapshot
+            .tags
+            .get(&tag)
+            .cloned()
+            .unwrap_or_else(|| format!("#{tag}"));
+        let changes: Vec<(AssetId, TagId)> = assets
+            .iter()
+            .filter(|id| {
+                self.find_asset(**id)
+                    .is_some_and(|asset| asset.tags.contains(&tag))
+            })
+            .map(|id| (*id, tag))
+            .collect();
+        if changes.is_empty() {
+            self.notify(
+                NotificationSeverity::Info,
+                format!("Nenhuma mídia selecionada tinha a tag #{name}."),
+            );
+            return;
+        }
+        let ids: Vec<AssetId> = changes.iter().map(|(id, _)| *id).collect();
+        let _ = self
+            .service
+            .send(AppCommand::UntagAssets { assets: ids, tag });
+        self.notifications.push_with_undo(
+            NotificationSeverity::Success,
+            format!("Tag #{name} removida de {} mídia(s).", changes.len()),
+            UndoAction::Tags {
+                changes,
+                added: false,
+            },
+        );
     }
 
     /// Destructive catalog removal always goes through the confirmation modal (F5.4).
@@ -907,10 +1369,33 @@ impl UltraVisionGui {
             token,
             limit: 200,
         });
-        self.set_toast(format!(
-            "Buscando mídias similares a \"{}\"...",
-            asset.file_name
-        ));
+        self.notify(
+            NotificationSeverity::Info,
+            format!("Buscando mídias similares a \"{}\"...", asset.file_name),
+        );
+    }
+
+    /// Sends the inverse commands of an undo entry and reports the outcome (F5.5).
+    fn apply_undo(&mut self, action: UndoAction) {
+        let label = action.label();
+        let commands = action.commands();
+        let count = commands.len();
+        for command in commands {
+            let _ = self.service.send(command);
+        }
+        self.notify(
+            NotificationSeverity::Info,
+            format!("Ação desfeita ({label}; {count} comando(s))."),
+        );
+    }
+
+    fn undo_last_action(&mut self) {
+        match self.notifications.pop_undo() {
+            Some(action) => self.apply_undo(action),
+            None => {
+                self.notify(NotificationSeverity::Info, "Nada para desfazer.");
+            }
+        }
     }
 
     fn set_watch_directories_auto(&mut self, enabled: bool) {
@@ -957,6 +1442,10 @@ impl UltraVisionGui {
                         "Biblioteca carregada ({} mídias).",
                         counts.total_assets
                     ));
+                    self.notifications.push(
+                        NotificationSeverity::Info,
+                        format!("Biblioteca carregada ({} mídias).", counts.total_assets),
+                    );
                 }
                 AppEvent::ScanProgress {
                     done,
@@ -987,6 +1476,10 @@ impl UltraVisionGui {
                     if self.recent_errors.len() > 25 {
                         self.recent_errors.remove(0);
                     }
+                    self.notifications.push(
+                        NotificationSeverity::Error,
+                        format!("Falha em {kind}: {error}"),
+                    );
                 }
                 AppEvent::SearchStarted { token } => {
                     if self.search_state.active_token == Some(token) {
@@ -1013,6 +1506,15 @@ impl UltraVisionGui {
                 }
                 AppEvent::AssetUpdated { .. } => {
                     need_snapshot = true;
+                }
+                AppEvent::PersonMerged { library, merge_ids } => {
+                    need_snapshot = true;
+                    let count = merge_ids.len();
+                    self.notifications.push_with_undo(
+                        NotificationSeverity::Success,
+                        format!("Fusão de pessoas concluída ({count} registro(s))."),
+                        UndoAction::Merge { library, merge_ids },
+                    );
                 }
                 AppEvent::AssetPageLoaded { .. } => {
                     need_snapshot = true;
@@ -1062,6 +1564,8 @@ impl UltraVisionGui {
                 AppEvent::Error { message } => {
                     self.recent_errors.push(message.clone());
                     self.set_toast(format!("Aviso: {message}"));
+                    self.notifications
+                        .push(NotificationSeverity::Error, message);
                 }
             }
         }
@@ -1658,10 +2162,11 @@ impl UltraVisionGui {
             }
         }
 
-        let (ctrl_k, ctrl_f, esc) = ctx.input(|i| {
+        let (ctrl_k, ctrl_f, ctrl_z, esc) = ctx.input(|i| {
             (
                 i.modifiers.ctrl && i.key_pressed(egui::Key::K),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Z),
                 i.key_pressed(egui::Key::Escape),
             )
         });
@@ -1670,6 +2175,9 @@ impl UltraVisionGui {
         }
         if ctrl_f {
             self.focus_search_requested = true;
+        }
+        if ctrl_z && !text_field_has_focus(ctx) {
+            self.undo_last_action();
         }
         if esc {
             if self.context_menu.is_some() {
@@ -1772,6 +2280,16 @@ impl UltraVisionGui {
                             .clicked()
                         {
                             self.inspector_collapsed = !self.inspector_collapsed;
+                        }
+                        let bell_label = format!("🔔 {}", self.notifications.len());
+                        if ui
+                            .selectable_label(self.show_notifications, bell_label)
+                            .on_hover_text(
+                                "Histórico de notificações (severidade, hora e desfazer). Ctrl+Z desfaz a última ação.",
+                            )
+                            .clicked()
+                        {
+                            self.show_notifications = !self.show_notifications;
                         }
                         if ui
                             .button("⌨ Paleta (Ctrl+K)")
@@ -3536,16 +4054,183 @@ impl UltraVisionGui {
             CardMenuAction::SearchSimilar => self.trigger_similar_search(asset),
             CardMenuAction::RevealInExplorer => {
                 let _ = self.service.show_in_explorer(&asset.path);
-                self.set_toast(format!("Abrindo {} no Explorer.", asset.file_name));
+                self.notify(
+                    NotificationSeverity::Info,
+                    format!("Abrindo {} no Explorer.", asset.file_name),
+                );
             }
             CardMenuAction::CopyPath => {
                 let path = display_clean_path(&asset.path);
                 ctx.copy_text(path.clone());
-                self.set_toast(format!("Caminho copiado: {path}"));
+                self.notify(
+                    NotificationSeverity::Info,
+                    format!("Caminho copiado: {path}"),
+                );
             }
             CardMenuAction::RemoveFromCatalog => {
                 self.remove_assets_with_confirmation(vec![asset.id]);
             }
+        }
+    }
+
+    /// F5.5: toast stack (bottom-right) plus the bounded history window.
+    fn render_notifications(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
+        let toasts: Vec<Notification> = self
+            .notifications
+            .active_toasts(3)
+            .into_iter()
+            .cloned()
+            .collect();
+        let mut dismiss: Option<u64> = None;
+        let mut undo: Option<u64> = None;
+        for (index, notification) in toasts.iter().enumerate() {
+            let offset = 44.0 + index as f32 * 76.0;
+            egui::Area::new(egui::Id::new(("uv_notification_toast", notification.id)))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -offset])
+                .show(ctx, |ui| {
+                    egui::Frame::group(ui.style())
+                        .fill(theme.colors.surface)
+                        .stroke(Stroke::new(1.5_f32, notification.severity.color(&theme)))
+                        .corner_radius(theme.radii.card())
+                        .inner_margin(theme.spacing.sm)
+                        .show(ui, |ui| {
+                            ui.set_max_width(380.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(notification.severity.icon())
+                                        .color(notification.severity.color(&theme)),
+                                );
+                                ui.label(RichText::new(&notification.message).small());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("✖")
+                                            .on_hover_text("Dispensar esta notificação")
+                                            .clicked()
+                                        {
+                                            dismiss = Some(notification.id);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {}",
+                                        notification.severity.label(),
+                                        format_notification_time(notification.at_ms)
+                                    ))
+                                    .small()
+                                    .color(theme.colors.text_muted),
+                                );
+                                if notification.undo.is_some()
+                                    && ui
+                                        .small_button("↶ Desfazer")
+                                        .on_hover_text("Desfazer esta ação")
+                                        .clicked()
+                                {
+                                    undo = Some(notification.id);
+                                }
+                            });
+                        });
+                });
+        }
+        if let Some(id) = dismiss {
+            self.notifications.dismiss(id);
+        }
+        if let Some(id) = undo
+            && let Some(action) = self.notifications.undo_for(id)
+        {
+            self.apply_undo(action);
+        }
+
+        if !self.show_notifications {
+            return;
+        }
+        let entries: Vec<Notification> = self.notifications.history().cloned().collect();
+        let undo_depth = self.notifications.undo_depth();
+        let mut open = true;
+        let mut undo_last = false;
+        egui::Window::new("🔔 Notificações")
+            .open(&mut open)
+            .default_width(480.0)
+            .max_height(460.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} notificação(ões) · {} ação(ões) desfazível(is) · histórico máx. {}",
+                            entries.len(),
+                            undo_depth,
+                            NOTIFICATION_HISTORY_LIMIT
+                        ))
+                        .small()
+                        .color(theme.colors.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("↶ Desfazer última (Ctrl+Z)").clicked() {
+                            undo_last = true;
+                        }
+                    });
+                });
+                ui.separator();
+                if entries.is_empty() {
+                    ui.label("Nenhuma notificação nesta sessão.");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for entry in &entries {
+                            egui::Frame::group(ui.style())
+                                .fill(theme.colors.surface)
+                                .inner_margin(theme.spacing.sm)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(entry.severity.icon())
+                                                .color(entry.severity.color(&theme)),
+                                        );
+                                        ui.label(RichText::new(&entry.message).small());
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {}",
+                                                entry.severity.label(),
+                                                format_notification_time(entry.at_ms)
+                                            ))
+                                            .small()
+                                            .color(theme.colors.text_muted),
+                                        );
+                                        if entry.undo.is_some()
+                                            && ui.small_button("↶ Desfazer").clicked()
+                                        {
+                                            undo = Some(entry.id);
+                                        }
+                                        if !entry.dismissed
+                                            && ui.small_button("Dispensar").clicked()
+                                        {
+                                            dismiss = Some(entry.id);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+            });
+        self.show_notifications = open;
+        if let Some(id) = dismiss {
+            self.notifications.dismiss(id);
+        }
+        if let Some(id) = undo
+            && let Some(action) = self.notifications.undo_for(id)
+        {
+            self.apply_undo(action);
+        }
+        if undo_last {
+            self.undo_last_action();
         }
     }
 
@@ -6688,6 +7373,12 @@ impl UltraVisionGui {
                 self.set_toast(format!(
                     "{count} mídia(s) removida(s) do catálogo (arquivos preservados)."
                 ));
+                self.notifications.push(
+                    NotificationSeverity::Warning,
+                    format!(
+                        "{count} mídia(s) removida(s) do catálogo. Os arquivos originais foram preservados; reanexar a pasta restaura as entradas."
+                    ),
+                );
             }
         }
     }
@@ -6757,6 +7448,7 @@ impl eframe::App for UltraVisionGui {
         self.render_player_modal(ctx);
         self.render_command_palette(ctx);
         self.render_confirmation_modal(ctx);
+        self.render_notifications(ctx);
 
         if self.scan_progress.active || self.search_state.in_flight {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -7099,5 +7791,190 @@ mod tests {
         assert!(!batch_bar_visible(1));
         assert!(batch_bar_visible(2));
         assert!(batch_bar_visible(10));
+    }
+
+    // -----------------------------------------------------------------------
+    // F5.5 — notifications, history and undo
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn notification_history_is_capped_at_fifty() {
+        let mut center = NotificationCenter::default();
+        for index in 0..60 {
+            center.push(NotificationSeverity::Info, format!("n{index}"));
+        }
+        assert_eq!(center.len(), NOTIFICATION_HISTORY_LIMIT);
+        let messages: Vec<&str> = center
+            .history()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert_eq!(messages.first().copied(), Some("n59"));
+        assert_eq!(messages.last().copied(), Some("n10"));
+        assert!(!messages.contains(&"n0"));
+    }
+
+    #[test]
+    fn undo_stack_is_lifo() {
+        let mut center = NotificationCenter::default();
+        center.push_with_undo(
+            NotificationSeverity::Success,
+            "nota",
+            UndoAction::Rating {
+                previous: vec![(1, 2)],
+            },
+        );
+        center.push_with_undo(
+            NotificationSeverity::Success,
+            "favorito",
+            UndoAction::Favorite {
+                previous: vec![(1, false)],
+            },
+        );
+        assert_eq!(center.undo_depth(), 2);
+        assert!(matches!(
+            center.pop_undo(),
+            Some(UndoAction::Favorite { .. })
+        ));
+        assert!(matches!(center.pop_undo(), Some(UndoAction::Rating { .. })));
+        assert!(center.pop_undo().is_none());
+        assert!(center.history().all(|entry| entry.undo.is_none()));
+    }
+
+    #[test]
+    fn targeted_undo_removes_only_its_own_entry() {
+        let mut center = NotificationCenter::default();
+        let first = center.push_with_undo(
+            NotificationSeverity::Info,
+            "tags",
+            UndoAction::Tags {
+                changes: vec![(1, 7)],
+                added: true,
+            },
+        );
+        center.push_with_undo(
+            NotificationSeverity::Info,
+            "nota",
+            UndoAction::Rating {
+                previous: vec![(2, 3)],
+            },
+        );
+        let action = center.undo_for(first).expect("targeted undo");
+        assert_eq!(
+            action.commands(),
+            vec![AppCommand::UntagAssets {
+                assets: vec![1],
+                tag: 7
+            }]
+        );
+        assert!(center.undo_for(first).is_none());
+        assert_eq!(center.undo_depth(), 1);
+    }
+
+    #[test]
+    fn undo_commands_restore_rating_favorite_tags_and_merge() {
+        let rating = UndoAction::Rating {
+            previous: vec![(1, 2), (2, 5)],
+        };
+        assert_eq!(
+            rating.commands(),
+            vec![
+                AppCommand::SetRating {
+                    asset: 1,
+                    rating: 2
+                },
+                AppCommand::SetRating {
+                    asset: 2,
+                    rating: 5
+                },
+            ]
+        );
+
+        let favorite = UndoAction::Favorite {
+            previous: vec![(1, true), (2, false), (3, true)],
+        };
+        assert_eq!(
+            favorite.commands(),
+            vec![
+                AppCommand::SetFavoriteMany {
+                    assets: vec![1, 3],
+                    favorite: true
+                },
+                AppCommand::SetFavoriteMany {
+                    assets: vec![2],
+                    favorite: false
+                },
+            ]
+        );
+
+        let tags = UndoAction::Tags {
+            changes: vec![(1, 7), (2, 7)],
+            added: true,
+        };
+        assert_eq!(
+            tags.commands(),
+            vec![AppCommand::UntagAssets {
+                assets: vec![1, 2],
+                tag: 7
+            }]
+        );
+        let restored_tags = UndoAction::Tags {
+            changes: vec![(1, 7)],
+            added: false,
+        };
+        assert_eq!(
+            restored_tags.commands(),
+            vec![AppCommand::TagAssets {
+                assets: vec![1],
+                tag: 7
+            }]
+        );
+
+        let library = LibraryId::new("lib-1");
+        let merge = UndoAction::Merge {
+            library: library.clone(),
+            merge_ids: vec![3, 4],
+        };
+        assert_eq!(
+            merge.commands(),
+            vec![
+                AppCommand::UndoMerge {
+                    library: library.clone(),
+                    merge_id: 4
+                },
+                AppCommand::UndoMerge {
+                    library,
+                    merge_id: 3
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn notification_severity_renders_without_panic() {
+        let theme = ThemeTokens::default_theme();
+        for severity in NotificationSeverity::ALL {
+            assert!(!severity.label().is_empty());
+            assert!(!severity.icon().is_empty());
+            assert_ne!(severity.color(&theme), Color32::TRANSPARENT);
+        }
+        assert_eq!(format_notification_time(0), "00:00:00");
+        assert_eq!(format_notification_time(3_723_000), "01:02:03");
+
+        let mut center = NotificationCenter::default();
+        for severity in NotificationSeverity::ALL {
+            center.push(severity, severity.label());
+        }
+        assert_eq!(center.len(), 4);
+        assert_eq!(center.active_toasts(10).len(), 4);
+    }
+
+    #[test]
+    fn dismissing_hides_the_toast_but_keeps_history() {
+        let mut center = NotificationCenter::default();
+        let id = center.push(NotificationSeverity::Warning, "aviso");
+        center.dismiss(id);
+        assert!(center.active_toasts(10).is_empty());
+        assert_eq!(center.len(), 1);
+        assert!(center.history().next().is_some_and(|entry| entry.dismissed));
     }
 }

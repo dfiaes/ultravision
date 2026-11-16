@@ -6504,6 +6504,7 @@ impl ServiceActor {
         let Some(cat) = self.catalog.as_mut() else {
             return Err(UvError::InvalidInput("no library open".to_owned()));
         };
+        let library = cat.library_id.clone();
         if !cat.people.contains_key(&target) {
             return Err(UvError::InvalidInput(format!(
                 "target person {target} does not exist"
@@ -6580,12 +6581,20 @@ impl ServiceActor {
         }
 
         self.persist_assets(&updated_assets)?;
+        let mut merge_ids = Vec::new();
         for merge in merge_log {
-            if let Err(err) = self.record_person_merge(merge) {
-                self.emit(AppEvent::Error {
-                    message: format!("Falha ao registrar a fusão para desfazer: {err}"),
-                });
+            match self.record_person_merge(merge) {
+                Ok(id) => merge_ids.push(id),
+                Err(err) => {
+                    self.emit(AppEvent::Error {
+                        message: format!("Falha ao registrar a fusão para desfazer: {err}"),
+                    });
+                }
             }
+        }
+        if !merge_ids.is_empty() {
+            // F5.5: the UI offers "Desfazer" with the exact records of this merge action.
+            self.emit(AppEvent::PersonMerged { library, merge_ids });
         }
         self.refresh_paged_assets(Some(&updated_assets));
         self.sync_snapshot();
