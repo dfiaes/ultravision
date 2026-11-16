@@ -56,12 +56,6 @@
       "search_dim": 256,
       "dtype": "int8",
       "license": "Apache-2.0",
-      "calibration": {
-        "version": "1.1",
-        "logit_scale": 100.0,
-        "logit_bias": -10.0,
-        "threshold": 0.5
-      },
       "input": {
         "normalize": "siglip",
         "size": 224
@@ -87,7 +81,13 @@
             }
           ]
         }
-      ]
+      ],
+      "calibration": {
+        "version": "1.1",
+        "logit_scale": 100.0,
+        "logit_bias": -10.0,
+        "threshold": 0.5
+      }
     },
     {
       "id": "vad.silero@5.0@fp32",
