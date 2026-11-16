@@ -7,15 +7,15 @@
 | F5.3 | Teclado: setas, Shift/Ctrl, Enter/Espaço, F, 0–5, Ctrl+A, Home/End; ligar `navigate_grid` e `type_ahead_jump` | S | feito | 0c2472c | `apply_grid_key`; type-ahead 800 ms; testes determinísticos | Type-ahead usa `file_name`; F/0–5 têm prioridade |
 | F5.4 | Menu de contexto e barra de ações em lote | S | feito | 2324bb7 | menu + barra ≥2; comandos em lote; confirmação; testes | Remover vira detached; sem desfazer imediato |
 | F5.5 | Notificações com severidade, histórico e “Desfazer” para nota, favorito, tags e fusão | S | feito | f7a4202 | centro com 4 severidades; LIFO 50; undo por notificação; testes | Histórico só em memória; datas em UTC |
-| F5.6 | Chips de evidência no card e salto ao momento do vídeo | H | pendente | — | — | — |
+| F5.6 | Chips de evidência no card e salto ao momento do vídeo | H | feito | 625f458 | chips reais; salto ao `ts_ms`; sem evidência → sem chip; testes | Sem timestamp abre no início; chips de tag só com meta real |
 | F5.7 | Facetas (tags com contagem, pessoas, anos) e autocomplete de `tag:`/`pessoa:` | S | feito | ba862ba | facetas com contagem; autocomplete por prefixo; testes | Contagem da biblioteca inteira; autocomplete só no token final |
-| F5.8 | Edição de tags de IA (remover, corrigir, promover a manual) e exportação XMP | S | pendente | — | — | — |
-| F5.9 | “Buscar similares” a partir de uma mídia | H | pendente | — | — | — |
-| F5.10 | Visualizador: pan por arrasto, zoom no cursor, fullscreen nativo, pré-carga dos vizinhos | S | pendente | — | — | — |
+| F5.8 | Edição de tags de IA (remover, corrigir, promover a manual) e exportação XMP | S | feito | 0d6db3f | comandos de edição; XMP atômico/idempotente; preserva sidecar externo; testes | `xmp_exported` só em memória no DB; reindex pode recriar tags de IA |
+| F5.9 | “Buscar similares” a partir de uma mídia | H | feito | 869a4fc | kNN real DB/JSON; exclui origem; limite; UI; testes | Índice de similares com cache próprio; primeira consulta pode usar fallback |
+| F5.10 | Visualizador: pan por arrasto, zoom no cursor, fullscreen nativo, pré-carga dos vizinhos | S | feito | 830bb21 | pan/zoom/clamp; fullscreen F/F11; LRU 4; testes | Fullscreen não testável headless; mídia atual pode decodificar síncrono |
 | F5.11 | Player: saída de áudio, apresentação por PTS, volume, transcrição sincronizada | S | feito | c775395 | `cpal` + `NullAudioSink`; PTS/drift <20 ms; volume/mudo; transcrição ativa; testes | Sem dispositivo toca em silêncio; velocidade ≠1 sem áudio |
-| F5.12 | Pessoas: nomear inline; duplicatas: comparar, manter melhor, ignorar grupo; pastas inteligentes: editar e remover | S | pendente | — | — | — |
-| F5.13 | Cabeçalho responsivo com menu de overflow; agrupamento por data com cabeçalho fixo | S | pendente | — | — | — |
-| F5.14 | Onboarding e modo degradado: primeira execução, escolha de biblioteca, provisionamento de modelos, aviso claro quando IA está indisponível e o que fazer | S | pendente | — | — | — |
+| F5.12 | Pessoas: nomear inline; duplicatas: comparar, manter melhor, ignorar grupo; pastas inteligentes: editar e remover | S | feito | 01e945a | nome inline; manter melhor/ignorar persistido; smart folders; testes | Duplicatas recalculadas só em scan/rebuild; undo JSON só na sessão |
+| F5.13 | Cabeçalho responsivo com menu de overflow; agrupamento por data com cabeçalho fixo | S | feito | bfee619 | `header_layout`; datas dia/mês/ano; sticky; testes puros | Sem data de captura vai para “Sem data” |
+| F5.14 | Onboarding e modo degradado: primeira execução, escolha de biblioteca, provisionamento de modelos, aviso claro quando IA está indisponível e o que fazer | S | feito | bc2beec | `app_state.json`; tela inicial; “continuar sem IA”; aviso degradado; testes | “Continuar sem IA” não anexa raiz/scan |
 
 ## Aceite
 
