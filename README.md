@@ -77,7 +77,7 @@ O workspace usa `edition = "2024"` e separa domínio puro, persistência, mídia
 O script [`installer/build-installer.ps1`](installer/build-installer.ps1) gera as variantes em `dist/`, preservando `%LOCALAPPDATA%\UltraVision`:
 
 ```powershell
-.\installer\build-installer.ps1 -Variant All -Version 1.0.3 -SkipTests
+.\installer\build-installer.ps1 -Variant All -Version 1.0.4 -SkipTests
 ```
 
 | Variante | Artefato | Tamanho | Conteúdo |
