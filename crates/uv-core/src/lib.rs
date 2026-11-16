@@ -32,7 +32,7 @@ pub use service::{
     ChannelStats, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD, DateRange, Evidence,
     FACE_CLUSTER_GROUPING_THRESHOLD, FACE_CLUSTER_MIN_BBOX_SIDE, FACE_CLUSTER_MIN_QUALITY,
     FACE_CLUSTER_SUGGESTION_THRESHOLD, FaceReclusterOptions, FaceReclusterReport, LibraryCounts,
-    ModelState, Moment, SearchMode, SearchRequest,
+    ModelState, Moment, ReindexReport, ReindexStageTally, SearchMode, SearchRequest,
 };
 pub use traits::{
     AudioInput, Embedder, FaceBox, FaceDetector, FaceEncoder, FileWatcher, ImageInput, IndexStats,

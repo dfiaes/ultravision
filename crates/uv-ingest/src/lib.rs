@@ -7,6 +7,7 @@ pub mod queue;
 pub mod scanner;
 
 pub use orchestrator::IngestOrchestrator;
+pub use orchestrator::ReindexBatchStats;
 pub use organize::{
     BestShotOptions, BurstCandidate, BurstGroup, DuplicateAssetInfo, DuplicateGroup,
     DuplicateMatchKind, DuplicateOptions, FaceClusterOptions, FaceClusterReport,

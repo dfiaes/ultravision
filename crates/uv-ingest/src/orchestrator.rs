@@ -1,18 +1,20 @@
 //! End-to-end ingestion orchestrator integrating `uv-platform`, `uv-media`, `uv-ml`, `uv-db`,
 //! and `uv-index`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use uv_core::{
     AssetId, AssetKind, AudioInput, AudioSamples, CancelToken, Embedder, FaceDetector, FaceEncoder,
-    FrameId, FrameRef, ImageInput, MediaProbe, ModelManager, ModelRole, Ocr, PixelFormat,
-    ProgressSink, Rect, RefKind, RgbaImage, SceneDetector, SceneId, SceneOptions, SceneSpan,
-    TextRole, ThumbRequest, ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError,
-    VadDetector, VadOptions, VectorIndex, VideoDecoder, VolumeKind, VolumeProvider, VolumeState,
-    WatchEvent, WatchEventKind, model_ids,
+    FaceId, FrameId, FrameRef, ImageInput, MediaProbe, ModelManager, ModelRole, Ocr, PersonId,
+    PixelFormat, ProgressSink, Rect, RefKind, ReindexStageTally, RgbaImage, SceneDetector, SceneId,
+    SceneOptions, SceneSpan, Space, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions,
+    Transcriber, TsMs, UvError, VadDetector, VadOptions, VectorIndex, VectorItem, VideoDecoder,
+    VolumeKind, VolumeProvider, VolumeState, WatchEvent, WatchEventKind, model_ids,
 };
 use uv_db::{
     AssetRecord, AssetRepo, AssetStatus, CapturedSrc, DbHandle, DerivativeKind, DerivativeRepo,
@@ -81,6 +83,100 @@ const STAGE_STATUS_SKIPPED: &str = "skipped";
 
 /// Execution mode recorded for every completed stage. Ingestion always runs on-device.
 const STAGE_MODE_LOCAL: &str = "local";
+
+/// Counters, per-stage coverage and failures of one batch quality reindex (F3.10).
+///
+/// `assets_reprocessed` counts assets whose AI artifacts were invalidated and whose stage jobs were
+/// re-queued successfully; `assets_failed` counts assets with a requeue error or a failed stage job.
+/// The batch never aborts on one bad asset: every failure is collected in `failures`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReindexBatchStats {
+    /// Assets of the library that a reindex can touch at all (not missing/ignored/other).
+    pub assets_total: usize,
+    /// Assets selected for this run (after `only_legacy` and `limit`).
+    pub assets_selected: usize,
+    /// Assets successfully invalidated and re-queued.
+    pub assets_reprocessed: usize,
+    /// Assets skipped because the source file is gone.
+    pub assets_skipped: usize,
+    /// Assets with a requeue error or at least one failed stage job.
+    pub assets_failed: usize,
+    /// The run was cancelled before finishing (pause, library switch, shutdown).
+    pub cancelled: bool,
+    /// Per-stage coverage of the selected assets after the run.
+    pub stages: Vec<ReindexStageTally>,
+    /// Distinct model ids that produced the `done` stages of this run.
+    pub model_ids: Vec<String>,
+    /// Human-readable failures (`rel_path: error`), bounded to the first 200 entries.
+    pub failures: Vec<String>,
+}
+
+/// Maximum number of failure strings kept in a [`ReindexBatchStats`] report.
+const REINDEX_FAILURE_LIMIT: usize = 200;
+
+/// Stage jobs (`kind`, priority offset) one asset of `kind` runs under `profile`.
+///
+/// Shared by the enqueue path and by the F3.10 requeue path so a quality reindex resets exactly the
+/// job rows it is about to enqueue (never a stale job of another stage or model version).
+fn stage_kinds(kind: AssetKind, profile: IngestProfile) -> &'static [(&'static str, i32)] {
+    match kind {
+        AssetKind::Photo if profile == IngestProfile::Full => &[
+            (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+            (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+            (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
+            (job_kinds::FACES, STAGE_OFFSET_FACE),
+            (job_kinds::OCR, STAGE_OFFSET_OCR),
+            (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+            (job_kinds::CAPTION, STAGE_OFFSET_CAPTION),
+            (job_kinds::TAG, STAGE_OFFSET_TAG),
+        ],
+        AssetKind::Photo => &[
+            (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+            (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+            (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
+            (job_kinds::FACES, STAGE_OFFSET_FACE),
+            (job_kinds::OCR, STAGE_OFFSET_OCR),
+            (job_kinds::TAG, STAGE_OFFSET_TAG),
+        ],
+        AssetKind::Video if profile == IngestProfile::Full => &[
+            (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+            (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+            (job_kinds::SCENE_DETECT, STAGE_OFFSET_SCENE),
+            (job_kinds::KEYFRAMES, STAGE_OFFSET_KEYFRAMES),
+            (job_kinds::FACES, STAGE_OFFSET_FACE),
+            (job_kinds::OCR, STAGE_OFFSET_OCR),
+            (job_kinds::VAD, STAGE_OFFSET_VAD),
+            (job_kinds::ASR, STAGE_OFFSET_ASR),
+            (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
+            (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
+            (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+            (job_kinds::CAPTION, STAGE_OFFSET_CAPTION),
+            (job_kinds::TAG, STAGE_OFFSET_TAG),
+        ],
+        AssetKind::Video => &[
+            (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+            (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+            (job_kinds::SCENE_DETECT, STAGE_OFFSET_SCENE),
+            (job_kinds::KEYFRAMES, STAGE_OFFSET_KEYFRAMES),
+            (job_kinds::OCR, STAGE_OFFSET_OCR),
+            (job_kinds::VAD, STAGE_OFFSET_VAD),
+            (job_kinds::ASR, STAGE_OFFSET_ASR),
+            (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
+            (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
+            (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+            (job_kinds::TAG, STAGE_OFFSET_TAG),
+        ],
+        AssetKind::Audio => &[
+            (job_kinds::PROBE, STAGE_OFFSET_PROBE),
+            (job_kinds::THUMB, STAGE_OFFSET_THUMB),
+            (job_kinds::VAD, STAGE_OFFSET_VAD),
+            (job_kinds::ASR, STAGE_OFFSET_ASR),
+            (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
+            (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
+        ],
+        AssetKind::Other => &[],
+    }
+}
 
 /// Orchestrates directory scanning, D9 incremental reconciliation, crash recovery, and
 /// multimodal AI/media pipeline execution.
@@ -710,10 +806,14 @@ impl IngestOrchestrator {
                 continue;
             };
 
-            let abs_path = known_paths
-                .get(&asset_id)
-                .cloned()
-                .unwrap_or_else(|| asset_abs_path(root, &asset.rel_path));
+            let abs_path = known_paths.get(&asset_id).cloned().unwrap_or_else(|| {
+                // F3.10: a batch reindex drains jobs for several roots at once, so the fallback
+                // must resolve the asset through its own volume instead of the caller's root.
+                root_for_volume(&asset.volume_id).map_or_else(
+                    || asset_abs_path(root, &asset.rel_path),
+                    |volume_root| asset_abs_path(&volume_root, &asset.rel_path),
+                )
+            });
 
             if !abs_path.exists() {
                 let ts = now_unix_ms();
@@ -871,6 +971,454 @@ impl IngestOrchestrator {
             self.organize_library()?;
         }
         Ok(stats)
+    }
+
+    /// F3.10: assets of the library a quality reindex can touch at all.
+    ///
+    /// Excludes `missing`/`ignored` rows and `other` media (no AI stage applies), so the report's
+    /// `assets_total` denominator is honest.
+    pub fn count_reindex_candidates(&self) -> Result<usize, UvError> {
+        let conn = self.db.read_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM assets
+                 WHERE status NOT IN ('missing', 'ignored') AND kind IN ('photo', 'video', 'audio')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    /// F3.10: selects the assets of a batch quality reindex.
+    ///
+    /// `only_legacy` keeps assets whose AI evidence still needs work: any `legacy_unverified`,
+    /// `failed` or `running` stage row, plus assets with no `done` stage at all (never indexed, e.g.
+    /// a JSON import). Plain `pending` rows are **not** enough: `sync_stages` materializes a
+    /// `pending` row for every stage a media kind does not run (scenes/asr/caption on a photo), so
+    /// counting them would select the whole library forever. `limit` caps the run.
+    pub fn select_reindex_candidates(
+        &self,
+        only_legacy: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<AssetRecord>, UvError> {
+        let legacy_filter = if only_legacy {
+            "
+            AND (
+              NOT EXISTS (
+                SELECT 1 FROM asset_stage_status s
+                WHERE s.asset_id = a.id AND s.status = 'done'
+              )
+              OR EXISTS (
+                SELECT 1 FROM asset_stage_status s
+                WHERE s.asset_id = a.id
+                  AND s.status IN ('legacy_unverified', 'failed', 'running')
+              )
+            )
+            "
+        } else {
+            ""
+        };
+        let limit_sql = limit
+            .map(|value| format!(" LIMIT {}", value.max(1)))
+            .unwrap_or_default();
+        let sql = format!(
+            "SELECT a.id FROM assets a
+             WHERE a.status NOT IN ('missing', 'ignored')
+               AND a.kind IN ('photo', 'video', 'audio')
+               {legacy_filter}
+             ORDER BY a.id ASC{limit_sql}"
+        );
+
+        let conn = self.db.read_conn()?;
+        let ids: Vec<AssetId> = conn
+            .prepare(&sql)
+            .map_err(|e| UvError::Database(e.to_string()))?
+            .query_map([], |row| row.get(0))
+            .map_err(|e| UvError::Database(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| UvError::Database(e.to_string()))?;
+
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(record) = AssetRepo::get_by_id(&conn, id)? {
+                out.push(record);
+            }
+        }
+        Ok(out)
+    }
+
+    /// F3.10: invalidates the AI artifacts of one asset and re-queues its stage jobs.
+    ///
+    /// Only AI artifacts are dropped (`vec_*`, OCR, transcript, faces, scenes, derivatives) plus
+    /// the stage rows they back; the `assets` row is untouched, so rating, favorite, note and
+    /// manual tags (`asset_tags`) survive. Previously finished job rows of the same stage kinds are
+    /// reset to `queued` instead of duplicated, which keeps `(kind, input_key)` unique and makes the
+    /// batch idempotent.
+    pub fn requeue_asset_artifacts(&self, asset: &AssetRecord) -> Result<usize, UvError> {
+        self.invalidate_asset_artifacts(asset.id)?;
+
+        let asset_id = asset.id;
+        let kinds: Vec<&'static str> = stage_kinds(asset.kind, self.config.profile)
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        self.db.write_bulk(move |conn| {
+            for kind in &kinds {
+                conn.execute(
+                    "UPDATE jobs
+                     SET state = 'queued', attempts = 0, worker = NULL, lease_until = NULL,
+                         error = NULL, result_json = NULL, started_at = NULL, finished_at = NULL
+                     WHERE asset_id = ?1 AND kind = ?2
+                       AND state IN ('done', 'failed', 'skipped', 'cancelled')",
+                    rusqlite::params![asset_id, *kind],
+                )
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            }
+            Ok(())
+        })?;
+
+        let content_hash = asset.content_hash.clone().unwrap_or_default();
+        self.enqueue_stages_for_asset(
+            asset.id,
+            &asset.volume_id,
+            asset.kind,
+            &content_hash,
+            JobPriority::MAINTENANCE,
+        )
+    }
+
+    /// F3.10: runs one batch quality reindex over `assets`.
+    ///
+    /// Each asset is invalidated and re-queued independently, so one broken file never aborts the
+    /// batch. The queue is then drained once for the whole selection, with per-job failures
+    /// collected in the report. Faces the user pinned (`locked_person`) are snapshotted before
+    /// their rows are dropped and re-attached afterwards by bbox, so "rostos fixados" survive a
+    /// reindex even when the detector misses the face on the new pass.
+    pub fn reindex_assets(
+        &self,
+        assets: &[AssetRecord],
+        total_assets: usize,
+        cancel: &CancelToken,
+        progress: Option<&dyn ProgressSink>,
+    ) -> Result<ReindexBatchStats, UvError> {
+        let mut stats = ReindexBatchStats {
+            assets_total: total_assets,
+            assets_selected: assets.len(),
+            ..ReindexBatchStats::default()
+        };
+        let total = assets.len() as u64;
+        let mut path_map: HashMap<AssetId, PathBuf> = HashMap::new();
+        let mut locked_faces: HashMap<AssetId, Vec<LockedFaceSnapshot>> = HashMap::new();
+        let mut requeued: Vec<AssetRecord> = Vec::new();
+
+        for (index, asset) in assets.iter().enumerate() {
+            if cancel.is_cancelled() {
+                stats.cancelled = true;
+                break;
+            }
+            let Some(root) = root_for_volume(&asset.volume_id) else {
+                stats.assets_failed += 1;
+                push_reindex_failure(
+                    &mut stats.failures,
+                    format!(
+                        "{}: volume {} has no filesystem root",
+                        asset.rel_path, asset.volume_id
+                    ),
+                );
+                continue;
+            };
+            let abs_path = asset_abs_path(&root, &asset.rel_path);
+            if !abs_path.is_file() {
+                stats.assets_skipped += 1;
+                continue;
+            }
+            match self.snapshot_locked_faces(asset.id) {
+                Ok(faces) if !faces.is_empty() => {
+                    locked_faces.insert(asset.id, faces);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, asset = asset.id, "failed to snapshot pinned faces");
+                }
+            }
+            match self.requeue_asset_artifacts(asset) {
+                Ok(_) => {
+                    path_map.insert(asset.id, abs_path);
+                    requeued.push(asset.clone());
+                }
+                Err(err) => {
+                    stats.assets_failed += 1;
+                    push_reindex_failure(&mut stats.failures, format!("{}: {err}", asset.rel_path));
+                }
+            }
+            if let Some(sink) = progress {
+                sink.report((index + 1) as u64, total, Some(asset.rel_path.as_str()));
+            }
+        }
+
+        if !stats.cancelled && !path_map.is_empty() {
+            let mut ingest = IngestStats::default();
+            match self.drain_queue_for_root(Path::new(""), &path_map, cancel, progress, &mut ingest)
+            {
+                Ok(()) => {}
+                Err(UvError::Cancelled) => stats.cancelled = true,
+                Err(err) => {
+                    push_reindex_failure(&mut stats.failures, format!("drain: {err}"));
+                }
+            }
+            for failure in &ingest.failed_jobs {
+                push_reindex_failure(&mut stats.failures, failure.clone());
+            }
+            let failed_assets: HashSet<&str> = ingest
+                .failed_jobs
+                .iter()
+                .filter_map(|failure| failure.split_once(": ").map(|(rel, _)| rel))
+                .collect();
+            stats.assets_failed += failed_assets.len();
+            stats.assets_reprocessed = requeued
+                .iter()
+                .filter(|asset| !failed_assets.contains(asset.rel_path.as_str()))
+                .count();
+        }
+
+        if !stats.cancelled {
+            for (asset_id, faces) in &locked_faces {
+                if let Err(err) = self.restore_locked_faces(*asset_id, faces) {
+                    tracing::warn!(error = %err, asset = asset_id, "failed to restore pinned faces");
+                }
+            }
+            // Faces were re-detected: re-cluster so the restored pins seed their people again.
+            if self.config.profile == IngestProfile::Full
+                && !requeued.is_empty()
+                && let Err(err) = self.organize_library()
+            {
+                tracing::warn!(error = %err, "post-reindex organization failed");
+            }
+        }
+
+        let ids: Vec<AssetId> = requeued.iter().map(|asset| asset.id).collect();
+        stats.stages = self.stage_tallies(&ids)?;
+        for tally in &stats.stages {
+            for model in &tally.model_ids {
+                if !stats.model_ids.contains(model) {
+                    stats.model_ids.push(model.clone());
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    /// F3.10: per-stage coverage of `ids` after a reindex, with the model ids behind `done` rows.
+    fn stage_tallies(&self, ids: &[AssetId]) -> Result<Vec<ReindexStageTally>, UvError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.db.read_conn()?;
+        let mut by_stage: BTreeMap<String, ReindexStageTally> = BTreeMap::new();
+        for chunk in ids.chunks(400) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "SELECT stage, status, model_id FROM asset_stage_status
+                 WHERE asset_id IN ({})",
+                placeholders.join(", ")
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter().copied()), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|e| UvError::Database(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            for (stage, status, model_id) in rows {
+                let tally = by_stage
+                    .entry(stage.clone())
+                    .or_insert_with(|| ReindexStageTally {
+                        stage,
+                        ..ReindexStageTally::default()
+                    });
+                match status.as_str() {
+                    "done" => {
+                        tally.done += 1;
+                        if let Some(model) = model_id
+                            && !model.is_empty()
+                            && !tally.model_ids.contains(&model)
+                        {
+                            tally.model_ids.push(model);
+                        }
+                    }
+                    "failed" => tally.failed += 1,
+                    "skipped" => tally.skipped += 1,
+                    _ => tally.pending += 1,
+                }
+            }
+        }
+        Ok(by_stage.into_values().collect())
+    }
+
+    /// F3.10: reads the pinned faces of `asset_id` (with their vectors) before they are dropped.
+    fn snapshot_locked_faces(&self, asset_id: AssetId) -> Result<Vec<LockedFaceSnapshot>, UvError> {
+        let conn = self.db.read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT f.x1, f.y1, f.x2, f.y2, f.det_confidence, f.person_id, f.embedding_model,
+                       vf.embedding, vm.dim
+                FROM faces f
+                LEFT JOIN vec_map vm
+                  ON vm.space = 'face' AND vm.ref_kind = 'face' AND vm.ref_id = f.id
+                LEFT JOIN vec_face vf ON vf.rowid = vm.vec_rowid
+                WHERE f.asset_id = ?1 AND f.locked_person = 1 AND f.person_id IS NOT NULL
+                ORDER BY f.id ASC
+                ",
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params![asset_id], |row| {
+                let blob: Option<Vec<u8>> = row.get(7)?;
+                let dim: Option<i64> = row.get(8)?;
+                let embedding = match (blob, dim) {
+                    (Some(blob), Some(dim)) if dim > 0 => {
+                        uv_index::decode_stored_vector(&blob, usize::try_from(dim).unwrap_or(0))
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                Ok(LockedFaceSnapshot {
+                    x1: row.get(0)?,
+                    y1: row.get(1)?,
+                    x2: row.get(2)?,
+                    y2: row.get(3)?,
+                    det_confidence: row.get(4)?,
+                    person_id: row.get(5)?,
+                    embedding_model: row.get(6)?,
+                    embedding,
+                })
+            })
+            .map_err(|e| UvError::Database(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        Ok(rows)
+    }
+
+    /// F3.10: re-attaches the pinned faces of `asset_id` after its faces were re-detected.
+    ///
+    /// A face whose bbox still matches a newly detected face (center within `0.15` normalized on
+    /// both axes) is assigned back to its person and marked locked. A pinned face the detector
+    /// missed this run is re-inserted exactly as it was, vector included, so a reindex never loses
+    /// a user-confirmed identity.
+    fn restore_locked_faces(
+        &self,
+        asset_id: AssetId,
+        snapshots: &[LockedFaceSnapshot],
+    ) -> Result<usize, UvError> {
+        let current = {
+            let conn = self.db.read_conn()?;
+            PersonFaceRepo::list_faces_for_asset(&conn, asset_id)?
+        };
+        let mut used: HashSet<FaceId> = HashSet::new();
+        let mut restored = 0_usize;
+
+        for snapshot in snapshots {
+            let cx = (snapshot.x1 + snapshot.x2) / 2.0;
+            let cy = (snapshot.y1 + snapshot.y2) / 2.0;
+            let best = current
+                .iter()
+                .filter(|face| !used.contains(&face.id))
+                .map(|face| {
+                    let fx = (face.x1 + face.x2) / 2.0;
+                    let fy = (face.y1 + face.y2) / 2.0;
+                    (face.id, (fx - cx).abs().max((fy - cy).abs()))
+                })
+                .filter(|(_, distance)| *distance < 0.15)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+
+            if let Some((face_id, _)) = best {
+                used.insert(face_id);
+                let person = snapshot.person_id;
+                let now_ms = now_unix_ms();
+                self.db.write_bulk(move |conn| {
+                    conn.execute(
+                        "UPDATE faces SET person_id = ?2, locked_person = 1 WHERE id = ?1",
+                        rusqlite::params![face_id, person],
+                    )
+                    .map_err(|e| UvError::Database(e.to_string()))?;
+                    PersonFaceRepo::assign_face(conn, face_id, person, now_ms)?;
+                    AssetRepo::refresh_fts(conn, asset_id)
+                })?;
+                restored += 1;
+            } else {
+                let face = NewFace {
+                    asset_id,
+                    scene_id: None,
+                    frame_id: None,
+                    ts_ms: None,
+                    x1: snapshot.x1,
+                    y1: snapshot.y1,
+                    x2: snapshot.x2,
+                    y2: snapshot.y2,
+                    det_confidence: snapshot.det_confidence,
+                    quality: None,
+                    blur_score: None,
+                    pose_yaw: None,
+                    pose_pitch: None,
+                    embedding_model: snapshot.embedding_model.clone(),
+                    person_id: Some(snapshot.person_id),
+                    cluster_id: None,
+                    cluster_conf: None,
+                    created_at: now_unix_ms(),
+                };
+                let face_id = self
+                    .db
+                    .write_bulk(move |conn| PersonFaceRepo::insert_face(conn, &face))?;
+                self.db
+                    .write_bulk(move |conn| PersonFaceRepo::set_face_locked(conn, face_id, true))?;
+                let encoder_model = self.face_encoder.model_id();
+                let vector_model = if snapshot.embedding_model == encoder_model.as_str()
+                    || snapshot.embedding_model == model_ids::FACE_ARCFACE_R100.as_str()
+                {
+                    Some(encoder_model)
+                } else {
+                    // Unknown provenance: keep the pin but never attribute a vector to a model
+                    // that did not produce it.
+                    None
+                };
+                if let Some(model) = vector_model
+                    && !snapshot.embedding.is_empty()
+                {
+                    let data: Vec<u8> = snapshot
+                        .embedding
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect();
+                    let item = VectorItem {
+                        space: Space::Face,
+                        model,
+                        dim: snapshot.embedding.len(),
+                        data,
+                        ref_kind: RefKind::Face,
+                        ref_id: Some(face_id),
+                        asset: asset_id,
+                        scene: None,
+                        frame: None,
+                        ts_ms: None,
+                    };
+                    let refs: Vec<(&VectorItem, Option<&[f32]>)> = vec![(&item, None)];
+                    self.vec_index.upsert_with_full_blobs(&refs)?;
+                }
+                self.db
+                    .write_bulk(move |conn| AssetRepo::refresh_fts(conn, asset_id))?;
+                restored += 1;
+            }
+        }
+        Ok(restored)
     }
 
     fn execute_job(
@@ -2388,63 +2936,7 @@ impl IngestOrchestrator {
         base_priority: i32,
     ) -> Result<usize, UvError> {
         let now_ms = now_unix_ms();
-        let stages: &[(&str, i32)] = match kind {
-            AssetKind::Photo if self.config.profile == IngestProfile::Full => &[
-                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
-                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
-                (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
-                (job_kinds::FACES, STAGE_OFFSET_FACE),
-                (job_kinds::OCR, STAGE_OFFSET_OCR),
-                (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
-                (job_kinds::CAPTION, STAGE_OFFSET_CAPTION),
-                (job_kinds::TAG, STAGE_OFFSET_TAG),
-            ],
-            AssetKind::Photo => &[
-                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
-                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
-                (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
-                (job_kinds::FACES, STAGE_OFFSET_FACE),
-                (job_kinds::OCR, STAGE_OFFSET_OCR),
-                (job_kinds::TAG, STAGE_OFFSET_TAG),
-            ],
-            AssetKind::Video if self.config.profile == IngestProfile::Full => &[
-                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
-                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
-                (job_kinds::SCENE_DETECT, STAGE_OFFSET_SCENE),
-                (job_kinds::KEYFRAMES, STAGE_OFFSET_KEYFRAMES),
-                (job_kinds::FACES, STAGE_OFFSET_FACE),
-                (job_kinds::OCR, STAGE_OFFSET_OCR),
-                (job_kinds::VAD, STAGE_OFFSET_VAD),
-                (job_kinds::ASR, STAGE_OFFSET_ASR),
-                (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
-                (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
-                (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
-                (job_kinds::CAPTION, STAGE_OFFSET_CAPTION),
-                (job_kinds::TAG, STAGE_OFFSET_TAG),
-            ],
-            AssetKind::Video => &[
-                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
-                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
-                (job_kinds::SCENE_DETECT, STAGE_OFFSET_SCENE),
-                (job_kinds::KEYFRAMES, STAGE_OFFSET_KEYFRAMES),
-                (job_kinds::OCR, STAGE_OFFSET_OCR),
-                (job_kinds::VAD, STAGE_OFFSET_VAD),
-                (job_kinds::ASR, STAGE_OFFSET_ASR),
-                (job_kinds::EMBED_VISUAL, STAGE_OFFSET_EMBED_VISUAL),
-                (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
-                (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
-                (job_kinds::TAG, STAGE_OFFSET_TAG),
-            ],
-            AssetKind::Audio => &[
-                (job_kinds::PROBE, STAGE_OFFSET_PROBE),
-                (job_kinds::THUMB, STAGE_OFFSET_THUMB),
-                (job_kinds::VAD, STAGE_OFFSET_VAD),
-                (job_kinds::ASR, STAGE_OFFSET_ASR),
-                (job_kinds::EMBED_AUDIO, STAGE_OFFSET_EMBED_AUDIO),
-                (job_kinds::EMBED_TEXT, STAGE_OFFSET_EMBED_TEXT),
-            ],
-            AssetKind::Other => &[],
-        };
+        let stages = stage_kinds(kind, self.config.profile);
 
         let chash_owned = content_hash.to_vec();
         let vol_owned = volume_id.to_owned();
@@ -2748,6 +3240,33 @@ struct FrameRow {
     ts_ms: TsMs,
     phash: Option<i64>,
     thumb_path: Option<String>,
+}
+
+/// One user-pinned face captured before a F3.10 reindex dropped the asset's faces.
+struct LockedFaceSnapshot {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    det_confidence: Option<f64>,
+    person_id: PersonId,
+    embedding_model: String,
+    embedding: Vec<f32>,
+}
+
+/// Appends a failure to a report, keeping the list bounded.
+fn push_reindex_failure(failures: &mut Vec<String>, failure: String) {
+    if failures.len() < REINDEX_FAILURE_LIMIT {
+        failures.push(failure);
+    }
+}
+
+/// Filesystem root behind a `root:<path>` volume id (the convention the app store writes).
+fn root_for_volume(volume_id: &str) -> Option<PathBuf> {
+    volume_id
+        .strip_prefix("root:")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
 }
 
 /// One keyframe kept by `run_keyframes_stage`, ready to be persisted.

@@ -19,11 +19,11 @@ use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats, Evidence,
     FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD, FaceDetector,
     FaceReclusterOptions, FaceReclusterReport, FileWatcher, LibraryCounts, LibraryId, MediaProbe,
-    ModelState, Moment, Ocr, PersonId, ProgressSink, QueryPlanner, Reranker, SceneDetector,
-    SceneId, SceneOptions, SearchMode, SearchRequest, SearchToken, ShellIntegration, TagId,
-    TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError,
-    VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEventKind,
-    WatchSession, cosine_similarity_f32, model_ids,
+    ModelState, Moment, Ocr, PersonId, ProgressSink, QueryPlanner, ReindexReport, Reranker,
+    SceneDetector, SceneId, SceneOptions, SearchMode, SearchRequest, SearchToken, ShellIntegration,
+    TagId, TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions, Transcriber, TsMs,
+    UvError, VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider, VolumeState,
+    WatchEventKind, WatchSession, cosine_similarity_f32, model_ids,
 };
 use uv_db::{
     DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge, PersonMergeRecord, PersonMergeRepo,
@@ -428,6 +428,8 @@ pub struct UiSnapshot {
     pub model_inventory: Vec<ModelInventoryItem>,
     /// F3.9: report of the last batch face reclustering run, when one ran in this session.
     pub face_recluster_report: Option<FaceReclusterReport>,
+    /// F3.10: report of the last batch quality reindex, when one ran in this session.
+    pub reindex_report: Option<ReindexReport>,
     /// F3.9: merge undo log, most recent first. DB libraries load it from `person_merges`;
     /// JSON-only libraries keep it for the session only (documented limitation).
     pub person_merges: Vec<PersonMergeRecord>,
@@ -997,6 +999,20 @@ enum ServiceExtraCmd {
         library_dir: PathBuf,
         generation: u64,
     },
+    /// F3.10: progress of the batch quality reindex.
+    ReindexProgressTick {
+        library_dir: PathBuf,
+        generation: u64,
+        done: u64,
+        total: u64,
+        rel_path: Option<String>,
+    },
+    /// F3.10: the batch quality reindex finished (or was cancelled); carries its report.
+    ReindexFinished {
+        library_dir: PathBuf,
+        generation: u64,
+        report: Box<ReindexReport>,
+    },
 }
 
 impl AppService {
@@ -1185,6 +1201,24 @@ impl AppService {
         root: Option<PathBuf>,
     ) -> Result<(), UvError> {
         self.send(AppCommand::ReindexLibrary { library, root })
+    }
+
+    /// Starts a batch quality reindex of the AI artifacts of a DB library (F3.10).
+    ///
+    /// Preserves rating/favorite/note, manual tags, pinned faces and XMP edits; replaces only AI
+    /// artifacts and `legacy_unverified` stages. Writes `<library>/reindex-report.json` and
+    /// publishes the report in `UiSnapshot::reindex_report`. JSON-only libraries get a clear error.
+    pub fn reindex_library_quality(
+        &self,
+        library: LibraryId,
+        only_legacy: bool,
+        limit: Option<usize>,
+    ) -> Result<(), UvError> {
+        self.send(AppCommand::ReindexLibraryQuality {
+            library,
+            only_legacy,
+            limit,
+        })
     }
 
     /// Re-clusters every face of the active library in one batch (F3.9).
@@ -1449,6 +1483,25 @@ impl ProgressSink for ScanProgressBridge {
     }
 }
 
+/// Forwards a batch quality reindex's progress to the actor (F3.10).
+struct ReindexProgressBridge {
+    extra_tx: Sender<ServiceExtraCmd>,
+    library_dir: PathBuf,
+    generation: u64,
+}
+
+impl ProgressSink for ReindexProgressBridge {
+    fn report(&self, done: u64, total: u64, message: Option<&str>) {
+        let _ = self.extra_tx.send(ServiceExtraCmd::ReindexProgressTick {
+            library_dir: self.library_dir.clone(),
+            generation: self.generation,
+            done,
+            total,
+            rel_path: message.map(str::to_owned),
+        });
+    }
+}
+
 struct SearchTokensCache {
     revision: u64,
     tokens: Arc<Vec<Vec<String>>>,
@@ -1529,6 +1582,8 @@ struct ServiceActor {
     cached_unused_cache_bytes: u64,
     /// F3.9: report of the last batch reclustering run.
     face_recluster_report: Option<FaceReclusterReport>,
+    /// F3.10: report of the last batch quality reindex.
+    reindex_report: Option<ReindexReport>,
     /// F3.9: merge undo log (DB-backed when the library has a `library.db`).
     person_merges: Vec<PersonMergeRecord>,
     /// F3.9: next session-only merge id for JSON libraries.
@@ -1602,6 +1657,7 @@ impl ServiceActor {
             pending_watch_rescan: false,
             cached_unused_cache_bytes: 0,
             face_recluster_report: None,
+            reindex_report: None,
             person_merges: Vec::new(),
             next_merge_id: 1,
         }
@@ -1763,8 +1819,9 @@ impl ServiceActor {
         self.flush_json_backup();
         self.dirty_since = None;
         self.pending_watch_rescan = false;
-        // F3.9: reports and the merge log belong to the library being left behind.
+        // F3.9/F3.10: reports and the merge log belong to the library being left behind.
         self.face_recluster_report = None;
+        self.reindex_report = None;
         self.person_merges.clear();
         self.next_merge_id = 1;
         // F2.12: close the library's single writer before the next open creates a new one. The
@@ -2156,6 +2213,60 @@ impl ServiceActor {
                     current: rel_path,
                 });
             }
+            ServiceExtraCmd::ReindexProgressTick {
+                library_dir,
+                generation,
+                done,
+                total,
+                rel_path,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
+                    return;
+                }
+                let _ = self
+                    .shell
+                    .set_tray(uv_core::TrayState::Indexing { done, total });
+                self.emit(AppEvent::ScanProgress {
+                    done,
+                    total,
+                    current: rel_path,
+                });
+            }
+            ServiceExtraCmd::ReindexFinished {
+                library_dir,
+                generation,
+                report,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
+                    return;
+                }
+                self.active_scan_cancel = None;
+                self.scan_worker = None;
+                self.reload_catalog_from_db();
+                self.recompute_unused_cache_bytes();
+                self.reindex_report = Some((*report).clone());
+                self.sync_snapshot();
+                self.export_json_backup_now();
+                let _ = self.shell.set_tray(uv_core::TrayState::Idle);
+                // F3.10: the summary travels as the final progress line (the UI already renders
+                // `ScanProgress`); the structured report lives in the snapshot and in
+                // `reindex-report.json`.
+                let summary = format!(
+                    "Reindexação IA: {} de {} assets reprocessados, {} falha(s), {} ignorado(s) — relatório em reindex-report.json",
+                    report.assets_reprocessed,
+                    report.assets_total,
+                    report.assets_failed,
+                    report.assets_skipped
+                );
+                let done = u64::try_from(report.assets_reprocessed).unwrap_or(u64::MAX);
+                let total = u64::try_from(report.assets_selected.max(report.assets_reprocessed))
+                    .unwrap_or(u64::MAX);
+                self.emit(AppEvent::ScanProgress {
+                    done,
+                    total,
+                    current: Some(summary),
+                });
+            }
             ServiceExtraCmd::ScanStopped {
                 library_dir,
                 generation,
@@ -2283,6 +2394,11 @@ impl ServiceActor {
                 min_quality,
             } => self.recluster_faces(library, min_quality),
             AppCommand::UndoMerge { library, merge_id } => self.undo_merge(library, merge_id),
+            AppCommand::ReindexLibraryQuality {
+                library,
+                only_legacy,
+                limit,
+            } => self.reindex_library_quality(library, only_legacy, limit),
             AppCommand::AssignFaceToPerson {
                 face,
                 target_person,
@@ -2446,6 +2562,7 @@ impl ServiceActor {
         snap.runtime_settings = self.runtime_settings.clone();
         snap.model_inventory = self.model_inventory.clone();
         snap.face_recluster_report = self.face_recluster_report.clone();
+        snap.reindex_report = self.reindex_report.clone();
         snap.person_merges = self.person_merges.clone();
     }
 
@@ -3348,6 +3465,144 @@ impl ServiceActor {
         self.scan_worker = Some(handle);
         Ok(())
     }
+
+    /// Starts a batch quality reindex of the open DB library (F3.10).
+    ///
+    /// Only `library.db` libraries can be reindexed this way: the JSON path has no per-stage
+    /// provenance, so there is nothing to invalidate selectively and the command returns a clear
+    /// error pointing at the legacy full reprocess (`AppCommand::ReindexLibrary`).
+    ///
+    /// Cancellation: the batch shares `active_scan_cancel`, so `PauseIndexing { paused: true }`,
+    /// a new scan/reindex, a library switch or shutdown cancels it; the partial report is still
+    /// written with `cancelled: true`.
+    fn reindex_library_quality(
+        &mut self,
+        library: LibraryId,
+        only_legacy: bool,
+        limit: Option<usize>,
+    ) -> Result<(), UvError> {
+        let Some(lib_dir) = self.active_library_dir.clone() else {
+            return Err(UvError::InvalidInput(
+                "no library is currently open".to_owned(),
+            ));
+        };
+        {
+            let Some(cat) = self.catalog.as_ref() else {
+                return Err(UvError::InvalidInput(
+                    "no library catalog loaded".to_owned(),
+                ));
+            };
+            if cat.library_id != library {
+                return Err(UvError::InvalidInput(format!(
+                    "unknown library id {library}"
+                )));
+            }
+        }
+        if self.catalog_db.is_none() {
+            return Err(UvError::InvalidInput(
+                "Reindexação de qualidade exige library.db: no modo JSON puro use 'Reindexar' (reprocessamento completo)."
+                    .to_owned(),
+            ));
+        }
+
+        if let Some(previous) = self.active_scan_cancel.take() {
+            previous.cancel();
+        }
+        if let Some(handle) = self.scan_worker.take() {
+            let _ = handle.join();
+        }
+        let pipeline = self.db_ingest_pipeline()?;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
+        let cancel = CancelToken::new();
+        self.active_scan_cancel = Some(cancel.clone());
+
+        let extra_tx = self.extra_tx.clone();
+        let event_tx = self.event_tx.clone();
+        let library_dir = lib_dir.clone();
+        let started_at_ms = now_ms();
+        let handle = thread::Builder::new()
+            .name("uv-reindex-worker".to_owned())
+            .spawn(move || {
+                let selected = match pipeline
+                    .orchestrator
+                    .select_reindex_candidates(only_legacy, limit)
+                {
+                    Ok(selected) => selected,
+                    Err(err) => {
+                        let _ = event_tx.send(AppEvent::JobFailed {
+                            asset: None,
+                            kind: "reindex".to_owned(),
+                            error: err.to_string(),
+                        });
+                        let _ = extra_tx.send(ServiceExtraCmd::ScanIdle {
+                            library_dir,
+                            generation,
+                        });
+                        return;
+                    }
+                };
+                let total_assets = pipeline
+                    .orchestrator
+                    .count_reindex_candidates()
+                    .unwrap_or(selected.len());
+                let progress = ReindexProgressBridge {
+                    extra_tx: extra_tx.clone(),
+                    library_dir: library_dir.clone(),
+                    generation,
+                };
+                let mut report = ReindexReport {
+                    library_id: library.to_string(),
+                    started_at_ms,
+                    only_legacy,
+                    limit,
+                    assets_total: total_assets,
+                    assets_selected: selected.len(),
+                    ..ReindexReport::default()
+                };
+                match pipeline.orchestrator.reindex_assets(
+                    &selected,
+                    total_assets,
+                    &cancel,
+                    Some(&progress),
+                ) {
+                    Ok(stats) => {
+                        report.assets_reprocessed = stats.assets_reprocessed;
+                        report.assets_skipped = stats.assets_skipped;
+                        report.assets_failed = stats.assets_failed;
+                        report.cancelled = stats.cancelled;
+                        report.stages = stats.stages;
+                        report.model_ids = stats.model_ids;
+                        report.failures = stats.failures;
+                    }
+                    Err(err) => {
+                        report.failures.push(format!("reindex: {err}"));
+                        report.cancelled = matches!(&err, UvError::Cancelled);
+                        let _ = event_tx.send(AppEvent::JobFailed {
+                            asset: None,
+                            kind: "reindex".to_owned(),
+                            error: err.to_string(),
+                        });
+                    }
+                }
+                report.finished_at_ms = now_ms();
+                if let Err(err) =
+                    write_json_atomic(&library_dir.join("reindex-report.json"), &report)
+                {
+                    tracing::warn!(error = %err, "failed to write reindex-report.json");
+                }
+                let _ = extra_tx.send(ServiceExtraCmd::ReindexFinished {
+                    library_dir,
+                    generation,
+                    report: Box::new(report),
+                });
+            })
+            .map_err(|e| UvError::Platform(format!("failed to spawn reindex worker: {e}")))?;
+
+        self.scan_worker = Some(handle);
+        Ok(())
+    }
+
     /// Requeues `running` jobs whose worker lease expired (F2.8 open-time recovery).
     fn recover_db_leases(&mut self) -> Result<usize, UvError> {
         let pipeline = self.db_ingest_pipeline()?;

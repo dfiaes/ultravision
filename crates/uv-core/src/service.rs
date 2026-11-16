@@ -126,6 +126,59 @@ pub struct FaceReclusterReport {
     pub duration_ms: u64,
 }
 
+/// Per-stage tally of one batch quality reindex (F3.10).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReindexStageTally {
+    /// `asset_stage_status.stage` key (`visual_embedding`, `caption`, `tags`, ...).
+    pub stage: String,
+    /// Assets whose stage is `done` after the run.
+    pub done: usize,
+    /// Assets whose stage is `failed` after the run.
+    pub failed: usize,
+    /// Assets whose stage is `skipped` after the run (no model, unsupported media, ...).
+    pub skipped: usize,
+    /// Assets whose stage is still `pending`/`running` after the run.
+    pub pending: usize,
+    /// Model ids that produced the `done` rows of this stage.
+    pub model_ids: Vec<String>,
+}
+
+/// Coverage and failure report of one batch quality reindex (F3.10).
+///
+/// Written to `<library>/reindex-report.json`, published in `UiSnapshot::reindex_report` and
+/// summarized in one `AppEvent::ScanProgress` line when the run finishes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReindexReport {
+    /// Library the run belonged to.
+    pub library_id: String,
+    /// UTC milliseconds when the run started.
+    pub started_at_ms: i64,
+    /// UTC milliseconds when the run finished.
+    pub finished_at_ms: i64,
+    /// The run only selected assets with legacy/pending stages.
+    pub only_legacy: bool,
+    /// The requested asset cap, when one was given.
+    pub limit: Option<usize>,
+    /// Assets in the library that are candidates at all (not missing/ignored/other).
+    pub assets_total: usize,
+    /// Assets selected for this run (after `only_legacy` and `limit`).
+    pub assets_selected: usize,
+    /// Assets whose AI artifacts were invalidated and re-queued successfully.
+    pub assets_reprocessed: usize,
+    /// Assets skipped because the source file is gone.
+    pub assets_skipped: usize,
+    /// Assets with at least one failed stage or requeue error.
+    pub assets_failed: usize,
+    /// The run was cancelled (pause, library switch or shutdown) before finishing.
+    pub cancelled: bool,
+    /// Per-stage coverage.
+    pub stages: Vec<ReindexStageTally>,
+    /// Distinct model ids used by the `done` stages of this run.
+    pub model_ids: Vec<String>,
+    /// Human-readable failures (`rel_path: error`), bounded to the first 200 entries.
+    pub failures: Vec<String>,
+}
+
 /// Commands sent from the UI layer (`uv-app`) to the core `AppService`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AppCommand {
@@ -158,6 +211,26 @@ pub enum AppCommand {
     ReindexLibrary {
         library: LibraryId,
         root: Option<PathBuf>,
+    },
+    /// Batch quality reindex of the AI artifacts of the open library (F3.10).
+    ///
+    /// DB mode only (`library.db`): selects assets (all, or only those whose stages are
+    /// `legacy_unverified`/pending/failed), invalidates their AI artifacts and re-queues the
+    /// `uv-ingest` stage jobs on a background worker. User data is preserved: rating, favorite,
+    /// note, manual tags, pinned faces/people and XMP edits are never touched. A report is
+    /// written to `<library>/reindex-report.json`.
+    ///
+    /// The F3.10 plan names this command `ReindexLibrary`, but that variant already exists above
+    /// (the UI's full re-scan) and cannot gain fields without editing `ui/mod.rs`, so the quality
+    /// path is a distinct command.
+    ReindexLibraryQuality {
+        library: LibraryId,
+        /// Only assets whose AI evidence still needs work are selected: `legacy_unverified`,
+        /// `failed` or `running` stage rows, or no `done` stage at all. Assets fully `done` are
+        /// skipped (plain `pending` rows are materialized for stages a media kind does not run).
+        only_legacy: bool,
+        /// Hard cap on how many assets this run reprocesses.
+        limit: Option<usize>,
     },
     PurgeUnusedIndexCache {
         library: LibraryId,
