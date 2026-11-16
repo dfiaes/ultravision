@@ -14,7 +14,7 @@
 | F3 | Qualidade de busca, tags e conteúdo sem censura | concluída | 13 | 13 |
 | F4 | Throughput de indexação | concluída | 8 | 8 |
 | F5 | UX e produto | concluída | 14 | 14 |
-| F6 | Backlog | pendente | 10 | 0 |
+| F6 | Backlog | pendente | 11 | 0 |
 
 Atualizar a contagem sempre que uma tarefa mudar de estado. Uma fase só fecha quando o critério de saída do plano for medido e registrado em `metricas.md`.
 
@@ -56,26 +56,13 @@ Atualizar a contagem sempre que uma tarefa mudar de estado. Uma fase só fecha q
 
 ## Foco atual
 
-**Fase 0 — gate confiável.**
+**F0–F5 concluídas.** O gate local `cargo xtask ci` está verde e os instaladores v1.0.0 são gerados a partir deste estado.
 
-Gate local verde desde `facfe50` (`cargo xtask ci`).
+Próximos passos (backlog condicional, D11):
 
-Próximas tarefas recomendadas, em ordem:
-
-**Fase 0 concluída em 2026-11-14** (gate local verde, baseline registrada).
-
-Foco atual: **Fase 1 — responsividade**.
-
-1. `F1.1` — modularizar `service.rs`/`ui.rs`
-2. `F1.14` + `F1.8` — nome de arquivo fora do blob e parser de filtros
-3. `F1.5` + `F1.6` — busca em thread própria, debounce e relevância
-4. `F1.2` + `F1.3` + `F1.4` — resumo, snapshot `Arc` e cache de IDs
-5. `F1.7` — filtros unificados
-6. `F1.9`–`F1.15` — miniaturas, visualizador, player, persistência, scan e benchmark
-
-Feitas: `F0.11` (`d52cace`), `F0.14` (`c788fcc`), `F0.12` (`9158496`), `F0.13` (`facfe50`), `F0.17` (`825e41b`), `F0.1` (`4578c81`), `F0.4`+`F0.10` (`39f73cd`), `F0.7`+`F0.19` (`8077bc8`), `F0.8` (`8d3fe0d`), `F0.9` (`f542553`), `F0.2` (`3d1c1da`), `F0.3` (`5565ba7`), `F0.5` (`fe0f89b`), `F0.6` (`968e0b1`), `F0.16` (`4cf57c9`), `F0.18` (`3e6e7f5`).
-
-Depois: `F0.1`, `F0.4`, `F0.10`, `F0.7`, `F0.19`, `F0.8`, `F0.9`, `F0.2`, `F0.3`, `F0.5`, `F0.6`, `F0.16`, `F0.18`.
+1. F6.11 — CI remoto (quando houver remote/`gh`).
+2. F6.x — ANN/`sqlite-vec`, avaliação real congelada com revisão humana, mapa/lugares (D25) e demais itens do backlog.
+3. F1.1–F1.4/F1.7/F1.10/F1.11 — modularização restante, snapshot `Arc`, cache de IDs e filtros unificados.
 
 ## Regras de coordenação
 
