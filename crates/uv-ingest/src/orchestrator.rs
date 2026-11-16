@@ -1,20 +1,23 @@
 //! End-to-end ingestion orchestrator integrating `uv-platform`, `uv-media`, `uv-ml`, `uv-db`,
 //! and `uv-index`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use uv_core::{
     AssetId, AssetKind, AudioInput, AudioSamples, CancelToken, Embedder, FaceDetector, FaceEncoder,
     FaceId, FrameId, FrameRef, ImageInput, MediaProbe, ModelManager, ModelRole, Ocr, PersonId,
-    PixelFormat, ProgressSink, Rect, RefKind, ReindexStageTally, RgbaImage, SceneDetector, SceneId,
-    SceneOptions, SceneSpan, Space, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions,
-    Transcriber, TsMs, UvError, VadDetector, VadOptions, VectorIndex, VectorItem, VideoDecoder,
-    VideoSession, VolumeKind, VolumeProvider, VolumeState, WatchEvent, WatchEventKind, model_ids,
+    PipelineEvent, PixelFormat, ProgressSink, Rect, RefKind, ReindexStageTally, RgbaImage,
+    SceneDetector, SceneId, SceneOptions, SceneSpan, Space, TextRole, ThumbRequest, ThumbVariant,
+    TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions, VectorIndex,
+    VectorItem, VideoDecoder, VideoSession, VolumeKind, VolumeProvider, VolumeState, WatchEvent,
+    WatchEventKind, model_ids,
 };
 use uv_db::{
     AssetRecord, AssetRepo, AssetStatus, CapturedSrc, DbHandle, DerivativeKind, DerivativeRepo,
@@ -41,10 +44,12 @@ use crate::organize::{
     find_duplicates, select_best_shots,
 };
 use crate::pipeline::{
-    IngestConfig, IngestProfile, IngestStats, dynamic_to_rgba, load_wav_mono_16k,
+    IngestConfig, IngestProfile, IngestStats, StageOutcome, dynamic_to_rgba, load_wav_mono_16k,
     matryoshka_to_vector_parts, plan_keyframe_timestamps, write_waveform_png,
 };
-use crate::queue::{JobPriority, JobQueue, RetryDisposition, compute_input_key, job_kinds};
+use crate::queue::{
+    JobPriority, JobQueue, RetryDisposition, StageClass, compute_input_key, job_kinds,
+};
 use crate::scanner::{DiscoveredFile, classify_extension, normalize_rel_path, scan_directory};
 
 const STAGE_OFFSET_PROBE: i32 = 0;
@@ -739,7 +744,17 @@ impl IngestOrchestrator {
         Ok(stats)
     }
 
-    /// Drains all runnable jobs currently queued for assets belonging to `root`.
+    /// Drains the runnable jobs of `root` with a bounded in-flight window (F4.1).
+    ///
+    /// The scheduler leases by [`StageClass`] (`Fast` before `Heavy` before `Maintenance`) and
+    /// never keeps more than [`IngestConfig::inflight_window`] jobs running at once. Backpressure
+    /// is a blocking `recv` on the completion channel: when the window is full the scheduler stops
+    /// leasing and waits for a worker to finish instead of polling.
+    ///
+    /// Per-asset ordering is guaranteed by excluding every asset that already has a job in flight,
+    /// so `probe`/`thumb`/`embed_visual` of an asset always finish before its `keyframes`/`ocr`/
+    /// `caption`/`tag` jobs are leased. Library-wide maintenance jobs run alone, because they read
+    /// and rewrite the rows the per-asset stages produce.
     pub fn drain_queue_for_root(
         &self,
         root: &Path,
@@ -748,49 +763,156 @@ impl IngestOrchestrator {
         progress: Option<&dyn ProgressSink>,
         stats: &mut IngestStats,
     ) -> Result<(), UvError> {
-        let mut completed_assets: HashSet<AssetId> = HashSet::new();
+        cancel.check()?;
+        let window = self.config.inflight_window();
         let total_hint = known_paths.len().max(1);
+        let mut completed_assets: HashSet<AssetId> = HashSet::new();
+        let mut in_flight_assets: HashSet<AssetId> = HashSet::new();
+        let mut in_flight = 0usize;
+        let mut max_in_flight = 0usize;
+        let mut cancelled = false;
+        let mut fatal: Option<UvError> = None;
+
+        let work = JobWorkQueue::new();
+        let (report_tx, report_rx) = mpsc::channel::<JobReport>();
+
+        std::thread::scope(|scope| {
+            for _ in 0..window {
+                let worker = DrainWorker {
+                    orchestrator: self,
+                    cancel,
+                    progress,
+                    work: &work,
+                    reports: report_tx.clone(),
+                };
+                scope.spawn(move || worker.run());
+            }
+            drop(report_tx);
+
+            loop {
+                // Fill the window. Each iteration leases at most one job, always asking for the
+                // next class in order, so eligible fast work is never overtaken by heavy work.
+                while in_flight < window && !cancelled && fatal.is_none() {
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    let allow_maintenance = in_flight == 0;
+                    match self.lease_scheduled_job(
+                        root,
+                        known_paths,
+                        &in_flight_assets,
+                        allow_maintenance,
+                        stats,
+                    ) {
+                        Ok(Some(scheduled)) => {
+                            let maintenance = scheduled.class == StageClass::Maintenance;
+                            if let Some(asset_id) = scheduled.job.asset_id {
+                                in_flight_assets.insert(asset_id);
+                            }
+                            in_flight += 1;
+                            max_in_flight = max_in_flight.max(in_flight);
+                            work.push(scheduled);
+                            // Maintenance runs alone: nothing else is leased next to it.
+                            if maintenance {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            fatal = Some(err);
+                            break;
+                        }
+                    }
+                }
+
+                if in_flight == 0 {
+                    break;
+                }
+
+                // Backpressure: block until a worker finishes; no busy-wait.
+                match report_rx.recv() {
+                    Ok(report) => {
+                        in_flight -= 1;
+                        if let Some(asset_id) = report.asset_id {
+                            in_flight_assets.remove(&asset_id);
+                        }
+                        if let Err(err) = self.record_job_report(
+                            report,
+                            progress,
+                            stats,
+                            &mut completed_assets,
+                            &mut cancelled,
+                            total_hint,
+                        ) {
+                            fatal.get_or_insert(err);
+                            cancelled = true;
+                        }
+                    }
+                    // Every worker is gone: nothing else can report.
+                    Err(_) => break,
+                }
+            }
+
+            work.close();
+        });
+
+        stats.max_inflight_observed = stats.max_inflight_observed.max(max_in_flight);
+        if let Some(err) = fatal {
+            return Err(err);
+        }
+        if cancelled {
+            return Err(UvError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Leases the next job for the drain, skipping (and recording) unusable rows inline.
+    ///
+    /// Returns `Ok(None)` when no class has an eligible job: either the queue is empty or every
+    /// remaining job belongs to an asset that is already in flight (the caller then waits for a
+    /// completion instead of spinning).
+    fn lease_scheduled_job(
+        &self,
+        root: &Path,
+        known_paths: &HashMap<AssetId, PathBuf>,
+        in_flight_assets: &HashSet<AssetId>,
+        allow_maintenance: bool,
+        stats: &mut IngestStats,
+    ) -> Result<Option<ScheduledJob>, UvError> {
+        let mut excluded: Vec<AssetId> = in_flight_assets.iter().copied().collect();
+        excluded.sort_unstable();
 
         loop {
-            cancel.check()?;
-            let now_ms = now_unix_ms();
-            let worker = self.worker_id.clone();
-            let lease_ms = self.config.lease_ms;
-            let Some(job) = self.db.write_bulk(move |conn| {
-                JobQueue::lease_next(conn, &worker, None, now_ms, lease_ms)
-            })?
-            else {
-                break;
+            let mut leased: Option<(StageClass, JobRecord)> = None;
+            for class in StageClass::ORDERED {
+                if class == StageClass::Maintenance && !allow_maintenance {
+                    continue;
+                }
+                let now_ms = now_unix_ms();
+                let worker = self.worker_id.clone();
+                let lease_ms = self.config.lease_ms;
+                let excluded = excluded.clone();
+                let job = self.db.write_bulk(move |conn| {
+                    JobQueue::lease_next_in_class(conn, &worker, class, &excluded, now_ms, lease_ms)
+                })?;
+                if let Some(job) = job {
+                    leased = Some((class, job));
+                    break;
+                }
+            }
+            let Some((class, job)) = leased else {
+                return Ok(None);
             };
 
             let Some(asset_id) = job.asset_id else {
-                let ts = now_unix_ms();
-                let handled = match job.kind.as_str() {
-                    job_kinds::CLUSTER_FACES => {
-                        self.cluster_faces(&FaceClusterOptions::default())?;
-                        true
-                    }
-                    job_kinds::FIND_DUPLICATES => {
-                        self.find_duplicates(&DuplicateOptions::default())?;
-                        true
-                    }
-                    job_kinds::SELECT_BEST_SHOTS => {
-                        self.select_best_shots(&BestShotOptions::default())?;
-                        true
-                    }
-                    _ => false,
-                };
-                if handled {
-                    self.db
-                        .write_bulk(move |conn| JobQueue::mark_done(conn, job.id, None, ts))?;
-                    stats.jobs_executed += 1;
-                } else {
-                    self.db.write_bulk(move |conn| {
-                        JobQueue::mark_skipped(conn, job.id, "missing_asset_id", ts)
-                    })?;
-                    stats.jobs_skipped += 1;
-                }
-                continue;
+                // Library-wide maintenance job: the worker runs it alone.
+                return Ok(Some(ScheduledJob {
+                    job,
+                    class,
+                    asset: None,
+                    abs_path: None,
+                }));
             };
 
             let asset = {
@@ -799,10 +921,13 @@ impl IngestOrchestrator {
             };
             let Some(asset) = asset else {
                 let ts = now_unix_ms();
+                let job_id = job.id;
+                let kind = job.kind.clone();
                 self.db.write_bulk(move |conn| {
-                    JobQueue::mark_skipped(conn, job.id, "asset_not_found", ts)
+                    JobQueue::mark_skipped(conn, job_id, "asset_not_found", ts)
                 })?;
                 stats.jobs_skipped += 1;
+                stats.record_stage(&kind, class, StageOutcome::Skipped, 0);
                 continue;
             };
 
@@ -817,109 +942,201 @@ impl IngestOrchestrator {
 
             if !abs_path.exists() {
                 let ts = now_unix_ms();
+                let job_id = job.id;
+                let kind = job.kind.clone();
                 self.db.write_bulk(move |conn| {
-                    JobQueue::mark_skipped(conn, job.id, "file_missing", ts)
+                    JobQueue::mark_skipped(conn, job_id, "file_missing", ts)
                 })?;
                 stats.jobs_skipped += 1;
+                stats.record_stage(&kind, class, StageOutcome::Skipped, 0);
                 continue;
             }
 
-            let res = self.execute_job(&job, &asset, &abs_path, cancel, stats);
-            let finish_ms = now_unix_ms();
+            return Ok(Some(ScheduledJob {
+                job,
+                class,
+                asset: Some(asset),
+                abs_path: Some(abs_path),
+            }));
+        }
+    }
 
-            match res {
-                Ok(JobOutcome::Done) => {
-                    let stage =
-                        self.stage_record(asset_id, &job.kind, STAGE_STATUS_DONE, None, finish_ms);
-                    self.db.write_bulk(move |conn| {
-                        JobQueue::mark_done(conn, job.id, None, finish_ms)?;
-                        if let Some(record) = stage.as_ref() {
-                            StageStatusRepo::upsert(conn, record)?;
-                        }
-                        Ok(())
-                    })?;
-                    stats.jobs_executed += 1;
-                    self.finalize_asset_if_no_remaining_jobs(asset_id, finish_ms)?;
-                    if completed_assets.insert(asset_id)
-                        && let Some(sink) = progress
-                    {
-                        sink.report(
-                            completed_assets.len().min(total_hint) as u64,
-                            total_hint as u64,
-                            Some(&asset.rel_path),
-                        );
+    /// Executes one leased asset job and persists its final state (F4.1).
+    ///
+    /// Cancellation is not a failure (F4.7): the lease is released back to `queued` with the
+    /// attempts untouched and the stage keeps no success evidence, so a resume continues from the
+    /// same job instead of cancelling it or duplicating it.
+    fn run_leased_job(
+        &self,
+        job: &JobRecord,
+        asset: &AssetRecord,
+        abs_path: &Path,
+        cancel: &CancelToken,
+        stats: &mut IngestStats,
+    ) -> Result<JobOutcome, UvError> {
+        let res = self.execute_job(job, asset, abs_path, cancel, stats);
+        let finish_ms = now_unix_ms();
+        let asset_id = asset.id;
+        let job_id = job.id;
+
+        match res {
+            Ok(JobOutcome::Done) => {
+                let stage =
+                    self.stage_record(asset_id, &job.kind, STAGE_STATUS_DONE, None, finish_ms);
+                self.db.write_bulk(move |conn| {
+                    JobQueue::mark_done(conn, job_id, None, finish_ms)?;
+                    if let Some(record) = stage.as_ref() {
+                        StageStatusRepo::upsert(conn, record)?;
                     }
-                }
-                Ok(JobOutcome::Skipped(reason)) => {
-                    let stage = self.stage_record(
-                        asset_id,
-                        &job.kind,
-                        STAGE_STATUS_SKIPPED,
-                        Some(reason.clone()),
-                        finish_ms,
-                    );
-                    self.db.write_bulk(move |conn| {
-                        JobQueue::mark_skipped(conn, job.id, &reason, finish_ms)?;
-                        if let Some(record) = stage.as_ref() {
-                            StageStatusRepo::upsert(conn, record)?;
-                        }
-                        Ok(())
-                    })?;
-                    stats.jobs_skipped += 1;
-                    self.finalize_asset_if_no_remaining_jobs(asset_id, finish_ms)?;
-                }
-                Err(UvError::Cancelled) => {
-                    // The job is requeued for the next run: the stage keeps no success evidence.
-                    let stage = self.stage_record(
-                        asset_id,
-                        &job.kind,
-                        STAGE_STATUS_PENDING,
-                        None,
-                        finish_ms,
-                    );
-                    let _ = self.db.write_bulk(move |conn| {
-                        JobQueue::cancel_for_asset(conn, asset_id, finish_ms)?;
-                        if let Some(record) = stage.as_ref() {
-                            StageStatusRepo::upsert(conn, record)?;
-                        }
-                        Ok(())
-                    });
-                    return Err(UvError::Cancelled);
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    stats.failed_jobs.push(format!("{}: {msg}", asset.rel_path));
-                    let msg_clone = msg.clone();
-                    let stage = self.stage_record(
-                        asset_id,
-                        &job.kind,
-                        STAGE_STATUS_FAILED,
-                        Some(msg.clone()),
-                        finish_ms,
-                    );
-                    let disp = self.db.write_bulk(move |conn| {
-                        let disp = JobQueue::mark_failed(conn, job.id, &msg_clone, finish_ms, 0)?;
-                        if let Some(record) = stage.as_ref() {
-                            StageStatusRepo::upsert(conn, record)?;
-                        }
-                        Ok(disp)
-                    })?;
-                    stats.jobs_failed += 1;
-                    if matches!(disp, RetryDisposition::Exhausted { .. }) {
-                        self.db.write_bulk(move |conn| {
-                            AssetRepo::set_status(
-                                conn,
-                                asset_id,
-                                AssetStatus::Error,
-                                Some(&msg),
-                                finish_ms,
-                            )
-                        })?;
+                    Ok(())
+                })?;
+                self.finalize_asset_if_no_remaining_jobs(asset_id, finish_ms)?;
+                Ok(JobOutcome::Done)
+            }
+            Ok(JobOutcome::Skipped(reason)) => {
+                let stage = self.stage_record(
+                    asset_id,
+                    &job.kind,
+                    STAGE_STATUS_SKIPPED,
+                    Some(reason.clone()),
+                    finish_ms,
+                );
+                let reason_for_db = reason.clone();
+                self.db.write_bulk(move |conn| {
+                    JobQueue::mark_skipped(conn, job_id, &reason_for_db, finish_ms)?;
+                    if let Some(record) = stage.as_ref() {
+                        StageStatusRepo::upsert(conn, record)?;
                     }
+                    Ok(())
+                })?;
+                self.finalize_asset_if_no_remaining_jobs(asset_id, finish_ms)?;
+                Ok(JobOutcome::Skipped(reason))
+            }
+            Err(UvError::Cancelled) => {
+                let stage =
+                    self.stage_record(asset_id, &job.kind, STAGE_STATUS_PENDING, None, finish_ms);
+                self.db.write_bulk(move |conn| {
+                    JobQueue::release_lease(conn, job_id)?;
+                    if let Some(record) = stage.as_ref() {
+                        StageStatusRepo::upsert(conn, record)?;
+                    }
+                    Ok(())
+                })?;
+                Err(UvError::Cancelled)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let msg_clone = msg.clone();
+                let stage = self.stage_record(
+                    asset_id,
+                    &job.kind,
+                    STAGE_STATUS_FAILED,
+                    Some(msg.clone()),
+                    finish_ms,
+                );
+                let disp = self.db.write_bulk(move |conn| {
+                    let disp = JobQueue::mark_failed(conn, job_id, &msg_clone, finish_ms, 0)?;
+                    if let Some(record) = stage.as_ref() {
+                        StageStatusRepo::upsert(conn, record)?;
+                    }
+                    Ok(disp)
+                })?;
+                if matches!(disp, RetryDisposition::Exhausted { .. }) {
+                    let error = msg.clone();
+                    self.db.write_bulk(move |conn| {
+                        AssetRepo::set_status(
+                            conn,
+                            asset_id,
+                            AssetStatus::Error,
+                            Some(&error),
+                            finish_ms,
+                        )
+                    })?;
                 }
+                Err(err)
             }
         }
+    }
 
+    /// Runs a library-wide maintenance job (`cluster_faces`, `find_duplicates`,
+    /// `select_best_shots`) or skips a job that has no asset and no maintenance handler.
+    fn run_maintenance_job(&self, job: &JobRecord) -> Result<JobOutcome, UvError> {
+        let ts = now_unix_ms();
+        let handled = match job.kind.as_str() {
+            job_kinds::CLUSTER_FACES => {
+                self.cluster_faces(&FaceClusterOptions::default())?;
+                true
+            }
+            job_kinds::FIND_DUPLICATES => {
+                self.find_duplicates(&DuplicateOptions::default())?;
+                true
+            }
+            job_kinds::SELECT_BEST_SHOTS => {
+                self.select_best_shots(&BestShotOptions::default())?;
+                true
+            }
+            _ => false,
+        };
+        let job_id = job.id;
+        if handled {
+            self.db
+                .write_bulk(move |conn| JobQueue::mark_done(conn, job_id, None, ts))?;
+            Ok(JobOutcome::Done)
+        } else {
+            self.db.write_bulk(move |conn| {
+                JobQueue::mark_skipped(conn, job_id, "missing_asset_id", ts)
+            })?;
+            Ok(JobOutcome::Skipped("missing_asset_id".to_owned()))
+        }
+    }
+
+    /// Folds one worker report into the run totals, the metrics and the progress line (F4.1).
+    fn record_job_report(
+        &self,
+        report: JobReport,
+        progress: Option<&dyn ProgressSink>,
+        stats: &mut IngestStats,
+        completed_assets: &mut HashSet<AssetId>,
+        cancelled: &mut bool,
+        total_hint: usize,
+    ) -> Result<(), UvError> {
+        stats.merge_job_counters(&report.stats);
+        let elapsed_ms = u64::try_from(report.elapsed.as_millis()).unwrap_or(u64::MAX);
+        let outcome = match &report.outcome {
+            Ok(JobOutcome::Done) => StageOutcome::Done,
+            Ok(JobOutcome::Skipped(_)) => StageOutcome::Skipped,
+            Err(UvError::Cancelled) => StageOutcome::Cancelled,
+            Err(_) => StageOutcome::Failed,
+        };
+        stats.record_stage(&report.kind, report.class, outcome, elapsed_ms);
+
+        match &report.outcome {
+            Ok(JobOutcome::Done) => {
+                stats.jobs_executed += 1;
+                if let Some(asset_id) = report.asset_id
+                    && completed_assets.insert(asset_id)
+                    && let Some(sink) = progress
+                {
+                    let done = completed_assets.len().min(total_hint) as u64;
+                    let message = progress_message(&report.rel_path, stats);
+                    sink.report(done, total_hint as u64, Some(&message));
+                }
+            }
+            Ok(JobOutcome::Skipped(_)) => {
+                stats.jobs_skipped += 1;
+            }
+            Err(UvError::Cancelled) => {
+                // The worker already released the lease; stop leasing new work and let the jobs
+                // that are still running observe the same token.
+                *cancelled = true;
+            }
+            Err(err) => {
+                stats.jobs_failed += 1;
+                stats
+                    .failed_jobs
+                    .push(format!("{}: {err}", report.rel_path));
+            }
+        }
         Ok(())
     }
 
@@ -1459,12 +1676,12 @@ impl IngestOrchestrator {
             job_kinds::KEYFRAMES => self.run_keyframes_stage(asset, abs_path, cancel, stats),
             job_kinds::VAD => self.run_vad_stage(asset, abs_path),
             job_kinds::ASR => self.run_asr_stage(asset, abs_path, cancel, stats),
-            job_kinds::OCR => self.run_ocr_stage(asset, abs_path, stats),
+            job_kinds::OCR => self.run_ocr_stage(asset, abs_path, cancel, stats),
             job_kinds::FACES => self.run_face_stage(asset, abs_path, stats),
             job_kinds::EMBED_VISUAL => self.run_embed_visual_stage(asset, abs_path, stats),
             job_kinds::EMBED_AUDIO => self.run_embed_audio_stage(asset, abs_path, stats),
             job_kinds::EMBED_TEXT => self.run_embed_text_stage(asset, stats),
-            job_kinds::CAPTION => self.run_caption_stage(asset, abs_path, stats),
+            job_kinds::CAPTION => self.run_caption_stage(asset, abs_path, cancel, stats),
             job_kinds::TAG => self.run_tag_stage(asset, abs_path, stats),
             other => Ok(JobOutcome::Skipped(format!("unknown_job_kind:{other}"))),
         }
@@ -2152,6 +2369,7 @@ impl IngestOrchestrator {
         cancel: &CancelToken,
         stats: &mut IngestStats,
     ) -> Result<JobOutcome, UvError> {
+        cancel.check()?;
         if !self.config.enable_transcribe {
             return Ok(JobOutcome::Skipped("transcribe_disabled".to_owned()));
         }
@@ -2210,8 +2428,10 @@ impl IngestOrchestrator {
         &self,
         asset: &AssetRecord,
         abs_path: &Path,
+        cancel: &CancelToken,
         stats: &mut IngestStats,
     ) -> Result<JobOutcome, UvError> {
+        cancel.check()?;
         match asset.kind {
             AssetKind::Photo => {
                 if !self.config.enable_photo_ocr {
@@ -2220,6 +2440,7 @@ impl IngestOrchestrator {
                 let img = image::open(abs_path)
                     .map_err(|e| UvError::Media(format!("open image for OCR: {e}")))?;
                 let rgba = dynamic_to_rgba(&img);
+                cancel.check()?;
                 let lines = self.ocr.recognize(&rgba)?;
                 self.persist_ocr_lines(asset.id, None, None, 0, &lines)?;
                 stats.ocr_frames_processed += 1;
@@ -2240,6 +2461,7 @@ impl IngestOrchestrator {
                 let mut skipped_phash = 0usize;
                 let mut first_error: Option<UvError> = None;
                 for frame in frames {
+                    cancel.check()?;
                     match self.ocr_keyframe(asset.id, &frame, prev_phash) {
                         Ok(KeyframeOutcome::Processed(phash)) => {
                             prev_phash = Some(phash);
@@ -2780,11 +3002,14 @@ impl IngestOrchestrator {
         &self,
         asset: &AssetRecord,
         abs_path: &Path,
+        cancel: &CancelToken,
         stats: &mut IngestStats,
     ) -> Result<JobOutcome, UvError> {
+        cancel.check()?;
         let Some(image) = self.load_representative_image(asset, abs_path)? else {
             return Ok(JobOutcome::Skipped("no_representative_frame".to_owned()));
         };
+        cancel.check()?;
 
         let output = self.captioner.caption_image(&image)?;
         if output.caption_source != CaptionSource::Florence {
@@ -3289,6 +3514,163 @@ impl IngestOrchestrator {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| UvError::Database(e.to_string()))?;
         Ok(rows)
+    }
+}
+
+/// One job leased by the drain scheduler and handed to a worker (F4.1).
+struct ScheduledJob {
+    job: JobRecord,
+    class: StageClass,
+    /// `None` for library-wide maintenance jobs (`cluster_faces`, ...).
+    asset: Option<AssetRecord>,
+    abs_path: Option<PathBuf>,
+}
+
+/// Outcome one worker reports back to the scheduler (F4.1).
+struct JobReport {
+    asset_id: Option<AssetId>,
+    kind: String,
+    class: StageClass,
+    rel_path: String,
+    outcome: Result<JobOutcome, UvError>,
+    elapsed: Duration,
+    /// Stage counters produced by this job, merged into the run totals by the scheduler.
+    stats: IngestStats,
+}
+
+/// Bounded work queue shared by the drain workers.
+///
+/// A `Condvar` instead of polling: a worker with nothing to do sleeps until the scheduler pushes a
+/// job or closes the queue, and the scheduler blocks on the completion channel while the window is
+/// full.
+struct JobWorkQueue {
+    inner: Mutex<JobWorkQueueState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct JobWorkQueueState {
+    jobs: VecDeque<ScheduledJob>,
+    closed: bool,
+}
+
+impl JobWorkQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(JobWorkQueueState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: ScheduledJob) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.jobs.push_back(job);
+        drop(state);
+        self.cv.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        drop(state);
+        self.cv.notify_all();
+    }
+
+    fn pop(&self) -> Option<ScheduledJob> {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// One drain worker: runs leased jobs and reports their outcome to the scheduler (F4.1).
+struct DrainWorker<'a> {
+    orchestrator: &'a IngestOrchestrator,
+    cancel: &'a CancelToken,
+    progress: Option<&'a dyn ProgressSink>,
+    work: &'a JobWorkQueue,
+    reports: mpsc::Sender<JobReport>,
+}
+
+impl DrainWorker<'_> {
+    fn run(&self) {
+        while let Some(scheduled) = self.work.pop() {
+            let started = Instant::now();
+            let kind = scheduled.job.kind.clone();
+            let asset_id = scheduled.job.asset_id;
+            if let Some(sink) = self.progress {
+                sink.pipeline_event(PipelineEvent::JobStarted {
+                    kind: &kind,
+                    asset: asset_id,
+                });
+            }
+
+            let mut job_stats = IngestStats::default();
+            let outcome = match (&scheduled.asset, &scheduled.abs_path) {
+                (Some(asset), Some(abs_path)) => self.orchestrator.run_leased_job(
+                    &scheduled.job,
+                    asset,
+                    abs_path,
+                    self.cancel,
+                    &mut job_stats,
+                ),
+                _ => self.orchestrator.run_maintenance_job(&scheduled.job),
+            };
+
+            if let Some(sink) = self.progress {
+                sink.pipeline_event(PipelineEvent::JobFinished {
+                    kind: &kind,
+                    asset: asset_id,
+                });
+            }
+
+            let rel_path = scheduled
+                .asset
+                .as_ref()
+                .map(|asset| asset.rel_path.clone())
+                .unwrap_or_default();
+            let report = JobReport {
+                asset_id,
+                kind,
+                class: scheduled.class,
+                rel_path,
+                outcome,
+                elapsed: started.elapsed(),
+                stats: job_stats,
+            };
+            if self.reports.send(report).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Progress text of one completed asset: its path plus the per-class metrics (F4.1).
+fn progress_message(rel_path: &str, stats: &IngestStats) -> String {
+    let metrics = stats.class_metrics_label();
+    if metrics.is_empty() {
+        rel_path.to_owned()
+    } else {
+        format!("{rel_path} · {metrics}")
     }
 }
 

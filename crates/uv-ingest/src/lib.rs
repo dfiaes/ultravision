@@ -15,12 +15,15 @@ pub use organize::{
     find_duplicates, select_best_shots,
 };
 pub use pipeline::{
-    IngestConfig, IngestProfile, IngestStats, KeyframePolicy, dynamic_to_rgba, f32_bytes_to_vec,
-    load_wav_mono_16k, matryoshka_to_vector_parts, plan_keyframe_timestamps, write_waveform_png,
+    DEFAULT_MAX_INFLIGHT_JOBS, IngestConfig, IngestProfile, IngestStats, KeyframePolicy,
+    MAX_INFLIGHT_JOBS, StageClassStats, StageOutcome, StageStats, dynamic_to_rgba,
+    f32_bytes_to_vec, load_wav_mono_16k, matryoshka_to_vector_parts, plan_keyframe_timestamps,
+    write_waveform_png,
 };
 pub use queue::{
     BACKOFF_SCHEDULE_MS, DEFAULT_LEASE_MS, DEFAULT_LEASE_RENEW_MS, DEFAULT_MAX_ATTEMPTS,
-    JobPriority, JobQueue, RetryDisposition, backoff_delay_ms, compute_input_key, job_kinds,
+    JobPriority, JobQueue, RetryDisposition, StageClass, backoff_delay_ms, compute_input_key,
+    job_kinds,
 };
 pub use scanner::{
     DiscoveredFile, classify_extension, is_supported_media_path, normalize_rel_path, scan_directory,

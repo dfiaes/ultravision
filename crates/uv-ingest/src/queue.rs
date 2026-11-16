@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use uv_core::{AssetId, JobId, UvError};
 use uv_db::{JobRecord, JobRepo, JobState, NewJob};
 
@@ -44,6 +44,78 @@ pub mod job_kinds {
     pub const CLUSTER_FACES: &str = "cluster_faces";
     pub const FIND_DUPLICATES: &str = "find_duplicates";
     pub const SELECT_BEST_SHOTS: &str = "select_best_shots";
+}
+
+/// Execution class of one ingest job (F4.1).
+///
+/// The drain always leases in this order, so the work that makes an asset visible in the grid
+/// never queues behind the expensive AI stages:
+///
+/// - [`StageClass::Fast`]: `probe`, `thumb`, `embed_visual` — everything the grid needs to draw a
+///   thumbnail and to place the asset in visual search;
+/// - [`StageClass::Heavy`]: `scene_detect`, `keyframes`, `vad`, `asr`, `ocr`, `faces`,
+///   `embed_audio`, `embed_text`, `caption`, `tag` — AI evidence that can finish in the
+///   background;
+/// - [`StageClass::Maintenance`]: `cluster_faces`, `find_duplicates`, `select_best_shots` —
+///   library-wide organization jobs with no `asset_id`. They run alone (never next to asset jobs),
+///   because they read and rewrite the rows the per-asset stages produce.
+///
+/// Unknown kinds (and the bookkeeping `ingest_asset`) classify as [`StageClass::Heavy`] so a job
+/// inserted by another writer is still leased instead of starving forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StageClass {
+    Fast,
+    Heavy,
+    Maintenance,
+}
+
+impl StageClass {
+    /// Lease order: Fast before Heavy before Maintenance.
+    pub const ORDERED: [Self; 3] = [Self::Fast, Self::Heavy, Self::Maintenance];
+
+    /// Stable label used by progress text and metrics.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Heavy => "heavy",
+            Self::Maintenance => "maintenance",
+        }
+    }
+
+    /// `jobs.kind` values that belong to this class.
+    pub const fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Fast => &[job_kinds::PROBE, job_kinds::THUMB, job_kinds::EMBED_VISUAL],
+            Self::Heavy => &[
+                job_kinds::SCENE_DETECT,
+                job_kinds::KEYFRAMES,
+                job_kinds::VAD,
+                job_kinds::ASR,
+                job_kinds::OCR,
+                job_kinds::FACES,
+                job_kinds::EMBED_AUDIO,
+                job_kinds::EMBED_TEXT,
+                job_kinds::CAPTION,
+                job_kinds::TAG,
+            ],
+            Self::Maintenance => &[
+                job_kinds::CLUSTER_FACES,
+                job_kinds::FIND_DUPLICATES,
+                job_kinds::SELECT_BEST_SHOTS,
+            ],
+        }
+    }
+
+    /// Classifies a `jobs.kind`.
+    pub fn of(kind: &str) -> Self {
+        if Self::Fast.kinds().contains(&kind) {
+            Self::Fast
+        } else if Self::Maintenance.kinds().contains(&kind) {
+            Self::Maintenance
+        } else {
+            Self::Heavy
+        }
+    }
 }
 
 /// Outcome of failing a leased job under exponential backoff.
@@ -107,6 +179,91 @@ impl JobQueue {
         lease_ms: i64,
     ) -> Result<Option<JobRecord>, UvError> {
         JobRepo::lease_next(conn, worker, kinds, now_ms, lease_ms)
+    }
+
+    /// Leases the highest-priority queued job of one [`StageClass`] (F4.1).
+    ///
+    /// `excluded_assets` keeps a bounded in-flight window honest: a job of an asset that already
+    /// has a leased job is never handed out, so two stages of the same asset never run at the same
+    /// time (thumbnail before keyframes before OCR/caption, etc.). Library-wide maintenance jobs
+    /// (`asset_id IS NULL`) are always eligible and the caller serializes them.
+    pub fn lease_next_in_class(
+        conn: &Connection,
+        worker: &str,
+        class: StageClass,
+        excluded_assets: &[AssetId],
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<Option<JobRecord>, UvError> {
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let kind_placeholders = class
+            .kinds()
+            .iter()
+            .map(|kind| {
+                args.push(rusqlite::types::Value::Text((*kind).to_owned()));
+                format!("?{}", args.len())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let asset_filter = if excluded_assets.is_empty() {
+            String::new()
+        } else {
+            let placeholders = excluded_assets
+                .iter()
+                .map(|asset_id| {
+                    args.push(rusqlite::types::Value::Integer(*asset_id));
+                    format!("?{}", args.len())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("AND (asset_id IS NULL OR asset_id NOT IN ({placeholders}))")
+        };
+
+        let sql = format!(
+            "SELECT id FROM jobs
+             WHERE state = 'queued' AND kind IN ({kind_placeholders}) {asset_filter}
+             ORDER BY priority ASC, id ASC
+             LIMIT 1"
+        );
+        let maybe_id: Option<JobId> = conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |row| row.get(0))
+            .optional()
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        let Some(job_id) = maybe_id else {
+            return Ok(None);
+        };
+
+        let updated = conn
+            .execute(
+                "UPDATE jobs
+                 SET state = 'running',
+                     worker = ?2,
+                     lease_until = ?3,
+                     started_at = COALESCE(started_at, ?4)
+                 WHERE id = ?1 AND state = 'queued'",
+                rusqlite::params![job_id, worker, now_ms + lease_ms, now_ms],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        JobRepo::get(conn, job_id)
+    }
+
+    /// Releases a `running` lease back to `queued` without counting a failure (F4.7).
+    ///
+    /// Used when a run is cancelled mid-job (pause, shutdown, library switch): the job keeps its
+    /// attempts and `input_key`, so the next resume leases it again and finishes the work instead
+    /// of cancelling it or duplicating it.
+    pub fn release_lease(conn: &Connection, job_id: JobId) -> Result<(), UvError> {
+        conn.execute(
+            "UPDATE jobs
+             SET state = 'queued', worker = NULL, lease_until = NULL
+             WHERE id = ?1 AND state = 'running'",
+            rusqlite::params![job_id],
+        )
+        .map_err(|e| UvError::Database(e.to_string()))?;
+        Ok(())
     }
 
     /// Extends the lease of an active `running` job owned by `worker`.
@@ -174,5 +331,41 @@ impl JobQueue {
     /// Startup crash recovery: re-queues `running` jobs whose `lease_until < now_ms`.
     pub fn recover_expired_leases(conn: &Connection, now_ms: i64) -> Result<usize, UvError> {
         JobRepo::recover_expired_leases(conn, now_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_known_job_kind_has_a_stage_class() {
+        for kind in StageClass::Fast.kinds() {
+            assert_eq!(StageClass::of(kind), StageClass::Fast, "{kind}");
+        }
+        for kind in StageClass::Heavy.kinds() {
+            assert_eq!(StageClass::of(kind), StageClass::Heavy, "{kind}");
+        }
+        for kind in StageClass::Maintenance.kinds() {
+            assert_eq!(StageClass::of(kind), StageClass::Maintenance, "{kind}");
+        }
+        // Unknown kinds and the bookkeeping job are leased as Heavy, never starved.
+        assert_eq!(StageClass::of(job_kinds::INGEST_ASSET), StageClass::Heavy);
+        assert_eq!(StageClass::of("future_kind"), StageClass::Heavy);
+    }
+
+    #[test]
+    fn stage_classes_are_ordered_fast_heavy_maintenance() {
+        assert!(StageClass::Fast < StageClass::Heavy);
+        assert!(StageClass::Heavy < StageClass::Maintenance);
+        assert_eq!(
+            StageClass::ORDERED,
+            [StageClass::Fast, StageClass::Heavy, StageClass::Maintenance]
+        );
+        // The grid-critical stages are exactly the fast pass.
+        assert_eq!(
+            StageClass::Fast.kinds(),
+            &[job_kinds::PROBE, job_kinds::THUMB, job_kinds::EMBED_VISUAL]
+        );
     }
 }

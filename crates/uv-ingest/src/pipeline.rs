@@ -11,7 +11,16 @@ use uv_core::{
 };
 use uv_ml::MatryoshkaEmbedding;
 
-use crate::queue::{DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS, JobPriority};
+use crate::queue::{DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS, JobPriority, StageClass};
+
+/// Default bounded in-flight window of the drain (F4.1).
+///
+/// Four is enough to keep the CPU (hashing, thumbnails) and the disk busy while the ONNX manager
+/// serializes the heavy GPU roles anyway, and small enough to keep memory flat on a library scan.
+pub const DEFAULT_MAX_INFLIGHT_JOBS: usize = 4;
+
+/// Hard ceiling of [`IngestConfig::inflight_window`].
+pub const MAX_INFLIGHT_JOBS: usize = 64;
 
 /// Execution profile controlling whether optional M2/M3 stages run or are skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +235,14 @@ pub struct IngestConfig {
     pub max_attempts: i32,
     /// Default job priority for discovered files.
     pub default_priority: i32,
+    /// Maximum number of jobs the drain keeps in flight at once (F4.1).
+    ///
+    /// Default `4`. The window bounds memory/GPU pressure: the ONNX manager already serializes the
+    /// heavy GPU roles, so a larger window mostly parks threads on that gate, while a smaller one
+    /// leaves the CPU and disk idle. Values are clamped to `1..=64` by
+    /// [`Self::inflight_window`]; `1` restores the strictly sequential drain (used by the
+    /// pause/resume tests).
+    pub max_inflight_jobs: usize,
     /// Model/pipeline version tag included in `input_key` for idempotent deduplication.
     pub model_version_tag: String,
 }
@@ -249,6 +266,7 @@ impl IngestConfig {
             lease_ms: DEFAULT_LEASE_MS,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             default_priority: JobPriority::BACKGROUND,
+            max_inflight_jobs: DEFAULT_MAX_INFLIGHT_JOBS,
             model_version_tag: if full {
                 "full-ege2-v1".to_owned()
             } else {
@@ -267,6 +285,14 @@ impl IngestConfig {
             min_keyframes: self.min_keyframes_per_video,
             max_keyframes: self.max_keyframes_per_video,
         }
+    }
+
+    /// Bounded in-flight window used by the drain (F4.1).
+    ///
+    /// Clamped to `1..=64` so a bad config can neither serialize everything by accident (`0`) nor
+    /// spawn an unbounded number of workers.
+    pub fn inflight_window(&self) -> usize {
+        self.max_inflight_jobs.clamp(1, MAX_INFLIGHT_JOBS)
     }
 }
 
@@ -310,6 +336,168 @@ pub struct IngestStats {
     /// A failing asset never aborts the drain: the job is retried/failed by the queue and the run
     /// continues. Callers that own a UI surface (the app) turn these into `AppEvent::JobFailed`.
     pub failed_jobs: Vec<String>,
+    /// Executed/skipped/failed counts and wall time per [`StageClass`] (F4.1), ordered
+    /// `Fast`, `Heavy`, `Maintenance`.
+    pub class_stats: Vec<StageClassStats>,
+    /// Per-`jobs.kind` breakdown of the same counters (F4.1), ordered by kind.
+    pub stage_stats: Vec<StageStats>,
+    /// Highest number of jobs the drain observed in flight at once (F4.1).
+    ///
+    /// Never above [`IngestConfig::inflight_window`]; `1` means the run was sequential.
+    pub max_inflight_observed: usize,
+}
+
+/// Final state of one executed job, as counted by [`IngestStats`] (F4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageOutcome {
+    Done,
+    Skipped,
+    Failed,
+    /// The job observed the cancellation token and was released back to the queue (F4.7).
+    Cancelled,
+}
+
+/// Executed/skipped/failed counts and wall time of one [`StageClass`] (F4.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageClassStats {
+    pub class: StageClass,
+    pub executed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    /// Sum of the wall time the jobs of this class spent running.
+    pub elapsed_ms: u64,
+}
+
+impl StageClassStats {
+    fn new(class: StageClass) -> Self {
+        Self {
+            class,
+            executed: 0,
+            skipped: 0,
+            failed: 0,
+            cancelled: 0,
+            elapsed_ms: 0,
+        }
+    }
+
+    fn record(&mut self, outcome: StageOutcome, elapsed_ms: u64) {
+        match outcome {
+            StageOutcome::Done => self.executed += 1,
+            StageOutcome::Skipped => self.skipped += 1,
+            StageOutcome::Failed => self.failed += 1,
+            StageOutcome::Cancelled => self.cancelled += 1,
+        }
+        self.elapsed_ms = self.elapsed_ms.saturating_add(elapsed_ms);
+    }
+
+    /// `executed/skipped/failed` for progress text.
+    pub fn counts_label(&self) -> String {
+        format!("{}/{}/{}", self.executed, self.skipped, self.failed)
+    }
+}
+
+/// Executed/skipped/failed counts and wall time of one `jobs.kind` (F4.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageStats {
+    pub kind: String,
+    pub class: StageClass,
+    pub executed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub elapsed_ms: u64,
+}
+
+impl StageStats {
+    fn new(kind: &str, class: StageClass) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            class,
+            executed: 0,
+            skipped: 0,
+            failed: 0,
+            cancelled: 0,
+            elapsed_ms: 0,
+        }
+    }
+
+    fn record(&mut self, outcome: StageOutcome, elapsed_ms: u64) {
+        match outcome {
+            StageOutcome::Done => self.executed += 1,
+            StageOutcome::Skipped => self.skipped += 1,
+            StageOutcome::Failed => self.failed += 1,
+            StageOutcome::Cancelled => self.cancelled += 1,
+        }
+        self.elapsed_ms = self.elapsed_ms.saturating_add(elapsed_ms);
+    }
+}
+
+impl IngestStats {
+    /// Adds the counters one job execution produced into the run totals (F4.1).
+    ///
+    /// Only stage counters are merged. Scan-level fields (`scanned`, `added`, ...), the job totals
+    /// and the metrics are owned by the scan/drain itself and are never produced by a stage.
+    pub fn merge_job_counters(&mut self, job: &IngestStats) {
+        self.thumbs_generated += job.thumbs_generated;
+        self.embeddings_computed += job.embeddings_computed;
+        self.keyframes_deduplicated += job.keyframes_deduplicated;
+        self.ocr_frames_processed += job.ocr_frames_processed;
+        self.ocr_frames_skipped_phash += job.ocr_frames_skipped_phash;
+        self.video_frames_failed += job.video_frames_failed;
+        self.transcript_segments_written += job.transcript_segments_written;
+        self.faces_detected += job.faces_detected;
+        self.captions_generated += job.captions_generated;
+        self.tags_written += job.tags_written;
+    }
+
+    /// Records one finished job in the per-class and per-stage metrics (F4.1).
+    pub fn record_stage(
+        &mut self,
+        kind: &str,
+        class: StageClass,
+        outcome: StageOutcome,
+        elapsed_ms: u64,
+    ) {
+        if let Some(entry) = self
+            .class_stats
+            .iter_mut()
+            .find(|entry| entry.class == class)
+        {
+            entry.record(outcome, elapsed_ms);
+        } else {
+            let mut entry = StageClassStats::new(class);
+            entry.record(outcome, elapsed_ms);
+            self.class_stats.push(entry);
+            self.class_stats.sort_by_key(|entry| entry.class);
+        }
+
+        if let Some(entry) = self.stage_stats.iter_mut().find(|entry| entry.kind == kind) {
+            entry.record(outcome, elapsed_ms);
+        } else {
+            let mut entry = StageStats::new(kind, class);
+            entry.record(outcome, elapsed_ms);
+            self.stage_stats.push(entry);
+            self.stage_stats.sort_by(|a, b| a.kind.cmp(&b.kind));
+        }
+    }
+
+    /// One-line per-class summary used in the progress text (`fast 3/0/0 12ms · heavy ...`).
+    pub fn class_metrics_label(&self) -> String {
+        self.class_stats
+            .iter()
+            .filter(|entry| entry.executed + entry.skipped + entry.failed + entry.cancelled > 0)
+            .map(|entry| {
+                format!(
+                    "{} {} {}ms",
+                    entry.class.label(),
+                    entry.counts_label(),
+                    entry.elapsed_ms
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
 }
 
 /// Converts a raw little-endian `f32` byte buffer into `Vec<f32>`.

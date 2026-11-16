@@ -11,7 +11,7 @@ pub mod media;
 pub mod service;
 pub mod traits;
 
-pub use cancel::{CancelToken, NoopProgressSink, ProgressSink};
+pub use cancel::{CancelToken, NoopProgressSink, PipelineEvent, ProgressSink};
 pub use embedding::{
     DType, EMBEDDING_FULL_DIM, EMBEDDING_SEARCH_DIM, Embedding, Space, bytes_to_i8_vec,
     cosine_similarity_f32, dequantize_i8, i8_slice_to_bytes, l2_norm_f32,

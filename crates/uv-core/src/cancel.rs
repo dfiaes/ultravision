@@ -1,4 +1,5 @@
 use crate::error::UvError;
+use crate::ids::AssetId;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -34,6 +35,29 @@ impl CancelToken {
 /// Sink for reporting incremental progress from long-running operations.
 pub trait ProgressSink: Send + Sync {
     fn report(&self, done: u64, total: u64, message: Option<&str>);
+
+    /// Receives the lifecycle of the ingest pipeline (F4.1/F4.2/F4.7).
+    ///
+    /// The default implementation ignores the event, so existing sinks keep working. The ingest
+    /// orchestrator emits it from the worker that runs the job (never from the scheduler), which
+    /// lets callers measure real concurrency and cancel a stage deterministically instead of
+    /// sleeping.
+    fn pipeline_event(&self, _event: PipelineEvent<'_>) {}
+}
+
+/// Lifecycle event emitted by the ingest pipeline (F4.1/F4.2/F4.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineEvent<'a> {
+    /// A leased job started running on a worker.
+    JobStarted {
+        kind: &'a str,
+        asset: Option<AssetId>,
+    },
+    /// The job reached a final state (done, skipped, failed or requeued by cancellation).
+    JobFinished {
+        kind: &'a str,
+        asset: Option<AssetId>,
+    },
 }
 
 /// No-op progress sink for tests or callers that ignore progress updates.
