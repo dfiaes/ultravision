@@ -1674,6 +1674,534 @@ pub struct SmartFolderEdit {
     pub query: String,
 }
 
+// ---------------------------------------------------------------------------
+// F5.13 — responsive header and date grouping (pure layout rules)
+// ---------------------------------------------------------------------------
+
+/// One control of the top header (F5.13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderItem {
+    Search,
+    SearchMode,
+    SearchHelp,
+    ViewMode,
+    Sort,
+    Color,
+    Rating,
+    Favorite,
+    Speech,
+    Text,
+    ClearFilters,
+    Zoom,
+    Sidebar,
+    Inspector,
+    Notifications,
+    Palette,
+}
+
+impl HeaderItem {
+    pub const ALL: [HeaderItem; 16] = [
+        HeaderItem::Search,
+        HeaderItem::SearchMode,
+        HeaderItem::SearchHelp,
+        HeaderItem::ViewMode,
+        HeaderItem::Sort,
+        HeaderItem::Color,
+        HeaderItem::Rating,
+        HeaderItem::Favorite,
+        HeaderItem::Speech,
+        HeaderItem::Text,
+        HeaderItem::ClearFilters,
+        HeaderItem::Zoom,
+        HeaderItem::Sidebar,
+        HeaderItem::Inspector,
+        HeaderItem::Notifications,
+        HeaderItem::Palette,
+    ];
+
+    /// Items of the second toolbar row; the rest live in the first row.
+    #[must_use]
+    pub fn is_toolbar(self) -> bool {
+        matches!(
+            self,
+            Self::ViewMode
+                | Self::Sort
+                | Self::Color
+                | Self::Rating
+                | Self::Favorite
+                | Self::Speech
+                | Self::Text
+                | Self::ClearFilters
+                | Self::Zoom
+        )
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Search => "Busca",
+            Self::SearchMode => "Modo de busca",
+            Self::SearchHelp => "Ajuda da busca",
+            Self::ViewMode => "Visualização",
+            Self::Sort => "Ordem",
+            Self::Color => "Cor",
+            Self::Rating => "Estrelas",
+            Self::Favorite => "⭐ Favoritos",
+            Self::Speech => "🎤 Fala",
+            Self::Text => "🔤 OCR",
+            Self::ClearFilters => "✖ Limpar filtros",
+            Self::Zoom => "Zoom",
+            Self::Sidebar => "☰ Painel",
+            Self::Inspector => "ℹ Inspetor",
+            Self::Notifications => "🔔 Notificações",
+            Self::Palette => "⌨ Paleta",
+        }
+    }
+}
+
+/// Items that stay inline and the ones that move to the `⋯` menu (F5.13).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeaderLayout {
+    pub primary: Vec<HeaderItem>,
+    pub overflow: Vec<HeaderItem>,
+    /// Width offered to the search field; never below [`MIN_SEARCH_WIDTH`].
+    pub search_width: f32,
+}
+
+/// Search field width floor, so it stays usable on a narrow window (F5.13).
+pub const MIN_SEARCH_WIDTH: f32 = 160.0;
+
+impl HeaderLayout {
+    #[must_use]
+    pub fn has(&self, item: HeaderItem) -> bool {
+        self.primary.contains(&item)
+    }
+
+    /// Toolbar items that stay inline (empty when every control moved to the menu).
+    #[must_use]
+    pub fn primary_toolbar(&self) -> Vec<HeaderItem> {
+        self.primary
+            .iter()
+            .copied()
+            .filter(|item| item.is_toolbar())
+            .collect()
+    }
+}
+
+/// Chooses which header controls stay inline for `available_width` (F5.13).
+///
+/// Search, the sidebar toggle, the inspector toggle and the notification bell are always inline:
+/// the search field must remain reachable at any width, and the panels must always be closable.
+#[must_use]
+pub fn header_layout(available_width: f32) -> HeaderLayout {
+    let always = [
+        HeaderItem::Search,
+        HeaderItem::Sidebar,
+        HeaderItem::Inspector,
+        HeaderItem::Notifications,
+    ];
+    let primary: Vec<HeaderItem> = if available_width >= 1500.0 {
+        HeaderItem::ALL.to_vec()
+    } else if available_width >= 1180.0 {
+        HeaderItem::ALL
+            .iter()
+            .copied()
+            .filter(|item| {
+                !matches!(
+                    item,
+                    HeaderItem::Color
+                        | HeaderItem::Speech
+                        | HeaderItem::Text
+                        | HeaderItem::ClearFilters
+                )
+            })
+            .collect()
+    } else if available_width >= 900.0 {
+        vec![
+            HeaderItem::Search,
+            HeaderItem::Sidebar,
+            HeaderItem::SearchMode,
+            HeaderItem::ViewMode,
+            HeaderItem::Sort,
+            HeaderItem::Zoom,
+            HeaderItem::Favorite,
+            HeaderItem::Inspector,
+            HeaderItem::Notifications,
+            HeaderItem::Palette,
+        ]
+    } else {
+        always.to_vec()
+    };
+    let overflow: Vec<HeaderItem> = HeaderItem::ALL
+        .iter()
+        .copied()
+        .filter(|item| !primary.contains(item))
+        .collect();
+    let reserved = if available_width >= 900.0 {
+        640.0
+    } else {
+        360.0
+    };
+    let search_width = (available_width - reserved).clamp(MIN_SEARCH_WIDTH, 420.0);
+    HeaderLayout {
+        primary,
+        overflow,
+        search_width,
+    }
+}
+
+/// Granularity of the date groups, derived from the grid zoom (F5.13).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DateGrouping {
+    #[default]
+    Off,
+    Day,
+    Month,
+    Year,
+}
+
+impl DateGrouping {
+    /// Day zoom groups by day, medium zoom by month and small zoom by year.
+    #[must_use]
+    pub fn for_thumb_size(thumb_size_px: f32) -> Self {
+        if thumb_size_px >= 180.0 {
+            Self::Day
+        } else if thumb_size_px >= 120.0 {
+            Self::Month
+        } else {
+            Self::Year
+        }
+    }
+}
+
+/// Identity of one date group (F5.13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DateGroupKey {
+    Day { year: i32, month: u8, day: u8 },
+    Month { year: i32, month: u8 },
+    Year { year: i32 },
+    NoDate,
+}
+
+impl DateGroupKey {
+    fn sort_key(self) -> (i32, u8, u8) {
+        match self {
+            Self::Day { year, month, day } => (year, month, day),
+            Self::Month { year, month } => (year, month, 0),
+            Self::Year { year } => (year, 0, 0),
+            Self::NoDate => (i32::MIN, 0, 0),
+        }
+    }
+}
+
+const MONTH_NAMES_PT: [&str; 12] = [
+    "Janeiro",
+    "Fevereiro",
+    "Março",
+    "Abril",
+    "Maio",
+    "Junho",
+    "Julho",
+    "Agosto",
+    "Setembro",
+    "Outubro",
+    "Novembro",
+    "Dezembro",
+];
+
+/// Civil `(year, month, day)` of a UTC timestamp, without a date-time dependency.
+fn civil_from_unix_ms(unix_ms: i64) -> (i32, u8, u8) {
+    let days = unix_ms.div_euclid(86_400_000);
+    // Howard Hinnant's `civil_from_days`, valid for the whole i64 range we care about.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (
+        i32::try_from(year).unwrap_or(i32::MAX),
+        u8::try_from(month).unwrap_or(1),
+        u8::try_from(day).unwrap_or(1),
+    )
+}
+
+/// Group key of one asset for the current zoom (F5.13).
+#[must_use]
+pub fn date_group_key(captured_at_ms: Option<i64>, grouping: DateGrouping) -> DateGroupKey {
+    let Some(ms) = captured_at_ms else {
+        return DateGroupKey::NoDate;
+    };
+    let (year, month, day) = civil_from_unix_ms(ms);
+    match grouping {
+        DateGrouping::Off => DateGroupKey::NoDate,
+        DateGrouping::Day => DateGroupKey::Day { year, month, day },
+        DateGrouping::Month => DateGroupKey::Month { year, month },
+        DateGrouping::Year => DateGroupKey::Year { year },
+    }
+}
+
+/// Portuguese label of one date group (F5.13).
+#[must_use]
+pub fn date_group_label(key: DateGroupKey) -> String {
+    match key {
+        DateGroupKey::Day { year, month, day } => format!(
+            "{day} de {} de {year}",
+            MONTH_NAMES_PT
+                .get(usize::from(month).saturating_sub(1))
+                .copied()
+                .unwrap_or("?")
+                .to_lowercase()
+        ),
+        DateGroupKey::Month { year, month } => format!(
+            "{} de {year}",
+            MONTH_NAMES_PT
+                .get(usize::from(month).saturating_sub(1))
+                .copied()
+                .unwrap_or("?")
+        ),
+        DateGroupKey::Year { year } => format!("{year}"),
+        DateGroupKey::NoDate => "Sem data".to_owned(),
+    }
+}
+
+/// One date group: its key, label and the indices of its assets in the input order (F5.13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DateGroup {
+    pub key: DateGroupKey,
+    pub label: String,
+    pub indices: Vec<usize>,
+}
+
+/// Orders `assets` into date groups (F5.13).
+///
+/// Groups follow `descending`; undated assets always form the last group, regardless of the sort
+/// direction, so "Sem data" never interrupts the dated timeline. Within a group the input order is
+/// preserved (the user's chosen sort).
+#[must_use]
+pub fn group_assets_by_date(
+    assets: &[&CatalogAsset],
+    grouping: DateGrouping,
+    descending: bool,
+) -> Vec<DateGroup> {
+    if grouping == DateGrouping::Off {
+        return Vec::new();
+    }
+    let mut buckets: HashMap<DateGroupKey, Vec<usize>> = HashMap::new();
+    for (index, asset) in assets.iter().enumerate() {
+        let key = date_group_key(asset.captured_at_ms, grouping);
+        buckets.entry(key).or_default().push(index);
+    }
+    let undated = buckets.remove(&DateGroupKey::NoDate);
+    let mut dated: Vec<(DateGroupKey, Vec<usize>)> = buckets
+        .into_iter()
+        .filter(|(key, _)| *key != DateGroupKey::NoDate)
+        .collect();
+    dated.sort_by(|(a, _), (b, _)| {
+        let ord = a.sort_key().cmp(&b.sort_key());
+        if descending { ord.reverse() } else { ord }
+    });
+    let mut groups: Vec<DateGroup> = dated
+        .into_iter()
+        .map(|(key, indices)| DateGroup {
+            key,
+            label: date_group_label(key),
+            indices,
+        })
+        .collect();
+    if let Some(undated) = undated {
+        groups.push(DateGroup {
+            key: DateGroupKey::NoDate,
+            label: date_group_label(DateGroupKey::NoDate),
+            indices: undated,
+        });
+    }
+    groups
+}
+
+/// Sticky top of the date header while scrolling (F5.13).
+///
+/// The header pins to `viewport_top` once its group passes the top edge, and is pushed up by the
+/// next group's header so two headers never overlap.
+#[must_use]
+pub fn sticky_header_y(
+    viewport_top: f32,
+    group_top: f32,
+    next_group_top: Option<f32>,
+    header_height: f32,
+) -> f32 {
+    let mut y = group_top.max(viewport_top);
+    if let Some(next) = next_group_top {
+        let pushed = next - header_height;
+        if pushed < y {
+            y = pushed;
+        }
+    }
+    y
+}
+
+/// One visual row of the grouped grid: a date header or one row of items (F5.13).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridDisplayRow {
+    /// `Some(label)` marks a date-header row; item rows leave it `None`.
+    pub header: Option<String>,
+    /// First item index of this row (inclusive).
+    pub start: usize,
+    /// One past the last item index of this row.
+    pub end: usize,
+    /// Top offset in content coordinates.
+    pub top: f32,
+    pub height: f32,
+}
+
+/// Builds the interleaved header/item rows of a date-grouped grid (F5.13).
+///
+/// `group_starts` is `(first_item_index, label)` per group, in display order. Item rows never span
+/// two groups. An empty `group_starts` produces the plain (ungrouped) grid.
+#[must_use]
+pub fn build_grid_rows(
+    items_len: usize,
+    group_starts: &[(usize, String)],
+    cols: usize,
+    header_height: f32,
+    row_height: f32,
+) -> Vec<GridDisplayRow> {
+    let cols = cols.max(1);
+    let mut rows = Vec::new();
+    let mut top = 0.0_f32;
+    let groups: Vec<(usize, String)> = if group_starts.is_empty() {
+        vec![(0, String::new())]
+    } else {
+        group_starts.to_vec()
+    };
+    for (index, (group_start, label)) in groups.iter().enumerate() {
+        let group_end = groups
+            .get(index + 1)
+            .map_or(items_len, |(start, _)| *start)
+            .min(items_len);
+        if !label.is_empty() {
+            rows.push(GridDisplayRow {
+                header: Some(label.clone()),
+                start: *group_start,
+                end: *group_start,
+                top,
+                height: header_height,
+            });
+            top += header_height;
+        }
+        let mut start = (*group_start).min(items_len);
+        while start < group_end {
+            let end = (start + cols).min(group_end);
+            rows.push(GridDisplayRow {
+                header: None,
+                start,
+                end,
+                top,
+                height: row_height,
+            });
+            top += row_height;
+            start = end;
+        }
+    }
+    rows
+}
+
+/// Total content height of the built rows (F5.13).
+#[must_use]
+pub fn grouped_rows_height(rows: &[GridDisplayRow]) -> f32 {
+    rows.last().map_or(0.0, |row| row.top + row.height)
+}
+
+/// Active sticky header at `viewport_top`: `(label, header_top, next_header_top)` (F5.13).
+#[must_use]
+pub fn sticky_header_row(
+    rows: &[GridDisplayRow],
+    viewport_top: f32,
+) -> Option<(String, f32, Option<f32>)> {
+    let headers: Vec<&GridDisplayRow> = rows.iter().filter(|row| row.header.is_some()).collect();
+    let active_index = headers
+        .iter()
+        .rposition(|row| row.top <= viewport_top + 0.5)
+        .unwrap_or(0);
+    let active = headers.get(active_index)?;
+    let next = headers.get(active_index + 1).map(|row| row.top);
+    Some((active.header.clone().unwrap_or_default(), active.top, next))
+}
+
+fn paint_date_header(ui: &egui::Ui, rect: egui::Rect, label: &str, theme: &ThemeTokens) {
+    ui.painter().rect_filled(rect, 0.0, theme.colors.surface);
+    ui.painter().text(
+        rect.left_center() + egui::vec2(8.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        theme.colors.text,
+    );
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0_f32, theme.colors.border),
+    );
+}
+
+/// Virtualized renderer with date headers and a sticky header (F5.13).
+///
+/// Only rows intersecting the viewport are laid out, so a 50k grid stays cheap. `render_row` is
+/// called with the row rectangle already positioned; the caller keeps its own item painting.
+fn render_grouped_rows(
+    ui: &mut egui::Ui,
+    area: egui::ScrollArea,
+    rows: &[GridDisplayRow],
+    total_height: f32,
+    header_height: f32,
+    theme: &ThemeTokens,
+    mut render_row: impl FnMut(&mut egui::Ui, &GridDisplayRow),
+) {
+    area.show_viewport(ui, |ui, viewport| {
+        ui.set_height(total_height);
+        let origin = ui.max_rect().left_top();
+        let width = ui.available_width();
+        let active = sticky_header_row(rows, viewport.min.y);
+        for (index, row) in rows.iter().enumerate() {
+            let rect = egui::Rect::from_min_size(
+                origin + egui::vec2(0.0, row.top),
+                egui::vec2(width, row.height),
+            );
+            if let Some(label) = &row.header {
+                let pinned = active
+                    .as_ref()
+                    .is_some_and(|(active_label, active_top, _)| {
+                        active_label == label && (active_top - row.top).abs() < 0.5
+                    });
+                if !pinned && rect.bottom() >= viewport.min.y && rect.top() <= viewport.max.y {
+                    paint_date_header(ui, rect, label, theme);
+                }
+                continue;
+            }
+            if rect.bottom() < viewport.min.y || rect.top() > viewport.max.y {
+                continue;
+            }
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .id_salt(("uv_group_row", index)),
+                |ui| render_row(ui, row),
+            );
+        }
+        if let Some((label, top, next)) = active {
+            let y = sticky_header_y(viewport.min.y, top, next, header_height);
+            let rect = egui::Rect::from_min_size(
+                origin + egui::vec2(0.0, y),
+                egui::vec2(width, header_height),
+            );
+            paint_date_header(ui, rect, &label, theme);
+        }
+    });
+}
+
 pub struct UltraVisionGui {
     service: AppService,
     snapshot: UiSnapshot,
@@ -3031,6 +3559,8 @@ impl UltraVisionGui {
             .min_height(78.0)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
+                // F5.13: decide which controls stay inline for the current window width.
+                let header = header_layout(ui.available_width());
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(!self.sidebar_collapsed, "☰ Painel")
@@ -3051,7 +3581,7 @@ impl UltraVisionGui {
                         .hint_text(
                             "Buscar momentos, objetos, fala, OCR, pessoas (ex: coração, praia)...",
                         )
-                        .desired_width(360.0);
+                        .desired_width(header.search_width);
                     let resp = ui.add(search_edit);
                     if self.focus_search_requested {
                         resp.request_focus();
@@ -3185,31 +3715,34 @@ impl UltraVisionGui {
 
                     ui.separator();
                     let fast_sel = self.search_mode == SearchMode::Fast;
-                    if ui
-                        .selectable_label(fast_sel, "⚡ Fast (<150ms)")
-                        .on_hover_text(
-                            "Modo Rápido: busca instantânea por palavras-chave (nome, pasta, fala, OCR) + vetor semântico leve.\nExclusivo com Deep (Rerank).",
-                        )
-                        .clicked()
-                    {
-                        self.search_mode = SearchMode::Fast;
-                        self.trigger_search();
-                    }
-                    if ui
-                        .selectable_label(!fast_sel, "🧠 Deep (Rerank)")
-                        .on_hover_text(
-                            "Modo Profundo: executa reordenamento semântico (Cross-Encoder Rerank) sobre os melhores candidatos.\nMais preciso para descrições complexas; exclusivo com Fast.",
-                        )
-                        .clicked()
-                    {
-                        self.search_mode = SearchMode::Deep;
-                        self.trigger_search();
+                    if header.has(HeaderItem::SearchMode) {
+                        if ui
+                            .selectable_label(fast_sel, "⚡ Fast (<150ms)")
+                            .on_hover_text(
+                                "Modo Rápido: busca instantânea por palavras-chave (nome, pasta, fala, OCR) + vetor semântico leve.\nExclusivo com Deep (Rerank).",
+                            )
+                            .clicked()
+                        {
+                            self.search_mode = SearchMode::Fast;
+                            self.trigger_search();
+                        }
+                        if ui
+                            .selectable_label(!fast_sel, "🧠 Deep (Rerank)")
+                            .on_hover_text(
+                                "Modo Profundo: executa reordenamento semântico (Cross-Encoder Rerank) sobre os melhores candidatos.\nMais preciso para descrições complexas; exclusivo com Fast.",
+                            )
+                            .clicked()
+                        {
+                            self.search_mode = SearchMode::Deep;
+                            self.trigger_search();
+                        }
                     }
 
-                    if ui
-                        .small_button("❓")
-                        .on_hover_text("Explicar como funcionam a busca e os filtros")
-                        .clicked()
+                    if header.has(HeaderItem::SearchHelp)
+                        && ui
+                            .small_button("❓")
+                            .on_hover_text("Explicar como funcionam a busca e os filtros")
+                            .clicked()
                     {
                         self.show_search_help = !self.show_search_help;
                     }
@@ -3232,12 +3765,18 @@ impl UltraVisionGui {
                         {
                             self.show_notifications = !self.show_notifications;
                         }
-                        if ui
-                            .button("⌨ Paleta (Ctrl+K)")
-                            .on_hover_text("Abrir paleta de comandos rápidos (atalho Ctrl+K)")
-                            .clicked()
+                        if header.has(HeaderItem::Palette)
+                            && ui
+                                .button("⌨ Paleta (Ctrl+K)")
+                                .on_hover_text("Abrir paleta de comandos rápidos (atalho Ctrl+K)")
+                                .clicked()
                         {
                             self.palette.open = !self.palette.open;
+                        }
+                        // F5.13: every control that does not fit inline lives here.
+                        if !header.overflow.is_empty() {
+                            let overflow = header.overflow.clone();
+                            self.render_header_overflow_menu(ui, &overflow);
                         }
                         if self.search_state.in_flight {
                             ui.label(
@@ -3275,170 +3814,438 @@ impl UltraVisionGui {
                 }
 
                 ui.add_space(4.0);
-                // Toolbar: View Modes, Sorting, Filters, Continuous Zoom
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Visualização:").small().color(theme.colors.text_muted));
-                    if ui
-                        .selectable_label(self.view_mode == ViewMode::SquareGrid, "🔲 Grade")
-                        .on_hover_text("Grade Quadrada Uniforme (colunas adaptáveis ao zoom)")
-                        .clicked()
-                    {
-                        self.view_mode = ViewMode::SquareGrid;
-                    }
-                    if ui
-                        .selectable_label(self.view_mode == ViewMode::ProportionalGrid, "🖼 Proporcional")
-                        .on_hover_text("Grade Proporcional (preserva a proporção natural de cada foto/vídeo)")
-                        .clicked()
-                    {
-                        self.view_mode = ViewMode::ProportionalGrid;
-                    }
-                    if ui
-                        .selectable_label(self.view_mode == ViewMode::DetailedList, "☰ Lista")
-                        .on_hover_text("Lista Detalhada (linhas compactas com resolução, tamanho, data, tags e legendas)")
-                        .clicked()
-                    {
-                        self.view_mode = ViewMode::DetailedList;
-                    }
+                // F5.13: toolbar with only the controls that fit; the rest is in the `⋯` menu.
+                if !header.primary_toolbar().is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        if header.has(HeaderItem::ViewMode) {
+                            ui.label(
+                                RichText::new("Visualização:").small().color(theme.colors.text_muted),
+                            );
+                            if ui
+                                .selectable_label(
+                                    self.view_mode == ViewMode::SquareGrid,
+                                    "🔲 Grade",
+                                )
+                                .on_hover_text(
+                                    "Grade Quadrada Uniforme (colunas adaptáveis ao zoom)",
+                                )
+                                .clicked()
+                            {
+                                self.view_mode = ViewMode::SquareGrid;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.view_mode == ViewMode::ProportionalGrid,
+                                    "🖼 Proporcional",
+                                )
+                                .on_hover_text(
+                                    "Grade Proporcional (preserva a proporção natural de cada foto/vídeo)",
+                                )
+                                .clicked()
+                            {
+                                self.view_mode = ViewMode::ProportionalGrid;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.view_mode == ViewMode::DetailedList,
+                                    "☰ Lista",
+                                )
+                                .on_hover_text(
+                                    "Lista Detalhada (linhas compactas com resolução, tamanho, data, tags e legendas)",
+                                )
+                                .clicked()
+                            {
+                                self.view_mode = ViewMode::DetailedList;
+                            }
+                        }
 
-                    ui.separator();
-                    ui.label(RichText::new("Ordem:").small().color(theme.colors.text_muted));
-                    egui::ComboBox::from_id_salt("header_sort_by_combo")
-                        .selected_text(self.sort_by.label())
-                        .show_ui(ui, |ui| {
-                            for sb in SortBy::ALL {
-                                if ui.selectable_label(self.sort_by == sb, sb.label()).clicked() {
-                                    self.sort_by = sb;
+                        if header.has(HeaderItem::Sort) {
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Ordem:").small().color(theme.colors.text_muted),
+                            );
+                            egui::ComboBox::from_id_salt("header_sort_by_combo")
+                                .selected_text(self.sort_by.label())
+                                .show_ui(ui, |ui| {
+                                    for sb in SortBy::ALL {
+                                        if ui
+                                            .selectable_label(self.sort_by == sb, sb.label())
+                                            .clicked()
+                                        {
+                                            self.sort_by = sb;
+                                        }
+                                    }
+                                });
+
+                            let sort_btn_txt =
+                                format!("{} {}", self.sort_order.icon(), self.sort_order.label());
+                            if ui
+                                .button(sort_btn_txt)
+                                .on_hover_text(
+                                    "Alternar entre ordenação Crescente e Decrescente",
+                                )
+                                .clicked()
+                            {
+                                self.sort_order = self.sort_order.toggle();
+                            }
+                        }
+
+                        if header.has(HeaderItem::Color) {
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Cor:").small().color(theme.colors.text_muted),
+                            );
+                            for cf in [
+                                ColorFilter::All,
+                                ColorFilter::Red,
+                                ColorFilter::OrangeYellow,
+                                ColorFilter::Green,
+                                ColorFilter::CyanBlue,
+                                ColorFilter::PurplePink,
+                                ColorFilter::Neutral,
+                            ] {
+                                let active = self.color_filter == cf;
+                                let btn = egui::Button::new(
+                                    RichText::new(if cf == ColorFilter::All {
+                                        "Todas"
+                                    } else {
+                                        "●"
+                                    })
+                                    .color(cf.swatch())
+                                    .size(if cf == ColorFilter::All { 12.0 } else { 15.0 }),
+                                )
+                                .stroke(if active {
+                                    Stroke::new(1.5_f32, Color32::WHITE)
+                                } else {
+                                    Stroke::NONE
+                                });
+                                if ui.add(btn).on_hover_text(cf.label()).clicked() {
+                                    self.color_filter = cf;
+                                }
+                            }
+                        }
+
+                        if header.has(HeaderItem::Rating) {
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Estrelas:")
+                                    .small()
+                                    .color(theme.colors.text_muted),
+                            );
+                            for stars in 0..=5 {
+                                let label = if stars == 0 {
+                                    "Todas".to_owned()
+                                } else {
+                                    format!("{stars}★+")
+                                };
+                                if ui
+                                    .selectable_label(self.min_rating_filter == stars, label)
+                                    .clicked()
+                                {
+                                    self.min_rating_filter = stars;
+                                }
+                            }
+                        }
+
+                        if header.has(HeaderItem::Favorite)
+                            || header.has(HeaderItem::Speech)
+                            || header.has(HeaderItem::Text)
+                        {
+                            ui.separator();
+                        }
+                        if header.has(HeaderItem::Favorite) {
+                            ui.toggle_value(&mut self.favorite_only, "⭐ Favoritos")
+                                .on_hover_text(
+                                    "Mostrar apenas mídias marcadas como favoritas.",
+                                );
+                        }
+                        if header.has(HeaderItem::Speech) {
+                            ui.toggle_value(&mut self.has_speech_only, "🎤 Fala")
+                                .on_hover_text(
+                                    "Filtrar apenas mídias com fala transcrita (ASR).",
+                                );
+                        }
+                        if header.has(HeaderItem::Text) {
+                            ui.toggle_value(&mut self.has_text_only, "🔤 OCR")
+                                .on_hover_text(
+                                    "Filtrar apenas mídias com texto reconhecido (OCR).",
+                                );
+                        }
+
+                        if header.has(HeaderItem::ClearFilters) && self.has_active_filters() {
+                            ui.separator();
+                            if ui
+                                .small_button("✖ Limpar filtros")
+                                .on_hover_text("Remover todos os filtros ativos")
+                                .clicked()
+                            {
+                                self.clear_all_filters();
+                            }
+                        }
+
+                        if header.has(HeaderItem::Zoom) {
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Zoom:").small().color(theme.colors.text_muted),
+                            );
+                            if ui
+                                .selectable_label(
+                                    self.zoom_scale == ZoomScale::Day
+                                        && (self.thumb_size_px - 192.0).abs() < 1.0,
+                                    "Dia",
+                                )
+                                .on_hover_text("Miniaturas grandes (192px)")
+                                .clicked()
+                            {
+                                self.zoom_scale = ZoomScale::Day;
+                                self.thumb_size_px = 192.0;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.zoom_scale == ZoomScale::Month
+                                        && (self.thumb_size_px - 136.0).abs() < 1.0,
+                                    "Mês",
+                                )
+                                .on_hover_text("Miniaturas médias (136px)")
+                                .clicked()
+                            {
+                                self.zoom_scale = ZoomScale::Month;
+                                self.thumb_size_px = 136.0;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.zoom_scale == ZoomScale::Year
+                                        && (self.thumb_size_px - 96.0).abs() < 1.0,
+                                    "Ano",
+                                )
+                                .on_hover_text("Miniaturas compactas (96px)")
+                                .clicked()
+                            {
+                                self.zoom_scale = ZoomScale::Year;
+                                self.thumb_size_px = 96.0;
+                            }
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.thumb_size_px,
+                                        MIN_ZOOM_PX..=MAX_ZOOM_PX,
+                                    )
+                                    .show_value(false),
+                                )
+                                .on_hover_text(
+                                    "Zoom contínuo (64px - 420px) — também ajustável via Ctrl + Scroll",
+                                )
+                                .changed()
+                            {
+                                self.thumb_size_px = clamp_zoom_px(self.thumb_size_px);
+                                if self.thumb_size_px >= 180.0 {
+                                    self.zoom_scale = ZoomScale::Day;
+                                } else if self.thumb_size_px >= 120.0 {
+                                    self.zoom_scale = ZoomScale::Month;
+                                } else {
+                                    self.zoom_scale = ZoomScale::Year;
+                                }
+                            }
+                            ui.label(
+                                RichText::new(format!("{:.0}px", self.thumb_size_px))
+                                    .small()
+                                    .color(Color32::GRAY),
+                            );
+                        }
+                    });
+                }
+            });
+    }
+
+    /// F5.13: overflow menu of the header controls that do not fit inline.
+    fn render_header_overflow_menu(&mut self, ui: &mut egui::Ui, items: &[HeaderItem]) {
+        ui.menu_button("⋯", |ui| {
+            ui.set_min_width(240.0);
+            for item in items {
+                match item {
+                    HeaderItem::SearchMode => {
+                        ui.menu_button("Modo de busca", |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.search_mode == SearchMode::Fast,
+                                    "⚡ Fast (<150ms)",
+                                )
+                                .clicked()
+                            {
+                                self.search_mode = SearchMode::Fast;
+                                self.trigger_search();
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.search_mode == SearchMode::Deep,
+                                    "🧠 Deep (Rerank)",
+                                )
+                                .clicked()
+                            {
+                                self.search_mode = SearchMode::Deep;
+                                self.trigger_search();
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    HeaderItem::SearchHelp => {
+                        if ui.button("❓ Ajuda da busca").clicked() {
+                            self.show_search_help = !self.show_search_help;
+                            ui.close_menu();
+                        }
+                    }
+                    HeaderItem::ViewMode => {
+                        ui.menu_button("Visualização", |ui| {
+                            for (mode, label) in [
+                                (ViewMode::SquareGrid, "🔲 Grade"),
+                                (ViewMode::ProportionalGrid, "🖼 Proporcional"),
+                                (ViewMode::DetailedList, "☰ Lista"),
+                            ] {
+                                if ui.selectable_label(self.view_mode == mode, label).clicked() {
+                                    self.view_mode = mode;
+                                    ui.close_menu();
                                 }
                             }
                         });
-
-                    let sort_btn_txt = format!("{} {}", self.sort_order.icon(), self.sort_order.label());
-                    if ui
-                        .button(sort_btn_txt)
-                        .on_hover_text("Alternar entre ordenação Crescente e Decrescente")
-                        .clicked()
-                    {
-                        self.sort_order = self.sort_order.toggle();
                     }
-
-                    ui.separator();
-                    ui.label(RichText::new("Cor:").small().color(theme.colors.text_muted));
-                    for cf in [
-                        ColorFilter::All,
-                        ColorFilter::Red,
-                        ColorFilter::OrangeYellow,
-                        ColorFilter::Green,
-                        ColorFilter::CyanBlue,
-                        ColorFilter::PurplePink,
-                        ColorFilter::Neutral,
-                    ] {
-                        let active = self.color_filter == cf;
-                        let btn = egui::Button::new(
-                            RichText::new(if cf == ColorFilter::All {
-                                "Todas"
-                            } else {
-                                "●"
-                            })
-                            .color(cf.swatch())
-                            .size(if cf == ColorFilter::All { 12.0 } else { 15.0 }),
-                        )
-                        .stroke(if active {
-                            Stroke::new(1.5_f32, Color32::WHITE)
-                        } else {
-                            Stroke::NONE
+                    HeaderItem::Sort => {
+                        ui.menu_button("Ordem", |ui| {
+                            for sort in SortBy::ALL {
+                                if ui
+                                    .selectable_label(self.sort_by == sort, sort.label())
+                                    .clicked()
+                                {
+                                    self.sort_by = sort;
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .button(format!(
+                                    "{} {}",
+                                    self.sort_order.icon(),
+                                    self.sort_order.label()
+                                ))
+                                .clicked()
+                            {
+                                self.sort_order = self.sort_order.toggle();
+                                ui.close_menu();
+                            }
                         });
-                        if ui.add(btn).on_hover_text(cf.label()).clicked() {
-                            self.color_filter = cf;
-                        }
                     }
-
-                    ui.separator();
-                    ui.label(RichText::new("Estrelas:").small().color(theme.colors.text_muted));
-                    for stars in 0..=5 {
-                        let label = if stars == 0 {
-                            "Todas".to_owned()
-                        } else {
-                            format!("{stars}★+")
-                        };
+                    HeaderItem::Color => {
+                        ui.menu_button("Cor", |ui| {
+                            for cf in [
+                                ColorFilter::All,
+                                ColorFilter::Red,
+                                ColorFilter::OrangeYellow,
+                                ColorFilter::Green,
+                                ColorFilter::CyanBlue,
+                                ColorFilter::PurplePink,
+                                ColorFilter::Neutral,
+                            ] {
+                                if ui
+                                    .selectable_label(self.color_filter == cf, cf.label())
+                                    .clicked()
+                                {
+                                    self.color_filter = cf;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                    HeaderItem::Rating => {
+                        ui.menu_button("Estrelas", |ui| {
+                            for stars in 0..=5 {
+                                let label = if stars == 0 {
+                                    "Todas".to_owned()
+                                } else {
+                                    format!("{stars}★+")
+                                };
+                                if ui
+                                    .selectable_label(self.min_rating_filter == stars, label)
+                                    .clicked()
+                                {
+                                    self.min_rating_filter = stars;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                    HeaderItem::Favorite => {
                         if ui
-                            .selectable_label(self.min_rating_filter == stars, label)
+                            .selectable_label(self.favorite_only, "⭐ Favoritos")
                             .clicked()
                         {
-                            self.min_rating_filter = stars;
+                            self.favorite_only = !self.favorite_only;
+                            ui.close_menu();
                         }
                     }
-
-                    ui.separator();
-                    ui.toggle_value(&mut self.favorite_only, "⭐ Favoritos")
-                        .on_hover_text("Mostrar apenas mídias marcadas como favoritas.");
-                    ui.toggle_value(&mut self.has_speech_only, "🎤 Fala")
-                        .on_hover_text("Filtrar apenas mídias com fala transcrita (ASR).");
-                    ui.toggle_value(&mut self.has_text_only, "🔤 OCR")
-                        .on_hover_text("Filtrar apenas mídias com texto reconhecido (OCR).");
-
-                    if self.has_active_filters() {
-                        ui.separator();
+                    HeaderItem::Speech => {
                         if ui
-                            .small_button("✖ Limpar filtros")
-                            .on_hover_text("Remover todos os filtros ativos")
+                            .selectable_label(self.has_speech_only, "🎤 Fala")
                             .clicked()
                         {
+                            self.has_speech_only = !self.has_speech_only;
+                            ui.close_menu();
+                        }
+                    }
+                    HeaderItem::Text => {
+                        if ui.selectable_label(self.has_text_only, "🔤 OCR").clicked() {
+                            self.has_text_only = !self.has_text_only;
+                            ui.close_menu();
+                        }
+                    }
+                    HeaderItem::ClearFilters => {
+                        if self.has_active_filters() && ui.button("✖ Limpar filtros").clicked() {
                             self.clear_all_filters();
+                            ui.close_menu();
                         }
                     }
-
-                    ui.separator();
-                    ui.label(RichText::new("Zoom:").small().color(theme.colors.text_muted));
-                    if ui
-                        .selectable_label(
-                            self.zoom_scale == ZoomScale::Day && (self.thumb_size_px - 192.0).abs() < 1.0,
-                            "Dia",
-                        )
-                        .on_hover_text("Miniaturas grandes (192px)")
-                        .clicked()
-                    {
-                        self.zoom_scale = ZoomScale::Day;
-                        self.thumb_size_px = 192.0;
+                    HeaderItem::Zoom => {
+                        ui.menu_button("Zoom", |ui| {
+                            if ui.button("Dia (192px)").clicked() {
+                                self.zoom_scale = ZoomScale::Day;
+                                self.thumb_size_px = 192.0;
+                                ui.close_menu();
+                            }
+                            if ui.button("Mês (136px)").clicked() {
+                                self.zoom_scale = ZoomScale::Month;
+                                self.thumb_size_px = 136.0;
+                                ui.close_menu();
+                            }
+                            if ui.button("Ano (96px)").clicked() {
+                                self.zoom_scale = ZoomScale::Year;
+                                self.thumb_size_px = 96.0;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add(egui::Slider::new(
+                                    &mut self.thumb_size_px,
+                                    MIN_ZOOM_PX..=MAX_ZOOM_PX,
+                                ))
+                                .changed()
+                            {
+                                self.thumb_size_px = clamp_zoom_px(self.thumb_size_px);
+                            }
+                        });
                     }
-                    if ui
-                        .selectable_label(
-                            self.zoom_scale == ZoomScale::Month && (self.thumb_size_px - 136.0).abs() < 1.0,
-                            "Mês",
-                        )
-                        .on_hover_text("Miniaturas médias (136px)")
-                        .clicked()
-                    {
-                        self.zoom_scale = ZoomScale::Month;
-                        self.thumb_size_px = 136.0;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.zoom_scale == ZoomScale::Year && (self.thumb_size_px - 96.0).abs() < 1.0,
-                            "Ano",
-                        )
-                        .on_hover_text("Miniaturas compactas (96px)")
-                        .clicked()
-                    {
-                        self.zoom_scale = ZoomScale::Year;
-                        self.thumb_size_px = 96.0;
-                    }
-                    if ui
-                        .add(egui::Slider::new(&mut self.thumb_size_px, MIN_ZOOM_PX..=MAX_ZOOM_PX).show_value(false))
-                        .on_hover_text("Zoom contínuo (64px - 420px) — também ajustável via Ctrl + Scroll")
-                        .changed()
-                    {
-                        self.thumb_size_px = clamp_zoom_px(self.thumb_size_px);
-                        if self.thumb_size_px >= 180.0 {
-                            self.zoom_scale = ZoomScale::Day;
-                        } else if self.thumb_size_px >= 120.0 {
-                            self.zoom_scale = ZoomScale::Month;
-                        } else {
-                            self.zoom_scale = ZoomScale::Year;
+                    HeaderItem::Palette => {
+                        if ui.button("⌨ Paleta (Ctrl+K)").clicked() {
+                            self.palette.open = !self.palette.open;
+                            ui.close_menu();
                         }
                     }
-                    ui.label(RichText::new(format!("{:.0}px", self.thumb_size_px)).small().color(Color32::GRAY));
-                });
-            });
+                    HeaderItem::Search
+                    | HeaderItem::Sidebar
+                    | HeaderItem::Inspector
+                    | HeaderItem::Notifications => {}
+                }
+            }
+        })
+        .response
+        .on_hover_text("Mais controles (a janela está estreita para mostrá-los todos)");
     }
 
     fn render_left_sidebar(&mut self, ctx: &egui::Context) {
@@ -5556,6 +6363,36 @@ impl UltraVisionGui {
 
         let mut open_modal_for: Option<(CatalogAsset, Option<TsMs>)> = None;
 
+        // F5.13: group by capture date at the current zoom. The grid keeps the user's sort inside
+        // each group; undated assets always go last ("Sem data").
+        let grouping = if self.sort_by == SortBy::CaptureDate {
+            DateGrouping::for_thumb_size(self.thumb_size_px)
+        } else {
+            DateGrouping::Off
+        };
+        let mut items = items;
+        let mut group_starts: Vec<(usize, String)> = Vec::new();
+        if grouping != DateGrouping::Off {
+            let refs: Vec<&CatalogAsset> = items.iter().collect();
+            let groups = group_assets_by_date(&refs, grouping, self.sort_order == SortOrder::Desc);
+            let mut ordered = Vec::with_capacity(items.len());
+            for group in &groups {
+                if group.indices.is_empty() {
+                    continue;
+                }
+                group_starts.push((ordered.len(), group.label.clone()));
+                for &index in &group.indices {
+                    ordered.push(items[index].clone());
+                }
+            }
+            if !ordered.is_empty() {
+                items = ordered;
+            }
+        }
+        // Height reserved for one date header row (and for the sticky copy of it).
+        let date_header_height = 26.0_f32;
+        let date_theme = self.theme;
+
         // F5.3: keyboard navigation uses the same columns and row pitch as the rendered grid.
         let spacing_y = ui.spacing().item_spacing.y;
         let (nav_cols, nav_cell_w, nav_row_pitch) = match self.view_mode {
@@ -5593,8 +6430,23 @@ impl UltraVisionGui {
                 if let Some(offset) = self.pending_scroll_offset.take() {
                     area = area.vertical_scroll_offset(offset);
                 }
-                area.show_rows(ui, row_height, items.len(), |ui, row_range| {
-                    for idx in row_range {
+                let rows = build_grid_rows(
+                    items.len(),
+                    &group_starts,
+                    1,
+                    date_header_height,
+                    row_height,
+                );
+                let total_height = grouped_rows_height(&rows);
+                render_grouped_rows(
+                    ui,
+                    area,
+                    &rows,
+                    total_height,
+                    date_header_height,
+                    &date_theme,
+                    |ui, row| {
+                        let idx = row.start;
                         let asset = &items[idx];
                         let is_selected = self.selected_assets.contains(&asset.id);
                         let bg_color = if is_selected {
@@ -5796,8 +6648,8 @@ impl UltraVisionGui {
                                 .and_then(|m| m.start_ms);
                             open_modal_for = Some((asset.clone(), jump));
                         }
-                    }
-                });
+                    },
+                );
             }
 
             ViewMode::ProportionalGrid => {
@@ -5808,7 +6660,6 @@ impl UltraVisionGui {
                 let cols = ((avail_w / (cell_w + gap)).floor() as usize).max(1);
                 let max_thumb_h = cell_w * 0.85;
                 let row_height = max_thumb_h + 54.0;
-                let total_rows = items.len().div_ceil(cols);
 
                 let mut area = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -5816,11 +6667,25 @@ impl UltraVisionGui {
                 if let Some(offset) = self.pending_scroll_offset.take() {
                     area = area.vertical_scroll_offset(offset);
                 }
-                area.show_rows(ui, row_height, total_rows, |ui, row_range| {
-                    for row in row_range {
+                let rows = build_grid_rows(
+                    items.len(),
+                    &group_starts,
+                    cols,
+                    date_header_height,
+                    row_height,
+                );
+                let total_height = grouped_rows_height(&rows);
+                render_grouped_rows(
+                    ui,
+                    area,
+                    &rows,
+                    total_height,
+                    date_header_height,
+                    &theme,
+                    |ui, row| {
                         ui.horizontal(|ui| {
-                            let start = row * cols;
-                            let end = (start + cols).min(items.len());
+                            let start = row.start;
+                            let end = row.end;
                             for (offset, asset) in items[start..end].iter().enumerate() {
                                 let flat_idx = start + offset;
                                 let is_selected = self.selected_assets.contains(&asset.id);
@@ -6057,8 +6922,8 @@ impl UltraVisionGui {
                             }
                         });
                         ui.add_space(6.0);
-                    }
-                });
+                    },
+                );
             }
 
             ViewMode::SquareGrid => {
@@ -6068,7 +6933,6 @@ impl UltraVisionGui {
                 let avail_w = ui.available_width().max(cell_w + gap);
                 let cols = ((avail_w / (cell_w + gap)).floor() as usize).max(1);
                 let row_height = cell_w + 54.0;
-                let total_rows = items.len().div_ceil(cols);
                 let image_side = cell_w - 18.0;
 
                 let mut area = egui::ScrollArea::vertical()
@@ -6077,11 +6941,25 @@ impl UltraVisionGui {
                 if let Some(offset) = self.pending_scroll_offset.take() {
                     area = area.vertical_scroll_offset(offset);
                 }
-                area.show_rows(ui, row_height, total_rows, |ui, row_range| {
-                    for row in row_range {
+                let rows = build_grid_rows(
+                    items.len(),
+                    &group_starts,
+                    cols,
+                    date_header_height,
+                    row_height,
+                );
+                let total_height = grouped_rows_height(&rows);
+                render_grouped_rows(
+                    ui,
+                    area,
+                    &rows,
+                    total_height,
+                    date_header_height,
+                    &theme,
+                    |ui, row| {
                         ui.horizontal(|ui| {
-                            let start = row * cols;
-                            let end = (start + cols).min(items.len());
+                            let start = row.start;
+                            let end = row.end;
                             for (offset, asset) in items[start..end].iter().enumerate() {
                                 let flat_idx = start + offset;
                                 let is_selected = self.selected_assets.contains(&asset.id);
@@ -6287,8 +7165,8 @@ impl UltraVisionGui {
                             }
                         });
                         ui.add_space(6.0);
-                    }
-                });
+                    },
+                );
             }
         }
 
@@ -10140,5 +11018,151 @@ mod tests {
             inline_edit_outcome(false, false, "litoral"),
             InlineEditOutcome::KeepEditing
         );
+    }
+
+    /// F5.13: search and the panel toggles never leave the header, and every control is reachable.
+    #[test]
+    fn header_layout_keeps_primary_items_and_moves_the_rest_to_overflow() {
+        for width in [600.0_f32, 900.0, 1100.0, 1300.0, 1600.0, 2200.0] {
+            let layout = header_layout(width);
+            for always in [
+                HeaderItem::Search,
+                HeaderItem::Sidebar,
+                HeaderItem::Inspector,
+                HeaderItem::Notifications,
+            ] {
+                assert!(
+                    layout.primary.contains(&always),
+                    "{always:?} must stay inline at {width}px"
+                );
+                assert!(!layout.overflow.contains(&always));
+            }
+            assert!(
+                layout.search_width >= MIN_SEARCH_WIDTH,
+                "search must stay usable at {width}px: {}",
+                layout.search_width
+            );
+            let mut all = layout.primary.clone();
+            all.extend(layout.overflow.iter().copied());
+            all.sort_by_key(|item| HeaderItem::ALL.iter().position(|i| i == item));
+            let mut expected = HeaderItem::ALL.to_vec();
+            expected.sort_by_key(|item| HeaderItem::ALL.iter().position(|i| i == item));
+            assert_eq!(
+                all, expected,
+                "every control must be reachable at {width}px"
+            );
+        }
+        assert!(
+            header_layout(600.0).overflow.len() > header_layout(1600.0).overflow.len(),
+            "a narrow window moves more controls to the menu"
+        );
+        assert!(header_layout(600.0).primary_toolbar().is_empty());
+        assert!(!header_layout(1600.0).primary_toolbar().is_empty());
+    }
+
+    fn dated_asset(id: i64, captured_at_ms: Option<i64>) -> CatalogAsset {
+        CatalogAsset {
+            id,
+            captured_at_ms,
+            ..CatalogAsset::default()
+        }
+    }
+
+    /// F5.13: day/month/year grouping follows the zoom.
+    #[test]
+    fn date_grouping_follows_zoom() {
+        assert_eq!(DateGrouping::for_thumb_size(192.0), DateGrouping::Day);
+        assert_eq!(DateGrouping::for_thumb_size(136.0), DateGrouping::Month);
+        assert_eq!(DateGrouping::for_thumb_size(96.0), DateGrouping::Year);
+    }
+
+    /// F5.13: groups are ordered by date, undated assets always go last and labels are PT-BR.
+    #[test]
+    fn date_groups_order_by_date_and_put_undated_last() {
+        // 2024-01-15 12:00Z, 2024-02-20 12:00Z, 2024-02-20 18:00Z.
+        let assets = [
+            dated_asset(1, Some(1_705_320_000_000)),
+            dated_asset(2, Some(1_708_387_200_000)),
+            dated_asset(3, Some(1_708_408_800_000)),
+            dated_asset(4, None),
+        ];
+        let refs: Vec<&CatalogAsset> = assets.iter().collect();
+
+        let groups = group_assets_by_date(&refs, DateGrouping::Day, true);
+        let labels: Vec<&str> = groups.iter().map(|group| group.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "20 de fevereiro de 2024",
+                "15 de janeiro de 2024",
+                "Sem data"
+            ]
+        );
+        assert_eq!(groups[0].indices, vec![1, 2]);
+        assert_eq!(groups[1].indices, vec![0]);
+        assert_eq!(groups[2].indices, vec![3]);
+
+        let groups = group_assets_by_date(&refs, DateGrouping::Day, false);
+        assert_eq!(groups[0].label, "15 de janeiro de 2024");
+        assert_eq!(groups.last().expect("undated group").label, "Sem data");
+
+        let groups = group_assets_by_date(&refs, DateGrouping::Month, true);
+        let labels: Vec<&str> = groups.iter().map(|group| group.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Fevereiro de 2024", "Janeiro de 2024", "Sem data"]
+        );
+
+        let groups = group_assets_by_date(&refs, DateGrouping::Year, true);
+        assert_eq!(groups[0].label, "2024");
+        assert_eq!(groups[0].indices, vec![0, 1, 2]);
+    }
+
+    /// F5.13: the sticky header pins to the viewport and is pushed by the next group.
+    #[test]
+    fn sticky_header_offset_clamps_to_viewport_and_next_group() {
+        assert_eq!(sticky_header_y(100.0, 0.0, Some(300.0), 26.0), 100.0);
+        assert_eq!(sticky_header_y(100.0, 150.0, Some(300.0), 26.0), 150.0);
+        assert_eq!(sticky_header_y(280.0, 150.0, Some(300.0), 26.0), 274.0);
+        assert_eq!(sticky_header_y(500.0, 100.0, None, 26.0), 500.0);
+        // A very short group pushes the header out of the viewport instead of overlapping.
+        assert_eq!(sticky_header_y(280.0, 150.0, Some(290.0), 26.0), 264.0);
+    }
+
+    /// F5.13: header rows are interleaved and item rows never cross a group boundary.
+    #[test]
+    fn grouped_rows_interleave_headers_and_respect_group_boundaries() {
+        let rows = build_grid_rows(
+            4,
+            &[(0, "A".to_owned()), (2, "B".to_owned())],
+            2,
+            26.0,
+            100.0,
+        );
+        let shape: Vec<(Option<&str>, usize, usize)> = rows
+            .iter()
+            .map(|row| (row.header.as_deref(), row.start, row.end))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (Some("A"), 0, 0),
+                (None, 0, 2),
+                (Some("B"), 2, 2),
+                (None, 2, 4),
+            ]
+        );
+        assert_eq!(grouped_rows_height(&rows), 26.0 + 100.0 + 26.0 + 100.0);
+        assert_eq!(rows[2].top, 126.0);
+
+        // Three items in one group with two columns: one full row and one partial row.
+        let rows = build_grid_rows(3, &[(0, "A".to_owned())], 2, 26.0, 100.0);
+        assert_eq!((rows[1].start, rows[1].end), (0, 2));
+        assert_eq!((rows[2].start, rows[2].end), (2, 3));
+
+        let active = sticky_header_row(&rows, 0.0).expect("sticky header");
+        assert_eq!(active.0, "A");
+        assert_eq!(active.1, 0.0);
+        assert_eq!(active.2, None);
     }
 }
