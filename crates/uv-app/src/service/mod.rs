@@ -23,14 +23,14 @@ use uv_core::{
     Reranker, SceneDetector, SceneId, SceneOptions, SearchMode, SearchRequest, SearchToken,
     ShellIntegration, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions,
     Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider,
-    VolumeState, WatchEventKind, WatchSession, cosine_similarity_f32, model_ids,
+    VolumeState, WatchEvent, WatchEventKind, WatchSession, cosine_similarity_f32, model_ids,
 };
 use uv_db::{
     AssetRepo, DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge, PersonMergeRecord,
     PersonMergeRepo, WriterConfig, WriterQueueStats,
 };
 use uv_index::SqliteVecIndex;
-use uv_ingest::{IngestConfig, IngestOrchestrator, IngestProfile, scan_directory};
+use uv_ingest::{IngestConfig, IngestOrchestrator, IngestProfile, IngestStats, scan_directory};
 use uv_media::{
     DefaultMediaProbe, DefaultThumbnailer, FfmpegSceneDetector, content_addressed_rel_path,
     content_hash, hamming_distance_i64, phash_file,
@@ -49,6 +49,7 @@ use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, t
 mod db_store;
 mod persistence;
 mod stages;
+mod watch;
 
 pub use db_store::{
     ASR_MODEL_FALLBACK, CatalogAssetPage, CatalogDbStore, OCR_MODEL_FALLBACK,
@@ -56,6 +57,7 @@ pub use db_store::{
 };
 use persistence::*;
 pub use stages::*;
+use watch::{WatchEventBuffer, debounce_from_ms, is_media_event, resolve_roots, root_for_path};
 
 /// Default number of grid assets loaded per keyset page (F2.5).
 pub const ASSET_PAGE_SIZE: usize = 120;
@@ -71,6 +73,13 @@ const CUSTOM_TAG_LIMIT_MAX: usize = 2_000;
 /// The DB write is durable as soon as it returns; the whole-catalog JSON export is only a
 /// backup/restore artifact, so a burst of edits collapses into one export.
 const JSON_BACKUP_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// How often the actor drains the OS watcher channel into the debounce buffer (F4.5).
+///
+/// This is only the *collection* rate: the batch itself is applied after
+/// `RuntimeSettings::watch_debounce_ms` (default 500 ms), so a burst of writes collapses into one
+/// incremental run.
+const WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Configuration options for spawning [`AppService`].
 #[derive(Clone, Debug)]
@@ -221,6 +230,11 @@ fn default_true() -> bool {
     true
 }
 
+/// Default debounce window for incremental watcher batches (F4.5), in milliseconds.
+fn default_watch_debounce_ms() -> u64 {
+    watch::DEFAULT_WATCH_DEBOUNCE_MS
+}
+
 /// Runtime performance, hardware, and AI pipeline configuration exposed in Settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeSettings {
@@ -235,6 +249,14 @@ pub struct RuntimeSettings {
     pub max_audio_transcribe_secs: u64,
     #[serde(default = "default_true")]
     pub watch_directories_auto: bool,
+    /// F4.5: quiet window (ms) before a watcher batch is applied, clamped to `50..=10_000`.
+    ///
+    /// Changes under a root are coalesced per path and applied as **one incremental batch** after
+    /// this window, touching only the affected paths (create/modify/rename/delete). `0` means the
+    /// default of 500 ms. JSON-only libraries ignore it: they have no per-path pipeline and fall
+    /// back to a full library rescan.
+    #[serde(default = "default_watch_debounce_ms")]
+    pub watch_debounce_ms: u64,
     /// F3.8: apply the local adult filter by default when browsing/searching.
     ///
     /// Off by default: adult content stays indexed, tagged and searchable. Turning it on hides
@@ -261,6 +283,7 @@ impl Default for RuntimeSettings {
             enable_scene_detection: true,
             max_audio_transcribe_secs: 0,
             watch_directories_auto: true,
+            watch_debounce_ms: watch::DEFAULT_WATCH_DEBOUNCE_MS,
             adult_filter_default: false,
             discrete_mode: false,
         }
@@ -1109,6 +1132,17 @@ enum ServiceExtraCmd {
         library_dir: PathBuf,
         generation: u64,
     },
+    /// F4.5: an incremental watcher batch finished. `processed` is the number of paths in the
+    /// batch (never the library size), so the UI progress line only reflects what changed.
+    WatchEventsApplied {
+        library_dir: PathBuf,
+        generation: u64,
+        processed: u64,
+        added: usize,
+        modified: usize,
+        removed: usize,
+        moved: usize,
+    },
     /// F3.10: progress of the batch quality reindex.
     ReindexProgressTick {
         library_dir: PathBuf,
@@ -1700,6 +1734,14 @@ struct ServiceActor {
     runtime_settings: RuntimeSettings,
     model_inventory: Vec<ModelInventoryItem>,
     active_watcher: Option<Box<dyn WatchSession>>,
+    /// F4.5: debounced, per-path watcher batch of the open library.
+    watch_buffer: Option<WatchEventBuffer>,
+    /// F4.5: single incremental worker; a second batch waits in `watch_buffer` until it finishes.
+    watch_worker: Option<JoinHandle<()>>,
+    watch_cancel: Option<CancelToken>,
+    /// JSON-only fallback: a watcher batch arrived during a scan and must rescan afterwards.
+    ///
+    /// DB libraries never set this: their batch stays in `watch_buffer` and is applied per path.
     pending_watch_rescan: bool,
     cached_unused_cache_bytes: u64,
     /// F3.9: report of the last batch reclustering run.
@@ -1776,6 +1818,9 @@ impl ServiceActor {
             runtime_settings,
             model_inventory,
             active_watcher: None,
+            watch_buffer: None,
+            watch_worker: None,
+            watch_cancel: None,
             pending_watch_rescan: false,
             cached_unused_cache_bytes: 0,
             face_recluster_report: None,
@@ -1862,7 +1907,7 @@ impl ServiceActor {
                     Err(_) => break,
                 }
             }
-            if last_watcher_poll.elapsed() >= Duration::from_millis(500) {
+            if last_watcher_poll.elapsed() >= WATCHER_POLL_INTERVAL {
                 last_watcher_poll = Instant::now();
                 self.poll_active_watcher();
                 if let Some(since) = self.dirty_since
@@ -1872,6 +1917,10 @@ impl ServiceActor {
                     self.persist_catalog_or_report();
                 }
             }
+            // F4.5: the debounce deadline is checked on every loop turn (the command wait is at most
+            // 25 ms), so a batch is applied close to `watch_debounce_ms` after the last event
+            // without polling the watcher session itself more often than needed.
+            self.flush_watch_buffer();
             // F2.18: the debounced `library.json` backup is exported on its own tick, without a
             // full catalog save (the DB already holds every incremental edit).
             if let Some(since) = self.backup_dirty_since
@@ -1915,6 +1964,12 @@ impl ServiceActor {
             .as_ref()
             .is_some_and(|handle| !handle.is_finished());
         self.scan_worker = None;
+        // F4.5: an incremental watcher batch also writes through this handle.
+        let watch_running = self
+            .watch_worker
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
+        self.watch_worker = None;
         *self
             .db_save_stats
             .lock()
@@ -1934,8 +1989,12 @@ impl ServiceActor {
         drop(store);
         drop(pipeline);
 
-        if worker_running {
-            tracing::debug!("deferring the db writer shutdown: a scan worker still holds it");
+        if worker_running || watch_running {
+            tracing::debug!(
+                scan_worker = worker_running,
+                watch_worker = watch_running,
+                "deferring the db writer shutdown: a worker still holds it"
+            );
             return;
         }
         if let Err(err) = handle.shutdown() {
@@ -1951,6 +2010,9 @@ impl ServiceActor {
         // F2.18: a pending debounced backup belongs to the library being left behind.
         self.flush_json_backup();
         self.dirty_since = None;
+        // F4.5: buffered watcher events belong to the library being left behind, and a batch still
+        // running must stop before the writer of that library is closed.
+        self.discard_watch_state();
         self.pending_watch_rescan = false;
         // F3.9/F3.10: reports and the merge log belong to the library being left behind.
         self.face_recluster_report = None;
@@ -2512,6 +2574,11 @@ impl ServiceActor {
                     self.refresh_model_runtime_reports();
                     self.sync_snapshot();
                     self.export_json_backup_now();
+                    // F4.5: events that arrived while the scan ran stayed buffered. The scan
+                    // already covered the paths it walked, so re-applying the batch is a cheap
+                    // no-op for unchanged files and still catches files written after their
+                    // directory was walked.
+                    self.apply_buffered_watch_after_scan();
                     if self.pending_watch_rescan {
                         self.pending_watch_rescan = false;
                         if let Some(cat) = self.catalog.as_ref() {
@@ -2542,6 +2609,40 @@ impl ServiceActor {
                         let _ = self.scan_now_with_mode(lib_id, None, false);
                     }
                 }
+            }
+            ServiceExtraCmd::WatchEventsApplied {
+                library_dir,
+                generation,
+                processed,
+                added,
+                modified,
+                removed,
+                moved,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
+                    return;
+                }
+                self.watch_cancel = None;
+                self.watch_worker = None;
+                // Only the affected rows changed, so the projection is reloaded from the DB instead
+                // of touching every asset: `reload_catalog_from_db` republishes the catalog and the
+                // first grid page (`AssetPageLoaded`).
+                self.reload_catalog_from_db();
+                self.recompute_unused_cache_bytes();
+                self.refresh_model_runtime_reports();
+                self.sync_snapshot();
+                self.export_json_backup_now();
+                let _ = self.shell.set_tray(uv_core::TrayState::Idle);
+                self.emit(AppEvent::ScanProgress {
+                    done: processed,
+                    total: processed,
+                    current: Some(format!(
+                        "Monitor: {processed} caminho(s) — {added} novo(s), {modified} alterado(s), {moved} renomeado(s), {removed} ausente(s)"
+                    )),
+                });
+                // The batch may have arrived while another scan finished; nothing else is pending
+                // unless new events showed up after the batch was taken.
+                self.flush_watch_buffer();
             }
         }
     }
@@ -2610,6 +2711,12 @@ impl ServiceActor {
                     tok.cancel();
                 }
                 if let Some(handle) = self.scan_worker.take() {
+                    let _ = handle.join();
+                }
+                // F4.5: stop the incremental worker before the writer is drained, and drop the
+                // buffered batch (it belongs to a library that is closing).
+                self.discard_watch_state();
+                if let Some(handle) = self.watch_worker.take() {
                     let _ = handle.join();
                 }
                 if let Some(mut w) = self.active_watcher.take() {
@@ -3259,6 +3366,7 @@ impl ServiceActor {
 
         // Legacy in-memory path: it matches discovered files against the whole catalog, so it
         // needs a snapshot of it.
+        self.cancel_watch_worker();
         let (known_active, known_detached) = {
             let cat = self.catalog.as_ref().unwrap();
             (cat.assets.clone(), cat.detached_assets.clone())
@@ -3590,6 +3698,9 @@ impl ServiceActor {
         if let Some(prev_cancel) = self.active_scan_cancel.take() {
             prev_cancel.cancel();
         }
+        // F4.5: a full scan supersedes any incremental batch in flight; its buffered events stay in
+        // `watch_buffer` and are applied after the scan completes.
+        self.cancel_watch_worker();
         self.scan_generation = self.scan_generation.wrapping_add(1);
         let generation = self.scan_generation;
 
@@ -6281,6 +6392,7 @@ impl ServiceActor {
         }
     }
 
+    /// Drains the OS watcher channel into the debounce buffer of the open library (F4.5).
     fn poll_active_watcher(&mut self) {
         let Some(watcher) = self.active_watcher.as_mut() else {
             return;
@@ -6293,6 +6405,112 @@ impl ServiceActor {
             return;
         }
 
+        let (Some(library_dir), Some(cat)) =
+            (self.active_library_dir.clone(), self.catalog.as_ref())
+        else {
+            return;
+        };
+        let library_id = cat.library_id.clone();
+        let debounce = self.watch_debounce();
+
+        let buffer = self
+            .watch_buffer
+            .get_or_insert_with(|| WatchEventBuffer::new(library_dir.clone(), debounce));
+        if buffer.library_dir() != library_dir {
+            // Defensive: a buffer from another library must never receive these events.
+            tracing::warn!(
+                buffered = %buffer.library_dir().display(),
+                current = %library_dir.display(),
+                library = %library_id,
+                "dropping watcher events buffered for a previous library"
+            );
+            *buffer = WatchEventBuffer::new(library_dir, debounce);
+        } else if buffer.debounce() != debounce {
+            // A settings change must not drop the events already collected.
+            buffer.set_debounce(debounce);
+        }
+        buffer.push_all(events);
+        tracing::trace!(pending = buffer.len(), "buffered watcher events");
+    }
+
+    /// Configured debounce window of the open library's watcher (F4.5).
+    fn watch_debounce(&self) -> Duration {
+        debounce_from_ms(self.runtime_settings.watch_debounce_ms)
+    }
+
+    /// Applies the buffered watcher batch once the debounce window elapsed and the library is idle.
+    ///
+    /// A running scan (or a previous batch) keeps the events buffered instead of dropping them, so
+    /// nothing written during a scan is lost.
+    fn flush_watch_buffer(&mut self) {
+        // Paused libraries keep collecting events: `refresh_active_watcher` stops the OS watcher
+        // when the library is paused, and the buffer is applied after the resume.
+        if self.catalog.as_ref().is_none_or(|cat| cat.paused) {
+            return;
+        }
+        let due = self
+            .watch_buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.is_due(Instant::now()));
+        if !due {
+            return;
+        }
+        if self.active_scan_cancel.is_some() || self.watch_worker_running() {
+            return;
+        }
+        let Some(buffer) = self.watch_buffer.as_mut() else {
+            return;
+        };
+        let events = buffer.take_due(Instant::now());
+        if events.is_empty() {
+            return;
+        }
+        if self.catalog_db.is_some() {
+            self.start_watch_apply(events);
+        } else {
+            self.apply_json_watch_fallback(events);
+        }
+    }
+
+    /// `true` while the single incremental watcher worker is still running.
+    fn watch_worker_running(&self) -> bool {
+        self.watch_worker
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// Cancels the incremental worker without waiting for it.
+    ///
+    /// Used when a scan takes over: the generation bump invalidates the batch completion and the
+    /// queue leases keep both drains from executing the same job twice.
+    fn cancel_watch_worker(&mut self) {
+        if let Some(cancel) = self.watch_cancel.take() {
+            cancel.cancel();
+        }
+        self.watch_worker = None;
+    }
+
+    /// Drops the buffered batch and asks the incremental worker to stop (library switch, shutdown).
+    ///
+    /// The worker handle is deliberately kept: [`Self::close_db_writer`] must still see it running
+    /// and defer the writer shutdown until it exits, instead of detaching a thread mid-write.
+    fn discard_watch_state(&mut self) {
+        if let Some(cancel) = self.watch_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(buffer) = self.watch_buffer.as_mut() {
+            buffer.clear();
+        }
+        self.watch_buffer = None;
+    }
+
+    /// JSON-only fallback: keeps the documented full-library rescan (F4.5).
+    ///
+    /// JSON libraries have no per-path pipeline (no `jobs` queue, no asset rows addressed by
+    /// `(volume_id, rel_path)`), so deletions are detached from the in-memory catalog here and any
+    /// media change schedules one rescan. A rescan requested during another scan is coalesced
+    /// through `pending_watch_rescan`.
+    fn apply_json_watch_fallback(&mut self, events: Vec<WatchEvent>) {
         let Some(cat) = self.catalog.as_mut() else {
             return;
         };
@@ -6305,13 +6523,7 @@ impl ServiceActor {
         for ev in events {
             match ev.kind {
                 WatchEventKind::Created | WatchEventKind::Modified | WatchEventKind::Renamed => {
-                    let is_media = uv_ingest::is_supported_media_path(&ev.path).is_some()
-                        || ev
-                            .old_path
-                            .as_ref()
-                            .and_then(|p| uv_ingest::is_supported_media_path(p))
-                            .is_some();
-                    if is_media {
+                    if is_media_event(&ev) {
                         should_trigger_rescan = true;
                     }
                 }
@@ -6356,6 +6568,174 @@ impl ServiceActor {
                 let _ = self.scan_now_with_mode(lib_id, None, false);
             } else {
                 self.pending_watch_rescan = true;
+            }
+        }
+    }
+
+    /// Applies the watcher batch that was buffered while a scan ran (F4.5, DB libraries).
+    ///
+    /// The batch is force-taken (its debounce window may not have elapsed) and applied by path;
+    /// unchanged files are skipped by content hash inside the orchestrator.
+    fn apply_buffered_watch_after_scan(&mut self) {
+        let Some(buffer) = self.watch_buffer.as_mut() else {
+            return;
+        };
+        if buffer.is_empty() {
+            return;
+        }
+        let events = buffer.take_all();
+        if events.is_empty() {
+            return;
+        }
+        self.start_watch_apply(events);
+    }
+
+    /// Applies a debounced watcher batch to `library.db` by path only (F4.5).
+    ///
+    /// Only the paths in `events` reach the orchestrator: a created/modified file re-enqueues that
+    /// file, a rename relocates the existing row (same asset id, no artifact reindex) and a removal
+    /// marks the row `Missing`. Nothing else in the library is scanned or reindexed.
+    fn start_watch_apply(&mut self, events: Vec<WatchEvent>) {
+        let Some(lib_dir) = self.active_library_dir.clone() else {
+            return;
+        };
+        let Some(cat) = self.catalog.as_ref() else {
+            return;
+        };
+        let candidates = resolve_roots(&cat.roots);
+
+        let mut by_root: std::collections::BTreeMap<PathBuf, Vec<WatchEvent>> =
+            std::collections::BTreeMap::new();
+        let mut processed: u64 = 0;
+        for event in events {
+            if !is_media_event(&event) {
+                continue;
+            }
+            let root = root_for_path(&candidates, &event.path)
+                .or_else(|| {
+                    event
+                        .old_path
+                        .as_deref()
+                        .and_then(|old| root_for_path(&candidates, old))
+                })
+                .cloned();
+            let Some(root) = root else {
+                tracing::debug!(
+                    path = %event.path.display(),
+                    "ignoring watcher event outside every registered root"
+                );
+                continue;
+            };
+            by_root.entry(root).or_default().push(event);
+            processed += 1;
+        }
+        if by_root.is_empty() {
+            return;
+        }
+
+        let pipeline = match self.db_ingest_pipeline() {
+            Ok(pipeline) => pipeline,
+            Err(err) => {
+                self.emit(AppEvent::Error {
+                    message: format!("Falha ao preparar a indexação incremental: {err}"),
+                });
+                return;
+            }
+        };
+
+        let mut batches: Vec<(PathBuf, String, Vec<WatchEvent>)> =
+            Vec::with_capacity(by_root.len());
+        for (root, events) in by_root {
+            match self.ensure_db_volume(&root) {
+                Ok(volume_id) => batches.push((root, volume_id, events)),
+                Err(err) => {
+                    self.emit(AppEvent::Error {
+                        message: format!(
+                            "Falha ao registrar o volume de {}: {err}",
+                            root.display()
+                        ),
+                    });
+                }
+            }
+        }
+        if batches.is_empty() {
+            return;
+        }
+
+        // One incremental worker at a time: the batch holds the buffer's content, so events that
+        // arrive while it runs are collected for the next round.
+        let cancel = CancelToken::new();
+        self.watch_cancel = Some(cancel.clone());
+        let generation = self.scan_generation;
+        let extra_tx = self.extra_tx.clone();
+        let event_tx = self.event_tx.clone();
+        let library_dir = lib_dir.clone();
+        let handle = thread::Builder::new()
+            .name("uv-watch-worker".to_owned())
+            .spawn(move || {
+                let mut stats = IngestStats::default();
+                let mut cancelled = false;
+                for (root, volume_id, events) in batches {
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    match pipeline
+                        .orchestrator
+                        .handle_watch_events_on_volume(&root, &volume_id, &events, &cancel, None)
+                    {
+                        Ok(batch) => {
+                            stats.added += batch.added;
+                            stats.modified += batch.modified;
+                            stats.moved_or_renamed += batch.moved_or_renamed;
+                            stats.missing_marked += batch.missing_marked;
+                            stats.jobs_enqueued += batch.jobs_enqueued;
+                            stats.jobs_executed += batch.jobs_executed;
+                            stats.jobs_failed += batch.jobs_failed;
+                            stats.failed_jobs.extend(batch.failed_jobs);
+                        }
+                        Err(UvError::Cancelled) => {
+                            cancelled = true;
+                            break;
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::JobFailed {
+                                asset: None,
+                                kind: "watch".to_owned(),
+                                error: format!("{}: {err}", root.display()),
+                            });
+                        }
+                    }
+                }
+                for failure in &stats.failed_jobs {
+                    let _ = event_tx.send(AppEvent::JobFailed {
+                        asset: None,
+                        kind: "ingest_job".to_owned(),
+                        error: failure.clone(),
+                    });
+                }
+                if !cancelled {
+                    let _ = extra_tx.send(ServiceExtraCmd::WatchEventsApplied {
+                        library_dir,
+                        generation,
+                        processed,
+                        added: stats.added,
+                        modified: stats.modified,
+                        removed: stats.missing_marked,
+                        moved: stats.moved_or_renamed,
+                    });
+                }
+            })
+            .map_err(|err| {
+                UvError::Platform(format!("failed to spawn incremental watch worker: {err}"))
+            });
+        match handle {
+            Ok(handle) => self.watch_worker = Some(handle),
+            Err(err) => {
+                self.watch_cancel = None;
+                self.emit(AppEvent::Error {
+                    message: err.to_string(),
+                });
             }
         }
     }

@@ -620,6 +620,11 @@ impl IngestOrchestrator {
     }
 
     /// Processes incremental filesystem [`WatchEvent`]s under `root` and drains resulting jobs.
+    ///
+    /// The volume is resolved through the OS volume provider. Callers that already registered a
+    /// volume for `root` (the app uses `root:<path>` ids) must use
+    /// [`Self::handle_watch_events_on_volume`] instead, or the batch would target a different
+    /// `assets.volume_id` and miss every row.
     pub fn handle_watch_events(
         &self,
         root: &Path,
@@ -627,8 +632,27 @@ impl IngestOrchestrator {
         cancel: &CancelToken,
         progress: Option<&dyn ProgressSink>,
     ) -> Result<IngestStats, UvError> {
-        cancel.check()?;
         let volume_id = self.ensure_volume_for_root(root)?;
+        self.handle_watch_events_on_volume(root, &volume_id, events, cancel, progress)
+    }
+
+    /// Processes incremental filesystem [`WatchEvent`]s under `root` against a caller-registered
+    /// `volume_id` (F4.5).
+    ///
+    /// Only the paths in `events` are touched: create/modify re-enqueue that file, rename moves the
+    /// existing row (`AssetRepo::update_location`, same asset id, no artifact reindex) and delete
+    /// marks the row `Missing` (user notes/tags/ratings are preserved). Nothing else in the library
+    /// is scanned, reindexed or re-marked.
+    pub fn handle_watch_events_on_volume(
+        &self,
+        root: &Path,
+        volume_id: &str,
+        events: &[WatchEvent],
+        cancel: &CancelToken,
+        progress: Option<&dyn ProgressSink>,
+    ) -> Result<IngestStats, UvError> {
+        cancel.check()?;
+        let volume_id = volume_id.to_owned();
         let mut stats = IngestStats::default();
         let mut path_map = HashMap::new();
 
@@ -699,6 +723,51 @@ impl IngestOrchestrator {
                         }
                         self.invalidate_asset_artifacts(rec.id)?;
                         stats.modified += 1;
+                    } else if let Some(moved) =
+                        self.find_moved_candidate(&volume_id, root, &chash)?
+                    {
+                        // A move can reach the watcher split across polls (Removed at the old path,
+                        // Created at the new one) instead of as a single rename. Reusing the row by
+                        // content hash keeps the asset id and skips reindexing the artifacts.
+                        let now_ms = now_unix_ms();
+                        let moved_id = moved.id;
+                        let new_rel = rel_path.clone();
+                        let new_name = file.file_name.clone();
+                        let new_ext = file.ext.clone();
+                        let new_size = file.size_bytes;
+                        let new_mtime = file.mtime_ns;
+                        let qh_clone = qhash.to_vec();
+                        let was_missing = moved.status == AssetStatus::Missing;
+                        let vol_clone = volume_id.clone();
+                        self.db.write_bulk(move |conn| {
+                            AssetRepo::update_location(
+                                conn,
+                                moved_id,
+                                &vol_clone,
+                                &new_rel,
+                                &new_name,
+                                now_ms,
+                            )?;
+                            conn.execute(
+                                "UPDATE assets SET ext = ?2, size_bytes = ?3, mtime_ns = ?4, quick_hash = ?5, updated_at = ?6 WHERE id = ?1",
+                                rusqlite::params![
+                                    moved_id, new_ext, new_size, new_mtime, qh_clone, now_ms
+                                ],
+                            )
+                            .map_err(|e| UvError::Database(e.to_string()))?;
+                            if was_missing {
+                                AssetRepo::set_status(
+                                    conn,
+                                    moved_id,
+                                    AssetStatus::Ready,
+                                    None,
+                                    now_ms,
+                                )?;
+                            }
+                            AssetRepo::refresh_fts(conn, moved_id)
+                        })?;
+                        stats.moved_or_renamed += 1;
+                        continue;
                     } else {
                         stats.added += 1;
                     }
@@ -3654,6 +3723,33 @@ impl IngestOrchestrator {
     fn find_assets_by_content_hash(&self, hash: &[u8]) -> Result<Vec<AssetRecord>, UvError> {
         let conn = self.db.read_conn()?;
         AssetRepo::find_by_content_hash(&conn, hash)
+    }
+
+    /// Existing row on `volume_id` whose file vanished from disk but whose content matches `hash`.
+    ///
+    /// F4.5: the watcher may report a move as `Removed` at the old path plus `Created` at the new
+    /// one instead of a single rename (the two OS notifications can land in different polls). In
+    /// that case the created path has no row yet, but the same bytes already belong to a row whose
+    /// path no longer exists, so the batch relocates that row instead of creating a new asset.
+    ///
+    /// Ambiguous matches (two rows with the same bytes, both vanished) are ignored: relocating the
+    /// wrong one would silently merge two user-visible assets.
+    fn find_moved_candidate(
+        &self,
+        volume_id: &str,
+        root: &Path,
+        hash: &[u8],
+    ) -> Result<Option<AssetRecord>, UvError> {
+        let candidates = self
+            .find_assets_by_content_hash(hash)?
+            .into_iter()
+            .filter(|rec| rec.volume_id == volume_id && !root.join(&rec.rel_path).exists())
+            .collect::<Vec<_>>();
+        Ok(if candidates.len() == 1 {
+            candidates.into_iter().next()
+        } else {
+            None
+        })
     }
 
     fn load_scenes_for_asset(
