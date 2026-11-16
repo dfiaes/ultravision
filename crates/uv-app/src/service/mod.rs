@@ -33,7 +33,8 @@ use uv_db::{
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::{
-    IngestConfig, IngestOrchestrator, IngestProfile, IngestStats, StageClass, scan_directory,
+    FaceClusterOptions, IngestConfig, IngestOrchestrator, IngestProfile, IngestStats, StageClass,
+    scan_directory,
 };
 use uv_media::{
     DefaultMediaProbe, DefaultThumbnailer, FfmpegSceneDetector, content_addressed_rel_path,
@@ -590,6 +591,8 @@ pub struct UiSnapshot {
     pub person_merges: Vec<PersonMergeRecord>,
     /// F4.6: stage, rate and ETA of the running scan/reindex/watcher batch.
     pub progress: ProgressView,
+    /// F5.19: caption/tag/OCR/faces/ASR progress after the fast pass.
+    pub heavy_progress: HeavyProgressView,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1327,6 +1330,19 @@ enum ServiceExtraCmd {
         generation: u64,
         stage: String,
     },
+    /// F5.19: one heavy job finished; the actor throttles a `jobs` recount and publishes it.
+    HeavyProgressTick {
+        library_dir: PathBuf,
+        generation: u64,
+    },
+    /// F5.20: the background face clustering finished.
+    FaceClusterFinished {
+        library_dir: PathBuf,
+        generation: u64,
+        people: usize,
+        faces: usize,
+        error: Option<String>,
+    },
     /// F4.2: the fast pass of one asset finished; it can be shown in the grid even with heavy
     /// stages still queued.
     ScanAssetReady {
@@ -1860,7 +1876,12 @@ impl ProgressSink for ScanProgressBridge {
                     stage: stage_label(kind),
                 });
             }
-            PipelineEvent::JobFinished { .. } => {}
+            PipelineEvent::JobFinished { .. } => {
+                let _ = self.extra_tx.send(ServiceExtraCmd::HeavyProgressTick {
+                    library_dir: self.library_dir.clone(),
+                    generation: self.generation,
+                });
+            }
         }
     }
 }
@@ -1895,12 +1916,21 @@ impl ProgressSink for ReindexProgressBridge {
 
     fn pipeline_event(&self, event: PipelineEvent<'_>) {
         // F4.6: a reindex runs the same job queue, so its stage is reported the same way.
-        if let PipelineEvent::JobStarted { kind, .. } = event {
-            let _ = self.extra_tx.send(ServiceExtraCmd::ScanStage {
-                library_dir: self.library_dir.clone(),
-                generation: self.generation,
-                stage: stage_label(kind),
-            });
+        match event {
+            PipelineEvent::JobStarted { kind, .. } => {
+                let _ = self.extra_tx.send(ServiceExtraCmd::ScanStage {
+                    library_dir: self.library_dir.clone(),
+                    generation: self.generation,
+                    stage: stage_label(kind),
+                });
+            }
+            PipelineEvent::JobFinished { .. } => {
+                let _ = self.extra_tx.send(ServiceExtraCmd::HeavyProgressTick {
+                    library_dir: self.library_dir.clone(),
+                    generation: self.generation,
+                });
+            }
+            PipelineEvent::AssetReady { .. } => {}
         }
     }
 }
@@ -2018,6 +2048,10 @@ struct ServiceActor {
     scan_ready_assets: HashSet<AssetId>,
     /// F4.6: last progress published, mirrored into `UiSnapshot::progress`.
     progress: ProgressView,
+    /// F5.19: throttle for recomputing heavy-stage progress from the job table.
+    heavy_refresh_at: Option<Instant>,
+    /// F5.20: at most one background face-clustering thread per scan.
+    face_cluster_started: bool,
 }
 
 impl ServiceActor {
@@ -2100,6 +2134,8 @@ impl ServiceActor {
             scan_ready_count: 0,
             scan_ready_assets: HashSet::new(),
             progress: ProgressView::default(),
+            heavy_refresh_at: None,
+            face_cluster_started: false,
         }
     }
 
@@ -2720,6 +2756,45 @@ impl ServiceActor {
                     self.store_progress_snapshot();
                 }
             }
+            ServiceExtraCmd::HeavyProgressTick {
+                library_dir,
+                generation,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
+                    return;
+                }
+                let now = Instant::now();
+                if self
+                    .heavy_refresh_at
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500))
+                {
+                    return;
+                }
+                self.heavy_refresh_at = Some(now);
+                self.refresh_heavy_progress();
+                self.maybe_start_face_clustering();
+            }
+            ServiceExtraCmd::FaceClusterFinished {
+                library_dir,
+                generation,
+                people,
+                faces,
+                error,
+            } => {
+                if !self.is_current_scan_event(&library_dir, generation) {
+                    return;
+                }
+                if let Some(error) = error {
+                    self.emit(AppEvent::Error {
+                        message: format!("Falha ao agrupar rostos em pessoas: {error}"),
+                    });
+                    return;
+                }
+                self.reload_catalog_from_db();
+                self.sync_snapshot();
+                self.emit(AppEvent::PeopleClustered { people, faces });
+                self.refresh_heavy_progress();
+            }
             ServiceExtraCmd::ScanAssetReady {
                 library_dir,
                 generation,
@@ -2786,6 +2861,20 @@ impl ServiceActor {
                     return;
                 }
                 self.refresh_counts_from_db();
+                // F5.19: the scan worker enqueues jobs and finishes before the fast pass does, so
+                // the catalog reload at `ScanCompleted` can see only a prefix of the assets. Once
+                // every asset is ready, reload the full catalog so search hits and the viewer do
+                // not depend on the 120-row grid page.
+                let total_assets = self
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .counts
+                    .total_assets;
+                if total_assets > 0 && self.scan_ready_count >= total_assets {
+                    self.reload_catalog_from_db();
+                    self.sync_snapshot();
+                }
                 self.emit(AppEvent::AssetUpdated { asset: catalog_id });
             }
             ServiceExtraCmd::ReindexProgressTick {
@@ -2887,6 +2976,8 @@ impl ServiceActor {
                     self.recompute_unused_cache_bytes();
                     self.refresh_model_runtime_reports();
                     self.sync_snapshot();
+                    self.refresh_heavy_progress();
+                    self.maybe_start_face_clustering();
                     self.export_json_backup_now();
                     // F4.5: events that arrived while the scan ran stayed buffered. The scan
                     // already covered the paths it walked, so re-applying the batch is a cheap
@@ -3192,6 +3283,8 @@ impl ServiceActor {
         self.scan_stage = Some(stage.to_owned());
         self.scan_ready_count = 0;
         self.scan_ready_assets.clear();
+        self.heavy_refresh_at = None;
+        self.face_cluster_started = false;
         self.scan_progress.begin(Instant::now());
         self.progress = ProgressView {
             stage: self.scan_stage.clone(),
@@ -3326,6 +3419,7 @@ impl ServiceActor {
 
         self.persist_catalog()?;
         self.sync_snapshot();
+        self.refresh_heavy_progress();
         self.emit_model_loaded();
         self.emit_library_opened();
         if should_auto_resume && let Some(lib_id) = lib_id_for_resume {
@@ -3457,6 +3551,7 @@ impl ServiceActor {
 
         self.persist_catalog()?;
         self.sync_snapshot();
+        self.refresh_heavy_progress();
         self.emit_model_loaded();
         self.emit_library_opened();
         if self.catalog_db.is_some() {
@@ -4531,6 +4626,124 @@ impl ServiceActor {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .counts = counts;
+    }
+
+    /// F5.19: recomputes how many assets still have heavy jobs and publishes the view to the UI.
+    ///
+    /// The scan's own progress bar stops when the fast pass is done; without this the app looks
+    /// idle while caption/tag/OCR/faces/ASR keep running for hours.
+    fn refresh_heavy_progress(&self) {
+        let Some(store) = self.catalog_db.as_ref() else {
+            return;
+        };
+        let Ok(conn) = store.db().read_conn() else {
+            return;
+        };
+        let total_assets = AssetRepo::counts(&conn).map_or(0, |counts| counts.total_assets);
+        let count = |state: &str| -> u64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM jobs
+                 WHERE kind IN ('caption','tag','ocr','faces','asr','embed_audio','embed_text')
+                   AND state = ?1",
+                [state],
+                |row| row.get(0),
+            )
+            .unwrap_or(0)
+        };
+        let queued_jobs = count("queued");
+        let running_jobs = count("running");
+        let failed_jobs = count("failed");
+        let blocked_assets: u64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT asset_id) FROM jobs
+                 WHERE asset_id IS NOT NULL
+                   AND kind IN ('caption','tag','ocr','faces','asr','embed_audio','embed_text')
+                   AND state IN ('queued','running')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let view = HeavyProgressView {
+            total_assets,
+            done_assets: total_assets.saturating_sub(blocked_assets),
+            queued_jobs,
+            running_jobs,
+            failed_jobs,
+            active: queued_jobs + running_jobs > 0,
+        };
+        self.snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .heavy_progress = view.clone();
+        let _ = self.event_tx.send(AppEvent::HeavyProgress {
+            total_assets: view.total_assets,
+            done_assets: view.done_assets,
+            queued_jobs: view.queued_jobs,
+            running_jobs: view.running_jobs,
+            failed_jobs: view.failed_jobs,
+            active: view.active,
+        });
+    }
+
+    /// F5.20: once every `faces` job is done, cluster the detected faces into `people`.
+    ///
+    /// Face detection and clustering are separate stages; without this the library shows thousands
+    /// of `faces` rows and an empty "Pessoas" panel forever. Clustering runs in its own thread so a
+    /// large library never blocks the service actor.
+    fn maybe_start_face_clustering(&mut self) {
+        if self.face_cluster_started {
+            return;
+        }
+        let Some(store) = self.catalog_db.as_ref() else {
+            return;
+        };
+        let Ok(conn) = store.db().read_conn() else {
+            return;
+        };
+        let pending_faces: u64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind = 'faces' AND state IN ('queued','running')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if pending_faces > 0 {
+            return;
+        }
+        let faces: u64 = conn
+            .query_row("SELECT COUNT(*) FROM faces", [], |row| row.get(0))
+            .unwrap_or(0);
+        let unassigned: u64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM faces WHERE person_id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if faces == 0 || unassigned == 0 {
+            return;
+        }
+        let Some(library_dir) = self.active_library_dir.clone() else {
+            return;
+        };
+        let db = store.db().clone();
+        let extra_tx = self.extra_tx.clone();
+        let generation = self.scan_generation;
+        self.face_cluster_started = true;
+        std::thread::spawn(move || {
+            let result = uv_ingest::cluster_faces(&db, &FaceClusterOptions::default());
+            let (people, faces, error) = match result {
+                Ok(report) => (report.people_created, report.faces_assigned, None),
+                Err(err) => (0, 0, Some(err.to_string())),
+            };
+            let _ = extra_tx.send(ServiceExtraCmd::FaceClusterFinished {
+                library_dir,
+                generation,
+                people,
+                faces,
+                error,
+            });
+        });
     }
 
     /// Rebuilds the in-memory catalog and the first grid page from `library.db` (F2.8).

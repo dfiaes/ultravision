@@ -492,6 +492,23 @@ pub enum AppEvent {
         #[serde(default)]
         ready_assets: u64,
     },
+    /// Heavy enrichment progress after the fast pass (F5.19).
+    ///
+    /// `done_assets` counts assets with no queued/running heavy job; `queued_jobs`/`running_jobs`
+    /// count jobs, not assets, so a video can contribute several pending stages at once.
+    HeavyProgress {
+        total_assets: u64,
+        done_assets: u64,
+        queued_jobs: u64,
+        running_jobs: u64,
+        failed_jobs: u64,
+        active: bool,
+    },
+    /// Face clustering finished and `people` now contains the detected clusters (F5.20).
+    PeopleClustered {
+        people: usize,
+        faces: usize,
+    },
     JobFailed {
         asset: Option<AssetId>,
         kind: String,

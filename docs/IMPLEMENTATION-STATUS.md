@@ -13,7 +13,7 @@
 | F2 — SQLite como armazenamento único | **concluída** | 19/20 (F2.11 cancelada por D23) |
 | F3 — Qualidade de busca, tags e conteúdo | **concluída** | 13/13 |
 | F4 — Throughput de indexação | **concluída** (F4.9 aberta) | 11/12 |
-| F5 — UX e produto | **concluída** | 18/18 |
+| F5 — UX e produto | **concluída** | 21/21 |
 | F6 — Backlog | backlog condicional (D11) | 0/11 |
 
 O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace) está verde.
@@ -112,6 +112,12 @@ removidas não ressuscitam de volumes antigos e volumes `root:` sem assets são 
 a grade esconde `pending` sem preview, `missing`, `ignored` e `error`, e “N prontas” é publicado
 no instante do `AssetReady` (F5.17); `uv-cli db reset --force` apaga DB/JSON/cache e recria o
 schema vazio, com `vol-unrooted` criado para não falhar a FK ao salvar sem raízes (F5.18).
+Player e busca agora sobrevivem a um scan incremental: o modal guarda o asset e resolve vizinhos
+por `find_asset`, os hits cruzam catálogo + página, e o painel mostra “Indexação pesada: N/M
+completas” (F5.19). A fila pesada passou a agrupar por etapa (faces→caption→tag→ocr→asr), o
+clustering de rostos roda sozinho ao fim da detecção, e o ArcFace alinhado por landmarks substituiu
+o crop 1×1 que colapsava todas as identidades (F5.20). O ícone do app está embutido no executável,
+na janela e nos atalhos do instalador (F5.21).
 
 ## Medições relevantes
 
@@ -138,7 +144,7 @@ testes de keyset, matriz e concorrência. A linha de base da F3.1 também depend
 - Player: velocidade ≠ 1.0 reproduz sem áudio; fullscreen não é testável headless.
 - Instaladores v1.x são **não assinados** (D22): o SmartScreen pode avisar.
 
-## Artefatos v1.0.6 (2026-11-16)
+## Artefatos v1.0.7 (2026-11-16)
 
 | Variante | Arquivo | Tamanho | SHA-256 |
 |---|---|---:|---|

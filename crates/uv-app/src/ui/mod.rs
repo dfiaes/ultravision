@@ -31,10 +31,11 @@ use crate::grid::{
 use crate::player::{MomentMarker, VideoPlayerController, active_segment_index};
 use crate::review::{EvalReviewSet, MAX_GRADE, grade_label};
 use crate::service::{
-    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, ModelInventoryItem,
-    OnboardingChoice, OnboardingDecision, ProgressView, RuntimeSettings, SmartFolder, UiSnapshot,
-    default_app_data_dir, degraded_mode_status, load_app_state, onboarding_decision,
-    persist_onboarding_completed, plan_onboarding, resolve_startup_library_dir,
+    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, HeavyProgressView,
+    ModelInventoryItem, OnboardingChoice, OnboardingDecision, ProgressView, RuntimeSettings,
+    SmartFolder, UiSnapshot, default_app_data_dir, degraded_mode_status, load_app_state,
+    onboarding_decision, persist_onboarding_completed, plan_onboarding,
+    resolve_startup_library_dir,
 };
 use uv_platform::normalize_local_path;
 
@@ -590,12 +591,29 @@ fn paint_cover_texture(
 }
 
 /// Launches the native UltraVision desktop window.
+/// Window/taskbar icon embedded in the executable (also used by the installer shortcuts).
+fn app_icon() -> egui::IconData {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/ultravision-icon.png"
+    ));
+    let image = image::load_from_memory(bytes)
+        .expect("embedded app icon must be a valid PNG")
+        .to_rgba8();
+    egui::IconData {
+        rgba: image.as_raw().clone(),
+        width: image.width(),
+        height: image.height(),
+    }
+}
+
 pub fn run_desktop_app() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1024.0, 680.0])
-            .with_title("UltraVision — Biblioteca Multimodal Local"),
+            .with_title("UltraVision - Biblioteca Multimodal Local")
+            .with_icon(app_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -852,6 +870,9 @@ impl ViewerCache {
 
 struct PlayerModalState {
     asset_id: AssetId,
+    /// Snapshot of the asset taken when the modal opened. The grid pages and the full catalog can
+    /// be refreshed independently; the player must not depend on the full list being current.
+    asset: CatalogAsset,
     controller: Option<VideoPlayerController>,
     frame_texture: Option<TextureHandle>,
     photo_texture: Option<TextureHandle>,
@@ -2817,6 +2838,29 @@ impl UltraVisionGui {
                         self.set_toast(format!("Indexação concluída: {done}/{total} arquivos."));
                     }
                 }
+                AppEvent::HeavyProgress {
+                    total_assets,
+                    done_assets,
+                    queued_jobs,
+                    running_jobs,
+                    failed_jobs,
+                    active,
+                } => {
+                    self.snapshot.heavy_progress = HeavyProgressView {
+                        total_assets,
+                        done_assets,
+                        queued_jobs,
+                        running_jobs,
+                        failed_jobs,
+                        active,
+                    };
+                }
+                AppEvent::PeopleClustered { people, faces } => {
+                    need_snapshot = true;
+                    self.set_toast(format!(
+                        "Pessoas identificadas: {people} agrupamento(s) a partir de {faces} rosto(s)."
+                    ));
+                }
                 AppEvent::JobFailed { kind, error, .. } => {
                     self.recent_errors.push(format!("[{kind}] {error}"));
                     if self.recent_errors.len() > 25 {
@@ -3057,6 +3101,11 @@ impl UltraVisionGui {
 
         let mut by_id: HashMap<AssetId, &CatalogAsset> = HashMap::new();
         for a in source {
+            by_id.insert(a.id, a);
+        }
+        // The first keyset page can be newer than the full catalog snapshot; prefer it so search
+        // hits and the viewer resolve assets that arrived after the last catalog reload (F5.19).
+        for a in &self.snapshot.paged_assets {
             by_id.insert(a.id, a);
         }
 
@@ -3364,6 +3413,7 @@ impl UltraVisionGui {
 
         self.player_modal = Some(PlayerModalState {
             asset_id: asset.id,
+            asset: asset.clone(),
             controller,
             frame_texture: None,
             photo_texture: None,
@@ -3380,6 +3430,7 @@ impl UltraVisionGui {
 
     fn switch_modal_asset(&mut self, modal: &mut PlayerModalState, next_asset: &CatalogAsset) {
         modal.asset_id = next_asset.id;
+        modal.asset = next_asset.clone();
         modal.frame_texture = None;
         modal.photo_texture = None;
         modal.last_frame_ts = -1;
@@ -4771,6 +4822,23 @@ impl UltraVisionGui {
                     if let Some(curr) = &self.scan_progress.current {
                         ui.label(RichText::new(curr).small().color(theme.colors.text_muted));
                     }
+                } else if self.snapshot.heavy_progress.active {
+                    ui.add_space(6.0);
+                    let heavy = &self.snapshot.heavy_progress;
+                    let frac = if heavy.total_assets > 0 {
+                        heavy.done_assets as f32 / heavy.total_assets as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(format!(
+                        "Enriquecendo {}/{}",
+                        heavy.done_assets, heavy.total_assets
+                    )));
+                    ui.label(
+                        RichText::new(heavy.summary_line())
+                            .small()
+                            .color(theme.colors.text_muted),
+                    );
                 } else if self.snapshot.paused && !self.snapshot.roots.is_empty() {
                     ui.add_space(6.0);
                     ui.label(
@@ -9559,13 +9627,7 @@ impl UltraVisionGui {
         if left_pressed && has_prev {
             if let Some(idx) = current_idx {
                 let prev_id = filtered_ids[idx - 1];
-                if let Some(target) = self
-                    .snapshot
-                    .assets
-                    .iter()
-                    .find(|a| a.id == prev_id)
-                    .cloned()
-                {
+                if let Some(target) = self.find_asset(prev_id).cloned() {
                     self.switch_modal_asset(&mut modal, &target);
                 }
             }
@@ -9574,29 +9636,12 @@ impl UltraVisionGui {
             && let Some(idx) = current_idx
         {
             let next_id = filtered_ids[idx + 1];
-            if let Some(target) = self
-                .snapshot
-                .assets
-                .iter()
-                .find(|a| a.id == next_id)
-                .cloned()
-            {
+            if let Some(target) = self.find_asset(next_id).cloned() {
                 self.switch_modal_asset(&mut modal, &target);
             }
         }
 
-        let Some(asset) = self
-            .snapshot
-            .assets
-            .iter()
-            .find(|a| a.id == modal.asset_id)
-            .cloned()
-        else {
-            if modal.is_fullscreen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
-            return;
-        };
+        let asset = modal.asset.clone();
 
         let current_idx = filtered_ids.iter().position(|&id| id == modal.asset_id);
         let has_prev = current_idx.is_some_and(|idx| idx > 0);
@@ -9611,13 +9656,8 @@ impl UltraVisionGui {
         }
         let (previous_id, next_id) = viewer_neighbours(&filtered_ids, modal.asset_id);
         for neighbour in [previous_id, next_id].into_iter().flatten() {
-            if let Some(target) = self
-                .snapshot
-                .assets
-                .iter()
-                .find(|candidate| candidate.id == neighbour)
-            {
-                let path = self.viewer_prefetch_path(target);
+            if let Some(target) = self.find_asset(neighbour).cloned() {
+                let path = self.viewer_prefetch_path(&target);
                 if let Some(prefetch) = modal.prefetch.as_mut() {
                     prefetch.request(neighbour, path);
                 }
@@ -10368,6 +10408,8 @@ impl eframe::App for UltraVisionGui {
 
         if self.scan_progress.active || self.search_state.in_flight {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.snapshot.heavy_progress.active {
+            ctx.request_repaint_after(Duration::from_millis(1_000));
         }
     }
 }

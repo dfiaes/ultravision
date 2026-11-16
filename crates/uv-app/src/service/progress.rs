@@ -112,6 +112,40 @@ impl ProgressView {
     }
 }
 
+/// Progress of the heavy enrichment stages after the fast pass (F5.19).
+///
+/// The fast pass makes an asset visible; caption/tag/OCR/faces/ASR keep running in the background.
+/// This view reports how many assets already finished every heavy stage, so the UI can show real
+/// progress instead of looking idle.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HeavyProgressView {
+    pub total_assets: u64,
+    pub done_assets: u64,
+    pub queued_jobs: u64,
+    pub running_jobs: u64,
+    pub failed_jobs: u64,
+    #[serde(default)]
+    pub active: bool,
+}
+
+impl HeavyProgressView {
+    #[must_use]
+    pub fn summary_line(&self) -> String {
+        format!(
+            "Indexação pesada: {}/{} completas · {} na fila · {} em andamento{}",
+            self.done_assets,
+            self.total_assets,
+            self.queued_jobs,
+            self.running_jobs,
+            if self.failed_jobs > 0 {
+                format!(" · {} com falha", self.failed_jobs)
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
 /// Formats milliseconds as `mm:ss` (or `h:mm:ss` past one hour).
 pub fn format_clock(ms: u64) -> String {
     let total_secs = ms / 1_000;
@@ -415,5 +449,28 @@ mod tests {
         assert_eq!(format_clock(59_999), "00:59");
         assert_eq!(format_clock(3_600_000), "1:00:00");
         assert_eq!(format_clock(7_445_000), "2:04:05");
+    }
+
+    #[test]
+    fn heavy_progress_summary_reports_done_queue_and_running() {
+        let view = HeavyProgressView {
+            total_assets: 100,
+            done_assets: 42,
+            queued_jobs: 50,
+            running_jobs: 1,
+            failed_jobs: 0,
+            active: true,
+        };
+        let line = view.summary_line();
+        assert!(line.contains("42/100"), "{line}");
+        assert!(line.contains("50 na fila"), "{line}");
+        assert!(line.contains("1 em andamento"), "{line}");
+        assert!(!line.contains("com falha"), "{line}");
+
+        let with_failure = HeavyProgressView {
+            failed_jobs: 3,
+            ..view
+        };
+        assert!(with_failure.summary_line().contains("3 com falha"));
     }
 }

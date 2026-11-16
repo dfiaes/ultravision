@@ -237,20 +237,21 @@ impl JobQueue {
                      AND state IN ('queued', 'running')
                  )
                )
-             ORDER BY priority ASC,
+             ORDER BY
                CASE kind
                  WHEN '{SCENE_DETECT}' THEN 0
                  WHEN '{KEYFRAMES}' THEN 1
                  WHEN '{VAD}' THEN 2
-                 WHEN '{CAPTION}' THEN 3
-                 WHEN '{TAG}' THEN 4
-                 WHEN '{OCR}' THEN 5
-                 WHEN '{FACES}' THEN 6
+                 WHEN '{FACES}' THEN 3
+                 WHEN '{CAPTION}' THEN 4
+                 WHEN '{TAG}' THEN 5
+                 WHEN '{OCR}' THEN 6
                  WHEN '{ASR}' THEN 7
                  WHEN '{EMBED_AUDIO}' THEN 8
                  WHEN '{EMBED_TEXT}' THEN 9
                  ELSE 10
                END,
+               priority ASC,
                id ASC
              LIMIT 1",
             EMBED_VISUAL = job_kinds::EMBED_VISUAL,
@@ -398,6 +399,57 @@ mod tests {
         assert_eq!(
             StageClass::Fast.kinds(),
             &[job_kinds::PROBE, job_kinds::THUMB, job_kinds::EMBED_VISUAL]
+        );
+    }
+
+    #[test]
+    fn heavy_lease_follows_stage_order_even_when_priorities_differ() {
+        let conn = uv_db::open_in_memory().expect("in-memory db");
+        let now = 1_000_i64;
+        // Priorities deliberately disagree with the stage order: ASR is more urgent than caption
+        // and tag, but the pipeline must finish faces/caption/tag first so people and text search
+        // have evidence.
+        for (kind, priority) in [
+            (job_kinds::ASR, 205),
+            (job_kinds::TAG, 212),
+            (job_kinds::CAPTION, 211),
+            (job_kinds::FACES, 207),
+        ] {
+            let job = NewJob {
+                kind: kind.to_owned(),
+                asset_id: None,
+                volume_id: None,
+                priority,
+                max_attempts: DEFAULT_MAX_ATTEMPTS,
+                input_key: format!("test-{kind}"),
+                payload_json: None,
+                created_at: now,
+            };
+            JobQueue::enqueue(&conn, &job).expect("enqueue");
+        }
+
+        let mut leased = Vec::new();
+        for _ in 0..4 {
+            let job = JobQueue::lease_next_in_class(
+                &conn,
+                "worker",
+                StageClass::Heavy,
+                &[],
+                now,
+                DEFAULT_LEASE_MS,
+            )
+            .expect("lease")
+            .expect("job");
+            leased.push(job.kind);
+        }
+        assert_eq!(
+            leased,
+            vec![
+                job_kinds::FACES.to_owned(),
+                job_kinds::CAPTION.to_owned(),
+                job_kinds::TAG.to_owned(),
+                job_kinds::ASR.to_owned()
+            ]
         );
     }
 }

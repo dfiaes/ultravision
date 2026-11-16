@@ -54,6 +54,7 @@ CloseApplications=yes
 CloseApplicationsFilter=uv-app.exe,uv-cli.exe
 RestartApplications=yes
 UninstallDisplayIcon={app}\{#MyAppExeName}
+SetupIconFile=..\assets\ultravision.ico
 
 [Languages]
 Name: "portuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"

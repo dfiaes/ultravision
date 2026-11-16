@@ -2794,7 +2794,13 @@ impl IngestOrchestrator {
             .iter()
             .map(compute_rgba_sharpness_and_quality)
             .collect();
-        let embeddings = self.face_encoder.embed(&crops)?;
+        // F5.20: align each face with its 5 landmarks before ArcFace. `crop_rgba` alone is not an
+        // ArcFace input: the model expects the canonical 112x112 template, and feeding raw crops
+        // collapsed every identity into nearly the same vector.
+        let embeddings = detections
+            .iter()
+            .map(|detection| self.face_encoder.embed_aligned_face(rgba, detection))
+            .collect::<Result<Vec<_>, _>>()?;
         let now_ms = now_unix_ms();
         let emb_model = self.face_encoder.model_id().to_string();
 
@@ -4271,10 +4277,15 @@ fn frame_ref_to_rgba(frame: &FrameRef<'_>) -> Result<RgbaImage, UvError> {
 }
 
 fn crop_rgba(image: &RgbaImage, bbox: &Rect) -> RgbaImage {
-    let x0 = (bbox.x1.max(0.0).floor() as u32).min(image.width.saturating_sub(1));
-    let y0 = (bbox.y1.max(0.0).floor() as u32).min(image.height.saturating_sub(1));
-    let x1 = (bbox.x2.ceil() as u32).max(x0 + 1).min(image.width);
-    let y1 = (bbox.y2.ceil() as u32).max(y0 + 1).min(image.height);
+    // `FaceBox` coordinates are normalized (0..1); convert to pixels before slicing.
+    let img_w = image.width.max(1) as f32;
+    let img_h = image.height.max(1) as f32;
+    let x0 = (bbox.x1 * img_w).floor().clamp(0.0, img_w - 1.0) as u32;
+    let y0 = (bbox.y1 * img_h).floor().clamp(0.0, img_h - 1.0) as u32;
+    let x1 = (bbox.x2 * img_w).ceil().clamp(1.0, img_w) as u32;
+    let y1 = (bbox.y2 * img_h).ceil().clamp(1.0, img_h) as u32;
+    let x1 = x1.max(x0 + 1).min(image.width);
+    let y1 = y1.max(y0 + 1).min(image.height);
     let w = (x1 - x0).max(1);
     let h = (y1 - y0).max(1);
     let mut data = Vec::with_capacity((w as usize) * (h as usize) * 4);
@@ -4307,6 +4318,26 @@ mod tests {
 
         assert!(caption_content_words("   ").is_empty());
         assert!(caption_content_words("a o e de the of").is_empty());
+    }
+
+    #[test]
+    fn face_crop_uses_normalized_coordinates() {
+        let image = RgbaImage {
+            width: 100,
+            height: 100,
+            data: vec![0; 100 * 100 * 4],
+        };
+        let crop = crop_rgba(
+            &image,
+            &Rect {
+                x1: 0.25,
+                y1: 0.25,
+                x2: 0.75,
+                y2: 0.75,
+            },
+        );
+        assert_eq!(crop.width, 50);
+        assert_eq!(crop.height, 50);
     }
 
     #[test]
