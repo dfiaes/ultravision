@@ -678,6 +678,15 @@ impl AssetRepo {
         let mut args: Vec<Value> = Vec::new();
 
         append_asset_filter_clauses(filter, &mut clauses, &mut args);
+        // F5.17: do not show entries that cannot be displayed yet. `pending` assets without a
+        // preview are still being processed (the fast lane publishes them via `AssetReady`);
+        // `missing`/`ignored`/`error` rows are leftovers and would appear as placeholders.
+        clauses.push("a.status NOT IN ('missing', 'ignored', 'error')".to_owned());
+        clauses.push(
+            "(a.status = 'ready' OR EXISTS (SELECT 1 FROM derivatives d \
+             WHERE d.asset_id = a.id AND d.kind IN ('thumb256', 'poster', 'waveform')))"
+                .to_owned(),
+        );
 
         if let Some((sort_key, id)) = cursor {
             args.push(Value::Integer(sort_key));

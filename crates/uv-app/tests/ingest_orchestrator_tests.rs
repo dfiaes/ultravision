@@ -823,6 +823,11 @@ fn db_scan_publishes_ready_assets_to_the_grid_before_the_queue_drains() {
     let snapshot = service.snapshot();
     assert_eq!(snapshot.assets.len(), 12, "no asset may be lost");
     assert_eq!(snapshot.counts.total_assets, 12);
+    assert!(
+        snapshot.progress.ready_assets > 0,
+        "the fast pass must report ready assets, got {}",
+        snapshot.progress.ready_assets
+    );
     let paged_ids: HashSet<_> = snapshot.paged_assets.iter().map(|asset| asset.id).collect();
     assert_eq!(
         paged_ids.len(),

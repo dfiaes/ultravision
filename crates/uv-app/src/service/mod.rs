@@ -2753,6 +2753,18 @@ impl ServiceActor {
                     self.scan_ready_count += 1;
                     self.progress.ready_assets = self.scan_ready_count;
                     self.store_progress_snapshot();
+                    // Publish the ready count immediately: waiting for the next completed-asset
+                    // tick would leave "0 prontas" while the fast lane is already filling the grid.
+                    let _ = self.event_tx.send(AppEvent::ScanProgress {
+                        done: self.progress.done,
+                        total: self.progress.total,
+                        current: self.progress.current.clone(),
+                        stage: self.progress.stage.clone(),
+                        rate_per_sec: self.progress.rate_per_sec,
+                        eta_ms: self.progress.eta_ms,
+                        elapsed_ms: self.progress.elapsed_ms,
+                        ready_assets: self.scan_ready_count,
+                    });
                 }
                 if already_visible {
                     return;
