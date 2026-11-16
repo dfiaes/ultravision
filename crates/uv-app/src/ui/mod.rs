@@ -32,6 +32,7 @@ use crate::service::{
 
 mod theme;
 
+use crate::theme::ThemeTokens;
 use theme::ultravision_dark_visuals;
 
 mod thumb_pool;
@@ -353,7 +354,10 @@ pub fn run_desktop_app() -> eframe::Result {
         options,
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            // F5.1: the legacy visuals stay as the widget base; semantic tokens then override the
+            // main surfaces, spacing and typography.
             cc.egui_ctx.set_visuals(ultravision_dark_visuals());
+            crate::theme::apply_theme(&cc.egui_ctx, &ThemeTokens::default_theme());
             Ok(Box::new(UltraVisionGui::new(cc.egui_ctx.clone())))
         }),
     )
@@ -438,6 +442,8 @@ pub struct UltraVisionGui {
     service: AppService,
     snapshot: UiSnapshot,
     thumb_pool: ThumbDecodePool,
+    /// F5.1: semantic colors, spacing, radii and typography used by the whole UI.
+    theme: ThemeTokens,
 
     section: SidebarSection,
     search_query: String,
@@ -527,6 +533,7 @@ impl UltraVisionGui {
             service,
             snapshot,
             thumb_pool: ThumbDecodePool::new(ctx, 256 * 1024 * 1024),
+            theme: ThemeTokens::default_theme(),
             section: SidebarSection::Library,
             search_query: String::new(),
             last_dispatched_query: String::new(),
@@ -1344,6 +1351,7 @@ impl UltraVisionGui {
     }
 
     fn render_top_header(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
         egui::TopBottomPanel::top("uv_header")
             .min_height(78.0)
             .show(ctx, |ui| {
@@ -1360,7 +1368,7 @@ impl UltraVisionGui {
                     ui.heading(
                         RichText::new("UltraVision")
                             .strong()
-                            .color(Color32::from_rgb(241, 245, 249)),
+                            .color(theme.colors.text),
                     );
                     ui.add_space(8.0);
 
@@ -1437,14 +1445,14 @@ impl UltraVisionGui {
                         if self.search_state.in_flight {
                             ui.label(
                                 RichText::new("⏳ Buscando...")
-                                    .color(Color32::from_rgb(250, 204, 21))
+                                    .color(theme.colors.warning)
                                     .small(),
                             );
                         } else if let Some(ms) = self.search_state.took_ms {
                             let count = self.search_state.ordered_ids.len();
                             ui.label(
                                 RichText::new(format!("{count} resultados ({ms} ms)"))
-                                    .color(Color32::from_rgb(74, 222, 128))
+                                    .color(theme.colors.success)
                                     .small(),
                             );
                         }
@@ -1453,7 +1461,7 @@ impl UltraVisionGui {
 
                 if self.show_search_help {
                     egui::Frame::group(ui.style())
-                        .fill(Color32::from_rgb(22, 28, 40))
+                        .fill(theme.colors.surface)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Como funciona a busca e os filtros:").strong());
@@ -1472,7 +1480,7 @@ impl UltraVisionGui {
                 ui.add_space(4.0);
                 // Toolbar: View Modes, Sorting, Filters, Continuous Zoom
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Visualização:").small().color(Color32::GRAY));
+                    ui.label(RichText::new("Visualização:").small().color(theme.colors.text_muted));
                     if ui
                         .selectable_label(self.view_mode == ViewMode::SquareGrid, "🔲 Grade")
                         .on_hover_text("Grade Quadrada Uniforme (colunas adaptáveis ao zoom)")
@@ -1496,7 +1504,7 @@ impl UltraVisionGui {
                     }
 
                     ui.separator();
-                    ui.label(RichText::new("Ordem:").small().color(Color32::GRAY));
+                    ui.label(RichText::new("Ordem:").small().color(theme.colors.text_muted));
                     egui::ComboBox::from_id_salt("header_sort_by_combo")
                         .selected_text(self.sort_by.label())
                         .show_ui(ui, |ui| {
@@ -1517,7 +1525,7 @@ impl UltraVisionGui {
                     }
 
                     ui.separator();
-                    ui.label(RichText::new("Cor:").small().color(Color32::GRAY));
+                    ui.label(RichText::new("Cor:").small().color(theme.colors.text_muted));
                     for cf in [
                         ColorFilter::All,
                         ColorFilter::Red,
@@ -1548,7 +1556,7 @@ impl UltraVisionGui {
                     }
 
                     ui.separator();
-                    ui.label(RichText::new("Estrelas:").small().color(Color32::GRAY));
+                    ui.label(RichText::new("Estrelas:").small().color(theme.colors.text_muted));
                     for stars in 0..=5 {
                         let label = if stars == 0 {
                             "Todas".to_owned()
@@ -1583,7 +1591,7 @@ impl UltraVisionGui {
                     }
 
                     ui.separator();
-                    ui.label(RichText::new("Zoom:").small().color(Color32::GRAY));
+                    ui.label(RichText::new("Zoom:").small().color(theme.colors.text_muted));
                     if ui
                         .selectable_label(
                             self.zoom_scale == ZoomScale::Day && (self.thumb_size_px - 192.0).abs() < 1.0,
@@ -1640,13 +1648,14 @@ impl UltraVisionGui {
         if self.sidebar_collapsed {
             return;
         }
+        let theme = self.theme;
         egui::SidePanel::left("uv_sidebar")
             .default_width(248.0)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("PAINEL").strong().small().color(Color32::GRAY));
+                    ui.label(RichText::new("PAINEL").strong().small().color(theme.colors.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("◀")
@@ -1662,7 +1671,7 @@ impl UltraVisionGui {
                     .add_sized(
                         [ui.available_width(), 32.0],
                         egui::Button::new(RichText::new("➕ Adicionar Pasta...").strong())
-                            .fill(Color32::from_rgb(37, 99, 235)),
+                            .fill(theme.colors.accent),
                     )
                     .clicked()
                 {
@@ -1734,7 +1743,7 @@ impl UltraVisionGui {
                         RichText::new("PASTAS ANEXADAS")
                             .small()
                             .strong()
-                            .color(Color32::GRAY),
+                            .color(theme.colors.text_muted),
                     );
                     let roots = self.snapshot.roots.clone();
                     for root in roots {
@@ -1843,17 +1852,17 @@ impl UltraVisionGui {
                     ui.label(
                         RichText::new(self.scan_progress.summary_line())
                             .small()
-                            .color(Color32::GRAY),
+                            .color(theme.colors.text_muted),
                     );
                     if let Some(curr) = &self.scan_progress.current {
-                        ui.label(RichText::new(curr).small().color(Color32::GRAY));
+                        ui.label(RichText::new(curr).small().color(theme.colors.text_muted));
                     }
                 } else if self.snapshot.paused && !self.snapshot.roots.is_empty() {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("⏸ Indexação pausada — clique em ▶ Retomar")
                             .small()
-                            .color(Color32::from_rgb(250, 204, 21)),
+                            .color(theme.colors.warning),
                     );
                 }
 
@@ -1862,7 +1871,7 @@ impl UltraVisionGui {
                     RichText::new("COLEÇÃO")
                         .small()
                         .strong()
-                        .color(Color32::GRAY),
+                        .color(theme.colors.text_muted),
                 );
                 let counts = self.snapshot.counts;
                 let items = [
@@ -1896,7 +1905,7 @@ impl UltraVisionGui {
                     RichText::new("ORGANIZAÇÃO INTELIGENTE")
                         .small()
                         .strong()
-                        .color(Color32::GRAY),
+                        .color(theme.colors.text_muted),
                 );
                 if ui
                     .selectable_label(
@@ -1949,7 +1958,7 @@ impl UltraVisionGui {
                     RichText::new("AVALIAÇÃO")
                         .small()
                         .strong()
-                        .color(Color32::GRAY),
+                        .color(theme.colors.text_muted),
                 );
                 if ui
                     .selectable_label(
@@ -1969,7 +1978,7 @@ impl UltraVisionGui {
                     RichText::new("SISTEMA")
                         .small()
                         .strong()
-                        .color(Color32::GRAY),
+                        .color(theme.colors.text_muted),
                 );
                 if ui
                     .selectable_label(
@@ -2055,6 +2064,7 @@ impl UltraVisionGui {
         if self.inspector_collapsed {
             return;
         }
+        let theme = self.theme;
         egui::SidePanel::right("uv_inspector")
             .default_width(320.0)
             .resizable(true)
@@ -2077,7 +2087,7 @@ impl UltraVisionGui {
                 let Some(sel_id) = self.primary_selected else {
                     ui.label(
                         RichText::new("Selecione uma foto, vídeo ou áudio na grade para inspecionar metadados, evidências de busca, tags e rostos.")
-                            .color(Color32::GRAY),
+                            .color(theme.colors.text_muted),
                     );
                     return;
                 };
@@ -2091,13 +2101,13 @@ impl UltraVisionGui {
                     ui.label(
                         RichText::new(display_clean_path(&asset.path))
                             .small()
-                            .color(Color32::GRAY),
+                            .color(theme.colors.text_muted),
                     );
                     if asset.preview_unavailable {
                         ui.label(
                             RichText::new("Sem preview: formato sem decodificador disponível")
                                 .small()
-                                .color(Color32::from_rgb(250, 204, 21)),
+                                .color(theme.colors.warning),
                         );
                     }
                     for (stage_name, stage) in asset.stages.failures() {
@@ -2107,14 +2117,14 @@ impl UltraVisionGui {
                                 stage.error.as_deref().unwrap_or("falhou")
                             ))
                             .small()
-                            .color(Color32::LIGHT_RED),
+                            .color(theme.colors.danger),
                         );
                     }
                     if asset.stages.has_legacy() {
                         ui.label(
                             RichText::new("IA legada não verificada")
                                 .small()
-                                .color(Color32::from_rgb(250, 204, 21)),
+                                .color(theme.colors.warning),
                         );
                     }
                     ui.add_space(6.0);
@@ -2139,7 +2149,7 @@ impl UltraVisionGui {
                     let moment_opt = self.search_state.hits_by_asset.get(&asset.id).cloned();
                     if let Some(moment) = moment_opt {
                         egui::Frame::group(ui.style())
-                            .fill(Color32::from_rgb(24, 34, 52))
+                            .fill(theme.colors.surface)
                             .show(ui, |ui| {
                                 ui.label(RichText::new("💡 Por que apareceu?").strong());
                                 for ev in &moment.evidence {
@@ -2190,13 +2200,13 @@ impl UltraVisionGui {
                     if let Some(caption) = &asset.ai_caption {
                         ui.add_space(6.0);
                         egui::Frame::group(ui.style())
-                            .fill(Color32::from_rgb(24, 34, 52))
+                            .fill(theme.colors.surface)
                             .inner_margin(8.0)
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("🤖 Legenda IA")
                                         .strong()
-                                        .color(Color32::from_rgb(147, 197, 253)),
+                                        .color(theme.colors.accent),
                                 );
                                 ui.label(RichText::new(caption).italics().small());
                             });
@@ -2212,7 +2222,7 @@ impl UltraVisionGui {
                                     .button(
                                         RichText::new(format!("#{tag}"))
                                             .small()
-                                            .color(Color32::from_rgb(147, 197, 253)),
+                                            .color(theme.colors.accent),
                                     )
                                     .on_hover_text("Filtrar busca por esta tag IA")
                                     .clicked()
@@ -2265,7 +2275,7 @@ impl UltraVisionGui {
                     }
                     if !asset.content_hash.is_empty() {
                         let short = &asset.content_hash[..asset.content_hash.len().min(16)];
-                        ui.label(RichText::new(format!("Hash xxh3: {short}…")).small().color(Color32::GRAY));
+                        ui.label(RichText::new(format!("Hash xxh3: {short}…")).small().color(theme.colors.text_muted));
                     }
 
                     // Scenes if present
@@ -2295,7 +2305,7 @@ impl UltraVisionGui {
                                 ui.label(
                                     RichText::new(format!("#{tname}"))
                                         .small()
-                                        .background_color(Color32::from_rgb(30, 58, 138)),
+                                        .background_color(theme.colors.selection),
                                 );
                             }
                         }
@@ -2336,7 +2346,7 @@ impl UltraVisionGui {
                     ui.separator();
                     ui.label(RichText::new("Rostos Detectados").strong());
                     if asset.face_entries.is_empty() {
-                        ui.label(RichText::new("Nenhum rosto detectado neste item.").small().color(Color32::GRAY));
+                        ui.label(RichText::new("Nenhum rosto detectado neste item.").small().color(theme.colors.text_muted));
                     } else {
                         let asset_thumb = asset
                             .thumb_1024_path
@@ -2374,12 +2384,12 @@ impl UltraVisionGui {
                                     ui.painter().rect_filled(
                                         thumb_rect,
                                         4.0,
-                                        Color32::from_rgb(30, 37, 49),
+                                        theme.colors.surface_hover,
                                     );
                                 }
 
                                 if face.locked_person {
-                                    ui.label(RichText::new("🔒").small().color(Color32::from_rgb(250, 204, 21)))
+                                    ui.label(RichText::new("🔒").small().color(theme.colors.warning))
                                         .on_hover_text("Pessoa fixada manualmente");
                                 }
 
@@ -2429,7 +2439,7 @@ impl UltraVisionGui {
                         ui.label(
                             RichText::new("Nenhuma fala detectada neste item.")
                                 .small()
-                                .color(Color32::GRAY),
+                                .color(theme.colors.text_muted),
                         );
                     } else {
                         for seg in &asset.transcript_segments {
@@ -2446,11 +2456,11 @@ impl UltraVisionGui {
                         ui.label(
                             RichText::new("Nenhum texto legível detectado.")
                                 .small()
-                                .color(Color32::GRAY),
+                                .color(theme.colors.text_muted),
                         );
                     } else {
                         egui::Frame::group(ui.style())
-                            .fill(Color32::from_rgb(20, 24, 33))
+                            .fill(theme.colors.bg)
                             .inner_margin(6.0)
                             .show(ui, |ui| {
                                 for blk in &asset.ocr_blocks {
@@ -2479,7 +2489,7 @@ impl UltraVisionGui {
                         ui.label(
                             RichText::new("✓ XMP sidecar exportado ao lado do arquivo")
                                 .small()
-                                .color(Color32::from_rgb(74, 222, 128)),
+                                .color(theme.colors.success),
                         );
                     }
                 });
@@ -2487,6 +2497,7 @@ impl UltraVisionGui {
     }
 
     fn render_bottom_bar(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
         egui::TopBottomPanel::bottom("uv_statusbar")
             .exact_height(28.0)
             .show(ctx, |ui| {
@@ -2505,11 +2516,7 @@ impl UltraVisionGui {
                         && at.elapsed() < Duration::from_secs(6)
                     {
                         ui.separator();
-                        ui.label(
-                            RichText::new(msg)
-                                .small()
-                                .color(Color32::from_rgb(96, 165, 250)),
-                        );
+                        ui.label(RichText::new(msg).small().color(theme.colors.accent));
                     }
                 });
             });
