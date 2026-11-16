@@ -5,10 +5,10 @@
 | F5.1 | Módulo `theme`: tokens de cor, escala de espaçamento, fonte embutida, ícones vetoriais | S | feito | f93f1d8 | tokens claro/escuro; contraste AA; ícones vetoriais; testes | Fonte padrão do egui (assets vazio); `ui/theme.rs` legado mantido |
 | F5.2 | Grade: recorte “cover” na grade quadrada, cantos recortados, hover com ações, card inteiro clicável | S | feito | b9d44f6 | `cover_uv`; hover com ações; hit-test; testes | Sombra é borda sutil; cover obrigatório na grade quadrada |
 | F5.3 | Teclado: setas, Shift/Ctrl, Enter/Espaço, F, 0–5, Ctrl+A, Home/End; ligar `navigate_grid` e `type_ahead_jump` | S | feito | 0c2472c | `apply_grid_key`; type-ahead 800 ms; testes determinísticos | Type-ahead usa `file_name`; F/0–5 têm prioridade |
-| F5.4 | Menu de contexto e barra de ações em lote | S | pendente | — | — | — |
-| F5.5 | Notificações com severidade, histórico e “Desfazer” para nota, favorito, tags e fusão | S | pendente | — | — | — |
+| F5.4 | Menu de contexto e barra de ações em lote | S | feito | 2324bb7 | menu + barra ≥2; comandos em lote; confirmação; testes | Remover vira detached; sem desfazer imediato |
+| F5.5 | Notificações com severidade, histórico e “Desfazer” para nota, favorito, tags e fusão | S | feito | f7a4202 | centro com 4 severidades; LIFO 50; undo por notificação; testes | Histórico só em memória; datas em UTC |
 | F5.6 | Chips de evidência no card e salto ao momento do vídeo | H | pendente | — | — | — |
-| F5.7 | Facetas (tags com contagem, pessoas, anos) e autocomplete de `tag:`/`pessoa:` | S | pendente | — | — | — |
+| F5.7 | Facetas (tags com contagem, pessoas, anos) e autocomplete de `tag:`/`pessoa:` | S | feito | ba862ba | facetas com contagem; autocomplete por prefixo; testes | Contagem da biblioteca inteira; autocomplete só no token final |
 | F5.8 | Edição de tags de IA (remover, corrigir, promover a manual) e exportação XMP | S | pendente | — | — | — |
 | F5.9 | “Buscar similares” a partir de uma mídia | H | pendente | — | — | — |
 | F5.10 | Visualizador: pan por arrasto, zoom no cursor, fullscreen nativo, pré-carga dos vizinhos | S | pendente | — | — | — |
