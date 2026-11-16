@@ -871,13 +871,16 @@ impl IngestOrchestrator {
     ) -> Result<(), UvError> {
         cancel.check()?;
         let window = self.config.inflight_window();
+        let max_heavy = self.config.heavy_inflight_window();
         let mut drain = DrainState {
             total_hint: known_paths.len().max(1),
             ..DrainState::default()
         };
         let mut in_flight_assets: HashSet<AssetId> = HashSet::new();
         let mut in_flight = 0usize;
+        let mut heavy_in_flight = 0usize;
         let mut max_in_flight = 0usize;
+        let mut max_heavy_in_flight = 0usize;
         let mut fatal: Option<UvError> = None;
 
         let work = JobWorkQueue::new();
@@ -905,15 +908,23 @@ impl IngestOrchestrator {
                         break;
                     }
                     let allow_maintenance = in_flight == 0;
+                    // F4.10: do not lease more heavy jobs than the GPU gate can run. The extra
+                    // workers stay available for the fast pass instead of parking on the gate.
+                    let allow_heavy = heavy_in_flight < max_heavy;
                     match self.lease_scheduled_job(
                         root,
                         known_paths,
                         &in_flight_assets,
                         allow_maintenance,
+                        allow_heavy,
                         stats,
                     ) {
                         Ok(Some(scheduled)) => {
                             let maintenance = scheduled.class == StageClass::Maintenance;
+                            if scheduled.class == StageClass::Heavy {
+                                heavy_in_flight += 1;
+                                max_heavy_in_flight = max_heavy_in_flight.max(heavy_in_flight);
+                            }
                             if let Some(asset_id) = scheduled.job.asset_id {
                                 in_flight_assets.insert(asset_id);
                             }
@@ -941,6 +952,9 @@ impl IngestOrchestrator {
                 match report_rx.recv() {
                     Ok(report) => {
                         in_flight -= 1;
+                        if report.class == StageClass::Heavy {
+                            heavy_in_flight = heavy_in_flight.saturating_sub(1);
+                        }
                         if let Some(asset_id) = report.asset_id {
                             in_flight_assets.remove(&asset_id);
                         }
@@ -960,6 +974,8 @@ impl IngestOrchestrator {
         });
 
         stats.max_inflight_observed = stats.max_inflight_observed.max(max_in_flight);
+        stats.max_heavy_inflight_observed =
+            stats.max_heavy_inflight_observed.max(max_heavy_in_flight);
         if let Some(err) = fatal {
             return Err(err);
         }
@@ -980,6 +996,7 @@ impl IngestOrchestrator {
         known_paths: &HashMap<AssetId, PathBuf>,
         in_flight_assets: &HashSet<AssetId>,
         allow_maintenance: bool,
+        allow_heavy: bool,
         stats: &mut IngestStats,
     ) -> Result<Option<ScheduledJob>, UvError> {
         let mut excluded: Vec<AssetId> = in_flight_assets.iter().copied().collect();
@@ -989,6 +1006,9 @@ impl IngestOrchestrator {
             let mut leased: Option<(StageClass, JobRecord)> = None;
             for class in StageClass::ORDERED {
                 if class == StageClass::Maintenance && !allow_maintenance {
+                    continue;
+                }
+                if class == StageClass::Heavy && !allow_heavy {
                     continue;
                 }
                 let now_ms = now_unix_ms();

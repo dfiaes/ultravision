@@ -45,6 +45,10 @@ pub struct ProgressView {
     pub eta_ms: Option<u64>,
     #[serde(default)]
     pub elapsed_ms: u64,
+    /// Assets whose fast pass (thumb + visual embedding) already finished and are usable in the
+    /// grid while the heavy AI stages continue (F4.10).
+    #[serde(default)]
+    pub ready_assets: u64,
     /// True while a scan, reindex or watcher batch is running.
     #[serde(default)]
     pub active: bool,
@@ -70,6 +74,7 @@ impl ProgressView {
             rate_per_sec: estimate.rate_per_sec,
             eta_ms: estimate.eta_ms,
             elapsed_ms: estimate.elapsed_ms,
+            ready_assets: 0,
             active: done < total,
         }
     }
@@ -98,9 +103,10 @@ impl ProgressView {
             None => "calculando…".to_owned(),
         };
         format!(
-            "{stage} · {}/{} · {rate} · ETA {eta} · decorrido {}",
+            "{stage} · {}/{} · {} prontas · {rate} · ETA {eta} · decorrido {}",
             self.done,
             self.total,
+            self.ready_assets,
             format_clock(self.elapsed_ms)
         )
     }

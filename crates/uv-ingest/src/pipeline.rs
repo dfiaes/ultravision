@@ -19,6 +19,13 @@ use crate::queue::{DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS, JobPriority, StageCla
 /// serializes the heavy GPU roles anyway, and small enough to keep memory flat on a library scan.
 pub const DEFAULT_MAX_INFLIGHT_JOBS: usize = 4;
 
+/// Maximum number of heavy (GPU) jobs leased at once.
+///
+/// The ONNX manager already serializes heavy roles; letting the scheduler lease several heavy
+/// jobs only parks workers on the GPU gate and starves the fast pass (thumbnails/embeddings) that
+/// makes the grid usable. One heavy slot leaves the rest of the window for fast work.
+pub const DEFAULT_MAX_HEAVY_INFLIGHT: usize = 1;
+
 /// Hard ceiling of [`IngestConfig::inflight_window`].
 pub const MAX_INFLIGHT_JOBS: usize = 64;
 
@@ -243,6 +250,11 @@ pub struct IngestConfig {
     /// [`Self::inflight_window`]; `1` restores the strictly sequential drain (used by the
     /// pause/resume tests).
     pub max_inflight_jobs: usize,
+    /// Maximum number of `Heavy` jobs leased at once (clamped to `1..=inflight_window`).
+    ///
+    /// Heavy jobs serialize on the GPU gate; keeping this at `1` reserves the rest of the window
+    /// for `Fast` jobs so thumbnails and visual embeddings do not wait behind captions.
+    pub max_heavy_inflight: usize,
     /// Model/pipeline version tag included in `input_key` for idempotent deduplication.
     pub model_version_tag: String,
 }
@@ -267,6 +279,7 @@ impl IngestConfig {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             default_priority: JobPriority::BACKGROUND,
             max_inflight_jobs: DEFAULT_MAX_INFLIGHT_JOBS,
+            max_heavy_inflight: DEFAULT_MAX_HEAVY_INFLIGHT,
             model_version_tag: if full {
                 "full-ege2-v1".to_owned()
             } else {
@@ -293,6 +306,11 @@ impl IngestConfig {
     /// spawn an unbounded number of workers.
     pub fn inflight_window(&self) -> usize {
         self.max_inflight_jobs.clamp(1, MAX_INFLIGHT_JOBS)
+    }
+
+    /// Clamped heavy-job window: at least 1 and never above the total window.
+    pub fn heavy_inflight_window(&self) -> usize {
+        self.max_heavy_inflight.clamp(1, self.inflight_window())
     }
 }
 
@@ -345,6 +363,8 @@ pub struct IngestStats {
     ///
     /// Never above [`IngestConfig::inflight_window`]; `1` means the run was sequential.
     pub max_inflight_observed: usize,
+    /// Highest number of heavy jobs in flight at once (F4.10); must stay at the configured cap.
+    pub max_heavy_inflight_observed: usize,
 }
 
 /// Final state of one executed job, as counted by [`IngestStats`] (F4.1).

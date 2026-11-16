@@ -252,6 +252,11 @@ fn drain_leases_fast_before_heavy_with_a_bounded_window() {
         stats.max_inflight_observed, 2,
         "the drain must fill the bounded window"
     );
+    assert!(
+        stats.max_heavy_inflight_observed <= 1,
+        "heavy jobs must not occupy the whole window, observed {}",
+        stats.max_heavy_inflight_observed
+    );
 
     {
         let state = sink.state.lock().expect("lock sink");
@@ -600,4 +605,17 @@ fn watch_events_queue_the_fast_pass_as_interactive() {
     drop(conn);
 
     db.shutdown().expect("shutdown db");
+}
+
+#[test]
+fn heavy_window_is_clamped_to_the_total_window() {
+    let mut config = IngestConfig::with_profile("cache", IngestProfile::Full);
+    config.max_inflight_jobs = 4;
+    config.max_heavy_inflight = 99;
+    assert_eq!(config.heavy_inflight_window(), 4);
+    config.max_heavy_inflight = 0;
+    assert_eq!(config.heavy_inflight_window(), 1);
+    config.max_inflight_jobs = 0;
+    assert_eq!(config.inflight_window(), 1);
+    assert_eq!(config.heavy_inflight_window(), 1);
 }

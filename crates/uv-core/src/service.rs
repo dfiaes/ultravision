@@ -487,6 +487,10 @@ pub enum AppEvent {
         /// Time elapsed since the run started, in milliseconds (F4.6).
         #[serde(default)]
         elapsed_ms: u64,
+        /// Assets already usable in the grid (fast pass done) while heavy AI stages continue
+        /// (F4.10). `0` means the producer does not track the split.
+        #[serde(default)]
+        ready_assets: u64,
     },
     JobFailed {
         asset: Option<AssetId>,

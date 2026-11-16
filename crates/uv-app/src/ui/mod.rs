@@ -2799,6 +2799,7 @@ impl UltraVisionGui {
                     rate_per_sec,
                     eta_ms,
                     elapsed_ms,
+                    ready_assets,
                 } => {
                     self.scan_progress = ProgressView {
                         done,
@@ -2808,6 +2809,7 @@ impl UltraVisionGui {
                         rate_per_sec,
                         eta_ms,
                         elapsed_ms,
+                        ready_assets,
                         active: done < total,
                     };
                     if done == total {
@@ -10577,6 +10579,7 @@ mod tests {
                 rate_per_sec: Some(2.5),
                 eta_ms: Some(2_400),
                 elapsed_ms: 1_000,
+                ready_assets: 7,
                 active: true,
             },
             ..Default::default()

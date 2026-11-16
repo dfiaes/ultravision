@@ -2013,6 +2013,9 @@ struct ServiceActor {
     scan_stage: Option<String>,
     /// F4.6: sliding-window rate/ETA of the running scan.
     scan_progress: ScanProgressTracker,
+    /// F4.10: assets whose fast pass finished and are already usable in the grid.
+    scan_ready_count: u64,
+    scan_ready_assets: HashSet<AssetId>,
     /// F4.6: last progress published, mirrored into `UiSnapshot::progress`.
     progress: ProgressView,
 }
@@ -2094,6 +2097,8 @@ impl ServiceActor {
             duplicate_choices: Vec::new(),
             scan_stage: None,
             scan_progress: ScanProgressTracker::new(),
+            scan_ready_count: 0,
+            scan_ready_assets: HashSet::new(),
             progress: ProgressView::default(),
         }
     }
@@ -2741,6 +2746,14 @@ impl ServiceActor {
                     .paged_assets
                     .iter()
                     .any(|asset| asset.id == catalog_id);
+                // F4.10: count the asset as usable as soon as its fast pass is done, even when it
+                // is not on the current page yet. The progress line shows "N prontas" while the
+                // heavy AI stages keep running.
+                if self.scan_ready_assets.insert(catalog_id) {
+                    self.scan_ready_count += 1;
+                    self.progress.ready_assets = self.scan_ready_count;
+                    self.store_progress_snapshot();
+                }
                 if already_visible {
                     return;
                 }
@@ -3165,6 +3178,8 @@ impl ServiceActor {
     /// F4.6: starts the progress clock of a new run and clears rate/ETA of the previous one.
     fn begin_scan_progress(&mut self, stage: &str) {
         self.scan_stage = Some(stage.to_owned());
+        self.scan_ready_count = 0;
+        self.scan_ready_assets.clear();
         self.scan_progress.begin(Instant::now());
         self.progress = ProgressView {
             stage: self.scan_stage.clone(),
@@ -3187,6 +3202,7 @@ impl ServiceActor {
             current.clone(),
             estimate,
         );
+        self.progress.ready_assets = self.scan_ready_count;
         self.store_progress_snapshot();
         let _ = self.event_tx.send(AppEvent::ScanProgress {
             done,
@@ -3196,6 +3212,7 @@ impl ServiceActor {
             rate_per_sec: estimate.rate_per_sec,
             eta_ms: estimate.eta_ms,
             elapsed_ms: estimate.elapsed_ms,
+            ready_assets: self.scan_ready_count,
         });
     }
 
