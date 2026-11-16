@@ -10,6 +10,7 @@
 | F4.6 | Progresso com etapa, taxa e ETA | H | feito | ad8b30d | `ProgressView`; janela 5 s; ETA clamp 24 h; UI; testes | Scans <1 s mostram “calculando…”; barra some no fim |
 | F4.7 | Pausa/retomada/crash: teste de interrupção no meio do job, retomada sem duplicar trabalho, idempotência | S | feito | 028aacb | release de lease; limpeza idempotente; OCR/ASR canceláveis; testes | Reexecução de `faces` pode duplicar detecções (pins preservados) |
 | F4.8 | Orçamento de VRAM: um modelo pesado por vez, unload/LRU, medir pico, evitar OOM em 6 GB; documentar combinações | S | feito | 6fb0d75 | orçamento 5 GiB; 1,15× estimativa; LRU com lease ativo; `VramStats`; testes | Estimativa, não medição do driver; modelo sem tamanho fica fora da conta |
+| F4.9 | Perfilhar e recuperar a taxa de ingestão: 1.000 fotos em 493,6 s (2,03 img/s) com o pipeline novo vs 14,15 img/s da linha de base; medir com provider GPU, separar custo de tag/caption e reduzir overhead por job | S | pendente | — | — | — |
 
 ## Aceite
 

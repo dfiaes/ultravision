@@ -12,7 +12,7 @@
 | F1 | Responsividade sobre JSON | em andamento | 15 | 8 |
 | F2 | SQLite como armazenamento único | concluída | 20 | 19 |
 | F3 | Qualidade de busca, tags e conteúdo sem censura | concluída | 13 | 13 |
-| F4 | Throughput de indexação | concluída | 8 | 8 |
+| F4 | Throughput de indexação | concluída (F4.9 aberta) | 9 | 8 |
 | F5 | UX e produto | concluída | 14 | 14 |
 | F6 | Backlog | pendente | 11 | 0 |
 

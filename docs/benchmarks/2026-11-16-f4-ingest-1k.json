@@ -1,0 +1,20 @@
+{
+  "env": {
+    "os": "windows",
+    "arch": "x86_64",
+    "build_profile": "release",
+    "git_commit": "a348eff",
+    "rust_edition": "2024",
+    "timestamp_unix_ms": 1794827434327
+  },
+  "root": "fixtures/photos-1k",
+  "library_db": "C:\\Users\\denis\\AppData\\Local\\Temp\\uv-bench-f4\\library.db",
+  "photos_ingested": 1000,
+  "thumbs_generated": 1000,
+  "embeddings_computed": 1000,
+  "jobs_executed": 3177,
+  "elapsed_ms": 493596,
+  "elapsed_secs": 493.5964063,
+  "throughput_img_s": 2.0259466787775113,
+  "pass_le_600s": true
+}

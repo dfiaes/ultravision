@@ -69,7 +69,7 @@
 
 | Métrica | Linha de base | Meta | Medido | Data |
 |---|---:|---:|---:|---|
-| Mídias/s | 14,15 img/s (CLI F0) | ≥ 2× base | — | 50k real não medido; pipeline por estágios implementado |
+| Mídias/s | 14,15 img/s (CLI F0) | ≥ 2× base | 2,03 img/s (1.000 fotos, 493,6 s) | 2026-11-16 | Pipeline novo inclui tag; provider default; meta não demonstrada (F4.9) |
 | Pausa/retomada | — | sem refazer | ok | Testes F4.7 (lease/cancel/idempotência) |
 | Arquivo novo | — | só ele | ok | Testes F4.5 (watcher por caminho) |
 | Keyframes de vídeo | N seeks | 1 passada | 107 ms vs 416 ms (~3,9×) | F4.3, clipe 4 s 64×64 |
