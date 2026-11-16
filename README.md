@@ -82,17 +82,17 @@ O script [`installer/build-installer.ps1`](installer/build-installer.ps1) gera a
 
 | Variante | Artefato | Tamanho | Conteúdo |
 |---|---|---:|---|
-| Offline DirectML + CPU | `dist\UltraVision-Setup.exe` | 1.515,92 MB | Modelos + runtime DirectML/CPU |
-| Offline CUDA | `dist\UltraVision-Setup-CUDA.exe` | 2.608,03 MB | Modelos + runtime CUDA 13/cuDNN 9 |
-| Online | `dist\UltraVision-Setup-Online.exe` | 20,86 MB | Instalador leve; baixa modelos no setup |
+| Offline DirectML + CPU | `dist\UltraVision-Setup.exe` | 1.516,55 MB | Modelos + runtime DirectML/CPU |
+| Offline CUDA | `dist\UltraVision-Setup-CUDA.exe` | 2.608,66 MB | Modelos + runtime CUDA 13/cuDNN 9 |
+| Online | `dist\UltraVision-Setup-Online.exe` | 21,50 MB | Instalador leve; baixa modelos no setup |
 
-Artefatos gerados em 2026-11-16 com a versão **1.0.2** (não assinados, D22):
+Artefatos gerados em 2026-11-16 com a versão **1.0.3** (não assinados, D22):
 
 | Arquivo | SHA-256 |
 |---|---|
-| `UltraVision-Setup.exe` | `86A93A0B45AE2FAAA5DA122F3AFD5E66B35013F60AF67B6640A1E0BBFED6A617` |
-| `UltraVision-Setup-CUDA.exe` | `45057FC4D0BAEE28ACA950B1A767220EBC30494F0E00E0380FD98DB6CF076BE3` |
-| `UltraVision-Setup-Online.exe` | `B80253B587DFDEB5E4F170239B358FFDA0C1D0231D09FAAD43CD3722F5A804F3` |
+| `UltraVision-Setup.exe` | `A21191B8A1FC85B9F05CE54F221CBFF163CD825B0F97EF12FAFC751F0A55EC7B` |
+| `UltraVision-Setup-CUDA.exe` | `0F4B14E876F2F531FA071210A643504EEF5E40CFF9DA25C1D7E2723D6DDB8A69` |
+| `UltraVision-Setup-Online.exe` | `E7C810B88E8C0676E53A4E1AFABDED1908B71AB2D51D323D52B2CFFD4E7B848E` |
 
 ## Desenvolvimento e verificação
 
