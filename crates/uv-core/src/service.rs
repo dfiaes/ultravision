@@ -405,7 +405,28 @@ pub enum AppCommand {
         asset: AssetId,
         tag: String,
     },
+    /// Resolves one duplicate group (F5.12).
+    ///
+    /// `signature` is the stable id of the group (its sorted asset ids), because the display
+    /// `group_id` (`dup-exact-1`, ...) is regenerated on every duplicate pass. The decision is
+    /// persisted with the library, so "ignorar grupo" survives a restart.
+    ResolveDuplicateGroup {
+        library: LibraryId,
+        signature: String,
+        action: DuplicateGroupAction,
+    },
     Shutdown,
+}
+
+/// What the user decided about one duplicate group (F5.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DuplicateGroupAction {
+    /// Keep the highest-resolution/quality asset and mark every other member as not kept.
+    KeepBest,
+    /// Hide the group from the duplicates view until it is restored.
+    Ignore,
+    /// Drop a previous keep/ignore decision for this group.
+    Restore,
 }
 
 /// Aggregate asset and job counts for an open library.
@@ -505,6 +526,13 @@ pub enum AppEvent {
     CustomTagRemoved {
         library: LibraryId,
         id: String,
+    },
+    /// A smart folder was created, edited or removed (F5.12).
+    ///
+    /// Smart folders are saved queries: no asset changed, so the UI only has to reload the
+    /// snapshot that lists them.
+    SmartFoldersChanged {
+        library: LibraryId,
     },
     /// A free-text custom tag finished scoring (F3.4).
     ///

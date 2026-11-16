@@ -16,15 +16,15 @@ use flume::{Receiver, RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
 pub use uv_core::CustomTag;
 use uv_core::{
-    AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats, Evidence,
-    FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD, FaceDetector,
-    FaceReclusterOptions, FaceReclusterReport, FileWatcher, KnnQuery, LibraryCounts, LibraryId,
-    MediaProbe, ModelState, Moment, Ocr, PersonId, PipelineEvent, ProgressSink, QueryPlanner,
-    ReindexReport, Reranker, SceneDetector, SceneId, SceneOptions, SearchMode, SearchRequest,
-    SearchToken, ShellIntegration, Space, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant,
-    TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder,
-    VolumeInfo, VolumeProvider, VolumeState, WatchEvent, WatchEventKind, WatchSession,
-    cosine_similarity_f32, model_ids,
+    AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats,
+    DuplicateGroupAction, Evidence, FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD,
+    FaceDetector, FaceReclusterOptions, FaceReclusterReport, FileWatcher, KnnQuery, LibraryCounts,
+    LibraryId, MediaProbe, ModelState, Moment, Ocr, PersonId, PipelineEvent, ProgressSink,
+    QueryPlanner, ReindexReport, Reranker, SceneDetector, SceneId, SceneOptions, SearchMode,
+    SearchRequest, SearchToken, ShellIntegration, Space, TagId, TextInput, TextRole, ThumbRequest,
+    ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions,
+    VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEvent, WatchEventKind,
+    WatchSession, cosine_similarity_f32, model_ids,
 };
 use uv_db::rusqlite::{Connection, params};
 use uv_db::{
@@ -212,9 +212,31 @@ pub struct PersonClusterView {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DuplicateGroupView {
     pub group_id: String,
+    /// Stable id of the group (sorted asset ids joined by `-`), used by F5.12 decisions.
+    #[serde(default)]
+    pub signature: String,
     pub is_exact: bool,
     pub asset_ids: Vec<AssetId>,
     pub best_asset_id: Option<AssetId>,
+    /// The user ignored this group; it stays in the list so it can be restored.
+    #[serde(default)]
+    pub ignored: bool,
+}
+
+/// Persisted decision about one duplicate group (F5.12).
+///
+/// Keyed by [`DuplicateGroupView::signature`] because the display `group_id` is regenerated on
+/// every duplicate pass. `best_asset_id` records "manter melhor"; `ignored` records "ignorar
+/// grupo". Both survive a restart through `library.json` or the DB catalog metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateGroupChoice {
+    pub signature: String,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub best_asset_id: Option<AssetId>,
+    #[serde(default)]
+    pub ignored: bool,
 }
 
 /// Saved smart-folder filter query.
@@ -1804,6 +1826,11 @@ struct ServiceActor {
     person_merges: Vec<PersonMergeRecord>,
     /// F3.9: next session-only merge id for JSON libraries.
     next_merge_id: i64,
+    /// F5.12: persisted keep/ignore decisions per duplicate group signature.
+    ///
+    /// Stored in `<library>/duplicate_choices.json` because `DuplicateGroupView.group_id` is
+    /// regenerated on every duplicate pass and the DB asset rows have no column for it.
+    duplicate_choices: Vec<DuplicateGroupChoice>,
     /// F4.6: stage label of the last job the pipeline started.
     scan_stage: Option<String>,
     /// F4.6: sliding-window rate/ETA of the running scan.
@@ -1886,6 +1913,7 @@ impl ServiceActor {
             reindex_report: None,
             person_merges: Vec::new(),
             next_merge_id: 1,
+            duplicate_choices: Vec::new(),
             scan_stage: None,
             scan_progress: ScanProgressTracker::new(),
             progress: ProgressView::default(),
@@ -2081,6 +2109,8 @@ impl ServiceActor {
         self.reindex_report = None;
         self.person_merges.clear();
         self.next_merge_id = 1;
+        // F5.12: duplicate decisions belong to the library being left behind.
+        self.duplicate_choices.clear();
         // F4.6: progress belongs to the library being left behind.
         self.finish_scan_progress();
         // F2.12: close the library's single writer before the next open creates a new one. The
@@ -2212,15 +2242,19 @@ impl ServiceActor {
                     } else {
                         cat.smart_folders.push(folder);
                     }
+                    let library = cat.library_id.clone();
                     self.persist_catalog_or_report();
                     self.sync_snapshot();
+                    self.emit(AppEvent::SmartFoldersChanged { library });
                 }
             }
             ServiceExtraCmd::RemoveSmartFolder(id) => {
                 if let Some(cat) = self.catalog.as_mut() {
                     cat.smart_folders.retain(|f| f.id != id);
+                    let library = cat.library_id.clone();
                     self.persist_catalog_or_report();
                     self.sync_snapshot();
+                    self.emit(AppEvent::SmartFoldersChanged { library });
                 }
             }
             ServiceExtraCmd::UpdateSettings(settings) => {
@@ -2291,7 +2325,7 @@ impl ServiceActor {
             ServiceExtraCmd::RebuildSearchIndex => {
                 if let Some(cat) = self.catalog.as_mut() {
                     cluster_faces_in_catalog(cat);
-                    find_duplicates_and_best_shots(cat);
+                    find_duplicates_and_best_shots(cat, &self.duplicate_choices);
                     for asset in &mut cat.assets {
                         rebuild_text_blob(asset, &cat.tags, &cat.people);
                     }
@@ -2668,7 +2702,7 @@ impl ServiceActor {
 
                 if let Some(cat_mut) = self.catalog.as_mut() {
                     cluster_faces_in_catalog(cat_mut);
-                    find_duplicates_and_best_shots(cat_mut);
+                    find_duplicates_and_best_shots(cat_mut, &self.duplicate_choices);
                     for asset in &mut cat_mut.assets {
                         rebuild_text_blob(asset, &cat_mut.tags, &cat_mut.people);
                     }
@@ -2801,6 +2835,11 @@ impl ServiceActor {
             AppCommand::RemoveAiTag { asset, tag } => self.remove_ai_tag(asset, &tag),
             AppCommand::RenameAiTag { asset, from, to } => self.rename_ai_tag(asset, &from, &to),
             AppCommand::PromoteAiTag { asset, tag } => self.promote_ai_tag(asset, &tag),
+            AppCommand::ResolveDuplicateGroup {
+                library,
+                signature,
+                action,
+            } => self.resolve_duplicate_group(&library, &signature, action),
             AppCommand::Shutdown => {
                 if let Some(tok) = self.active_scan_cancel.take() {
                     tok.cancel();
@@ -3021,7 +3060,7 @@ impl ServiceActor {
             snap.tags = cat.tags.clone();
             snap.people_names = cat.people.clone();
             snap.people = build_person_views(cat);
-            snap.duplicate_groups = build_duplicate_views(cat);
+            snap.duplicate_groups = build_duplicate_views(cat, &self.duplicate_choices);
             snap.smart_folders = cat.smart_folders.clone();
             snap.custom_tags = cat.custom_tags.clone();
         } else {
@@ -3162,6 +3201,8 @@ impl ServiceActor {
 
         self.active_library_dir = Some(lib_dir.clone());
         self.catalog = Some(catalog);
+        // F5.12: keep/ignore decisions live in their own file, keyed by group signature.
+        self.duplicate_choices = load_duplicate_choices(&lib_dir);
         self.catalog_db = catalog_store;
         // F5.9: one long-lived read-only index per DB library, so similar searches reuse the
         // resident `fp16` matrix instead of rebuilding it on every click.
@@ -3301,7 +3342,7 @@ impl ServiceActor {
             );
             if restored > 0 {
                 cluster_faces_in_catalog(cat);
-                find_duplicates_and_best_shots(cat);
+                find_duplicates_and_best_shots(cat, &self.duplicate_choices);
                 for asset in &mut cat.assets {
                     rebuild_text_blob(asset, &cat.tags, &cat.people);
                 }
@@ -3362,7 +3403,7 @@ impl ServiceActor {
                 move_assets_to_detached(&mut cat.assets, &mut cat.detached_assets, under_root);
             }
             cluster_faces_in_catalog(cat);
-            find_duplicates_and_best_shots(cat);
+            find_duplicates_and_best_shots(cat, &self.duplicate_choices);
             for asset in &mut cat.assets {
                 rebuild_text_blob(asset, &cat.tags, &cat.people);
             }
@@ -3417,7 +3458,7 @@ impl ServiceActor {
                 a.path.starts_with(mount_path) || a.path.starts_with(&mount_canon)
             });
             cluster_faces_in_catalog(cat);
-            find_duplicates_and_best_shots(cat);
+            find_duplicates_and_best_shots(cat, &self.duplicate_choices);
             for asset in &mut cat.assets {
                 rebuild_text_blob(asset, &cat.tags, &cat.people);
             }
@@ -3493,7 +3534,7 @@ impl ServiceActor {
                 );
                 if restored > 0 {
                     cluster_faces_in_catalog(cat);
-                    find_duplicates_and_best_shots(cat);
+                    find_duplicates_and_best_shots(cat, &self.duplicate_choices);
                     for asset in &mut cat.assets {
                         rebuild_text_blob(asset, &cat.tags, &cat.people);
                     }
@@ -6508,6 +6549,10 @@ impl ServiceActor {
         self.persist_assets(&affected)?;
         self.refresh_paged_assets(None);
         self.sync_snapshot();
+        // F5.12: the inline rename must reach the UI immediately (people list and text blob).
+        for asset in affected {
+            self.emit(AppEvent::AssetUpdated { asset });
+        }
         Ok(())
     }
 
@@ -6890,6 +6935,117 @@ impl ServiceActor {
         Ok(())
     }
 
+    /// Applies "manter melhor" / "ignorar grupo" / "restaurar" to one duplicate group (F5.12).
+    ///
+    /// The decision is keyed by the group signature (sorted asset ids) and written to
+    /// `<library>/duplicate_choices.json`, so it survives a restart and a duplicate recompute.
+    /// Keeping the best asset is **not destructive**: it only marks the other members as not kept;
+    /// no file is deleted or detached.
+    fn resolve_duplicate_group(
+        &mut self,
+        library: &LibraryId,
+        signature: &str,
+        action: DuplicateGroupAction,
+    ) -> Result<(), UvError> {
+        let Some(dir) = self.active_library_dir.clone() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        if cat.library_id != *library {
+            return Err(UvError::InvalidInput(
+                "duplicate group belongs to another library".to_owned(),
+            ));
+        }
+
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, asset) in cat.assets.iter().enumerate() {
+            if let Some(gid) = &asset.duplicate_group {
+                groups.entry(gid.clone()).or_default().push(idx);
+            }
+        }
+        let found = groups.into_values().find(|members| {
+            let ids: Vec<AssetId> = members.iter().map(|idx| cat.assets[*idx].id).collect();
+            duplicate_group_signature(&ids) == signature
+        });
+        let Some(members) = found else {
+            return Ok(());
+        };
+
+        let group_id = cat.assets[members[0]]
+            .duplicate_group
+            .clone()
+            .unwrap_or_default();
+        let member_ids: Vec<AssetId> = members.iter().map(|idx| cat.assets[*idx].id).collect();
+        let best_id = members
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                // F5.12: compare the real quality score (resolution + rating + face confidence)
+                // instead of the possibly stale `best_shot_score` of a freshly opened catalog.
+                compute_asset_quality_score(&cat.assets[a])
+                    .total_cmp(&compute_asset_quality_score(&cat.assets[b]))
+            })
+            .map(|idx| cat.assets[idx].id);
+
+        if matches!(action, DuplicateGroupAction::KeepBest)
+            && let Some(best) = best_id
+        {
+            for &idx in &members {
+                cat.assets[idx].is_best_shot = cat.assets[idx].id == best;
+            }
+        }
+
+        let existing = self
+            .duplicate_choices
+            .iter()
+            .position(|choice| choice.signature == signature);
+        match action {
+            DuplicateGroupAction::KeepBest => {
+                let choice = DuplicateGroupChoice {
+                    signature: signature.to_owned(),
+                    group_id,
+                    best_asset_id: best_id,
+                    ignored: false,
+                };
+                match existing {
+                    Some(index) => self.duplicate_choices[index] = choice,
+                    None => self.duplicate_choices.push(choice),
+                }
+            }
+            DuplicateGroupAction::Ignore => {
+                let best = existing
+                    .and_then(|index| self.duplicate_choices[index].best_asset_id)
+                    .or(best_id);
+                let choice = DuplicateGroupChoice {
+                    signature: signature.to_owned(),
+                    group_id,
+                    best_asset_id: best,
+                    ignored: true,
+                };
+                match existing {
+                    Some(index) => self.duplicate_choices[index] = choice,
+                    None => self.duplicate_choices.push(choice),
+                }
+            }
+            DuplicateGroupAction::Restore => {
+                if let Some(index) = existing {
+                    self.duplicate_choices.remove(index);
+                }
+            }
+        }
+        self.duplicate_choices
+            .sort_by(|a, b| a.signature.cmp(&b.signature));
+        save_duplicate_choices(&dir, &self.duplicate_choices)?;
+        self.refresh_paged_assets(None);
+        self.sync_snapshot();
+        for id in member_ids {
+            self.emit(AppEvent::AssetUpdated { asset: id });
+        }
+        Ok(())
+    }
+
     fn recompute_unused_cache_bytes(&mut self) {
         if let (Some(lib_dir), Some(cat)) = (&self.active_library_dir, &self.catalog) {
             self.cached_unused_cache_bytes = calculate_unused_cache_bytes(lib_dir, &cat.assets);
@@ -7091,7 +7247,7 @@ impl ServiceActor {
 
         if removed_any {
             cluster_faces_in_catalog(cat);
-            find_duplicates_and_best_shots(cat);
+            find_duplicates_and_best_shots(cat, &self.duplicate_choices);
             for asset in &mut cat.assets {
                 rebuild_text_blob(asset, &cat.tags, &cat.people);
             }
@@ -8172,7 +8328,7 @@ fn compute_asset_quality_score(asset: &CatalogAsset) -> f32 {
     res_score + face_conf + (asset.rating as f32) * 0.3 + fav_bonus
 }
 
-fn find_duplicates_and_best_shots(cat: &mut LibraryCatalog) {
+fn find_duplicates_and_best_shots(cat: &mut LibraryCatalog, choices: &[DuplicateGroupChoice]) {
     let n = cat.assets.len();
     for a in &mut cat.assets {
         a.duplicate_group = None;
@@ -8231,11 +8387,29 @@ fn find_duplicates_and_best_shots(cat: &mut LibraryCatalog) {
         };
         gnum += 1;
 
-        let best_idx = members.iter().copied().max_by(|&a, &b| {
-            cat.assets[a]
-                .best_shot_score
-                .total_cmp(&cat.assets[b].best_shot_score)
-        });
+        // F5.12: a persisted "manter melhor" wins over the quality score, so the user's choice
+        // survives a rescan that recomputes the groups.
+        let ids: Vec<AssetId> = members.iter().map(|idx| cat.assets[*idx].id).collect();
+        let signature = duplicate_group_signature(&ids);
+        let chosen_best = choices
+            .iter()
+            .find(|choice| choice.signature == signature)
+            .and_then(|choice| choice.best_asset_id)
+            .filter(|best| ids.contains(best));
+        let best_idx = chosen_best
+            .and_then(|best| {
+                members
+                    .iter()
+                    .copied()
+                    .find(|idx| cat.assets[*idx].id == best)
+            })
+            .or_else(|| {
+                members.iter().copied().max_by(|&a, &b| {
+                    cat.assets[a]
+                        .best_shot_score
+                        .total_cmp(&cat.assets[b].best_shot_score)
+                })
+            });
         for &idx in &members {
             cat.assets[idx].duplicate_group = Some(label.clone());
             cat.assets[idx].is_best_shot = Some(idx) == best_idx;
@@ -8323,7 +8497,52 @@ fn build_person_views(cat: &LibraryCatalog) -> Vec<PersonClusterView> {
     views
 }
 
-fn build_duplicate_views(cat: &LibraryCatalog) -> Vec<DuplicateGroupView> {
+/// File holding the persisted duplicate decisions of a library (F5.12).
+const DUPLICATE_CHOICES_FILE: &str = "duplicate_choices.json";
+
+fn duplicate_choices_path(dir: &Path) -> PathBuf {
+    dir.join(DUPLICATE_CHOICES_FILE)
+}
+
+fn load_duplicate_choices(dir: &Path) -> Vec<DuplicateGroupChoice> {
+    let path = duplicate_choices_path(dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_else(|error| {
+        tracing::warn!(
+            path = %path.display(),
+            error = %error,
+            "invalid duplicate choices file; starting without decisions"
+        );
+        Vec::new()
+    })
+}
+
+fn save_duplicate_choices(dir: &Path, choices: &[DuplicateGroupChoice]) -> Result<(), UvError> {
+    write_json_atomic(&duplicate_choices_path(dir), &choices)
+}
+
+/// Stable identity of a duplicate group: its sorted asset ids (F5.12).
+///
+/// The display `group_id` (`dup-exact-1`, ...) depends on the hash-map iteration order of each
+/// duplicate pass, so it cannot key a persisted decision. The sorted ids are stable as long as the
+/// group has the same members.
+#[must_use]
+pub fn duplicate_group_signature(ids: &[AssetId]) -> String {
+    let mut sorted: Vec<AssetId> = ids.to_vec();
+    sorted.sort_unstable();
+    sorted
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn build_duplicate_views(
+    cat: &LibraryCatalog,
+    choices: &[DuplicateGroupChoice],
+) -> Vec<DuplicateGroupView> {
     let mut map: HashMap<String, Vec<&CatalogAsset>> = HashMap::new();
     for a in &cat.assets {
         if let Some(gid) = &a.duplicate_group {
@@ -8334,16 +8553,28 @@ fn build_duplicate_views(cat: &LibraryCatalog) -> Vec<DuplicateGroupView> {
         .into_iter()
         .map(|(gid, list)| {
             let is_exact = gid.starts_with("dup-exact-");
-            let best_asset_id = list.iter().find(|a| a.is_best_shot).map(|a| a.id);
+            let asset_ids: Vec<AssetId> = list.iter().map(|a| a.id).collect();
+            let signature = duplicate_group_signature(&asset_ids);
+            let choice = choices.iter().find(|c| c.signature == signature);
+            let best_asset_id = choice
+                .and_then(|c| c.best_asset_id)
+                .filter(|best| asset_ids.contains(best))
+                .or_else(|| list.iter().find(|a| a.is_best_shot).map(|a| a.id));
             DuplicateGroupView {
                 group_id: gid,
+                signature,
                 is_exact,
-                asset_ids: list.iter().map(|a| a.id).collect(),
+                asset_ids,
                 best_asset_id,
+                ignored: choice.is_some_and(|c| c.ignored),
             }
         })
         .collect();
-    out.sort_by(|a, b| a.group_id.cmp(&b.group_id));
+    out.sort_by(|a, b| {
+        a.ignored
+            .cmp(&b.ignored)
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
     out
 }
 

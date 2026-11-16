@@ -14,7 +14,8 @@ use eframe::egui::{
 use flume::{Receiver, Sender};
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD,
-    Evidence, LibraryId, Moment, PersonId, SearchMode, SearchRequest, SearchToken, TagId, TsMs,
+    DuplicateGroupAction, Evidence, LibraryId, Moment, PersonId, SearchMode, SearchRequest,
+    SearchToken, TagId, TsMs,
 };
 use uv_search::normalize_ptbr;
 
@@ -929,6 +930,16 @@ enum ConfirmAction {
     RemoveAssets {
         ids: Vec<AssetId>,
     },
+    /// F5.12: merges people after an explicit confirmation (suggestions never merge silently).
+    MergePeople {
+        target: PersonId,
+        sources: Vec<PersonId>,
+    },
+    /// F5.12: removes one smart folder (saved query only; assets are untouched).
+    RemoveSmartFolder {
+        id: String,
+        name: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,6 +1666,14 @@ pub struct AiTagEdit {
     pub draft: String,
 }
 
+/// Inline editor of one smart folder (F5.12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmartFolderEdit {
+    pub id: String,
+    pub name: String,
+    pub query: String,
+}
+
 pub struct UltraVisionGui {
     service: AppService,
     snapshot: UiSnapshot,
@@ -1727,6 +1746,12 @@ pub struct UltraVisionGui {
     person_rename_drafts: HashMap<PersonId, String>,
     people_search_filter: String,
     smart_folder_name_draft: String,
+    /// F5.12: smart folder being edited inline (name/query).
+    smart_folder_edit: Option<SmartFolderEdit>,
+    /// F5.12: duplicate group shown in side-by-side comparison mode (signature).
+    duplicate_compare: Option<String>,
+    /// F5.12: whether groups the user ignored are listed.
+    show_ignored_duplicates: bool,
     custom_tag_name_draft: String,
     custom_tag_threshold_draft: f32,
 
@@ -1821,6 +1846,9 @@ impl UltraVisionGui {
             person_rename_drafts: HashMap::new(),
             people_search_filter: String::new(),
             smart_folder_name_draft: String::new(),
+            smart_folder_edit: None,
+            duplicate_compare: None,
+            show_ignored_duplicates: false,
             custom_tag_name_draft: String::new(),
             custom_tag_threshold_draft: DEFAULT_CUSTOM_TAG_THRESHOLD,
             palette: CommandPalette::default(),
@@ -2311,6 +2339,9 @@ impl UltraVisionGui {
                     }
                     need_snapshot = true;
                     self.set_toast("Tag personalizada removida.".to_owned());
+                }
+                AppEvent::SmartFoldersChanged { .. } => {
+                    need_snapshot = true;
                 }
                 AppEvent::CustomTagScored {
                     tag,
@@ -6494,13 +6525,32 @@ impl UltraVisionGui {
                                         );
                                         let enter = resp.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        if (enter || ui.button("✓").clicked())
-                                            && !draft.trim().is_empty()
-                                        {
-                                            let _ = self.service.send(AppCommand::RenamePerson {
-                                                person: person.person_id,
-                                                name: draft.trim().to_owned(),
-                                            });
+                                        let escape =
+                                            ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        let clicked_confirm = ui.button("✓").clicked();
+                                        let outcome = if clicked_confirm {
+                                            let trimmed = draft.trim();
+                                            if trimmed.is_empty() {
+                                                InlineEditOutcome::Cancel
+                                            } else {
+                                                InlineEditOutcome::Commit(trimmed.to_owned())
+                                            }
+                                        } else {
+                                            inline_edit_outcome(enter, escape, draft)
+                                        };
+                                        match outcome {
+                                            InlineEditOutcome::Commit(name) => {
+                                                let _ =
+                                                    self.service.send(AppCommand::RenamePerson {
+                                                        person: person.person_id,
+                                                        name: name.clone(),
+                                                    });
+                                                *draft = name;
+                                            }
+                                            InlineEditOutcome::Cancel => {
+                                                *draft = person.name.clone();
+                                            }
+                                            InlineEditOutcome::KeepEditing => {}
                                         }
                                     });
                                     ui.label(
@@ -6552,11 +6602,18 @@ impl UltraVisionGui {
                                                     .on_hover_text(format!("Mesclar com {}", sug.name))
                                                     .clicked()
                                                 {
-                                                    let _ = self.service.send(AppCommand::MergePeople {
-                                                        target: sug.person_id,
-                                                        sources: vec![person.person_id],
+                                                    self.request_confirmation(PendingConfirmation {
+                                                        title: "Mesclar pessoas".into(),
+                                                        message: format!(
+                                                            "Mesclar \"{}\" em \"{}\"? A fusão pode ser desfeita pela notificação.",
+                                                            person.name, sug.name
+                                                        ),
+                                                        confirm_label: "Mesclar".into(),
+                                                        action: ConfirmAction::MergePeople {
+                                                            target: sug.person_id,
+                                                            sources: vec![person.person_id],
+                                                        },
                                                     });
-                                                    self.set_toast(format!("Mesclando com {}", sug.name));
                                                 }
                                             });
                                         }
@@ -6582,60 +6639,298 @@ impl UltraVisionGui {
     }
 
     fn render_duplicates_view(&mut self, ui: &mut egui::Ui) {
-        ui.heading("🧹 Duplicatas & Limpeza Inteligente");
+        let theme = self.theme;
+        ui.horizontal(|ui| {
+            ui.heading("🧹 Duplicatas & Limpeza Inteligente");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(
+                    &mut self.show_ignored_duplicates,
+                    "Mostrar grupos ignorados",
+                );
+            });
+        });
+        ui.label(
+            RichText::new(
+                "Compare lado a lado e escolha o que fica. \"Manter melhor\" escolhe a maior resolução/qualidade e marca os demais como não mantidos; nada é apagado. \"Ignorar grupo\" esconde o grupo e é lembrado na próxima sessão.",
+            )
+            .small()
+            .color(theme.colors.text_muted),
+        );
         ui.separator();
         if self.snapshot.duplicate_groups.is_empty() {
-            ui.label("Nenhuma duplicata exata ou quase-duplicata (pHash Hamming ≤ 6) detectada.");
+            ui.label(
+                "Nenhuma duplicata exata ou quase-duplicata (pHash Hamming ≤ 6) detectada nesta indexação.",
+            );
             return;
         }
+
+        let groups = self.snapshot.duplicate_groups.clone();
+        let visible: Vec<_> = groups
+            .iter()
+            .filter(|group| self.show_ignored_duplicates || !group.ignored)
+            .collect();
+        if visible.is_empty() {
+            ui.label(
+                RichText::new(
+                    "Todos os grupos foram ignorados. Marque \"Mostrar grupos ignorados\" para revisá-los ou restaurar.",
+                )
+                .color(theme.colors.text_muted),
+            );
+            return;
+        }
+
+        let mut command: Option<(String, DuplicateGroupAction)> = None;
+        let mut next_compare: Option<String> = None;
+        let mut inspect: Option<AssetId> = None;
+        let mut reveal: Option<PathBuf> = None;
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for grp in self.snapshot.duplicate_groups.clone() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Grupo {} ({})",
-                            grp.group_id,
-                            if grp.is_exact {
-                                "Cópia Exata"
-                            } else {
-                                "Quase-Duplicata pHash"
-                            }
-                        ))
-                        .strong(),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        for aid in grp.asset_ids {
-                            if let Some(asset) = self.snapshot.assets.iter().find(|a| a.id == aid) {
-                                let is_best = grp.best_asset_id == Some(aid);
-                                ui.vertical(|ui| {
-                                    ui.label(if is_best {
-                                        RichText::new(format!("✨ {} (Melhor)", asset.file_name))
-                                            .color(Color32::from_rgb(74, 222, 128))
+            for grp in &visible {
+                let comparing = self.duplicate_compare.as_deref() == Some(grp.signature.as_str());
+                let thumb = if comparing {
+                    Vec2::new(240.0, 180.0)
+                } else {
+                    Vec2::new(128.0, 96.0)
+                };
+                egui::Frame::group(ui.style())
+                    .fill(if grp.ignored {
+                        theme.colors.bg
+                    } else {
+                        theme.colors.surface
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if grp.ignored {
+                            theme.colors.border
+                        } else {
+                            theme.colors.accent.gamma_multiply(0.5)
+                        },
+                    ))
+                    .inner_margin(theme.spacing.sm)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} mídia(s) · {}",
+                                    if grp.is_exact {
+                                        "Cópia exata"
                                     } else {
-                                        RichText::new(&asset.file_name).color(Color32::LIGHT_GRAY)
-                                    });
-                                    ui.horizontal(|ui| {
-                                        if ui.small_button("Inspecionar").clicked() {
-                                            self.primary_selected = Some(aid);
-                                            self.selected_assets.clear();
-                                            self.selected_assets.insert(aid);
-                                        }
-                                        if ui.small_button("Explorer").clicked() {
-                                            let _ = self.service.show_in_explorer(&asset.path);
-                                        }
-                                    });
-                                });
+                                        "Quase-duplicata (pHash)"
+                                    },
+                                    grp.asset_ids.len(),
+                                    grp.group_id
+                                ))
+                                .strong(),
+                            );
+                            if grp.ignored {
+                                ui.label(
+                                    RichText::new("ignorado")
+                                        .small()
+                                        .color(theme.colors.warning),
+                                );
                             }
-                        }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if grp.ignored {
+                                        if ui.button("↩ Restaurar").clicked() {
+                                            command = Some((
+                                                grp.signature.clone(),
+                                                DuplicateGroupAction::Restore,
+                                            ));
+                                        }
+                                    } else {
+                                        if ui.button("🚫 Ignorar grupo").clicked() {
+                                            command = Some((
+                                                grp.signature.clone(),
+                                                DuplicateGroupAction::Ignore,
+                                            ));
+                                        }
+                                        if ui
+                                            .button("✨ Manter melhor")
+                                            .on_hover_text(
+                                                "Escolhe a mídia de maior resolução/qualidade e marca as outras como não mantidas (sem apagar arquivos)",
+                                            )
+                                            .clicked()
+                                        {
+                                            command = Some((
+                                                grp.signature.clone(),
+                                                DuplicateGroupAction::KeepBest,
+                                            ));
+                                        }
+                                    }
+                                    if ui
+                                        .button(if comparing {
+                                            "🔍 Fechar comparação"
+                                        } else {
+                                            "🔍 Comparar lado a lado"
+                                        })
+                                        .clicked()
+                                    {
+                                        next_compare = if comparing {
+                                            Some(String::new())
+                                        } else {
+                                            Some(grp.signature.clone())
+                                        };
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt(format!("dup_scroll_{}", grp.signature))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for aid in &grp.asset_ids {
+                                        let Some(asset) = self.find_asset(*aid).cloned() else {
+                                            continue;
+                                        };
+                                        let is_best = grp.best_asset_id == Some(*aid);
+                                        ui.vertical(|ui| {
+                                            let (rect, _) = ui
+                                                .allocate_exact_size(thumb, egui::Sense::hover());
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                theme.radii.card(),
+                                                theme.colors.bg,
+                                            );
+                                            let tex =
+                                                self.resolve_asset_thumb(&asset, thumb.x);
+                                            if let Some(tid) = tex {
+                                                paint_cover_texture(
+                                                    ui,
+                                                    tid,
+                                                    rect,
+                                                    asset_cover_uv(
+                                                        &asset,
+                                                        thumb.x,
+                                                        thumb.y,
+                                                    ),
+                                                    theme.radii.card(),
+                                                );
+                                            } else {
+                                                let bg = asset
+                                                    .dominant_color
+                                                    .as_deref()
+                                                    .and_then(parse_hex_rgb)
+                                                    .map_or(theme.colors.surface, |(r, g, b)| {
+                                                        Color32::from_rgb(r, g, b)
+                                                    });
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    theme.radii.card(),
+                                                    bg,
+                                                );
+                                                ui.painter().text(
+                                                    rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "sem preview",
+                                                    egui::FontId::proportional(11.0),
+                                                    theme.colors.warning,
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new(if is_best {
+                                                    format!("✨ {}", asset.file_name)
+                                                } else {
+                                                    asset.file_name.clone()
+                                                })
+                                                .small()
+                                                .strong()
+                                                .color(if is_best {
+                                                    theme.colors.success
+                                                } else {
+                                                    theme.colors.text
+                                                }),
+                                            );
+                                            let resolution = match (asset.width, asset.height) {
+                                                (Some(w), Some(h)) => format!("{w}×{h}"),
+                                                _ => "resolução desconhecida".to_owned(),
+                                            };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{resolution} · {} · qualidade {:.2}",
+                                                    format_file_size(asset.file_size_bytes),
+                                                    asset.best_shot_score
+                                                ))
+                                                .small()
+                                                .color(theme.colors.text_muted),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if asset.rating > 0 {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}★",
+                                                            asset.rating
+                                                        ))
+                                                        .small()
+                                                        .color(theme.colors.warning),
+                                                    );
+                                                }
+                                                if is_best {
+                                                    ui.label(
+                                                        RichText::new("mantida")
+                                                            .small()
+                                                            .color(theme.colors.success),
+                                                    );
+                                                } else if grp.best_asset_id.is_some() {
+                                                    ui.label(
+                                                        RichText::new("não mantida")
+                                                            .small()
+                                                            .color(theme.colors.text_muted),
+                                                    );
+                                                }
+                                                if ui.small_button("Inspecionar").clicked() {
+                                                    inspect = Some(*aid);
+                                                }
+                                                if ui.small_button("Explorer").clicked() {
+                                                    reveal = Some(asset.path.clone());
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                            });
                     });
-                });
                 ui.add_space(6.0);
             }
         });
+
+        match next_compare {
+            Some(signature) if signature.is_empty() => self.duplicate_compare = None,
+            Some(signature) => self.duplicate_compare = Some(signature),
+            None => {}
+        }
+        if let Some(aid) = inspect {
+            self.primary_selected = Some(aid);
+            self.selected_assets.clear();
+            self.selected_assets.insert(aid);
+        }
+        if let Some(path) = reveal {
+            let _ = self.service.show_in_explorer(&path);
+        }
+        if let Some((signature, action)) = command
+            && let Some(library) = self.snapshot.library_id.clone()
+        {
+            let _ = self.service.send(AppCommand::ResolveDuplicateGroup {
+                library,
+                signature,
+                action,
+            });
+        }
     }
 
     fn render_smart_folders_view(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
         ui.heading("✨ Smart Folders");
+        ui.label(
+            RichText::new(
+                "Consultas salvas (nome + filtro). Editar ou remover uma pasta inteligente não altera nenhuma mídia.",
+            )
+            .small()
+            .color(theme.colors.text_muted),
+        );
         ui.separator();
         ui.horizontal(|ui| {
             ui.add(
@@ -6661,25 +6956,152 @@ impl UltraVisionGui {
             }
         });
         ui.add_space(8.0);
+
+        let folders = self.snapshot.smart_folders.clone();
+        let mut save_edit: Option<SmartFolder> = None;
+        let mut remove_folder: Option<(String, String)> = None;
+        let mut apply_folder: Option<SmartFolder> = None;
+        let mut cancel_edit = false;
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for sf in self.snapshot.smart_folders.clone() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&sf.name).strong());
-                        if ui.button("Aplicar").clicked() {
-                            self.search_query = sf.query.clone();
-                            self.min_rating_filter = sf.min_rating.unwrap_or(0);
-                            self.favorite_only = sf.favorite_only;
-                            self.has_speech_only = sf.has_speech == Some(true);
-                            self.has_text_only = sf.has_text == Some(true);
-                            self.active_smart_folder = Some(sf.id.clone());
-                            self.section = SidebarSection::Library;
-                            self.trigger_search();
+            for sf in &folders {
+                let editing = self
+                    .smart_folder_edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.id == sf.id);
+                egui::Frame::group(ui.style())
+                    .fill(theme.colors.surface)
+                    .inner_margin(theme.spacing.sm)
+                    .show(ui, |ui| {
+                        if editing {
+                            let (mut name, mut query) = self
+                                .smart_folder_edit
+                                .as_ref()
+                                .map_or_else(Default::default, |edit| {
+                                    (edit.name.clone(), edit.query.clone())
+                                });
+                            let mut commit = false;
+                            let mut cancel = false;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Nome:").small());
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut name).desired_width(220.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Filtro:").small());
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut query)
+                                        .hint_text("ex.: tag:praia pessoa:Ana 4★+")
+                                        .desired_width(320.0),
+                                );
+                            });
+                            let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            ui.horizontal(|ui| {
+                                if ui.button("💾 Salvar").clicked()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    commit = true;
+                                }
+                                if ui.button("Cancelar").clicked() || escape {
+                                    cancel = true;
+                                }
+                            });
+                            if cancel {
+                                cancel_edit = true;
+                            }
+                            if commit {
+                                let trimmed = name.trim();
+                                if trimmed.is_empty() {
+                                    cancel_edit = true;
+                                } else {
+                                    save_edit = Some(SmartFolder {
+                                        id: sf.id.clone(),
+                                        name: trimmed.to_owned(),
+                                        query: query.trim().to_owned(),
+                                        min_rating: sf.min_rating,
+                                        favorite_only: sf.favorite_only,
+                                        has_speech: sf.has_speech,
+                                        has_text: sf.has_text,
+                                    });
+                                }
+                            } else if let Some(edit) = &mut self.smart_folder_edit {
+                                edit.name = name;
+                                edit.query = query;
+                            }
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&sf.name).strong());
+                                ui.label(
+                                    RichText::new(if sf.query.trim().is_empty() {
+                                        "(sem termo de busca; usa só os filtros salvos)".to_owned()
+                                    } else {
+                                        format!("filtro: {}", sf.query)
+                                    })
+                                    .small()
+                                    .color(theme.colors.text_muted),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .button("🗑 Remover")
+                                            .on_hover_text(
+                                                "Remove a consulta salva; as mídias não são alteradas",
+                                            )
+                                            .clicked()
+                                        {
+                                            remove_folder =
+                                                Some((sf.id.clone(), sf.name.clone()));
+                                        }
+                                        if ui.button("✎ Editar").clicked() {
+                                            self.smart_folder_edit = Some(SmartFolderEdit {
+                                                id: sf.id.clone(),
+                                                name: sf.name.clone(),
+                                                query: sf.query.clone(),
+                                            });
+                                        }
+                                        if ui.button("Aplicar").clicked() {
+                                            apply_folder = Some(sf.clone());
+                                        }
+                                    },
+                                );
+                            });
                         }
                     });
-                });
+                ui.add_space(4.0);
             }
         });
+
+        if cancel_edit {
+            self.smart_folder_edit = None;
+        }
+        if save_edit.is_some() {
+            self.smart_folder_edit = None;
+        }
+        if let Some(folder) = save_edit {
+            self.service.add_smart_folder(folder);
+        }
+        if let Some(folder) = apply_folder {
+            self.search_query = folder.query;
+            self.min_rating_filter = folder.min_rating.unwrap_or(0);
+            self.favorite_only = folder.favorite_only;
+            self.has_speech_only = folder.has_speech == Some(true);
+            self.has_text_only = folder.has_text == Some(true);
+            self.active_smart_folder = Some(folder.id);
+            self.section = SidebarSection::Library;
+            self.trigger_search();
+        }
+        if let Some((id, name)) = remove_folder {
+            self.request_confirmation(PendingConfirmation {
+                title: "Remover smart folder".into(),
+                message: format!(
+                    "Remover a smart folder \"{name}\"? É uma consulta salva: nenhuma mídia, tag ou nota é alterada."
+                ),
+                confirm_label: "Remover".into(),
+                action: ConfirmAction::RemoveSmartFolder { id, name },
+            });
+        }
     }
 
     fn render_custom_tags_view(&mut self, ui: &mut egui::Ui) {
@@ -8661,6 +9083,23 @@ impl UltraVisionGui {
                         "{count} mídia(s) removida(s) do catálogo. Os arquivos originais foram preservados; reanexar a pasta restaura as entradas."
                     ),
                 );
+            }
+            ConfirmAction::MergePeople { target, sources } => {
+                let merge_count = sources.len();
+                let _ = self
+                    .service
+                    .send(AppCommand::MergePeople { target, sources });
+                self.set_toast(format!(
+                    "Mesclando {merge_count} pessoa(s) no destino escolhido."
+                ));
+            }
+            ConfirmAction::RemoveSmartFolder { id, name } => {
+                self.service.remove_smart_folder(id.clone());
+                if self.active_smart_folder.as_deref() == Some(id.as_str()) {
+                    self.active_smart_folder = None;
+                }
+                self.smart_folder_edit = None;
+                self.set_toast(format!("Smart folder \"{name}\" removida."));
             }
         }
     }
