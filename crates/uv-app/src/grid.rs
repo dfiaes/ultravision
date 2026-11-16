@@ -238,6 +238,144 @@ impl GridRect {
             && self.y < other.y + other.height
             && self.y + self.height > other.y
     }
+
+    /// `true` when `(px, py)` lies inside the rectangle (edges included).
+    #[must_use]
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+    }
+}
+
+/// Normalized texture coordinates `(u, v)` used by the grid's cover crop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UvRect {
+    pub min_u: f32,
+    pub min_v: f32,
+    pub max_u: f32,
+    pub max_v: f32,
+}
+
+impl UvRect {
+    /// Full texture, used as the fallback when the image aspect is unknown.
+    pub const FULL: Self = Self {
+        min_u: 0.0,
+        min_v: 0.0,
+        max_u: 1.0,
+        max_v: 1.0,
+    };
+
+    #[must_use]
+    pub fn is_full(self) -> bool {
+        (self.min_u - 0.0).abs() < f32::EPSILON
+            && (self.min_v - 0.0).abs() < f32::EPSILON
+            && (self.max_u - 1.0).abs() < f32::EPSILON
+            && (self.max_v - 1.0).abs() < f32::EPSILON
+    }
+
+    #[must_use]
+    pub fn width(self) -> f32 {
+        self.max_u - self.min_u
+    }
+
+    #[must_use]
+    pub fn height(self) -> f32 {
+        self.max_v - self.min_v
+    }
+}
+
+/// Computes the texture crop that fills a cell without distorting the image (CSS `object-fit:
+/// cover`).
+///
+/// `cell_aspect` and `image_aspect` are width / height. A wider image is cropped on the sides; a
+/// taller image is cropped on the top/bottom. Invalid or unknown aspects fall back to
+/// [`UvRect::FULL`] (the caller then draws the texture as-is, e.g. a placeholder).
+#[must_use]
+pub fn cover_uv(cell_aspect: f32, image_aspect: f32) -> UvRect {
+    if !cell_aspect.is_finite()
+        || !image_aspect.is_finite()
+        || cell_aspect <= 0.0
+        || image_aspect <= 0.0
+    {
+        return UvRect::FULL;
+    }
+    if image_aspect > cell_aspect {
+        // Image is wider than the cell: keep full height, crop left/right symmetrically.
+        let visible = (cell_aspect / image_aspect).clamp(0.0, 1.0);
+        let inset = (1.0 - visible) * 0.5;
+        UvRect {
+            min_u: inset,
+            min_v: 0.0,
+            max_u: 1.0 - inset,
+            max_v: 1.0,
+        }
+    } else if image_aspect < cell_aspect {
+        // Image is taller than the cell: keep full width, crop top/bottom symmetrically.
+        let visible = (image_aspect / cell_aspect).clamp(0.0, 1.0);
+        let inset = (1.0 - visible) * 0.5;
+        UvRect {
+            min_u: 0.0,
+            min_v: inset,
+            max_u: 1.0,
+            max_v: 1.0 - inset,
+        }
+    } else {
+        UvRect::FULL
+    }
+}
+
+/// [`cover_uv`] from pixel dimensions. Any zero/negative dimension returns [`UvRect::FULL`].
+#[must_use]
+pub fn cover_uv_from_dims(cell_w: f32, cell_h: f32, image_w: f32, image_h: f32) -> UvRect {
+    if !cell_w.is_finite()
+        || !cell_h.is_finite()
+        || !image_w.is_finite()
+        || !image_h.is_finite()
+        || cell_w <= 0.0
+        || cell_h <= 0.0
+        || image_w <= 0.0
+        || image_h <= 0.0
+    {
+        return UvRect::FULL;
+    }
+    cover_uv(cell_w / cell_h, image_w / image_h)
+}
+
+/// Interactive region hit by a pointer inside a grid card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardHit {
+    /// Pointer outside the card.
+    None,
+    /// Favorite overlay action.
+    Favorite,
+    /// Select/toggle overlay action.
+    ToggleSelection,
+    /// Anywhere else on the card (select on click, open on double click).
+    Card,
+}
+
+/// Rectangles used by [`hit_test_card`], in the same coordinate space as the pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardHitRegions {
+    pub card: GridRect,
+    pub favorite: GridRect,
+    pub select: GridRect,
+}
+
+/// Hit-tests a pointer against a card and its overlay actions.
+///
+/// Actions win over the card body, so a click on the favorite/select overlay never selects or opens
+/// the card (including the first click of a double click).
+#[must_use]
+pub fn hit_test_card(px: f32, py: f32, regions: &CardHitRegions) -> CardHit {
+    if regions.favorite.contains(px, py) {
+        CardHit::Favorite
+    } else if regions.select.contains(px, py) {
+        CardHit::ToggleSelection
+    } else if regions.card.contains(px, py) {
+        CardHit::Card
+    } else {
+        CardHit::None
+    }
 }
 
 /// Visible slice computed in O(1) with `overscan_rows` buffer above and below viewport.
@@ -922,6 +1060,78 @@ mod tests {
         // 200% zoom (zoom_factor = 2.0)
         let (w2, h2) = calculate_photo_display_size(800.0, 600.0, 1920, 1080, 2.0);
         assert_eq!((w2, h2), (3840.0, 2160.0));
+    }
+
+    #[test]
+    fn cover_uv_crops_landscape_portrait_square_and_invalid_aspects() {
+        // Square cell, landscape 16:9 image: crop left/right, keep full height.
+        let landscape = cover_uv(1.0, 16.0 / 9.0);
+        assert!((landscape.width() - 9.0 / 16.0).abs() < 1e-6);
+        assert!((landscape.min_u - (1.0 - 9.0 / 16.0) / 2.0).abs() < 1e-6);
+        assert!((landscape.max_u + landscape.min_u - 1.0).abs() < 1e-6);
+        assert!((landscape.height() - 1.0).abs() < 1e-6);
+
+        // Square cell, portrait 9:16 image: crop top/bottom, keep full width.
+        let portrait = cover_uv(1.0, 9.0 / 16.0);
+        assert!((portrait.height() - 9.0 / 16.0).abs() < 1e-6);
+        assert!((portrait.min_v - (1.0 - 9.0 / 16.0) / 2.0).abs() < 1e-6);
+        assert!((portrait.max_v + portrait.min_v - 1.0).abs() < 1e-6);
+        assert!((portrait.width() - 1.0).abs() < 1e-6);
+
+        // Matching aspect: no crop.
+        assert!(cover_uv(1.0, 1.0).is_full());
+        assert!(cover_uv(4.0 / 3.0, 4.0 / 3.0).is_full());
+
+        // Unknown/invalid aspects: full texture fallback, never a NaN or inverted rect.
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let uv = cover_uv(1.0, invalid);
+            assert!(uv.is_full(), "image aspect {invalid} should fall back");
+            let uv = cover_uv(invalid, 1.0);
+            assert!(uv.is_full(), "cell aspect {invalid} should fall back");
+        }
+        assert!(cover_uv_from_dims(100.0, 100.0, 0.0, 100.0).is_full());
+        assert!(cover_uv_from_dims(0.0, 100.0, 100.0, 100.0).is_full());
+    }
+
+    #[test]
+    fn cover_uv_from_dims_matches_aspect_math() {
+        let uv = cover_uv_from_dims(200.0, 200.0, 1920.0, 1080.0);
+        assert!((uv.width() - 1080.0 / 1920.0).abs() < 1e-6);
+        let uv = cover_uv_from_dims(200.0, 200.0, 1080.0, 1920.0);
+        assert!((uv.height() - 1080.0 / 1920.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn card_hit_testing_prefers_overlay_actions() {
+        let regions = CardHitRegions {
+            card: GridRect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            favorite: GridRect {
+                x: 88.0,
+                y: 22.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            select: GridRect {
+                x: 12.0,
+                y: 22.0,
+                width: 20.0,
+                height: 20.0,
+            },
+        };
+        assert_eq!(hit_test_card(98.0, 32.0, &regions), CardHit::Favorite);
+        assert_eq!(
+            hit_test_card(22.0, 32.0, &regions),
+            CardHit::ToggleSelection
+        );
+        assert_eq!(hit_test_card(60.0, 80.0, &regions), CardHit::Card);
+        assert_eq!(hit_test_card(9.0, 32.0, &regions), CardHit::None);
+        assert_eq!(hit_test_card(60.0, 119.0, &regions), CardHit::Card);
+        assert_eq!(hit_test_card(60.0, 121.0, &regions), CardHit::None);
     }
 
     #[test]

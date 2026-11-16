@@ -356,6 +356,7 @@ pub enum IconKind {
     Folder,
     Person,
     Search,
+    Check,
 }
 
 /// Returns the shapes for `kind` fitted into `rect`.
@@ -386,6 +387,14 @@ pub fn icon_shapes(rect: Rect, kind: IconKind, color: Color32, filled: bool) -> 
         IconKind::Folder => folder_shapes(center, radius, color, filled, thickness),
         IconKind::Person => person_shapes(center, radius, color, filled, thickness),
         IconKind::Search => search_shapes(center, radius, color, filled, thickness),
+        IconKind::Check => vec![Shape::line(
+            vec![
+                pos2(center.x - radius * 0.55, center.y),
+                pos2(center.x - radius * 0.12, center.y + radius * 0.42),
+                pos2(center.x + radius * 0.58, center.y - radius * 0.45),
+            ],
+            Stroke::new(thickness * 1.2, color),
+        )],
     }
 }
 
@@ -649,6 +658,7 @@ mod tests {
             IconKind::Folder,
             IconKind::Person,
             IconKind::Search,
+            IconKind::Check,
         ] {
             for filled in [false, true] {
                 let shapes = icon_shapes(rect, kind, Color32::WHITE, filled);

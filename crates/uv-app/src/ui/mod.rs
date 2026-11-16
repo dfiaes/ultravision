@@ -20,8 +20,9 @@ use uv_core::{
 use uv_ml::ExecutionProviderPreference;
 
 use crate::grid::{
-    CommandPalette, MAX_ZOOM_PX, MIN_ZOOM_PX, SortBy, SortOrder, ViewMode, ZoomScale,
-    calculate_photo_display_size, clamp_photo_zoom, clamp_zoom_px, should_use_high_res_thumb,
+    CardHit, CardHitRegions, CommandPalette, MAX_ZOOM_PX, MIN_ZOOM_PX, SortBy, SortOrder, UvRect,
+    ViewMode, ZoomScale, calculate_photo_display_size, clamp_photo_zoom, clamp_zoom_px, cover_uv,
+    hit_test_card, should_use_high_res_thumb,
 };
 use crate::player::{MomentMarker, VideoPlayerController, active_segment_index};
 use crate::review::{EvalReviewSet, MAX_GRADE, grade_label};
@@ -32,7 +33,7 @@ use crate::service::{
 
 mod theme;
 
-use crate::theme::ThemeTokens;
+use crate::theme::{IconKind, ThemeTokens, paint_icon};
 use theme::ultravision_dark_visuals;
 
 mod thumb_pool;
@@ -338,6 +339,58 @@ pub fn format_evidence_chip(ev: &Evidence) -> String {
         }
         Evidence::Meta { label, value } => format!("{label}: {value}"),
     }
+}
+
+/// Best-effort image aspect ratio for cover cropping.
+///
+/// Prefers the indexed `aspect_ratio`, falls back to width/height, and finally to 1.0 (square) so a
+/// missing or corrupt value never distorts or panics.
+fn asset_image_aspect(asset: &CatalogAsset) -> f32 {
+    asset
+        .aspect_ratio
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+        .or_else(|| match (asset.width, asset.height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => {
+                Some(width as f32 / height as f32)
+            }
+            _ => None,
+        })
+        .unwrap_or(1.0)
+}
+
+/// Cover-crop UV for `asset` inside a `cell_w × cell_h` box.
+fn asset_cover_uv(asset: &CatalogAsset, cell_w: f32, cell_h: f32) -> UvRect {
+    if cell_w <= 0.0 || cell_h <= 0.0 {
+        return UvRect::FULL;
+    }
+    cover_uv(cell_w / cell_h, asset_image_aspect(asset))
+}
+
+/// Converts an `egui` rectangle into the pure `GridRect` used by hit-testing.
+fn grid_rect_from_egui(rect: egui::Rect) -> crate::grid::GridRect {
+    crate::grid::GridRect {
+        x: rect.min.x,
+        y: rect.min.y,
+        width: rect.width(),
+        height: rect.height(),
+    }
+}
+
+/// Paints a texture with cover UV and rounded corners (F5.2).
+fn paint_cover_texture(
+    ui: &egui::Ui,
+    texture: egui::TextureId,
+    rect: egui::Rect,
+    uv: UvRect,
+    radius: CornerRadius,
+) {
+    let image = egui::Image::new(egui::load::SizedTexture::new(texture, rect.size()))
+        .uv(egui::Rect::from_min_max(
+            egui::pos2(uv.min_u, uv.min_v),
+            egui::pos2(uv.max_u, uv.max_v),
+        ))
+        .corner_radius(radius);
+    image.paint_at(ui, rect);
 }
 
 /// Launches the native UltraVision desktop window.
@@ -2566,6 +2619,131 @@ impl UltraVisionGui {
         });
     }
 
+    /// Applies a click on a card body to the selection model.
+    fn select_asset_at(
+        &mut self,
+        asset: &CatalogAsset,
+        flat_idx: usize,
+        items: &[CatalogAsset],
+        ctrl: bool,
+        shift: bool,
+    ) {
+        if shift && !items.is_empty() {
+            let anchor = self
+                .selection_anchor
+                .unwrap_or(flat_idx)
+                .min(items.len().saturating_sub(1));
+            let (lo, hi) = if anchor <= flat_idx {
+                (anchor, flat_idx)
+            } else {
+                (flat_idx, anchor)
+            };
+            self.selected_assets.clear();
+            for item in &items[lo..=hi.min(items.len() - 1)] {
+                self.selected_assets.insert(item.id);
+            }
+        } else if ctrl {
+            if !self.selected_assets.remove(&asset.id) {
+                self.selected_assets.insert(asset.id);
+            }
+            self.selection_anchor = Some(flat_idx);
+        } else {
+            self.selected_assets.clear();
+            self.selected_assets.insert(asset.id);
+            self.selection_anchor = Some(flat_idx);
+        }
+        self.primary_selected = Some(asset.id);
+    }
+
+    /// Overlay action: toggles the card in the selection without opening it.
+    fn toggle_asset_selection(&mut self, asset: &CatalogAsset, flat_idx: usize) {
+        if !self.selected_assets.remove(&asset.id) {
+            self.selected_assets.insert(asset.id);
+        }
+        self.selection_anchor = Some(flat_idx);
+        self.primary_selected = Some(asset.id);
+    }
+
+    /// Paints the hover overlay and returns the action rectangles in screen coordinates.
+    ///
+    /// Actions are painted only while the card is hovered (or selected), and the overlay never
+    /// changes layout, so moving the pointer onto a button does not make the card flicker.
+    fn paint_card_overlay(
+        &self,
+        ui: &egui::Ui,
+        image_rect: egui::Rect,
+        asset: &CatalogAsset,
+        selected: bool,
+        theme: &ThemeTokens,
+    ) -> (Option<egui::Rect>, Option<egui::Rect>) {
+        let hovered = ui.rect_contains_pointer(image_rect);
+        if !hovered && !selected {
+            return (None, None);
+        }
+        let radius = theme.radii.card();
+        if hovered {
+            ui.painter()
+                .rect_filled(image_rect, radius, Color32::from_black_alpha(70));
+        }
+
+        let button = (image_rect.width() * 0.16).clamp(18.0, 28.0);
+        let pad = theme.spacing.xs;
+        let button_radius = CornerRadius::same((button * 0.5).round() as u8);
+        let favorite_rect = egui::Rect::from_min_size(
+            egui::pos2(image_rect.right() - pad - button, image_rect.top() + pad),
+            Vec2::splat(button),
+        );
+        let select_rect = egui::Rect::from_min_size(
+            egui::pos2(image_rect.left() + pad, image_rect.top() + pad),
+            Vec2::splat(button),
+        );
+
+        let favorite_hovered = ui.rect_contains_pointer(favorite_rect);
+        let select_hovered = ui.rect_contains_pointer(select_rect);
+        ui.painter().rect_filled(
+            favorite_rect,
+            button_radius,
+            if favorite_hovered {
+                theme.colors.surface_hover
+            } else {
+                Color32::from_black_alpha(150)
+            },
+        );
+        ui.painter().rect_filled(
+            select_rect,
+            button_radius,
+            if select_hovered {
+                theme.colors.surface_hover
+            } else {
+                Color32::from_black_alpha(150)
+            },
+        );
+        paint_icon(
+            ui.painter(),
+            favorite_rect.shrink(button * 0.27),
+            IconKind::Heart,
+            if asset.favorite {
+                theme.colors.warning
+            } else {
+                theme.colors.text
+            },
+            asset.favorite,
+        );
+        paint_icon(
+            ui.painter(),
+            select_rect.shrink(button * 0.27),
+            IconKind::Check,
+            if selected {
+                theme.colors.accent
+            } else {
+                theme.colors.text
+            },
+            selected,
+        );
+
+        (Some(favorite_rect), Some(select_rect))
+    }
+
     fn render_virtual_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         // F2.5: a library/filter/search change restarts the keyset paging.
         self.sync_paged_filter();
@@ -2722,14 +2900,13 @@ impl UltraVisionGui {
                                             .allocate_exact_size(thumb_size, egui::Sense::hover());
                                         let tex_id = self.resolve_asset_thumb(asset, 42.0);
                                         if let Some(tid) = tex_id {
-                                            ui.painter().image(
+                                            let uv = asset_cover_uv(asset, 42.0, 42.0);
+                                            paint_cover_texture(
+                                                ui,
                                                 tid,
                                                 thumb_rect,
-                                                egui::Rect::from_min_max(
-                                                    egui::pos2(0.0, 0.0),
-                                                    egui::pos2(1.0, 1.0),
-                                                ),
-                                                Color32::WHITE,
+                                                uv,
+                                                CornerRadius::same(4),
                                             );
                                         } else {
                                             let bg = asset
@@ -2899,6 +3076,7 @@ impl UltraVisionGui {
             }
 
             ViewMode::ProportionalGrid => {
+                let theme = self.theme;
                 let cell_w = self.thumb_size_px;
                 let gap = 12.0f32;
                 let avail_w = ui.available_width().max(cell_w + gap);
@@ -2918,22 +3096,23 @@ impl UltraVisionGui {
                                 for (offset, asset) in items[start..end].iter().enumerate() {
                                     let flat_idx = start + offset;
                                     let is_selected = self.selected_assets.contains(&asset.id);
+                                    let is_focused = self.primary_selected == Some(asset.id);
                                     let card_bg = if is_selected {
-                                        Color32::from_rgb(30, 58, 138)
+                                        theme.colors.selection
                                     } else {
-                                        Color32::from_rgb(24, 29, 39)
+                                        theme.colors.surface
                                     };
                                     let border = if is_selected {
-                                        Stroke::new(2.0_f32, Color32::from_rgb(96, 165, 250))
+                                        Stroke::new(2.0_f32, theme.colors.accent)
                                     } else {
-                                        Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 61))
+                                        Stroke::new(1.0_f32, theme.colors.border)
                                     };
 
                                     let frame_resp = egui::Frame::group(ui.style())
                                         .fill(card_bg)
                                         .stroke(border)
-                                        .corner_radius(8)
-                                        .inner_margin(6.0)
+                                        .corner_radius(theme.radii.card())
+                                        .inner_margin(theme.spacing.xs + 2.0)
                                         .show(ui, |ui| {
                                             ui.set_width(cell_w - 14.0);
                                             ui.set_height(row_height - 16.0);
@@ -2956,9 +3135,9 @@ impl UltraVisionGui {
                                                 (max_w, max_w / ar)
                                             };
 
-                                            let (box_rect, box_resp) = ui.allocate_exact_size(
+                                            let (box_rect, _box_resp) = ui.allocate_exact_size(
                                                 Vec2::new(max_w, max_h),
-                                                egui::Sense::click(),
+                                                egui::Sense::hover(),
                                             );
                                             let img_center = box_rect.center();
                                             let img_rect = egui::Rect::from_center_size(
@@ -2969,14 +3148,12 @@ impl UltraVisionGui {
                                             let tex_id =
                                                 self.resolve_asset_thumb(asset, self.thumb_size_px);
                                             if let Some(tid) = tex_id {
-                                                ui.painter().image(
+                                                paint_cover_texture(
+                                                    ui,
                                                     tid,
                                                     img_rect,
-                                                    egui::Rect::from_min_max(
-                                                        egui::pos2(0.0, 0.0),
-                                                        egui::pos2(1.0, 1.0),
-                                                    ),
-                                                    Color32::WHITE,
+                                                    UvRect::FULL,
+                                                    CornerRadius::same(6),
                                                 );
                                             } else {
                                                 let bg = asset
@@ -3038,9 +3215,18 @@ impl UltraVisionGui {
                                                     egui::Align2::LEFT_TOP,
                                                     "✨ Melhor",
                                                     egui::FontId::proportional(11.0),
-                                                    Color32::from_rgb(134, 239, 172),
+                                                    theme.colors.success,
                                                 );
                                             }
+
+                                            let (favorite_rect, select_rect) = self
+                                                .paint_card_overlay(
+                                                    ui,
+                                                    img_rect,
+                                                    asset,
+                                                    is_selected || is_focused,
+                                                    &theme,
+                                                );
 
                                             ui.add_space(2.0);
                                             ui.add(
@@ -3064,42 +3250,57 @@ impl UltraVisionGui {
                                                     .truncate(),
                                                 );
                                             }
-                                            box_resp
+                                            (favorite_rect, select_rect)
                                         });
 
-                                    let click_resp = frame_resp.inner;
-                                    if click_resp.clicked() {
-                                        let (ctrl, shift) =
-                                            ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
-                                        if shift && let Some(anchor) = self.selection_anchor {
-                                            let (lo, hi) = if anchor <= flat_idx {
-                                                (anchor, flat_idx)
-                                            } else {
-                                                (flat_idx, anchor)
-                                            };
-                                            self.selected_assets.clear();
-                                            for item in &items[lo..=hi] {
-                                                self.selected_assets.insert(item.id);
+                                    let card_resp =
+                                        frame_resp.response.interact(egui::Sense::click());
+                                    let (favorite_rect, select_rect) = frame_resp.inner;
+                                    let regions = CardHitRegions {
+                                        card: grid_rect_from_egui(card_resp.rect),
+                                        favorite: favorite_rect.map_or(
+                                            grid_rect_from_egui(egui::Rect::NOTHING),
+                                            grid_rect_from_egui,
+                                        ),
+                                        select: select_rect.map_or(
+                                            grid_rect_from_egui(egui::Rect::NOTHING),
+                                            grid_rect_from_egui,
+                                        ),
+                                    };
+                                    let hit = ctx.input(|i| {
+                                        i.pointer.interact_pos().map_or(CardHit::None, |pos| {
+                                            hit_test_card(pos.x, pos.y, &regions)
+                                        })
+                                    });
+                                    if card_resp.clicked() || card_resp.double_clicked() {
+                                        match hit {
+                                            CardHit::Favorite => {
+                                                let _ =
+                                                    self.service.send(AppCommand::ToggleFavorite {
+                                                        asset: asset.id,
+                                                    });
                                             }
-                                        } else if ctrl {
-                                            if !self.selected_assets.remove(&asset.id) {
-                                                self.selected_assets.insert(asset.id);
+                                            CardHit::ToggleSelection => {
+                                                self.toggle_asset_selection(asset, flat_idx);
                                             }
-                                            self.selection_anchor = Some(flat_idx);
-                                        } else {
-                                            self.selected_assets.clear();
-                                            self.selected_assets.insert(asset.id);
-                                            self.selection_anchor = Some(flat_idx);
+                                            CardHit::Card if card_resp.double_clicked() => {
+                                                let jump = self
+                                                    .search_state
+                                                    .hits_by_asset
+                                                    .get(&asset.id)
+                                                    .and_then(|m| m.start_ms);
+                                                open_modal_for = Some((asset.clone(), jump));
+                                            }
+                                            CardHit::Card => {
+                                                let (ctrl, shift) = ctx.input(|i| {
+                                                    (i.modifiers.ctrl, i.modifiers.shift)
+                                                });
+                                                self.select_asset_at(
+                                                    asset, flat_idx, &items, ctrl, shift,
+                                                );
+                                            }
+                                            CardHit::None => {}
                                         }
-                                        self.primary_selected = Some(asset.id);
-                                    }
-                                    if click_resp.double_clicked() {
-                                        let jump = self
-                                            .search_state
-                                            .hits_by_asset
-                                            .get(&asset.id)
-                                            .and_then(|m| m.start_ms);
-                                        open_modal_for = Some((asset.clone(), jump));
                                     }
                                 }
                             });
@@ -3109,12 +3310,14 @@ impl UltraVisionGui {
             }
 
             ViewMode::SquareGrid => {
+                let theme = self.theme;
                 let cell_w = self.thumb_size_px;
                 let gap = 10.0f32;
                 let avail_w = ui.available_width().max(cell_w + gap);
                 let cols = ((avail_w / (cell_w + gap)).floor() as usize).max(1);
                 let row_height = cell_w + 54.0;
                 let total_rows = items.len().div_ceil(cols);
+                let image_side = cell_w - 18.0;
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -3127,61 +3330,55 @@ impl UltraVisionGui {
                                 for (offset, asset) in items[start..end].iter().enumerate() {
                                     let flat_idx = start + offset;
                                     let is_selected = self.selected_assets.contains(&asset.id);
+                                    let is_focused = self.primary_selected == Some(asset.id);
                                     let card_bg = if is_selected {
-                                        Color32::from_rgb(30, 58, 138)
+                                        theme.colors.selection
                                     } else {
-                                        Color32::from_rgb(24, 29, 39)
+                                        theme.colors.surface
                                     };
                                     let border = if is_selected {
-                                        Stroke::new(2.0_f32, Color32::from_rgb(96, 165, 250))
+                                        Stroke::new(2.0_f32, theme.colors.accent)
                                     } else {
-                                        Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 61))
+                                        Stroke::new(1.0_f32, theme.colors.border)
                                     };
 
                                     let frame_resp = egui::Frame::group(ui.style())
                                         .fill(card_bg)
                                         .stroke(border)
-                                        .corner_radius(8)
-                                        .inner_margin(6.0)
+                                        .corner_radius(theme.radii.card())
+                                        .inner_margin(theme.spacing.xs + 2.0)
                                         .show(ui, |ui| {
                                             ui.set_width(cell_w - 14.0);
                                             ui.set_height(row_height - 16.0);
 
-                                            let thumb_box_h = cell_w - 22.0;
                                             let tex_id =
                                                 self.resolve_asset_thumb(asset, self.thumb_size_px);
-
-                                            let (img_rect, img_resp) = ui.allocate_exact_size(
-                                                Vec2::new(cell_w - 18.0, thumb_box_h),
-                                                egui::Sense::click(),
+                                            let (img_rect, _img_resp) = ui.allocate_exact_size(
+                                                Vec2::splat(image_side),
+                                                egui::Sense::hover(),
                                             );
+                                            let radius = theme.radii.card();
                                             if let Some(tid) = tex_id {
-                                                ui.painter().image(
-                                                    tid,
-                                                    img_rect,
-                                                    egui::Rect::from_min_max(
-                                                        egui::pos2(0.0, 0.0),
-                                                        egui::pos2(1.0, 1.0),
-                                                    ),
-                                                    Color32::WHITE,
-                                                );
+                                                let uv =
+                                                    asset_cover_uv(asset, image_side, image_side);
+                                                paint_cover_texture(ui, tid, img_rect, uv, radius);
                                             } else {
                                                 let bg = asset
                                                     .dominant_color
                                                     .as_deref()
                                                     .and_then(parse_hex_rgb)
                                                     .map_or(
-                                                        Color32::from_rgb(34, 42, 58),
+                                                        theme.colors.surface_hover,
                                                         |(r, g, b)| Color32::from_rgb(r, g, b),
                                                     );
-                                                ui.painter().rect_filled(img_rect, 6.0, bg);
+                                                ui.painter().rect_filled(img_rect, radius, bg);
                                                 if asset.preview_unavailable {
                                                     ui.painter().text(
                                                         img_rect.center(),
                                                         egui::Align2::CENTER_CENTER,
                                                         "sem preview",
                                                         egui::FontId::proportional(11.0),
-                                                        Color32::from_rgb(250, 204, 21),
+                                                        theme.colors.warning,
                                                     );
                                                 }
                                                 let icon = match asset.kind {
@@ -3195,20 +3392,17 @@ impl UltraVisionGui {
                                                     egui::Align2::CENTER_CENTER,
                                                     icon,
                                                     egui::FontId::proportional(28.0),
-                                                    Color32::WHITE,
+                                                    theme.colors.text,
                                                 );
                                             }
+                                            // Subtle border so the cover crop reads as a card.
+                                            ui.painter().rect_stroke(
+                                                img_rect,
+                                                radius,
+                                                Stroke::new(1.0_f32, theme.colors.border),
+                                                egui::StrokeKind::Inside,
+                                            );
 
-                                            // Badges
-                                            if asset.favorite {
-                                                ui.painter().text(
-                                                    img_rect.right_top() + egui::vec2(-6.0, 6.0),
-                                                    egui::Align2::RIGHT_TOP,
-                                                    "⭐",
-                                                    egui::FontId::proportional(14.0),
-                                                    Color32::GOLD,
-                                                );
-                                            }
                                             if let Some(dur) = asset.duration_ms {
                                                 ui.painter().text(
                                                     img_rect.right_bottom()
@@ -3216,18 +3410,27 @@ impl UltraVisionGui {
                                                     egui::Align2::RIGHT_BOTTOM,
                                                     format_ts_ms(dur),
                                                     egui::FontId::proportional(11.0),
-                                                    Color32::WHITE,
+                                                    theme.colors.text,
                                                 );
                                             }
                                             if asset.is_best_shot {
                                                 ui.painter().text(
-                                                    img_rect.left_top() + egui::vec2(6.0, 6.0),
-                                                    egui::Align2::LEFT_TOP,
+                                                    img_rect.left_bottom() + egui::vec2(6.0, -4.0),
+                                                    egui::Align2::LEFT_BOTTOM,
                                                     "✨ Melhor",
                                                     egui::FontId::proportional(11.0),
-                                                    Color32::from_rgb(134, 239, 172),
+                                                    theme.colors.success,
                                                 );
                                             }
+
+                                            let (favorite_rect, select_rect) = self
+                                                .paint_card_overlay(
+                                                    ui,
+                                                    img_rect,
+                                                    asset,
+                                                    is_selected || is_focused,
+                                                    &theme,
+                                                );
 
                                             ui.add_space(2.0);
                                             ui.add(
@@ -3246,47 +3449,62 @@ impl UltraVisionGui {
                                                             first_ev,
                                                         ))
                                                         .small()
-                                                        .color(Color32::from_rgb(147, 197, 253)),
+                                                        .color(theme.colors.accent),
                                                     )
                                                     .truncate(),
                                                 );
                                             }
-                                            img_resp
+                                            (favorite_rect, select_rect)
                                         });
 
-                                    let click_resp = frame_resp.inner;
-                                    if click_resp.clicked() {
-                                        let (ctrl, shift) =
-                                            ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
-                                        if shift && let Some(anchor) = self.selection_anchor {
-                                            let (lo, hi) = if anchor <= flat_idx {
-                                                (anchor, flat_idx)
-                                            } else {
-                                                (flat_idx, anchor)
-                                            };
-                                            self.selected_assets.clear();
-                                            for item in &items[lo..=hi] {
-                                                self.selected_assets.insert(item.id);
+                                    let card_resp =
+                                        frame_resp.response.interact(egui::Sense::click());
+                                    let (favorite_rect, select_rect) = frame_resp.inner;
+                                    let regions = CardHitRegions {
+                                        card: grid_rect_from_egui(card_resp.rect),
+                                        favorite: favorite_rect.map_or(
+                                            grid_rect_from_egui(egui::Rect::NOTHING),
+                                            grid_rect_from_egui,
+                                        ),
+                                        select: select_rect.map_or(
+                                            grid_rect_from_egui(egui::Rect::NOTHING),
+                                            grid_rect_from_egui,
+                                        ),
+                                    };
+                                    let hit = ctx.input(|i| {
+                                        i.pointer.interact_pos().map_or(CardHit::None, |pos| {
+                                            hit_test_card(pos.x, pos.y, &regions)
+                                        })
+                                    });
+                                    if card_resp.clicked() || card_resp.double_clicked() {
+                                        match hit {
+                                            CardHit::Favorite => {
+                                                let _ =
+                                                    self.service.send(AppCommand::ToggleFavorite {
+                                                        asset: asset.id,
+                                                    });
                                             }
-                                        } else if ctrl {
-                                            if !self.selected_assets.remove(&asset.id) {
-                                                self.selected_assets.insert(asset.id);
+                                            CardHit::ToggleSelection => {
+                                                self.toggle_asset_selection(asset, flat_idx);
                                             }
-                                            self.selection_anchor = Some(flat_idx);
-                                        } else {
-                                            self.selected_assets.clear();
-                                            self.selected_assets.insert(asset.id);
-                                            self.selection_anchor = Some(flat_idx);
+                                            CardHit::Card if card_resp.double_clicked() => {
+                                                let jump = self
+                                                    .search_state
+                                                    .hits_by_asset
+                                                    .get(&asset.id)
+                                                    .and_then(|m| m.start_ms);
+                                                open_modal_for = Some((asset.clone(), jump));
+                                            }
+                                            CardHit::Card => {
+                                                let (ctrl, shift) = ctx.input(|i| {
+                                                    (i.modifiers.ctrl, i.modifiers.shift)
+                                                });
+                                                self.select_asset_at(
+                                                    asset, flat_idx, &items, ctrl, shift,
+                                                );
+                                            }
+                                            CardHit::None => {}
                                         }
-                                        self.primary_selected = Some(asset.id);
-                                    }
-                                    if click_resp.double_clicked() {
-                                        let jump = self
-                                            .search_state
-                                            .hits_by_asset
-                                            .get(&asset.id)
-                                            .and_then(|m| m.start_ms);
-                                        open_modal_for = Some((asset.clone(), jump));
                                     }
                                 }
                             });
