@@ -41,6 +41,91 @@ impl CustomTag {
     }
 }
 
+/// Cosine threshold used by a batch face reclustering run to put two faces in the same person.
+///
+/// F3.9: grouping is the automatic decision, so it stays conservative (`0.55`). The app used to
+/// group at `0.40`, which produced over-merged people; the batch command raises it while the
+/// incremental scan path keeps the same constant so both paths agree.
+pub const FACE_CLUSTER_GROUPING_THRESHOLD: f32 = 0.55;
+
+/// Cosine threshold above which two existing people are only **suggested** for a merge (F3.9).
+///
+/// Suggestions never change data: they are shown in the people view and the user confirms the
+/// merge. It is deliberately higher than [`FACE_CLUSTER_GROUPING_THRESHOLD`] because merging two
+/// named people is destructive (it can only be reverted through the `person_merges` undo log).
+pub const FACE_CLUSTER_SUGGESTION_THRESHOLD: f32 = 0.68;
+
+/// Default minimum face quality (detector confidence) accepted by a batch reclustering run (F3.9).
+///
+/// Faces below this confidence are left out of the clustering input: a blurry or tiny face has an
+/// unreliable embedding, so clustering it creates false identities. `0.5` keeps clearly detected
+/// faces and drops the noise floor. `locked_person` faces are never filtered: the user pinned them.
+pub const FACE_CLUSTER_MIN_QUALITY: f32 = 0.5;
+
+/// Default minimum normalized bbox side (width **and** height, `0.0..=1.0`) of a clusterable face.
+///
+/// F3.9: `0.04` is roughly 40 px on a 1024 px frame — below that the ArcFace embedding carries
+/// more interpolation noise than identity. Combined with [`FACE_CLUSTER_MIN_QUALITY`] this is the
+/// app-side quality gate (the app face record has no blur score; see the F3.9 notes).
+pub const FACE_CLUSTER_MIN_BBOX_SIDE: f32 = 0.04;
+
+/// Quality gate and thresholds of one batch face reclustering run (F3.9).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FaceReclusterOptions {
+    /// Minimum detector confidence (`0.0..=1.0`) a face needs to enter the clustering input.
+    pub min_quality: f32,
+    /// Minimum normalized bbox width **and** height a face needs to enter the clustering input.
+    pub min_bbox_side: f32,
+    /// Cosine threshold to join an existing person cluster.
+    pub grouping_threshold: f32,
+    /// Cosine threshold above which two people are only suggested for a merge.
+    pub suggestion_threshold: f32,
+}
+
+impl Default for FaceReclusterOptions {
+    fn default() -> Self {
+        Self {
+            min_quality: FACE_CLUSTER_MIN_QUALITY,
+            min_bbox_side: FACE_CLUSTER_MIN_BBOX_SIDE,
+            grouping_threshold: FACE_CLUSTER_GROUPING_THRESHOLD,
+            suggestion_threshold: FACE_CLUSTER_SUGGESTION_THRESHOLD,
+        }
+    }
+}
+
+/// Report of one batch face reclustering run (F3.9).
+///
+/// Published in `UiSnapshot::face_recluster_report` and rendered as a progress line, because
+/// `AppEvent` cannot gain variants without touching `ui/mod.rs` (owned by another executor while
+/// F3.9 landed).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FaceReclusterReport {
+    /// Effective quality gate (`min_quality`).
+    pub min_quality: f32,
+    /// Effective minimum bbox side.
+    pub min_bbox_side: f32,
+    /// Effective grouping threshold.
+    pub grouping_threshold: f32,
+    /// Effective suggestion threshold.
+    pub suggestion_threshold: f32,
+    /// Faces present in the catalog before the run.
+    pub faces_total: usize,
+    /// Faces that passed the quality gate.
+    pub faces_eligible: usize,
+    /// Faces dropped by the quality gate (low confidence / tiny bbox / no embedding).
+    pub faces_filtered: usize,
+    /// Faces left assigned to a person after the run.
+    pub faces_clustered: usize,
+    /// People (clusters) before the run.
+    pub people_before: usize,
+    /// People (clusters) after the run.
+    pub people_after: usize,
+    /// Pairs of people the run suggests for a merge (never merged automatically).
+    pub merge_suggestions: usize,
+    /// Wall-clock duration of the run.
+    pub duration_ms: u64,
+}
+
 /// Commands sent from the UI layer (`uv-app`) to the core `AppService`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AppCommand {
@@ -153,6 +238,27 @@ pub enum AppCommand {
     MergePeople {
         target: PersonId,
         sources: Vec<PersonId>,
+    },
+    /// Re-clusters every face of the library in one batch (F3.9).
+    ///
+    /// Faces below the quality gate (`min_quality`, default [`FACE_CLUSTER_MIN_QUALITY`]) and
+    /// below [`FACE_CLUSTER_MIN_BBOX_SIDE`] are left out of the clustering input. `locked_person`
+    /// faces and faces of a user-named person keep their assignment. People are never merged
+    /// automatically: pairs above [`FACE_CLUSTER_SUGGESTION_THRESHOLD`] become suggestions only.
+    ReclusterFaces {
+        library: LibraryId,
+        /// Overrides [`FACE_CLUSTER_MIN_QUALITY`] for this run.
+        min_quality: Option<f32>,
+    },
+    /// Undoes one recorded `MergePeople` (F3.9).
+    ///
+    /// Restores every face the merge moved back to the source person (with its previous
+    /// `locked_person` flag) and re-creates the source person with its old name. The merge log is
+    /// the `person_merges` table in DB mode and a session log for JSON-only libraries.
+    UndoMerge {
+        library: LibraryId,
+        /// `person_merges.id` (DB mode) or the session id (JSON mode).
+        merge_id: i64,
     },
     AssignFaceToPerson {
         face: i64,

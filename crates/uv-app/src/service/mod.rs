@@ -17,14 +17,18 @@ use serde::{Deserialize, Serialize};
 pub use uv_core::CustomTag;
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats, Evidence,
-    FaceDetector, FileWatcher, LibraryCounts, LibraryId, MediaProbe, ModelState, Moment, Ocr,
-    PersonId, ProgressSink, QueryPlanner, Reranker, SceneDetector, SceneId, SceneOptions,
-    SearchMode, SearchRequest, SearchToken, ShellIntegration, TagId, TextInput, TextRole,
-    ThumbRequest, ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector,
-    VadOptions, VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEventKind,
+    FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD, FaceDetector,
+    FaceReclusterOptions, FaceReclusterReport, FileWatcher, LibraryCounts, LibraryId, MediaProbe,
+    ModelState, Moment, Ocr, PersonId, ProgressSink, QueryPlanner, Reranker, SceneDetector,
+    SceneId, SceneOptions, SearchMode, SearchRequest, SearchToken, ShellIntegration, TagId,
+    TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError,
+    VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEventKind,
     WatchSession, cosine_similarity_f32, model_ids,
 };
-use uv_db::{DbHandle, DbWriterActor, WriterConfig, WriterQueueStats};
+use uv_db::{
+    DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge, PersonMergeRecord, PersonMergeRepo,
+    WriterConfig, WriterQueueStats,
+};
 use uv_index::SqliteVecIndex;
 use uv_ingest::{IngestConfig, IngestOrchestrator, IngestProfile, scan_directory};
 use uv_media::{
@@ -422,6 +426,11 @@ pub struct UiSnapshot {
     pub dependencies: DependencyStatus,
     pub runtime_settings: RuntimeSettings,
     pub model_inventory: Vec<ModelInventoryItem>,
+    /// F3.9: report of the last batch face reclustering run, when one ran in this session.
+    pub face_recluster_report: Option<FaceReclusterReport>,
+    /// F3.9: merge undo log, most recent first. DB libraries load it from `person_merges`;
+    /// JSON-only libraries keep it for the session only (documented limitation).
+    pub person_merges: Vec<PersonMergeRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1178,6 +1187,23 @@ impl AppService {
         self.send(AppCommand::ReindexLibrary { library, root })
     }
 
+    /// Re-clusters every face of the active library in one batch (F3.9).
+    pub fn recluster_faces(
+        &self,
+        library: LibraryId,
+        min_quality: Option<f32>,
+    ) -> Result<(), UvError> {
+        self.send(AppCommand::ReclusterFaces {
+            library,
+            min_quality,
+        })
+    }
+
+    /// Undoes one recorded `MergePeople` (F3.9).
+    pub fn undo_merge(&self, library: LibraryId, merge_id: i64) -> Result<(), UvError> {
+        self.send(AppCommand::UndoMerge { library, merge_id })
+    }
+
     /// Purges detached index records and unreferenced thumbnail cache files.
     pub fn purge_unused_index_cache(&self, library: LibraryId) -> Result<(), UvError> {
         self.send(AppCommand::PurgeUnusedIndexCache { library })
@@ -1501,6 +1527,12 @@ struct ServiceActor {
     active_watcher: Option<Box<dyn WatchSession>>,
     pending_watch_rescan: bool,
     cached_unused_cache_bytes: u64,
+    /// F3.9: report of the last batch reclustering run.
+    face_recluster_report: Option<FaceReclusterReport>,
+    /// F3.9: merge undo log (DB-backed when the library has a `library.db`).
+    person_merges: Vec<PersonMergeRecord>,
+    /// F3.9: next session-only merge id for JSON libraries.
+    next_merge_id: i64,
 }
 
 impl ServiceActor {
@@ -1569,6 +1601,9 @@ impl ServiceActor {
             active_watcher: None,
             pending_watch_rescan: false,
             cached_unused_cache_bytes: 0,
+            face_recluster_report: None,
+            person_merges: Vec::new(),
+            next_merge_id: 1,
         }
     }
 
@@ -1728,6 +1763,10 @@ impl ServiceActor {
         self.flush_json_backup();
         self.dirty_since = None;
         self.pending_watch_rescan = false;
+        // F3.9: reports and the merge log belong to the library being left behind.
+        self.face_recluster_report = None;
+        self.person_merges.clear();
+        self.next_merge_id = 1;
         // F2.12: close the library's single writer before the next open creates a new one. The
         // catalog store and the DB pipeline hold the same actor, so it is shut down exactly once.
         self.close_db_writer();
@@ -2239,6 +2278,11 @@ impl ServiceActor {
             AppCommand::RenamePerson { person, name } => self.rename_person(person, &name),
             AppCommand::RejectFace { face, person } => self.reject_face(face, person),
             AppCommand::MergePeople { target, sources } => self.merge_people(target, sources),
+            AppCommand::ReclusterFaces {
+                library,
+                min_quality,
+            } => self.recluster_faces(library, min_quality),
+            AppCommand::UndoMerge { library, merge_id } => self.undo_merge(library, merge_id),
             AppCommand::AssignFaceToPerson {
                 face,
                 target_person,
@@ -2401,6 +2445,8 @@ impl ServiceActor {
         snap.dependencies = self.last_dependencies.clone();
         snap.runtime_settings = self.runtime_settings.clone();
         snap.model_inventory = self.model_inventory.clone();
+        snap.face_recluster_report = self.face_recluster_report.clone();
+        snap.person_merges = self.person_merges.clone();
     }
 
     fn create_library(&mut self, path: &Path, name: &str) -> Result<(), UvError> {
@@ -2527,6 +2573,16 @@ impl ServiceActor {
         self.active_library_dir = Some(lib_dir.clone());
         self.catalog = Some(catalog);
         self.catalog_db = catalog_store;
+        // F3.9: a DB library reloads its merge undo log so "desfazer fusão" survives a restart.
+        if let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) {
+            self.person_merges = load_person_merges(&db, PERSON_MERGE_LOG_LIMIT);
+            self.next_merge_id = self
+                .person_merges
+                .iter()
+                .map(|record| record.id)
+                .max()
+                .map_or(1, |id| id.saturating_add(1));
+        }
         // F2.5: a DB-backed library serves the grid from keyset pages, starting with the first
         // one. The full `assets` list is still published (F1.2/F1.3 pending), so the UI can fall
         // back to it whenever paging is not available. JSON libraries keep paging inactive.
@@ -3292,7 +3348,6 @@ impl ServiceActor {
         self.scan_worker = Some(handle);
         Ok(())
     }
-
     /// Requeues `running` jobs whose worker lease expired (F2.8 open-time recovery).
     fn recover_db_leases(&mut self) -> Result<usize, UvError> {
         let pipeline = self.db_ingest_pipeline()?;
@@ -5134,6 +5189,319 @@ impl ServiceActor {
         self.persist_catalog()
     }
 
+    /// Re-clusters every face of the library in one batch (F3.9).
+    ///
+    /// Steps:
+    /// 1. automatic assignments (`Pessoa N`) are cleared, so the batch re-clusters from scratch;
+    ///    `locked_person` faces and faces of a user-named person keep their assignment;
+    /// 2. faces below the quality gate (`min_quality`, bbox side, embedding) are left unassigned;
+    /// 3. remaining faces are grouped at [`FACE_CLUSTER_GROUPING_THRESHOLD`];
+    /// 4. people are never merged here: pairs above [`FACE_CLUSTER_SUGGESTION_THRESHOLD`] only
+    ///    become suggestions, which the user confirms through `MergePeople`.
+    ///
+    /// The run is synchronous on the service thread (the catalog is owned by the actor); the
+    /// progress line and the report are published through `AppEvent::ScanProgress` and
+    /// `UiSnapshot::face_recluster_report`. Moving it to a worker is F4.1/F4.6.
+    fn recluster_faces(
+        &mut self,
+        library: LibraryId,
+        min_quality: Option<f32>,
+    ) -> Result<(), UvError> {
+        let started = Instant::now();
+        let min_quality = min_quality
+            .map(|quality| quality.clamp(0.0, 1.0))
+            .unwrap_or(FACE_CLUSTER_MIN_QUALITY);
+        {
+            let Some(cat) = self.catalog.as_ref() else {
+                return Err(UvError::InvalidInput("no library open".to_owned()));
+            };
+            if cat.library_id != library {
+                return Err(UvError::InvalidInput(format!(
+                    "unknown library id {library}"
+                )));
+            }
+        }
+
+        let params = FaceClusterParams::for_batch(min_quality);
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let people_before = cat.people.len();
+        let faces_total: usize = cat
+            .assets
+            .iter()
+            .map(|asset| asset.face_entries.len())
+            .sum();
+
+        // 1. Drop only automatic assignments; pins and user-given names are evidence.
+        let auto_named: HashSet<PersonId> = cat
+            .people
+            .iter()
+            .filter(|(pid, name)| is_auto_person_name(**pid, name.as_str()))
+            .map(|(pid, _)| *pid)
+            .collect();
+        for asset in &mut cat.assets {
+            for face in &mut asset.face_entries {
+                if face.locked_person {
+                    continue;
+                }
+                let keep = face.person_id.is_some_and(|pid| !auto_named.contains(&pid));
+                if !keep {
+                    face.person_id = None;
+                }
+            }
+        }
+
+        // 2. Eligibility is measured after the reset, so it reflects what enters clustering.
+        let mut faces_eligible = 0usize;
+        let mut faces_filtered = 0usize;
+        for asset in &cat.assets {
+            for face in &asset.face_entries {
+                if params.accepts(face) {
+                    faces_eligible += 1;
+                } else {
+                    faces_filtered += 1;
+                }
+            }
+        }
+
+        // 3. Re-cluster with the gate and the documented grouping threshold.
+        cluster_faces_in_catalog_with(cat, params);
+
+        let faces_clustered = cat
+            .assets
+            .iter()
+            .flat_map(|asset| asset.face_entries.iter())
+            .filter(|face| face.person_id.is_some())
+            .count();
+        let people_after = cat.people.len();
+        let merge_suggestions: usize = compute_person_merge_suggestions(cat)
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            / 2;
+        let report = FaceReclusterReport {
+            min_quality: params.options.min_quality,
+            min_bbox_side: params.options.min_bbox_side,
+            grouping_threshold: params.options.grouping_threshold,
+            suggestion_threshold: params.options.suggestion_threshold,
+            faces_total,
+            faces_eligible,
+            faces_filtered,
+            faces_clustered,
+            people_before,
+            people_after,
+            merge_suggestions,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+
+        self.persist_catalog_or_report();
+        self.refresh_paged_assets(None);
+        self.face_recluster_report = Some(report.clone());
+        self.sync_snapshot();
+        self.emit(AppEvent::ScanProgress {
+            done: faces_total as u64,
+            total: faces_total as u64,
+            current: Some(format!(
+                "Rostos: {} de {} agrupados, {} filtrados por qualidade, {} sugestão(ões) de fusão",
+                report.faces_clustered,
+                report.faces_total,
+                report.faces_filtered,
+                report.merge_suggestions
+            )),
+        });
+        Ok(())
+    }
+
+    /// Undoes one recorded `MergePeople` (F3.9).
+    fn undo_merge(&mut self, library: LibraryId, merge_id: i64) -> Result<(), UvError> {
+        {
+            let Some(cat) = self.catalog.as_ref() else {
+                return Err(UvError::InvalidInput("no library open".to_owned()));
+            };
+            if cat.library_id != library {
+                return Err(UvError::InvalidInput(format!(
+                    "unknown library id {library}"
+                )));
+            }
+        }
+        let record = self.find_person_merge(merge_id)?;
+        if record.is_undone() {
+            return Err(UvError::InvalidInput(format!(
+                "a fusão {merge_id} já foi desfeita"
+            )));
+        }
+
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        // A reload from `library.db` re-creates face rows with new ids, so the log also matches by
+        // bbox on the same asset. If nothing matches, the merge cannot be undone: fail before
+        // touching the catalog instead of reporting a silent no-op.
+        let matches_any = cat.assets.iter().any(|asset| {
+            asset.face_entries.iter().any(|face| {
+                record
+                    .faces
+                    .iter()
+                    .any(|state| state.matches(asset.id, face.face_id, face.bbox))
+            })
+        });
+        if !matches_any && !record.faces.is_empty() {
+            return Err(UvError::InvalidInput(format!(
+                "os rostos da fusão {merge_id} não existem mais nesta biblioteca"
+            )));
+        }
+        // 1. Re-create the source person with its old name (suffixed only if the name is taken).
+        let source_pid = if cat.people.contains_key(&record.source_person_id) {
+            record.source_person_id
+        } else {
+            let new_id = cat.next_person_id;
+            cat.next_person_id += 1;
+            let name = unique_person_name(cat, &record.source_name, new_id);
+            cat.people.insert(new_id, name);
+            new_id
+        };
+
+        // 2. Move every recorded face back, restoring its previous pin state.
+        let mut updated_assets: Vec<AssetId> = Vec::new();
+        for asset in &mut cat.assets {
+            let asset_id = asset.id;
+            let mut changed = false;
+            for face in &mut asset.face_entries {
+                if let Some(state) = record
+                    .faces
+                    .iter()
+                    .find(|state| state.matches(asset_id, face.face_id, face.bbox))
+                {
+                    face.person_id = Some(source_pid);
+                    face.locked_person = state.locked;
+                    changed = true;
+                }
+            }
+            if changed {
+                let mut pset: Vec<PersonId> = Vec::new();
+                for face in &asset.face_entries {
+                    if let Some(pid) = face.person_id
+                        && !pset.contains(&pid)
+                    {
+                        pset.push(pid);
+                    }
+                }
+                asset.people = pset;
+                rebuild_text_blob(asset, &cat.tags, &cat.people);
+                updated_assets.push(asset.id);
+            }
+        }
+
+        // 3. Drop an automatic target that the undo left without faces; keep user-named people.
+        let target = record.target_person_id;
+        let target_used = cat.assets.iter().any(|asset| {
+            asset.people.contains(&target)
+                || asset
+                    .face_entries
+                    .iter()
+                    .any(|face| face.person_id == Some(target))
+        });
+        if !target_used
+            && cat
+                .people
+                .get(&target)
+                .is_some_and(|name| is_auto_person_name(target, name))
+        {
+            cat.people.remove(&target);
+        }
+
+        self.persist_assets(&updated_assets)?;
+        self.mark_merge_undone(merge_id)?;
+        self.refresh_paged_assets(Some(&updated_assets));
+        self.sync_snapshot();
+        for asset in updated_assets {
+            self.emit(AppEvent::AssetUpdated { asset });
+        }
+        Ok(())
+    }
+
+    /// Looks up one merge in the undo log, falling back to `person_merges` in DB mode (F3.9).
+    fn find_person_merge(&mut self, merge_id: i64) -> Result<PersonMergeRecord, UvError> {
+        if let Some(found) = self
+            .person_merges
+            .iter()
+            .find(|record| record.id == merge_id)
+        {
+            return Ok(found.clone());
+        }
+        let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) else {
+            return Err(UvError::InvalidInput(format!(
+                "merge {merge_id} não encontrado (bibliotecas JSON só mantêm o histórico da sessão)"
+            )));
+        };
+        let found = {
+            let conn = db.read_conn()?;
+            PersonMergeRepo::get(&conn, merge_id)?
+        };
+        match found {
+            Some(record) => {
+                self.person_merges.insert(0, record.clone());
+                Ok(record)
+            }
+            None => Err(UvError::InvalidInput(format!(
+                "merge {merge_id} não encontrado"
+            ))),
+        }
+    }
+
+    /// Appends one merge to the undo log and keeps the in-memory log in sync (F3.9).
+    ///
+    /// DB libraries write the `person_merges` row through the shared writer; JSON-only libraries
+    /// keep the record in memory for the session, because `library.json` has no field for it and
+    /// adding one would break every `LibraryCatalog` literal outside this crate.
+    fn record_person_merge(&mut self, merge: NewPersonMerge) -> Result<i64, UvError> {
+        let id = if let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) {
+            let for_db = merge.clone();
+            db.write_interactive(move |conn| PersonMergeRepo::insert(conn, &for_db))?
+        } else {
+            let id = self.next_merge_id;
+            self.next_merge_id += 1;
+            id
+        };
+        self.person_merges.insert(
+            0,
+            PersonMergeRecord {
+                id,
+                target_person_id: merge.target_person_id,
+                source_person_id: merge.source_person_id,
+                source_name: merge.source_name,
+                faces: merge.faces,
+                created_at: merge.created_at,
+                undone_at: None,
+            },
+        );
+        self.person_merges.truncate(PERSON_MERGE_LOG_LIMIT);
+        Ok(id)
+    }
+
+    /// Stamps `undone_at` on the merge log (F3.9).
+    fn mark_merge_undone(&mut self, merge_id: i64) -> Result<(), UvError> {
+        let now = now_ms();
+        if let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) {
+            let found = db
+                .write_interactive(move |conn| PersonMergeRepo::mark_undone(conn, merge_id, now))?;
+            if !found {
+                return Err(UvError::InvalidInput(format!(
+                    "a fusão {merge_id} já foi desfeita"
+                )));
+            }
+        }
+        if let Some(record) = self
+            .person_merges
+            .iter_mut()
+            .find(|record| record.id == merge_id)
+        {
+            record.undone_at = Some(now);
+        }
+        Ok(())
+    }
+
     fn rename_person(&mut self, person: PersonId, name: &str) -> Result<(), UvError> {
         let Some(cat) = self.catalog.as_mut() else {
             return Err(UvError::InvalidInput("no library open".to_owned()));
@@ -5186,6 +5554,35 @@ impl ServiceActor {
             return Ok(());
         }
 
+        // F3.9: snapshot what is about to move so `UndoMerge` can restore it exactly.
+        let merged_at = now_ms();
+        let mut merge_log: Vec<NewPersonMerge> = Vec::new();
+        for source in &source_set {
+            let Some(source_name) = cat.people.get(source).cloned() else {
+                continue;
+            };
+            let faces: Vec<MergeFaceState> = cat
+                .assets
+                .iter()
+                .flat_map(|asset| asset.face_entries.iter().map(move |face| (asset.id, face)))
+                .filter(|(_, face)| face.person_id == Some(*source))
+                .map(|(asset_id, face)| MergeFaceState {
+                    face_id: face.face_id,
+                    asset_id: Some(asset_id),
+                    bbox: face.bbox,
+                    person_id: face.person_id,
+                    locked: face.locked_person,
+                })
+                .collect();
+            merge_log.push(NewPersonMerge {
+                target_person_id: target,
+                source_person_id: *source,
+                source_name,
+                faces,
+                created_at: merged_at,
+            });
+        }
+
         let mut updated_assets = Vec::new();
         for asset in &mut cat.assets {
             let mut changed = false;
@@ -5223,6 +5620,13 @@ impl ServiceActor {
         }
 
         self.persist_assets(&updated_assets)?;
+        for merge in merge_log {
+            if let Err(err) = self.record_person_merge(merge) {
+                self.emit(AppEvent::Error {
+                    message: format!("Falha ao registrar a fusão para desfazer: {err}"),
+                });
+            }
+        }
         self.refresh_paged_assets(Some(&updated_assets));
         self.sync_snapshot();
         for aid in updated_assets {
@@ -5795,6 +6199,53 @@ fn l2_normalize_vec(v: &mut [f32]) {
     }
 }
 
+/// Maximum number of merge undo records kept in memory and published to the UI (F3.9).
+const PERSON_MERGE_LOG_LIMIT: usize = 50;
+
+/// True when `name` is the automatic `Pessoa <id>` label, i.e. the user never named that person.
+///
+/// Only automatic assignments are re-clustered by `ReclusterFaces`; a person the user named is
+/// treated as confirmed identity and keeps its faces (F3.9).
+fn is_auto_person_name(person: PersonId, name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty() || trimmed == format!("Pessoa {person}")
+}
+
+/// Picks a free person name for a restored source person, suffixing only when the old name is taken.
+fn unique_person_name(cat: &LibraryCatalog, wanted: &str, person: PersonId) -> String {
+    let base = wanted.trim();
+    let base = if base.is_empty() { "Pessoa" } else { base };
+    let taken = |candidate: &str| {
+        cat.people
+            .iter()
+            .any(|(other, name)| *other != person && name.trim().eq_ignore_ascii_case(candidate))
+    };
+    if !taken(base) {
+        return base.to_owned();
+    }
+    for suffix in 2..1000 {
+        let candidate = format!("{base} ({suffix})");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base} ({person})")
+}
+
+/// Loads the most recent merge undo records of a DB library (F3.9).
+fn load_person_merges(db: &DbHandle, limit: usize) -> Vec<PersonMergeRecord> {
+    let result = db
+        .read_conn()
+        .and_then(|conn| PersonMergeRepo::list_recent(&conn, limit));
+    match result {
+        Ok(records) => records,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to load the person merge log");
+            Vec::new()
+        }
+    }
+}
+
 fn prune_orphan_people(cat: &mut LibraryCatalog) -> bool {
     let mut used: HashSet<PersonId> = HashSet::new();
     for asset in &cat.assets {
@@ -6007,8 +6458,62 @@ fn restore_detached_assets_under_roots(
     restored_count
 }
 
+/// Quality gate and thresholds of one clustering pass (F3.9).
+#[derive(Clone, Copy, Debug)]
+struct FaceClusterParams {
+    options: FaceReclusterOptions,
+    /// `true` when a face without an embedding must be filtered out instead of becoming a person.
+    require_embedding: bool,
+}
+
+impl FaceClusterParams {
+    /// Incremental scan path: every detected face participates, grouped at the documented
+    /// threshold. No quality gate here, so a scan never silently drops a face it just detected.
+    fn for_scan() -> Self {
+        Self {
+            options: FaceReclusterOptions {
+                min_quality: 0.0,
+                min_bbox_side: 0.0,
+                ..FaceReclusterOptions::default()
+            },
+            require_embedding: false,
+        }
+    }
+
+    /// F3.9 batch command: only faces with a reliable identity enter clustering.
+    fn for_batch(min_quality: f32) -> Self {
+        Self {
+            options: FaceReclusterOptions {
+                min_quality,
+                ..FaceReclusterOptions::default()
+            },
+            require_embedding: true,
+        }
+    }
+
+    /// Whether `face` may enter the clustering input.
+    ///
+    /// The app face record has no blur score (`faces.blur_score` is written by `uv-ingest` but is
+    /// not projected into `FaceSnippet`), so the quality gate is detector confidence + normalized
+    /// bbox side + a usable embedding. `locked_person` faces always pass: the user pinned them.
+    fn accepts(&self, face: &FaceSnippet) -> bool {
+        if face.locked_person {
+            return true;
+        }
+        if self.require_embedding && face.embedding.is_empty() {
+            return false;
+        }
+        face.confidence >= self.options.min_quality
+            && face.bbox[2] >= self.options.min_bbox_side
+            && face.bbox[3] >= self.options.min_bbox_side
+    }
+}
+
 fn cluster_faces_in_catalog(cat: &mut LibraryCatalog) {
-    const FACE_CLUSTER_SIM_THRESHOLD: f32 = 0.40;
+    cluster_faces_in_catalog_with(cat, FaceClusterParams::for_scan());
+}
+
+fn cluster_faces_in_catalog_with(cat: &mut LibraryCatalog, params: FaceClusterParams) {
     const MAX_PROTOTYPES_PER_CLUSTER: usize = 5;
 
     struct PersonClusterModel {
@@ -6084,9 +6589,14 @@ fn cluster_faces_in_catalog(cat: &mut LibraryCatalog) {
                 }
                 continue;
             }
+            // F3.9: a low-quality face has no reliable identity, so it stays unassigned instead of
+            // creating a person of its own. Pins and named assignments were handled above.
+            if !params.accepts(f) {
+                continue;
+            }
 
             let mut matched_idx = None;
-            let mut best_sim = FACE_CLUSTER_SIM_THRESHOLD;
+            let mut best_sim = params.options.grouping_threshold;
 
             if !f.embedding.is_empty() {
                 let mut face_unit = f.embedding.clone();
@@ -6209,8 +6719,10 @@ fn compute_person_merge_suggestions(
     let mut suggestions: HashMap<PersonId, Vec<SimilarPersonSuggestion>> = HashMap::new();
     for (i, c1) in centroids.iter().enumerate() {
         for c2 in centroids.iter().skip(i + 1) {
+            // F3.9: suggestions are confirmation-only and destructive to apply, so the bar is
+            // higher than the grouping threshold. Nothing is merged here.
             if let Ok(sim) = cosine_similarity_f32(&c1.centroid, &c2.centroid)
-                && (0.35..0.999).contains(&sim)
+                && (FACE_CLUSTER_SUGGESTION_THRESHOLD..0.999).contains(&sim)
             {
                 suggestions
                     .entry(c1.pid)

@@ -14,13 +14,14 @@ pub use error::{OptionalExt, SqliteResultExt, db_err, now_unix_ms, with_savepoin
 pub use repos::{
     AlbumRecord, AssetFtsHit, AssetPage, AssetRecord, AssetRepo, AssetStatus, CapturedSrc,
     DerivativeKind, DerivativeRecord, DerivativeRepo, FaceRecord, FrameReason, FrameRecord,
-    FrameRepo, JobRecord, JobRepo, JobState, ModelRecord, ModelRepo, NewAsset, NewDerivative,
-    NewFace, NewFrame, NewJob, NewOcrBlock, NewPlace, NewScene, NewSearchEvent,
-    NewSearchImpression, NewTranscriptSegment, NewTranscriptWord, NewVectorEntry, OcrBlockRecord,
-    OcrFtsHit, PersonFaceRepo, PersonRecord, PersonSummary, SceneRecord, SceneRepo, SearchRepo,
-    SmartFolderRecord, StageStatusRecord, StageStatusRepo, StoredVectorRow, TagAlbumRepo,
-    TagRecord, TranscriptFtsHit, TranscriptSegmentRecord, VolumeRecord, VolumeRepo,
-    append_asset_filter_clauses, sanitize_fts5_query,
+    FrameRepo, JobRecord, JobRepo, JobState, MergeFaceState, ModelRecord, ModelRepo, NewAsset,
+    NewDerivative, NewFace, NewFrame, NewJob, NewOcrBlock, NewPersonMerge, NewPlace, NewScene,
+    NewSearchEvent, NewSearchImpression, NewTranscriptSegment, NewTranscriptWord, NewVectorEntry,
+    OcrBlockRecord, OcrFtsHit, PersonFaceRepo, PersonMergeRecord, PersonMergeRepo, PersonRecord,
+    PersonSummary, SceneRecord, SceneRepo, SearchRepo, SmartFolderRecord, StageStatusRecord,
+    StageStatusRepo, StoredVectorRow, TagAlbumRepo, TagRecord, TranscriptFtsHit,
+    TranscriptSegmentRecord, VolumeRecord, VolumeRepo, append_asset_filter_clauses,
+    sanitize_fts5_query,
 };
 
 /// Re-exported so crates that must hold a `Connection` (ADR-0003) do not need a

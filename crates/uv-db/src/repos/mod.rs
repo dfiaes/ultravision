@@ -3,6 +3,7 @@ pub mod job;
 pub mod media;
 pub mod model;
 pub mod person_face;
+pub mod person_merge;
 pub mod search;
 pub mod stage;
 pub mod tag_album;
@@ -19,6 +20,7 @@ pub use media::{
 };
 pub use model::{ModelRecord, ModelRepo};
 pub use person_face::{FaceRecord, NewFace, PersonFaceRepo, PersonRecord, PersonSummary};
+pub use person_merge::{MergeFaceState, NewPersonMerge, PersonMergeRecord, PersonMergeRepo};
 pub use search::{
     AssetFtsHit, NewOcrBlock, NewSearchEvent, NewSearchImpression, NewTranscriptSegment,
     NewTranscriptWord, NewVectorEntry, OcrBlockRecord, OcrFtsHit, SearchRepo, StoredVectorRow,

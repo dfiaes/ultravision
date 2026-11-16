@@ -29,7 +29,9 @@ pub use media::{
 };
 pub use service::{
     ADULT_SCORE_THRESHOLD, AppCommand, AppEvent, AspectRatioFilter, AspectRatioKind, AssetFilter,
-    ChannelStats, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD, DateRange, Evidence, LibraryCounts,
+    ChannelStats, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD, DateRange, Evidence,
+    FACE_CLUSTER_GROUPING_THRESHOLD, FACE_CLUSTER_MIN_BBOX_SIDE, FACE_CLUSTER_MIN_QUALITY,
+    FACE_CLUSTER_SUGGESTION_THRESHOLD, FaceReclusterOptions, FaceReclusterReport, LibraryCounts,
     ModelState, Moment, SearchMode, SearchRequest,
 };
 pub use traits::{
