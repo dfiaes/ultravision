@@ -324,19 +324,25 @@ impl CatalogDbStore {
             .iter()
             .map(|root| normalize_local_path(root))
             .collect();
-        for volume in &volumes {
-            let candidate = if let Some(root) = volume.id.strip_prefix(VOLUME_ROOT_PREFIX) {
-                Some(std::path::PathBuf::from(root))
-            } else if volume.id != VOLUME_DETACHED {
-                volume.mount_path.as_deref().map(std::path::PathBuf::from)
-            } else {
-                None
-            };
-            if let Some(root) = candidate
-                && !root.as_os_str().is_empty()
-                && !roots.contains(&root)
-            {
-                roots.push(normalize_local_path(&root));
+        // F5.16: `meta.roots` is the source of truth. Deriving roots from every `root:` volume
+        // resurrected folders the user had removed/ejected and even added parent folders that were
+        // never registered. Volumes are only used to rebuild roots for legacy libraries whose meta
+        // predates the roots list.
+        if roots.is_empty() {
+            for volume in &volumes {
+                let candidate = if let Some(root) = volume.id.strip_prefix(VOLUME_ROOT_PREFIX) {
+                    Some(std::path::PathBuf::from(root))
+                } else if volume.id != VOLUME_DETACHED {
+                    volume.mount_path.as_deref().map(std::path::PathBuf::from)
+                } else {
+                    None
+                };
+                if let Some(root) = candidate
+                    && !root.as_os_str().is_empty()
+                    && !roots.contains(&root)
+                {
+                    roots.push(normalize_local_path(&root));
+                }
             }
         }
 
@@ -616,6 +622,10 @@ fn write_full_catalog(
     for root in &roots {
         upsert_volume(conn, root)?;
     }
+    // F5.16: drop `root:` volumes the user removed/ejected, but only when no asset still points at
+    // them (assets are moved to `vol-detached` before the save).
+    let keep: Vec<String> = roots.iter().map(|root| root_volume_id(root)).collect();
+    VolumeRepo::delete_unused_root_volumes(conn, &keep)?;
     upsert_fixed_volume(conn, VOLUME_DETACHED, "detached", None)?;
 
     // People are name-keyed in `uv-db`; the F2.3 importer remaps ids the same way.
@@ -1042,7 +1052,9 @@ fn load_loaded_asset(
             DerivativeKind::Thumb256 => {
                 thumb_256_path.get_or_insert(derivative.rel_path);
             }
-            DerivativeKind::Thumb1024 => {
+            // Videos store their 1024px frame as a `poster`, not `thumb1024`; map both so the
+            // inspector/viewer preview works for videos too (F5.16).
+            DerivativeKind::Thumb1024 | DerivativeKind::Poster => {
                 thumb_1024_path.get_or_insert(derivative.rel_path);
             }
             _ => {}

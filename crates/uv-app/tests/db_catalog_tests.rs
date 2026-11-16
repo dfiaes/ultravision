@@ -16,9 +16,11 @@ use uv_app::service::{
 };
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetKind, CancelToken, LibraryId, Moment, SearchMode,
-    SearchRequest, SearchToken, TextRole, dequantize_i8, model_ids,
+    SearchRequest, SearchToken, TextRole, VolumeKind, VolumeState, dequantize_i8, model_ids,
 };
-use uv_db::{AssetRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo};
+use uv_db::{
+    AssetRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
+};
 use uv_ml::{EmbeddingGemma2Embedder, ModelLoadPolicy, ModelManagerConfig, OrtModelManager};
 
 struct TempWorkspace {
@@ -239,6 +241,58 @@ fn extended_length_roots_round_trip_to_plain_windows_paths() {
             asset.path.display()
         );
     }
+}
+
+#[test]
+fn removed_roots_are_not_resurrected_from_stale_volume_rows() {
+    let workspace = TempWorkspace::new("stale_root_volume");
+    let root = workspace.path.join("pt1");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create lib dir");
+
+    let catalog = sample_catalog(&root);
+    let db_path = lib_dir.join("library.db");
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+    store.save(&catalog).expect("save catalog");
+
+    // Simulate a parent folder registered by an older build/scan: a `root:` volume with no assets.
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open db");
+        VolumeRepo::upsert(
+            &conn,
+            &VolumeRecord {
+                id: "root:E:/download".to_owned(),
+                label: "download".to_owned(),
+                kind: VolumeKind::Fixed,
+                serial: None,
+                mount_path: Some("E:/download".to_owned()),
+                fs: None,
+                total_bytes: None,
+                free_bytes: None,
+                last_seen_at: None,
+                state: VolumeState::Online,
+            },
+        )
+        .expect("insert stale root volume");
+    }
+
+    let loaded = store.load().expect("load catalog");
+    assert_eq!(
+        loaded.roots,
+        vec![root.clone()],
+        "only the roots in catalog metadata may be loaded"
+    );
+
+    // A full save prunes the stale `root:` volume because no asset references it.
+    store.save(&loaded).expect("save catalog again");
+    let conn = uv_db::open_rw(&db_path).expect("open db");
+    assert!(
+        VolumeRepo::get(&conn, "root:E:/download")
+            .expect("read volume")
+            .is_none(),
+        "stale root volume must be deleted"
+    );
 }
 
 #[test]

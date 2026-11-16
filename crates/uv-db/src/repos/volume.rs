@@ -102,6 +102,31 @@ impl VolumeRepo {
             .map_db()?;
         Ok(())
     }
+
+    /// Deletes `root:` volumes that are not in `keep` and no longer own any asset.
+    ///
+    /// Used after the user removes/ejects a root: the assets are moved to `vol-detached` first, so
+    /// the old volume row is dead. Rows still referenced by an asset are preserved (defensive).
+    pub fn delete_unused_root_volumes(
+        conn: &Connection,
+        keep: &[String],
+    ) -> Result<usize, UvError> {
+        let mut sql = String::from(
+            "DELETE FROM volumes
+             WHERE id LIKE 'root:%'
+               AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.volume_id = volumes.id)",
+        );
+        if !keep.is_empty() {
+            sql.push_str(" AND id NOT IN (");
+            sql.push_str(&vec!["?"; keep.len()].join(","));
+            sql.push(')');
+        }
+        let mut stmt = conn.prepare(&sql).map_db()?;
+        let removed = stmt
+            .execute(rusqlite::params_from_iter(keep.iter()))
+            .map_db()?;
+        Ok(removed)
+    }
 }
 
 fn row_to_volume(row: &rusqlite::Row<'_>) -> Result<VolumeRecord, rusqlite::Error> {

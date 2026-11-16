@@ -3326,6 +3326,11 @@ impl UltraVisionGui {
                     controller = Some(ctrl);
                 }
                 Err(err) => {
+                    tracing::warn!(
+                        path = %asset.path.display(),
+                        error = %err,
+                        "internal video player failed to open the file; using a synthetic preview"
+                    );
                     // Fallback to deterministic session preview if codec/FFmpeg is unavailable.
                     if let Ok(mut ctrl) = VideoPlayerController::open_synthetic(
                         asset.width.unwrap_or(640).min(1280),
@@ -3341,6 +3346,9 @@ impl UltraVisionGui {
                         }
                         controller = Some(ctrl);
                         status_note = Some(format!("Preview em memória ({err})"));
+                    }
+                    if controller.is_none() {
+                        status_note = Some(format!("Falha ao abrir o player: {err}"));
                     }
                 }
             }
