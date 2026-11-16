@@ -1992,6 +1992,20 @@ impl IngestOrchestrator {
         let chash = asset.content_hash.as_deref().unwrap_or(&[]);
         let hash16 = to_hash16(chash);
         let now_ms = now_unix_ms();
+        // F4.7: `ts_ms` is NULL for photo derivatives and SQLite treats NULLs as distinct in
+        // `UNIQUE (asset_id, kind, variant, ts_ms)`, so a re-executed thumb job would append a
+        // second row. This stage owns these derivative kinds; replace them instead.
+        let asset_id = asset.id;
+        self.db.write_bulk(move |conn| {
+            conn.execute(
+                "DELETE FROM derivatives
+                 WHERE asset_id = ?1
+                   AND kind IN ('thumb256', 'thumb1024', 'poster', 'waveform')",
+                rusqlite::params![asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            Ok(())
+        })?;
 
         match asset.kind {
             AssetKind::Photo => {
@@ -2485,6 +2499,7 @@ impl IngestOrchestrator {
         if speech.is_empty() && audio.samples.is_empty() {
             return Ok(JobOutcome::Skipped("no_audio_samples".to_owned()));
         }
+        self.clear_transcript(asset.id)?;
         let transcript =
             self.transcriber
                 .transcribe(&audio, &TranscribeOptions::default(), &|_| {}, cancel)?;
@@ -2544,6 +2559,7 @@ impl IngestOrchestrator {
                 if !self.config.enable_photo_ocr {
                     return Ok(JobOutcome::Skipped("not_implemented_m0".to_owned()));
                 }
+                self.clear_ocr_blocks(asset.id)?;
                 let img = image::open(abs_path)
                     .map_err(|e| UvError::Media(format!("open image for OCR: {e}")))?;
                 let rgba = dynamic_to_rgba(&img);
@@ -2561,6 +2577,7 @@ impl IngestOrchestrator {
                 if frames.is_empty() {
                     return Ok(JobOutcome::Skipped("no_keyframes".to_owned()));
                 }
+                self.clear_ocr_blocks(asset.id)?;
                 // OCR runs on every deduplicated keyframe; a frame that fails is recorded and the
                 // rest of the video continues (F3.7).
                 let mut prev_phash: Option<u64> = None;
@@ -2815,6 +2832,59 @@ impl IngestOrchestrator {
         Ok(Some(count))
     }
 
+    /// Deletes the OCR evidence of `asset_id` before the stage rewrites it (F4.7).
+    fn clear_ocr_blocks(&self, asset_id: AssetId) -> Result<(), UvError> {
+        self.db
+            .write_bulk(move |conn| SearchRepo::delete_ocr_blocks_for_asset(conn, asset_id))
+            .map(|_| ())
+    }
+
+    /// Deletes the transcript of `asset_id` before the ASR stage rewrites it (F4.7).
+    fn clear_transcript(&self, asset_id: AssetId) -> Result<(), UvError> {
+        self.db
+            .write_bulk(move |conn| {
+                SearchRepo::delete_transcript_segments_for_asset(conn, asset_id)
+            })
+            .map(|_| ())
+    }
+
+    /// Deletes the vectors of one space for `asset_id` before a stage rewrites them (F4.7).
+    ///
+    /// A job re-executed after a crash must not append a second copy of its vectors: each
+    /// embedding stage owns its space for the asset, so clearing that space first makes the stage
+    /// idempotent. The matrix cache is invalidated by the following upsert.
+    fn clear_space_vectors(&self, asset_id: AssetId, space: Space) -> Result<(), UvError> {
+        let table = match space {
+            Space::Visual => "vec_visual",
+            Space::Audio => "vec_audio",
+            Space::Text => "vec_text",
+            Space::Face => "vec_face",
+        };
+        let space_key = space.as_str();
+        self.vec_index.with_conn(|conn| {
+            conn.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE rowid IN (
+                       SELECT vec_rowid FROM vec_map WHERE space = ?1 AND asset_id = ?2
+                     )"
+                ),
+                rusqlite::params![space_key, asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM vec_full_blobs WHERE space = ?1 AND asset_id = ?2",
+                rusqlite::params![space_key, asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM vec_map WHERE space = ?1 AND asset_id = ?2",
+                rusqlite::params![space_key, asset_id],
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            Ok(())
+        })
+    }
+
     fn run_embed_visual_stage(
         &self,
         asset: &AssetRecord,
@@ -2823,6 +2893,7 @@ impl IngestOrchestrator {
     ) -> Result<JobOutcome, UvError> {
         match asset.kind {
             AssetKind::Photo => {
+                self.clear_space_vectors(asset.id, Space::Visual)?;
                 let img = image::open(abs_path)
                     .map_err(|e| UvError::Media(format!("open image for embedding: {e}")))?;
                 let rgba = dynamic_to_rgba(&img);
@@ -2849,6 +2920,7 @@ impl IngestOrchestrator {
                 Ok(JobOutcome::Done)
             }
             AssetKind::Video => {
+                self.clear_space_vectors(asset.id, Space::Visual)?;
                 let frames = self.load_frames_for_asset(asset.id)?;
                 if frames.is_empty() {
                     let fallback = RgbaImage {
@@ -2950,6 +3022,7 @@ impl IngestOrchestrator {
         if audio.samples.is_empty() {
             return Ok(JobOutcome::Skipped("no_audio_samples".to_owned()));
         }
+        self.clear_space_vectors(asset.id, Space::Audio)?;
         let mats = self
             .embedder
             .embed_audio_matryoshka(&[AudioInput { samples: audio }])?;
@@ -3011,6 +3084,7 @@ impl IngestOrchestrator {
             TextRole::Document,
             Some(&asset.file_name),
         )?;
+        self.clear_space_vectors(asset.id, Space::Text)?;
         let (item, full) = matryoshka_to_vector_parts(
             &mat,
             RefKind::TranscriptSegment,

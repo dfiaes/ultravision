@@ -839,3 +839,153 @@ fn db_scan_publishes_ready_assets_to_the_grid_before_the_queue_drains() {
 
     service.shutdown().expect("shutdown service");
 }
+
+/// F4.7: a paused library never leases queued work; resuming continues from the same queue without
+/// duplicating assets or artifacts.
+#[test]
+fn paused_library_does_not_lease_and_resume_continues_from_the_queue() {
+    let workspace = TempWorkspace::new("paused");
+    let (service, root, lib_dir) = open_empty_db_library(&workspace);
+    let db_path = lib_dir.join("library.db");
+
+    write_png(&root.join("a.png"), 201);
+    write_png(&root.join("b.png"), 202);
+    service.drain_events();
+    service
+        .send(AppCommand::ScanNow {
+            library: LibraryId::new("lib-1"),
+        })
+        .expect("send scan now");
+    wait_until(Duration::from_secs(60), "the initial scan to drain", || {
+        let counts = db_counts(&db_path);
+        counts.total_assets == 2 && counts.pending_jobs == 0
+    });
+    let _ = collect_events_until(&service, Duration::from_secs(30), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::AssetPageLoaded { .. }))
+    });
+    service.shutdown().expect("shutdown service");
+
+    // Leave pending work behind and persist the paused flag, as a session interrupted by the user
+    // (or a crash right after pausing) would.
+    let (asset_id, job_id) = {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db");
+        let asset_id: i64 = conn
+            .query_row("SELECT id FROM assets ORDER BY id LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .expect("asset id");
+        let job_id: i64 = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE asset_id = ?1 AND kind = 'thumb'",
+                uv_db::rusqlite::params![asset_id],
+                |row| row.get(0),
+            )
+            .expect("thumb job id");
+        (asset_id, job_id)
+    };
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db");
+        conn.execute(
+            "UPDATE jobs
+             SET state = 'queued', attempts = 0, worker = NULL, lease_until = NULL,
+                 started_at = NULL, finished_at = NULL, error = NULL
+             WHERE id = ?1",
+            uv_db::rusqlite::params![job_id],
+        )
+        .expect("requeue the thumb job");
+        conn.execute(
+            "DELETE FROM derivatives WHERE asset_id = ?1 AND kind IN ('thumb256', 'thumb1024')",
+            uv_db::rusqlite::params![asset_id],
+        )
+        .expect("drop the thumbnail to be rebuilt");
+    }
+    {
+        let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+        let mut catalog = store.load().expect("load catalog");
+        catalog.paused = true;
+        store.save(&catalog).expect("persist paused library");
+    }
+
+    let reopened = spawn_service();
+    open_library(&reopened, &lib_dir);
+    assert!(
+        reopened.snapshot().paused,
+        "the library must open in the paused state"
+    );
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db");
+        let (state, started_at): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT state, started_at FROM jobs WHERE id = ?1",
+                uv_db::rusqlite::params![job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("job row");
+        assert_eq!(state, "queued", "a paused library must not run the job");
+        assert!(
+            started_at.is_none(),
+            "a paused library must never lease a job"
+        );
+        let running: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE state = 'running'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count running jobs");
+        assert_eq!(running, 0);
+    }
+
+    // Resuming continues from the queue: the unchanged files are skipped and the pending thumbnail
+    // job runs, without creating a second asset or a second derivative.
+    reopened
+        .send(AppCommand::PauseIndexing {
+            library: LibraryId::new("lib-1"),
+            paused: false,
+        })
+        .expect("resume indexing");
+    wait_until(
+        Duration::from_secs(60),
+        "the resumed queue to drain",
+        || {
+            let counts = db_counts(&db_path);
+            counts.total_assets == 2 && counts.pending_jobs == 0
+        },
+    );
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open library.db");
+        let assets: i64 = conn
+            .query_row("SELECT COUNT(*) FROM assets", [], |row| row.get(0))
+            .expect("count assets");
+        assert_eq!(assets, 2, "resuming must not duplicate assets");
+        let thumbs: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT asset_id) FROM derivatives WHERE kind = 'thumb256'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count thumbnails");
+        assert_eq!(thumbs, 2, "the queued thumbnail job must finish");
+        let (state, started_at): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT state, started_at FROM jobs WHERE id = ?1",
+                uv_db::rusqlite::params![job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("job row");
+        assert_eq!(state, "done");
+        assert!(
+            started_at.is_some(),
+            "the resumed job must run exactly once"
+        );
+    }
+    wait_until(
+        Duration::from_secs(30),
+        "the snapshot to publish both assets",
+        || reopened.snapshot().assets.len() == 2,
+    );
+
+    reopened.shutdown().expect("shutdown reopened service");
+}
