@@ -48,7 +48,7 @@ mod stages;
 
 pub use db_store::{
     ASR_MODEL_FALLBACK, CatalogAssetPage, CatalogDbStore, OCR_MODEL_FALLBACK,
-    SCENE_DETECTOR_FALLBACK, SaveStats,
+    SCENE_DETECTOR_FALLBACK, SaveStats, backfill_adult_scores,
 };
 use persistence::*;
 pub use stages::*;
@@ -3205,6 +3205,8 @@ impl ServiceActor {
         let generation = self.scan_generation;
 
         let pipeline = self.db_ingest_pipeline()?;
+        let db_handle = self.catalog_db.as_ref().map(|store| store.db().clone());
+        let cache_dir = lib_dir.join("cache");
         let mut volumes = Vec::with_capacity(roots.len());
         for root in &roots {
             volumes.push((root.clone(), self.ensure_db_volume(root)?));
@@ -3262,6 +3264,21 @@ impl ServiceActor {
                                 kind: "scan".to_owned(),
                                 error: format!("{}: {err}", root.display()),
                             });
+                        }
+                    }
+                }
+                // F3.8: the ingest pipeline writes calibrated AI tags but not the adult score;
+                // rebuild it from the persisted tag evidence without re-running any model.
+                if !cancel.is_cancelled()
+                    && let Some(db) = db_handle.as_ref()
+                {
+                    match db_store::backfill_adult_scores(db, &cache_dir, &cancel) {
+                        Ok(0) => {}
+                        Ok(count) => {
+                            tracing::debug!(count, "backfilled local adult scores");
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "adult score backfill failed");
                         }
                     }
                 }

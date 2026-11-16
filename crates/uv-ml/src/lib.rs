@@ -20,7 +20,7 @@ pub mod vlm;
 
 pub use adult::{
     ADULT_SCORE_VERSION, ADULT_SKIN_WEIGHT, ADULT_TAG_WEIGHT, adult_score, adult_score_for_image,
-    adult_score_model_id, is_adult_score,
+    adult_score_model_id, adult_tag_score, is_adult_score,
 };
 pub use asr::ParakeetTranscriber;
 pub use downloader::{
@@ -64,5 +64,6 @@ pub use siglip::{
 pub use vad::SileroVadDetector;
 pub use vlm::{
     CaptionSource, HYBRID_DEFAULT_TOP_K, TagEvidence, TagScore, TagThresholdOverrides,
-    UncensoredCaptioner, VLM_FREE_TAG_WEIGHT, VisualCaptionOutput, display_tag, normalize_tag_key,
+    UncensoredCaptioner, VLM_FREE_TAG_WEIGHT, VisualCaptionOutput, classify_tag, display_tag,
+    normalize_tag_key,
 };

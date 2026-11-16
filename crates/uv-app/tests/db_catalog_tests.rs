@@ -12,12 +12,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uv_app::service::{
     AppService, AppServiceConfig, AssetStages, CatalogAsset, CatalogDbStore, CustomTag,
     DbWriterDiagnostics, FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet, StageProvenance,
-    StageStatus, TranscriptSnippet,
+    StageStatus, TranscriptSnippet, backfill_adult_scores,
 };
 use uv_core::{
-    AppCommand, AppEvent, AssetFilter, AssetKind, LibraryId, Moment, SearchMode, SearchRequest,
-    SearchToken, TextRole, dequantize_i8, model_ids,
+    AppCommand, AppEvent, AssetFilter, AssetKind, CancelToken, LibraryId, Moment, SearchMode,
+    SearchRequest, SearchToken, TextRole, dequantize_i8, model_ids,
 };
+use uv_db::{AssetRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo};
 use uv_ml::{EmbeddingGemma2Embedder, ModelLoadPolicy, ModelManagerConfig, OrtModelManager};
 
 struct TempWorkspace {
@@ -2100,4 +2101,111 @@ fn score_custom_tag_json_mode_uses_in_memory_vectors() {
     // The JSON library has no `library.db`, so nothing could have written `asset_tags`.
     assert!(!lib_dir.join("library.db").is_file());
     service.shutdown().expect("shutdown service");
+}
+
+/// F3.8: the DB ingestion pipeline (`uv-ingest`) persists calibrated AI tags but not the adult
+/// score. The app-side backfill reconstructs it from `asset_tags.confidence`, keeps assets
+/// without adult evidence at 0 and never re-scores an asset that already has a value.
+#[test]
+fn adult_score_backfill_uses_persisted_tag_confidence() {
+    let workspace = TempWorkspace::new("adult_backfill");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+
+    let mut catalog = sample_catalog(&root);
+    for asset in &mut catalog.assets {
+        asset.adult_score = None;
+        asset.adult_score_model = None;
+    }
+    let store = CatalogDbStore::new(lib_dir.join("library.db")).expect("spawn db writer");
+    store.save(&catalog).expect("save catalog");
+
+    let db = store.db().clone();
+    let cache_dir = lib_dir.join("cache");
+    let now = uv_db::now_unix_ms();
+    db.write_interactive(move |conn| {
+        let records = AssetRepo::list_all(conn)?;
+        let photo = records
+            .iter()
+            .find(|record| record.file_name == "praia.jpg")
+            .expect("photo row");
+        let video = records
+            .iter()
+            .find(|record| record.file_name == "viagem.mp4")
+            .expect("video row");
+
+        // Adult evidence for the photo, neutral evidence for the video.
+        for (asset_id, tag, confidence) in [
+            (photo.id, "lingerie", 0.9_f64),
+            (video.id, "praia", 0.99_f64),
+        ] {
+            let tag_id = TagAlbumRepo::create_tag(conn, tag, "auto", None, now)?;
+            TagAlbumRepo::tag_asset_ai(
+                conn,
+                asset_id,
+                tag_id,
+                Some(confidence),
+                "siglip2-base-224@1.1@fp16",
+                now,
+            )?;
+            StageStatusRepo::upsert(
+                conn,
+                &StageStatusRecord {
+                    asset_id,
+                    stage: "tags".to_owned(),
+                    status: "done".to_owned(),
+                    model_id: Some("siglip2-base-224@1.1@fp16".to_owned()),
+                    provider: Some("cpu".to_owned()),
+                    mode: Some("real".to_owned()),
+                    error: None,
+                    updated_at: now,
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed AI tags and tag stage");
+
+    let count =
+        backfill_adult_scores(&db, &cache_dir, &CancelToken::new()).expect("backfill adult scores");
+    assert_eq!(count, 2, "both assets with a done tag stage are scored");
+
+    {
+        let conn = db.read_conn().expect("read conn");
+        let records = AssetRepo::list_all(&conn).expect("list assets");
+        let photo = records
+            .iter()
+            .find(|record| record.file_name == "praia.jpg")
+            .expect("photo row");
+        let photo_score = photo.adult_score.expect("adult score written");
+        assert!(
+            photo_score >= uv_core::ADULT_SCORE_THRESHOLD,
+            "a strong adult tag must cross the documented threshold, got {photo_score}"
+        );
+        assert!(
+            photo
+                .adult_score_model
+                .as_deref()
+                .is_some_and(|model| model.contains("adult-score@1.0")),
+            "the formula version must be recorded as provenance"
+        );
+
+        let video = records
+            .iter()
+            .find(|record| record.file_name == "viagem.mp4")
+            .expect("video row");
+        assert_eq!(
+            video.adult_score,
+            Some(0.0),
+            "no adult tag means an exact 0, never an invented value"
+        );
+    }
+
+    // Already-scored assets are left alone on the next pass.
+    assert_eq!(
+        backfill_adult_scores(&db, &cache_dir, &CancelToken::new()).expect("second backfill"),
+        0
+    );
 }

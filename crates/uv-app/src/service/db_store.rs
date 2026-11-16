@@ -55,16 +55,17 @@ use std::sync::{Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use uv_core::{
-    AssetFilter, AssetId, FaceId, LibraryId, PersonId, RefKind, Space, TagId, UvError, VolumeKind,
-    VolumeState, model_ids,
+    AssetFilter, AssetId, CancelToken, FaceId, LibraryId, PersonId, RefKind, Space, TagId, UvError,
+    VolumeKind, VolumeState, model_ids,
 };
 use uv_db::rusqlite::Connection;
 use uv_db::{
     AssetRecord, AssetRepo, AssetStatus, DbHandle, DbWriterActor, DerivativeKind, DerivativeRepo,
     FaceRecord, NewAsset, NewDerivative, NewFace, NewOcrBlock, NewScene, NewTranscriptSegment,
     NewVectorEntry, PersonFaceRepo, SceneRepo, SearchRepo, StageStatusRecord, StageStatusRepo,
-    TagAlbumRepo, VolumeRecord, VolumeRepo, WriterConfig, with_savepoint,
+    TagAlbumRepo, VolumeRecord, VolumeRepo, WriterConfig, db_err, with_savepoint,
 };
+use uv_ml::{adult_score, adult_score_model_id, adult_tag_score, skin_ratio};
 
 use super::{
     AssetStages, CatalogAsset, CustomTag, FaceSnippet, LibraryCatalog, OcrSnippet, SceneSnippet,
@@ -1699,6 +1700,142 @@ fn root_volume_id(root: &Path) -> String {
 /// orchestrator so both write the same `(volume_id, rel_path)` rows (F2.8).
 pub(super) fn volume_id_for_root(root: &Path) -> String {
     root_volume_id(root)
+}
+
+/// Reconstructs `adult_score` for assets whose tag stage already ran (F3.8).
+///
+/// The `uv-ingest` pipeline writes the calibrated AI tags with `asset_tags.confidence` and the
+/// scorer `model_id`, but it does not write the adult score. This app-side pass rebuilds it
+/// without re-running any model:
+///
+/// 1. one query collects the AI tags (name + confidence) of every asset whose `tags` stage is
+///    `done` and whose `adult_score` is still NULL;
+/// 2. adult dictionary terms become [`uv_ml::TagScore`]s through [`uv_ml::adult_tag_score`];
+/// 3. only assets with actual adult evidence need the existing `thumb256` derivative, from which
+///    the skin-proportion corroboration is measured;
+/// 4. the score and provenance are written with [`AssetRepo::set_adult_score`].
+///
+/// Assets without a completed tag stage or without AI tags stay NULL. The pass is best effort: a
+/// missing/unreadable thumbnail just contributes a zero skin cue. It never blocks indexing and
+/// never deletes, hides or reorders anything.
+pub fn backfill_adult_scores(
+    db: &DbHandle,
+    cache_dir: &Path,
+    cancel: &CancelToken,
+) -> Result<usize, UvError> {
+    let mut pending: Vec<(AssetId, f32, Option<String>)> = Vec::new();
+    {
+        let conn = db.read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT at.asset_id, t.name, at.confidence, at.model_id
+                FROM asset_tags at
+                JOIN tags t ON t.id = at.tag_id
+                JOIN assets a ON a.id = at.asset_id
+                WHERE a.adult_score IS NULL
+                  AND at.source <> 'manual'
+                  AND at.confidence IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM asset_stage_status s
+                    WHERE s.asset_id = a.id AND s.stage = 'tags' AND s.status = 'done'
+                  )
+                ORDER BY at.asset_id
+                ",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, AssetId>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, f64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+
+        let mut grouped: Vec<(AssetId, Vec<uv_ml::TagScore>, Option<String>)> = Vec::new();
+        for (asset_id, name, confidence, tag_model) in rows {
+            if cancel.is_cancelled() {
+                return Ok(0);
+            }
+            if grouped.last().map(|group| group.0) != Some(asset_id) {
+                grouped.push((asset_id, Vec::new(), None));
+            }
+            let Some(group) = grouped.last_mut() else {
+                continue;
+            };
+            if group.2.is_none() {
+                group.2 = tag_model.filter(|model| !model.trim().is_empty());
+            }
+            if let Some(score) = adult_tag_score(&name, confidence as f32) {
+                group.1.push(score);
+            }
+        }
+
+        for (asset_id, tags, model) in grouped {
+            if cancel.is_cancelled() {
+                return Ok(0);
+            }
+            // The skin cue only corroborates semantic evidence; without an adult tag the score is
+            // exactly 0.0 and no image is decoded.
+            let skin = if tags.iter().any(|tag| tag.is_adult) {
+                thumb_skin_ratio(&conn, cache_dir, asset_id)
+            } else {
+                0.0
+            };
+            pending.push((
+                asset_id,
+                adult_score(&tags, skin),
+                model.map(|model| adult_score_model_id(&model)),
+            ));
+        }
+    }
+
+    // Deterministic order for diagnostics and tests.
+    pending.sort_by_key(|(asset_id, _, _)| *asset_id);
+
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let total = pending.len();
+    db.write_bulk(move |conn| {
+        for (asset_id, score, model) in &pending {
+            AssetRepo::set_adult_score(conn, *asset_id, Some(*score), model.as_deref())?;
+        }
+        Ok(total)
+    })
+}
+
+/// Skin-proportion cue read from the asset's existing `thumb256` derivative.
+///
+/// A missing derivative or an undecodable thumbnail returns `0.0`: the score then relies only on
+/// the semantic tag evidence, never on an invented value.
+fn thumb_skin_ratio(conn: &Connection, cache_dir: &Path, asset_id: AssetId) -> f32 {
+    let Some(rel) = DerivativeRepo::list_for_asset(conn, asset_id)
+        .ok()
+        .and_then(|derivatives| {
+            derivatives
+                .into_iter()
+                .find(|derivative| derivative.kind == DerivativeKind::Thumb256)
+                .map(|derivative| derivative.rel_path)
+        })
+    else {
+        return 0.0;
+    };
+    let Ok(image) = image::open(cache_dir.join(rel)) else {
+        return 0.0;
+    };
+    let rgba = image.to_rgba8();
+    let rgba = uv_core::RgbaImage {
+        width: rgba.width(),
+        height: rgba.height(),
+        data: rgba.into_raw(),
+    };
+    skin_ratio(&rgba)
 }
 
 fn path_to_db(path: &Path) -> String {

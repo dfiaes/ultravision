@@ -86,6 +86,26 @@ pub fn adult_score_model_id(scorer_model_id: &str) -> String {
     }
 }
 
+/// Builds a [`TagScore`] from a persisted AI tag name and its calibrated confidence.
+///
+/// Used by the app-side backfill (F3.8): `asset_tags.confidence` holds the fused calibrated
+/// score written by the tagger, so the adult score can be reconstructed without re-running the
+/// model. Returns `None` for empty names; unknown terms keep their spelling and are not adult.
+pub fn adult_tag_score(tag: &str, score: f32) -> Option<TagScore> {
+    let (tag_pt, tag_en, is_adult) = crate::vlm::classify_tag(tag)?;
+    Some(TagScore {
+        tag_pt,
+        tag_en,
+        score: if score.is_finite() {
+            score.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        is_adult,
+        evidence: crate::vlm::TagEvidence::Siglip,
+    })
+}
+
 /// `true` when a persisted score is at/above the shared adult threshold.
 ///
 /// `None` (no score yet) is never adult: the filter treats unscored assets as "not adult".

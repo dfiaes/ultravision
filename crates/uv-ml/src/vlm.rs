@@ -1479,6 +1479,15 @@ struct HybridCandidate {
     from_vlm: bool,
 }
 
+/// Public dictionary lookup for a tag name (F3.8 backfill).
+///
+/// Returns the canonical `(tag_pt, tag_en, is_adult)` triple for `raw`, or `None` when the term
+/// is empty. Unknown terms are preserved verbatim and are **not** flagged adult: no adult flag is
+/// invented for out-of-dictionary text.
+pub fn classify_tag(raw: &str) -> Option<(String, String, bool)> {
+    resolve_tag(raw).map(|resolved| (resolved.tag_pt, resolved.tag_en, resolved.is_adult))
+}
+
 /// Resolves `raw` to its canonical PT-BR/EN pair, adult flag and zero-shot prompt.
 fn resolve_tag(raw: &str) -> Option<ResolvedTag> {
     let display = display_tag(raw);
