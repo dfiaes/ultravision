@@ -18,16 +18,18 @@ pub use uv_core::CustomTag;
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats, Evidence,
     FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD, FaceDetector,
-    FaceReclusterOptions, FaceReclusterReport, FileWatcher, LibraryCounts, LibraryId, MediaProbe,
-    ModelState, Moment, Ocr, PersonId, PipelineEvent, ProgressSink, QueryPlanner, ReindexReport,
-    Reranker, SceneDetector, SceneId, SceneOptions, SearchMode, SearchRequest, SearchToken,
-    ShellIntegration, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant, TranscribeOptions,
-    Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder, VolumeInfo, VolumeProvider,
-    VolumeState, WatchEvent, WatchEventKind, WatchSession, cosine_similarity_f32, model_ids,
+    FaceReclusterOptions, FaceReclusterReport, FileWatcher, KnnQuery, LibraryCounts, LibraryId,
+    MediaProbe, ModelState, Moment, Ocr, PersonId, PipelineEvent, ProgressSink, QueryPlanner,
+    ReindexReport, Reranker, SceneDetector, SceneId, SceneOptions, SearchMode, SearchRequest,
+    SearchToken, ShellIntegration, Space, TagId, TextInput, TextRole, ThumbRequest, ThumbVariant,
+    TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions, VideoDecoder,
+    VolumeInfo, VolumeProvider, VolumeState, WatchEvent, WatchEventKind, WatchSession,
+    cosine_similarity_f32, model_ids,
 };
+use uv_db::rusqlite::{Connection, params};
 use uv_db::{
-    AssetRepo, DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge, PersonMergeRecord,
-    PersonMergeRepo, WriterConfig, WriterQueueStats,
+    AssetRepo, DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge, OptionalExt,
+    PersonMergeRecord, PersonMergeRepo, SqliteResultExt, WriterConfig, WriterQueueStats,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::{
@@ -1758,6 +1760,11 @@ struct ServiceActor {
     /// Set only when `library.db` exists: from then on the DB is the catalog source of truth.
     catalog_db: Option<CatalogDbStore>,
     search_orchestrator: Option<SearchOrchestrator>,
+    /// F5.9: read-only vector index used by "buscar similares" (DB mode).
+    ///
+    /// Kept alive for the whole library session so the F2.7 `fp16` matrix cache survives between
+    /// similar searches; JSON-only libraries leave it `None` and use the in-memory vectors.
+    similar_index: Option<Arc<SqliteVecIndex>>,
     active_searches: Arc<Mutex<HashMap<SearchToken, CancelToken>>>,
     catalog_revision: AtomicU64,
     search_tokens_cache: Option<SearchTokensCache>,
@@ -1854,6 +1861,7 @@ impl ServiceActor {
             catalog: None,
             catalog_db: None,
             search_orchestrator: None,
+            similar_index: None,
             active_searches: Arc::new(Mutex::new(HashMap::new())),
             catalog_revision: AtomicU64::new(0),
             search_tokens_cache: None,
@@ -2079,6 +2087,8 @@ impl ServiceActor {
         // catalog store and the DB pipeline hold the same actor, so it is shut down exactly once.
         self.close_db_writer();
         self.db_resume_started = false;
+        // F5.9: the read-only similar-search index belongs to the library being left behind.
+        self.similar_index = None;
         let _ = self.shell.set_tray(uv_core::TrayState::Idle);
 
         let mut searches = self
@@ -3051,6 +3061,7 @@ impl ServiceActor {
         self.catalog = Some(catalog);
         self.cached_unused_cache_bytes = 0;
         self.search_orchestrator = None;
+        self.similar_index = None;
         if !self.config.headless {
             persist_last_library_dir(path);
         }
@@ -3149,6 +3160,13 @@ impl ServiceActor {
         self.active_library_dir = Some(lib_dir.clone());
         self.catalog = Some(catalog);
         self.catalog_db = catalog_store;
+        // F5.9: one long-lived read-only index per DB library, so similar searches reuse the
+        // resident `fp16` matrix instead of rebuilding it on every click.
+        self.similar_index = self
+            .catalog_db
+            .as_ref()
+            .and_then(|store| store.db().read_conn().ok())
+            .map(|conn| Arc::new(SqliteVecIndex::new(conn)));
         // F3.9: a DB library reloads its merge undo log so "desfazer fusão" survives a restart.
         if let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) {
             self.person_merges = load_person_merges(&db, PERSON_MERGE_LOG_LIMIT);
@@ -5607,12 +5625,17 @@ impl ServiceActor {
         Ok(())
     }
 
-    /// Scores the catalog against one asset's visual vector (F5.4 "buscar similares").
+    /// Scores the catalog against one asset's visual vector (F5.9 "buscar similares").
     ///
-    /// This is a pure catalog operation: it never calls the search orchestrator and never
+    /// This is a pure catalog/vector operation: it never calls the search orchestrator and never
     /// reindexes. Only assets with a verified visual embedding (`stages.visual_embedding` done)
-    /// and a vector of the same dimension are scored, so legacy/unverified artifacts cannot fake a
-    /// match (D14). The source asset is excluded from the results.
+    /// are scored, so legacy/unverified artifacts cannot fake a match (D14). The source asset is
+    /// always excluded from the results.
+    ///
+    /// DB mode uses the real [`SqliteVecIndex`] kNN (F2.7 resident `fp16` matrix, F2.15/F2.19 SQL
+    /// fallback) and maps DB row ids back to catalog ids. JSON-only libraries use cosine over the
+    /// in-memory `visual_vec_f32` vectors. A source without a verified vector yields an empty
+    /// result plus a clear warning instead of an invented list.
     fn search_similar(
         &mut self,
         asset: AssetId,
@@ -5631,7 +5654,12 @@ impl ServiceActor {
             });
             return Ok(());
         };
-        let Some(source) = cat.assets.iter().find(|entry| entry.id == asset) else {
+        let source = cat
+            .assets
+            .iter()
+            .chain(cat.detached_assets.iter())
+            .find(|entry| entry.id == asset);
+        let Some(source) = source else {
             self.emit(AppEvent::Error {
                 message: format!("Buscar similares: mídia {asset} não está no catálogo."),
             });
@@ -5643,50 +5671,30 @@ impl ServiceActor {
             });
             return Ok(());
         };
-        let query = source
-            .visual_vec_f32
-            .as_deref()
-            .filter(|vector| !vector.is_empty() && source.stages.visual_embedding.is_done());
 
-        let mut scored: Vec<(&CatalogAsset, f32)> = Vec::new();
-        if let Some(query) = query {
-            for candidate in cat.assets.iter() {
-                if candidate.id == asset || !candidate.stages.visual_embedding.is_done() {
-                    continue;
-                }
-                let Some(vector) = candidate.visual_vec_f32.as_deref() else {
-                    continue;
-                };
-                if vector.len() != query.len() {
-                    continue;
-                }
-                if let Ok(score) = cosine_similarity_f32(query, vector) {
-                    scored.push((candidate, score));
-                }
+        let outcome = if let Some(index) = self.similar_index.clone() {
+            let id_map = self
+                .catalog_db
+                .as_ref()
+                .map(CatalogDbStore::asset_id_map)
+                .unwrap_or_default();
+            search_similar_db(&index, cat, &id_map, source, limit)
+        } else {
+            search_similar_json(cat, source, limit)
+        };
+
+        let (items, visual_hits, warning) = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                self.emit(AppEvent::Error {
+                    message: format!("Buscar similares: {error}"),
+                });
+                (Vec::new(), 0, None)
             }
+        };
+        if let Some(message) = warning {
+            self.emit(AppEvent::Error { message });
         }
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
-        let visual_hits = scored.len();
-        let items: Vec<Moment> = scored
-            .into_iter()
-            .take(limit)
-            .map(|(candidate, score)| Moment {
-                asset: candidate.id,
-                kind: candidate.kind,
-                start_ms: None,
-                end_ms: None,
-                score,
-                evidence: vec![Evidence::Visual {
-                    score,
-                    scene: None,
-                    ts_ms: None,
-                }],
-                thumbnail: candidate
-                    .thumb_256_path
-                    .clone()
-                    .or_else(|| candidate.thumb_1024_path.clone()),
-            })
-            .collect();
         self.emit(AppEvent::SearchFinished {
             token,
             items,
@@ -8245,6 +8253,285 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// One scored similar-media candidate before it becomes a [`Moment`] (F5.9).
+struct SimilarHit {
+    asset: AssetId,
+    score: f32,
+    ts_ms: Option<TsMs>,
+}
+
+/// DB-mode "buscar similares": real kNN through [`SqliteVecIndex`] (F5.9).
+///
+/// The source vector is taken from the catalog when the asset already carries a verified
+/// embedding (the DB loader keeps them in memory), and otherwise read back from `vec_visual` so a
+/// video whose vectors live on scene rows still works. `knn_with_full_query` uses the resident
+/// F2.7 `fp16` matrix when available and the F2.15/F2.19 SQL fallback otherwise. The source asset
+/// is excluded from the results by catalog id and by DB id, so its own scene rows can never leak
+/// back into the list.
+fn search_similar_db(
+    index: &SqliteVecIndex,
+    cat: &LibraryCatalog,
+    id_map: &HashMap<AssetId, AssetId>,
+    source: &CatalogAsset,
+    limit: usize,
+) -> Result<(Vec<Moment>, usize, Option<String>), UvError> {
+    // The visual space is versioned: kNN must query the same model id the app writes, never an
+    // arbitrary stage string (mixing spaces would compare incompatible vectors).
+    let model_id = model_ids::EMBED_GEMMA2_VISION.as_str();
+    let source_db_id = id_map
+        .iter()
+        .find_map(|(db_id, catalog_id)| (*catalog_id == source.id).then_some(*db_id))
+        .unwrap_or(source.id);
+
+    let catalog_vector = source
+        .visual_vec_f32
+        .as_deref()
+        .filter(|vector| !vector.is_empty() && source.stages.visual_embedding.is_done());
+    let query = match catalog_vector {
+        Some(vector) => vector.to_vec(),
+        None => match load_similar_source_vector(index, source_db_id, model_id)? {
+            Some(vector) => vector,
+            None => {
+                return Ok((Vec::new(), 0, Some(no_similar_vector_warning(source))));
+            }
+        },
+    };
+    if query.is_empty() {
+        return Ok((Vec::new(), 0, Some(no_similar_vector_warning(source))));
+    }
+
+    let dim = query.len();
+    let query_bytes: Vec<u8> = query.iter().flat_map(|value| value.to_le_bytes()).collect();
+    let k = limit.saturating_mul(4).clamp(50, 20_000);
+    let neighbors = index.knn_with_full_query(
+        &KnnQuery {
+            space: Space::Visual,
+            model: model_ids::EMBED_GEMMA2_VISION,
+            vector: &query_bytes,
+            dim,
+            k,
+            filter: None,
+        },
+        Some(&query),
+    )?;
+    if neighbors.is_empty() {
+        return Ok((Vec::new(), 0, Some(no_similar_candidates_warning())));
+    }
+
+    let rowids: Vec<i64> = neighbors
+        .iter()
+        .map(|neighbor| neighbor.vec_rowid)
+        .collect();
+    let targets = index.with_conn(|conn| load_similar_vec_targets(conn, &rowids))?;
+    let mut best: HashMap<AssetId, SimilarHit> = HashMap::new();
+    for neighbor in neighbors {
+        let Some((db_asset, ts_ms)) = targets.get(&neighbor.vec_rowid).copied() else {
+            continue;
+        };
+        if db_asset == source_db_id {
+            continue;
+        }
+        let catalog_id = id_map.get(&db_asset).copied().unwrap_or(db_asset);
+        if catalog_id == source.id {
+            continue;
+        }
+        let score = (1.0 - neighbor.distance).clamp(0.0, 1.0);
+        let hit = SimilarHit {
+            asset: catalog_id,
+            score,
+            ts_ms,
+        };
+        match best.get_mut(&catalog_id) {
+            Some(existing) if score > existing.score => *existing = hit,
+            Some(_) => {}
+            None => {
+                best.insert(catalog_id, hit);
+            }
+        }
+    }
+    if best.is_empty() {
+        return Ok((Vec::new(), 0, Some(no_similar_candidates_warning())));
+    }
+
+    let by_id: HashMap<AssetId, &CatalogAsset> = cat
+        .assets
+        .iter()
+        .chain(cat.detached_assets.iter())
+        .map(|asset| (asset.id, asset))
+        .collect();
+    let mut hits: Vec<SimilarHit> = best.into_values().collect();
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.asset.cmp(&b.asset))
+    });
+    let total = hits.len();
+    let items = hits
+        .into_iter()
+        .take(limit)
+        .filter_map(|hit| {
+            by_id
+                .get(&hit.asset)
+                .map(|asset| similar_moment(asset, hit.score, hit.ts_ms))
+        })
+        .collect();
+    Ok((items, total, None))
+}
+
+/// JSON-only fallback for "buscar similares": cosine over in-memory verified vectors (F5.9).
+fn search_similar_json(
+    cat: &LibraryCatalog,
+    source: &CatalogAsset,
+    limit: usize,
+) -> Result<(Vec<Moment>, usize, Option<String>), UvError> {
+    let query = source
+        .visual_vec_f32
+        .as_deref()
+        .filter(|vector| !vector.is_empty() && source.stages.visual_embedding.is_done());
+    let Some(query) = query else {
+        return Ok((Vec::new(), 0, Some(no_similar_vector_warning(source))));
+    };
+
+    let mut scored: Vec<(&CatalogAsset, f32)> = Vec::new();
+    for candidate in cat.assets.iter().chain(cat.detached_assets.iter()) {
+        if candidate.id == source.id || !candidate.stages.visual_embedding.is_done() {
+            continue;
+        }
+        let Some(vector) = candidate.visual_vec_f32.as_deref() else {
+            continue;
+        };
+        if vector.len() != query.len() {
+            continue;
+        }
+        if let Ok(score) = cosine_similarity_f32(query, vector) {
+            scored.push((candidate, score));
+        }
+    }
+    if scored.is_empty() {
+        return Ok((Vec::new(), 0, Some(no_similar_candidates_warning())));
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    let total = scored.len();
+    let items = scored
+        .into_iter()
+        .take(limit)
+        .map(|(candidate, score)| similar_moment(candidate, score, None))
+        .collect();
+    Ok((items, total, None))
+}
+
+/// Reads the source asset's own visual vector from `library.db` when the catalog has none (F5.9).
+fn load_similar_source_vector(
+    index: &SqliteVecIndex,
+    db_asset_id: AssetId,
+    model_id: &str,
+) -> Result<Option<Vec<f32>>, UvError> {
+    index.with_conn(|conn| {
+        let row: Option<(i64, Vec<u8>)> = conn
+            .query_row(
+                "
+                SELECT m.dim, v.embedding
+                FROM vec_map m
+                JOIN vec_visual v ON v.rowid = m.vec_rowid
+                WHERE m.space = ?1 AND m.model_id = ?2 AND m.asset_id = ?3
+                ORDER BY m.vec_rowid
+                LIMIT 1
+                ",
+                params![Space::Visual.as_str(), model_id, db_asset_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_db()?;
+        let Some((dim, bytes)) = row else {
+            return Ok(None);
+        };
+        let dim = usize::try_from(dim.max(0)).unwrap_or(usize::MAX);
+        if dim == 0 {
+            return Ok(None);
+        }
+        let vector = decode_similar_vector(&bytes, dim);
+        Ok(vector)
+    })
+}
+
+/// `vec_rowid -> (asset_id, ts_ms)` for the kNN result rows (F5.9).
+fn load_similar_vec_targets(
+    conn: &Connection,
+    rowids: &[i64],
+) -> Result<HashMap<i64, (AssetId, Option<TsMs>)>, UvError> {
+    let mut map = HashMap::with_capacity(rowids.len());
+    let mut stmt = conn
+        .prepare("SELECT asset_id, ts_ms FROM vec_map WHERE space = ?1 AND vec_rowid = ?2")
+        .map_db()?;
+    for &rowid in rowids {
+        let row: Option<(AssetId, Option<TsMs>)> = stmt
+            .query_row(params![Space::Visual.as_str(), rowid], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_db()?;
+        if let Some(row) = row {
+            map.insert(rowid, row);
+        }
+    }
+    Ok(map)
+}
+
+/// Decodes a stored visual `BLOB` by byte length (`i8`, `f16` or `f32`), like the index does.
+fn decode_similar_vector(bytes: &[u8], dim: usize) -> Option<Vec<f32>> {
+    if dim == 0 {
+        return None;
+    }
+    if dim.checked_mul(4) == Some(bytes.len()) {
+        Some(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect(),
+        )
+    } else if dim.checked_mul(2) == Some(bytes.len()) {
+        Some(uv_index::decode_f16_bytes(bytes))
+    } else if bytes.len() == dim {
+        Some(bytes.iter().map(|value| f32::from(*value as i8)).collect())
+    } else {
+        None
+    }
+}
+
+/// Builds the [`Moment`] of one similar-media hit (F5.9).
+fn similar_moment(asset: &CatalogAsset, score: f32, ts_ms: Option<TsMs>) -> Moment {
+    Moment {
+        asset: asset.id,
+        kind: asset.kind,
+        start_ms: ts_ms,
+        end_ms: ts_ms,
+        score,
+        evidence: vec![Evidence::Visual {
+            score,
+            scene: None,
+            ts_ms,
+        }],
+        thumbnail: asset
+            .thumb_256_path
+            .clone()
+            .or_else(|| asset.thumb_1024_path.clone()),
+    }
+}
+
+fn no_similar_vector_warning(source: &CatalogAsset) -> String {
+    format!(
+        "Buscar similares: \"{}\" não tem embedding visual verificável. Indexe ou reprocesse a mídia com o modelo visual.",
+        source.file_name
+    )
+}
+
+fn no_similar_candidates_warning() -> String {
+    "Buscar similares: nenhuma outra mídia desta biblioteca tem embedding visual verificável."
+        .to_owned()
 }
 
 /// Builds the `Moment` for one custom-tag hit (F3.4).

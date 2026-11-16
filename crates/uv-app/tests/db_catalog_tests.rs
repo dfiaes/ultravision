@@ -2103,6 +2103,222 @@ fn score_custom_tag_json_mode_uses_in_memory_vectors() {
     service.shutdown().expect("shutdown service");
 }
 
+/// `768d` unit vector at an exact cosine with the source `[1, 0, …]` (F5.9).
+fn similar_vector(cosine: f32) -> Vec<f32> {
+    let mut vector = vec![0.0_f32; uv_core::EMBEDDING_FULL_DIM];
+    let theta = cosine.clamp(-1.0, 1.0).acos();
+    vector[0] = theta.cos();
+    vector[1] = theta.sin();
+    vector
+}
+
+/// Catalog for "buscar similares": asset 10 is the source, the rest sit at known cosines with it.
+///
+/// `None` leaves the asset without a verified visual vector so the test can exercise the
+/// "no vector" warning.
+fn similar_catalog(root: &Path, cosines: &[Option<f32>]) -> LibraryCatalog {
+    let mut assets = Vec::new();
+    for (index, cosine) in cosines.iter().enumerate() {
+        let id = 10 + index as i64;
+        let mut stages = AssetStages::default();
+        let visual_vec_f32 = match cosine {
+            Some(cosine) => {
+                stages.visual_embedding = done_stage(model_ids::EMBED_GEMMA2_VISION.as_str());
+                Some(similar_vector(*cosine))
+            }
+            None => {
+                stages.visual_embedding = skipped_stage();
+                None
+            }
+        };
+        assets.push(CatalogAsset {
+            id,
+            path: root.join(format!("similar_{index}.jpg")),
+            rel_path: format!("similar_{index}.jpg"),
+            file_name: format!("similar_{index}.jpg"),
+            kind: AssetKind::Photo,
+            visual_vec_f32,
+            stages,
+            ..CatalogAsset::default()
+        });
+    }
+    LibraryCatalog {
+        library_id: LibraryId::new("lib-1"),
+        name: "Similares".to_owned(),
+        roots: vec![root.to_path_buf()],
+        paused: true,
+        next_asset_id: 10 + cosines.len() as i64,
+        next_tag_id: 1,
+        next_person_id: 1,
+        next_face_id: 1,
+        assets,
+        detached_assets: Vec::new(),
+        tags: HashMap::new(),
+        people: HashMap::new(),
+        smart_folders: Vec::new(),
+        custom_tags: Vec::new(),
+    }
+}
+
+/// Runs `SearchSimilar` and returns `(items, visual_hits, warnings)`.
+fn run_similar(
+    service: &AppService,
+    asset: uv_core::AssetId,
+    token: SearchToken,
+    limit: usize,
+) -> (Vec<Moment>, usize, Vec<String>) {
+    service
+        .send(AppCommand::SearchSimilar {
+            asset,
+            token,
+            limit,
+        })
+        .expect("send similar search");
+    let events = collect_events_until(service, Duration::from_secs(10), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::SearchFinished { token: t, .. } if *t == token))
+    });
+    let (items, visual_hits) = events
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::SearchFinished {
+                token: t,
+                items,
+                channels,
+                ..
+            } if *t == token => Some((items.clone(), channels.visual_hits)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("SearchFinished must be emitted: {events:?}"));
+    let warnings = events
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::Error { message } if message.starts_with("Buscar similares:") => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    (items, visual_hits, warnings)
+}
+
+fn open_library_for_test(lib_dir: &Path) -> AppService {
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.to_path_buf(),
+        })
+        .expect("open library");
+    collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    service
+}
+
+/// F5.9: DB mode runs real kNN, excludes the source asset, orders by similarity and honors limit.
+#[test]
+fn search_similar_db_uses_knn_excludes_source_and_respects_limit() {
+    let workspace = TempWorkspace::new("similar_db");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create lib dir");
+
+    let catalog = similar_catalog(
+        &root,
+        &[Some(1.0), Some(0.90), Some(0.55), Some(0.05), None],
+    );
+    let db_path = lib_dir.join("library.db");
+    let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+    store.save(&catalog).expect("save catalog");
+
+    let service = open_library_for_test(&lib_dir);
+    let (items, visual_hits, warnings) = run_similar(&service, 10, SearchToken(91), 10);
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    assert_eq!(visual_hits, 3, "three other assets carry a verified vector");
+    assert_eq!(
+        items.iter().map(|moment| moment.asset).collect::<Vec<_>>(),
+        vec![11, 12, 13],
+        "kNN must order by similarity and exclude the source asset"
+    );
+    assert!(items.iter().all(|moment| moment.asset != 10));
+    assert!(
+        (items[0].score - 0.90).abs() < 1e-3,
+        "got {}",
+        items[0].score
+    );
+    assert!(
+        (items[1].score - 0.55).abs() < 1e-3,
+        "got {}",
+        items[1].score
+    );
+
+    let (limited, _, _) = run_similar(&service, 10, SearchToken(92), 1);
+    assert_eq!(limited.len(), 1, "limit must be respected");
+    assert_eq!(limited[0].asset, 11);
+
+    // Asset 14 has no verified visual vector: empty result plus a clear warning.
+    let (empty, hits, warnings) = run_similar(&service, 14, SearchToken(93), 10);
+    assert!(empty.is_empty());
+    assert_eq!(hits, 0);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("embedding visual verificável"));
+
+    service.shutdown().expect("shutdown service");
+}
+
+/// F5.9: JSON mode uses cosine over the in-memory verified vectors, with the same ordering.
+#[test]
+fn search_similar_json_uses_cosine_and_excludes_source() {
+    let workspace = TempWorkspace::new("similar_json");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create lib dir");
+
+    let catalog = similar_catalog(&root, &[Some(1.0), Some(0.85), Some(0.40), None]);
+    fs::write(
+        lib_dir.join("library.json"),
+        serde_json::to_string(&catalog).expect("serialize json catalog"),
+    )
+    .expect("write library.json");
+    assert!(!lib_dir.join("library.db").is_file());
+
+    let service = open_library_for_test(&lib_dir);
+    let (items, visual_hits, warnings) = run_similar(&service, 10, SearchToken(94), 2);
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    assert_eq!(visual_hits, 2);
+    assert_eq!(
+        items.iter().map(|moment| moment.asset).collect::<Vec<_>>(),
+        vec![11, 12],
+        "JSON cosine must order by similarity, exclude the source and honor the limit"
+    );
+    assert!(
+        (items[0].score - 0.85).abs() < 1e-3,
+        "got {}",
+        items[0].score
+    );
+    assert!(
+        (items[1].score - 0.40).abs() < 1e-3,
+        "got {}",
+        items[1].score
+    );
+
+    let (empty, hits, warnings) = run_similar(&service, 13, SearchToken(95), 10);
+    assert!(empty.is_empty());
+    assert_eq!(hits, 0);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("embedding visual verificável"));
+
+    service.shutdown().expect("shutdown service");
+}
+
 /// F3.8: the DB ingestion pipeline (`uv-ingest`) persists calibrated AI tags but not the adult
 /// score. The app-side backfill reconstructs it from `asset_tags.confidence`, keeps assets
 /// without adult evidence at 0 and never re-scores an asset that already has a value.

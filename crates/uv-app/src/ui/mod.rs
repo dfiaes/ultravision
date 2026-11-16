@@ -1438,6 +1438,8 @@ pub struct UltraVisionGui {
     facets_dirty: bool,
     /// F5.4: "buscar similares" result set currently shown in the grid.
     similar_to: Option<AssetId>,
+    /// F5.9: maximum number of similar results requested (configurable in the inspector).
+    similar_limit: usize,
 
     tag_draft: String,
     /// F5.4: text used by the batch bar to create/apply a new tag.
@@ -1532,6 +1534,7 @@ impl UltraVisionGui {
             facets: Facets::default(),
             facets_dirty: true,
             similar_to: None,
+            similar_limit: 200,
             tag_draft: String::new(),
             batch_tag_draft: String::new(),
             person_rename_drafts: HashMap::new(),
@@ -1829,7 +1832,7 @@ impl UltraVisionGui {
         let _ = self.service.send(AppCommand::SearchSimilar {
             asset: asset.id,
             token,
-            limit: 200,
+            limit: self.similar_limit.clamp(10, 1000),
         });
         self.notify(
             NotificationSeverity::Info,
@@ -3657,6 +3660,21 @@ impl UltraVisionGui {
                             let _ = self.service.show_in_explorer(&asset.path);
                         }
                     });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("🔍 Buscar similares")
+                            .on_hover_text("kNN visual real a partir desta mídia (o próprio item é excluído)")
+                            .clicked()
+                        {
+                            self.trigger_similar_search(&asset);
+                        }
+                        ui.label(RichText::new("Limite:").small().color(theme.colors.text_muted));
+                        ui.add(
+                            egui::DragValue::new(&mut self.similar_limit)
+                                .range(10..=1000)
+                                .speed(10.0),
+                        );
+                    });
 
                     ui.add_space(8.0);
                     // Why did it appear? (Evidence chips)
@@ -4900,6 +4918,40 @@ impl UltraVisionGui {
     fn render_virtual_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         // F2.5: a library/filter/search change restarts the keyset paging.
         self.sync_paged_filter();
+
+        // F5.9: the similar-media query is an active query, shown as a chip above the grid.
+        if let Some(source) = self.similar_to {
+            let name = self
+                .find_asset(source)
+                .map(|asset| asset.file_name.clone())
+                .unwrap_or_else(|| format!("mídia {source}"));
+            let color = self.theme.colors.accent;
+            ui.horizontal(|ui| {
+                egui::Frame::group(ui.style())
+                    .fill(color.gamma_multiply(0.14))
+                    .stroke(Stroke::new(1.0_f32, color))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("🔍 Similares a: {name}"))
+                                .small()
+                                .color(color),
+                        );
+                        if ui
+                            .small_button("✖ Limpar")
+                            .on_hover_text(
+                                "Sair da consulta por similares e voltar à grade completa",
+                            )
+                            .clicked()
+                        {
+                            self.similar_to = None;
+                            self.search_state = SearchResultsState::default();
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+        }
 
         // Continuous zoom via Ctrl + Mouse Wheel over the grid
         let (ctrl_down, scroll_dy) = ctx.input(|i| (i.modifiers.ctrl, i.raw_scroll_delta.y));
