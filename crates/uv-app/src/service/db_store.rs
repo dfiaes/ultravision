@@ -963,12 +963,37 @@ fn load_loaded_asset(
 
     let mut manual_tag_ids = Vec::new();
     let mut ai_tags = Vec::new();
-    for tag in TagAlbumRepo::list_tags_for_asset(conn, record.id)? {
-        if tag.kind == "manual" {
-            tags.entry(tag.id).or_insert(tag.name);
-            manual_tag_ids.push(tag.id);
-        } else {
-            ai_tags.push(tag.name);
+    // F5.8: classify the link by `asset_tags.source`, not by the tag's global `kind`. A promoted
+    // tag keeps the `tags` row it already had (the name is unique), so `kind` alone would report
+    // it as AI again after a reload.
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.id, t.name, at.source
+                 FROM tags t
+                 JOIN asset_tags at ON at.tag_id = t.id
+                 WHERE at.asset_id = ?1
+                 ORDER BY t.name",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([record.id], |row| {
+                Ok((
+                    row.get::<_, TagId>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        for (tag_id, name, source) in rows {
+            if source == "manual" {
+                tags.entry(tag_id).or_insert(name);
+                manual_tag_ids.push(tag_id);
+            } else {
+                ai_tags.push(name);
+            }
         }
     }
 
@@ -1159,16 +1184,26 @@ fn sync_tags(
     tag_map: &HashMap<TagId, TagId>,
     now_ms: i64,
 ) -> Result<usize, UvError> {
-    let existing = TagAlbumRepo::list_tags_for_asset(conn, asset_id)?;
-    let existing_manual: HashSet<TagId> = existing
+    let existing_sources: Vec<(TagId, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT tag_id, source FROM asset_tags WHERE asset_id = ?1")
+            .map_err(db_err)?;
+        stmt.query_map([asset_id], |row| {
+            Ok((row.get::<_, TagId>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?
+    };
+    let existing_manual: HashSet<TagId> = existing_sources
         .iter()
-        .filter(|tag| tag.kind == "manual")
-        .map(|tag| tag.id)
+        .filter(|(_, source)| source == "manual")
+        .map(|(id, _)| *id)
         .collect();
-    let existing_ai: HashMap<TagId, String> = existing
+    let existing_ai: HashSet<TagId> = existing_sources
         .iter()
-        .filter(|tag| tag.kind != "manual")
-        .map(|tag| (tag.id, tag.name.clone()))
+        .filter(|(_, source)| source != "manual")
+        .map(|(id, _)| *id)
         .collect();
 
     let mut wanted_manual: HashSet<TagId> = HashSet::new();
@@ -1205,12 +1240,25 @@ fn sync_tags(
                 continue;
             }
             wanted_ai.insert(db_tag_id);
-            TagAlbumRepo::tag_asset_with_model(
-                conn, asset_id, db_tag_id, "ai", None, model_id, now_ms,
-            )?;
+            // F5.8: keep the row (and its confidence/model provenance) when it already exists.
+            // Rewriting every AI link on each save used to discard the per-tag evidence of the
+            // tags the user did not touch; only new links are inserted now.
+            if !existing_ai.contains(&db_tag_id) {
+                TagAlbumRepo::tag_asset_ai(
+                    conn,
+                    asset_id,
+                    db_tag_id,
+                    None,
+                    model_id.unwrap_or(""),
+                    now_ms,
+                )?;
+            }
         }
     }
-    for stale in existing_ai.keys().filter(|id| !wanted_ai.contains(id)) {
+    for stale in existing_ai
+        .iter()
+        .filter(|id| !wanted_ai.contains(id) && !wanted_manual.contains(id))
+    {
         TagAlbumRepo::untag_asset(conn, asset_id, *stale)?;
     }
 

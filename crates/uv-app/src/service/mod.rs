@@ -2798,6 +2798,9 @@ impl ServiceActor {
                 target_person,
             } => self.assign_face_to_person(face, target_person),
             AppCommand::ExportXmp { assets } => self.export_xmp(&assets),
+            AppCommand::RemoveAiTag { asset, tag } => self.remove_ai_tag(asset, &tag),
+            AppCommand::RenameAiTag { asset, from, to } => self.rename_ai_tag(asset, &from, &to),
+            AppCommand::PromoteAiTag { asset, tag } => self.promote_ai_tag(asset, &tag),
             AppCommand::Shutdown => {
                 if let Some(tok) = self.active_scan_cancel.take() {
                     tok.cancel();
@@ -6706,25 +6709,184 @@ impl ServiceActor {
         let tags_snapshot = cat.tags.clone();
         let people_snapshot = cat.people.clone();
         let mut exported_ids = Vec::new();
+        let mut preserved_ids = Vec::new();
+        let mut written = 0usize;
+        let mut preserved = 0usize;
+        let mut failed = 0usize;
 
         for asset_id in assets {
             if let Some(entry) = cat.assets.iter_mut().find(|a| a.id == *asset_id) {
                 let sidecar_path = sidecar_xmp_path(&entry.path);
                 let xml = render_xmp_sidecar(entry, &tags_snapshot, &people_snapshot);
-                if let Some(parent) = sidecar_path.parent() {
-                    fs::create_dir_all(parent)?;
+                match write_xmp_sidecar(&sidecar_path, &xml) {
+                    Ok(XmpSidecarOutcome::Written | XmpSidecarOutcome::Unchanged) => {
+                        written += 1;
+                        entry.xmp_exported = true;
+                        exported_ids.push(*asset_id);
+                    }
+                    Ok(XmpSidecarOutcome::PreservedExternal) => {
+                        // A sidecar owned by another tool is never overwritten (F5.8). Our payload
+                        // is not in the file, so the asset is no longer reported as exported.
+                        preserved += 1;
+                        entry.xmp_exported = false;
+                        preserved_ids.push(*asset_id);
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        tracing::warn!(
+                            asset = *asset_id,
+                            path = %sidecar_path.display(),
+                            error = %err,
+                            "failed to write XMP sidecar"
+                        );
+                    }
                 }
-                fs::write(&sidecar_path, xml)?;
-                entry.xmp_exported = true;
-                exported_ids.push(*asset_id);
             }
         }
 
-        self.persist_catalog()?;
-        self.sync_snapshot();
-        for aid in exported_ids {
-            self.emit(AppEvent::AssetUpdated { asset: aid });
+        let mut changed_ids = exported_ids.clone();
+        changed_ids.extend(preserved_ids);
+        if !changed_ids.is_empty() {
+            self.persist_assets(&changed_ids)?;
         }
+        self.refresh_paged_assets(Some(&changed_ids));
+        self.sync_snapshot();
+        for aid in &changed_ids {
+            self.emit(AppEvent::AssetUpdated { asset: *aid });
+        }
+        self.emit(AppEvent::XmpExported {
+            written,
+            preserved,
+            failed,
+        });
+        Ok(())
+    }
+
+    /// Removes one AI tag from one asset (F5.8).
+    ///
+    /// Only the matching `ai_tags` entry is removed. The remaining AI evidence, the manual tags and
+    /// the stage provenance stay untouched, and the FTS row is rebuilt from the surviving tags.
+    fn remove_ai_tag(&mut self, asset: AssetId, tag: &str) -> Result<(), UvError> {
+        let wanted = tag.trim();
+        if wanted.is_empty() {
+            return Err(UvError::InvalidInput("AI tag cannot be empty".to_owned()));
+        }
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let Some(entry) = cat.assets.iter_mut().find(|a| a.id == asset) else {
+            return Ok(());
+        };
+        let before = entry.ai_tags.len();
+        entry
+            .ai_tags
+            .retain(|existing| !existing.trim().eq_ignore_ascii_case(wanted));
+        if entry.ai_tags.len() == before {
+            return Ok(());
+        }
+        rebuild_text_blob(entry, &cat.tags, &cat.people);
+        self.finish_ai_tag_edit(asset)?;
+        Ok(())
+    }
+
+    /// Renames (corrects) one AI tag of one asset (F5.8).
+    ///
+    /// Other AI tags keep their entries. When the new name already exists on the asset the rename
+    /// collapses the duplicate instead of writing two identical tags.
+    fn rename_ai_tag(&mut self, asset: AssetId, from: &str, to: &str) -> Result<(), UvError> {
+        let from = from.trim();
+        let to = to.trim();
+        if from.is_empty() || to.is_empty() {
+            return Err(UvError::InvalidInput(
+                "AI tag names cannot be empty".to_owned(),
+            ));
+        }
+        if from.eq_ignore_ascii_case(to) {
+            return Ok(());
+        }
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let Some(entry) = cat.assets.iter_mut().find(|a| a.id == asset) else {
+            return Ok(());
+        };
+        let Some(position) = entry
+            .ai_tags
+            .iter()
+            .position(|existing| existing.trim().eq_ignore_ascii_case(from))
+        else {
+            return Ok(());
+        };
+        entry.ai_tags.remove(position);
+        let manual_already_has = entry
+            .tags
+            .iter()
+            .filter_map(|id| cat.tags.get(id))
+            .any(|name| name.eq_ignore_ascii_case(to));
+        let ai_already_has = entry
+            .ai_tags
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(to));
+        if !manual_already_has && !ai_already_has {
+            let index = position.min(entry.ai_tags.len());
+            entry.ai_tags.insert(index, to.to_owned());
+        }
+        rebuild_text_blob(entry, &cat.tags, &cat.people);
+        self.finish_ai_tag_edit(asset)?;
+        Ok(())
+    }
+
+    /// Promotes one AI tag of one asset to a manual tag (F5.8).
+    ///
+    /// The tag is added to `asset.tags` (creating the catalog tag when needed) and removed from
+    /// `ai_tags`, so the persistence path writes `asset_tags.source = 'manual'`.
+    fn promote_ai_tag(&mut self, asset: AssetId, tag: &str) -> Result<(), UvError> {
+        let name = tag.trim();
+        if name.is_empty() {
+            return Err(UvError::InvalidInput("AI tag cannot be empty".to_owned()));
+        }
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let Some(entry) = cat.assets.iter_mut().find(|a| a.id == asset) else {
+            return Ok(());
+        };
+        let Some(position) = entry
+            .ai_tags
+            .iter()
+            .position(|existing| existing.trim().eq_ignore_ascii_case(name))
+        else {
+            return Ok(());
+        };
+        entry.ai_tags.remove(position);
+
+        let existing_id = cat
+            .tags
+            .iter()
+            .find(|(_, existing)| existing.eq_ignore_ascii_case(name))
+            .map(|(id, _)| *id);
+        let tag_id = if let Some(id) = existing_id {
+            id
+        } else {
+            let id = cat.next_tag_id;
+            cat.next_tag_id += 1;
+            cat.tags.insert(id, name.to_owned());
+            id
+        };
+        if !entry.tags.contains(&tag_id) {
+            entry.tags.push(tag_id);
+        }
+        rebuild_text_blob(entry, &cat.tags, &cat.people);
+        self.finish_ai_tag_edit(asset)?;
+        Ok(())
+    }
+
+    /// Persists and publishes a finished AI tag edit (F5.8).
+    fn finish_ai_tag_edit(&mut self, asset: AssetId) -> Result<(), UvError> {
+        self.persist_assets(&[asset])?;
+        self.refresh_paged_assets(Some(&[asset]));
+        self.sync_snapshot();
+        self.emit(AppEvent::AssetUpdated { asset });
         Ok(())
     }
 
@@ -8633,16 +8795,130 @@ pub fn sidecar_xmp_path(media_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Namespace marker that identifies a sidecar written by this app (F5.8).
+///
+/// Only a sidecar that carries this marker is rewritten in place: a `.xmp` owned by another tool
+/// (Lightroom, darktable, ...) is preserved untouched.
+pub const XMP_NAMESPACE_MARKER: &str = "https://ultravision.local/ns/1.0/";
+
+/// Result of writing one XMP sidecar (F5.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XmpSidecarOutcome {
+    /// The sidecar was created or updated with the rendered payload.
+    Written,
+    /// The sidecar already held exactly this payload; nothing was rewritten.
+    Unchanged,
+    /// The file exists but belongs to another tool, so it was left untouched.
+    PreservedExternal,
+}
+
+/// Caption that may be exported to XMP: only a verified (`done`) caption is real (F5.8).
+#[must_use]
+pub fn xmp_caption(asset: &CatalogAsset) -> Option<&str> {
+    if !asset.stages.caption.is_done() {
+        return None;
+    }
+    asset
+        .ai_caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|caption| !caption.is_empty())
+}
+
+/// Writes `xml` to `path` without ever clobbering another tool's sidecar (F5.8).
+///
+/// - A missing file is written atomically (temporary sibling + `sync_all` + rename).
+/// - A file carrying [`XMP_NAMESPACE_MARKER`] is updated in place, and only when its bytes differ
+///   (idempotent re-export).
+/// - Any other existing file is reported as [`XmpSidecarOutcome::PreservedExternal`] and is not
+///   touched, so user metadata written by another application survives the export.
+pub fn write_xmp_sidecar(path: &Path, xml: &str) -> Result<XmpSidecarOutcome, UvError> {
+    if path.is_file() {
+        let existing = fs::read_to_string(path).map_err(|error| {
+            UvError::Platform(format!("read XMP sidecar {}: {error}", path.display()))
+        })?;
+        if !existing.contains(XMP_NAMESPACE_MARKER) {
+            return Ok(XmpSidecarOutcome::PreservedExternal);
+        }
+        if existing == xml {
+            return Ok(XmpSidecarOutcome::Unchanged);
+        }
+    }
+    write_xmp_atomic(path, xml)?;
+    Ok(XmpSidecarOutcome::Written)
+}
+
+/// Atomic sibling write used by [`write_xmp_sidecar`].
+fn write_xmp_atomic(path: &Path, xml: &str) -> Result<(), UvError> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    let result = (|| -> Result<(), UvError> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(xml.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Renders an Adobe XMP RDF XML sidecar payload on demand (Spec Section 3.4: never mutates originals).
+///
+/// Only fields the catalog really holds are written (F5.8): rating, favorite, media kind, GPS,
+/// the verified AI caption, the manual tags, the AI tags and the named people. The file name is
+/// never used as a caption. Manual tags are the `dc:subject` entries; AI tags also appear there
+/// and are repeated in `ultravision:AiTags`, so a consumer can tell evidence from user data.
 pub fn render_xmp_sidecar(
     asset: &CatalogAsset,
     tags: &HashMap<TagId, String>,
     people: &HashMap<PersonId, String>,
 ) -> String {
-    let mut subjects = String::new();
+    let mut subjects: Vec<String> = Vec::new();
+    let mut push_subject = |name: &str| {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if !subjects
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            subjects.push(name.to_owned());
+        }
+    };
     for tid in &asset.tags {
         if let Some(name) = tags.get(tid) {
-            subjects.push_str(&format!(
+            push_subject(name);
+        }
+    }
+    for name in &asset.ai_tags {
+        push_subject(name);
+    }
+
+    let mut subject_bag = String::new();
+    for name in &subjects {
+        subject_bag.push_str(&format!(
+            "          <rdf:li>{}</rdf:li>\n",
+            xml_escape(name)
+        ));
+    }
+    let mut ai_bag = String::new();
+    for name in &asset.ai_tags {
+        let name = name.trim();
+        if !name.is_empty() {
+            ai_bag.push_str(&format!(
                 "          <rdf:li>{}</rdf:li>\n",
                 xml_escape(name)
             ));
@@ -8651,10 +8927,13 @@ pub fn render_xmp_sidecar(
     let mut person_bag = String::new();
     for pid in &asset.people {
         if let Some(name) = people.get(pid) {
-            person_bag.push_str(&format!(
-                "          <rdf:li>{}</rdf:li>\n",
-                xml_escape(name)
-            ));
+            let name = name.trim();
+            if !name.is_empty() {
+                person_bag.push_str(&format!(
+                    "          <rdf:li>{}</rdf:li>\n",
+                    xml_escape(name)
+                ));
+            }
         }
     }
     let gps_xml = match (asset.gps_lat, asset.gps_lon) {
@@ -8663,6 +8942,33 @@ pub fn render_xmp_sidecar(
         ),
         _ => String::new(),
     };
+    let subject_xml = if subject_bag.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "      <dc:subject>\n        <rdf:Bag>\n{subject_bag}        </rdf:Bag>\n      </dc:subject>\n"
+        )
+    };
+    let ai_xml = if ai_bag.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "      <ultravision:AiTags>\n        <rdf:Bag>\n{ai_bag}        </rdf:Bag>\n      </ultravision:AiTags>\n"
+        )
+    };
+    let person_xml = if person_bag.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "      <Iptc4xmpExt:PersonInImage>\n        <rdf:Bag>\n{person_bag}        </rdf:Bag>\n      </Iptc4xmpExt:PersonInImage>\n"
+        )
+    };
+    let caption_xml = xmp_caption(asset).map_or_else(String::new, |caption| {
+        format!(
+            "      <dc:description>\n        <rdf:Alt>\n          <rdf:li xml:lang=\"x-default\">{}</rdf:li>\n        </rdf:Alt>\n      </dc:description>\n",
+            xml_escape(caption)
+        )
+    });
 
     format!(
         "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
@@ -8673,34 +8979,23 @@ pub fn render_xmp_sidecar(
       xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\
       xmlns:exif=\"http://ns.adobe.com/exif/1.0/\"\n\
       xmlns:Iptc4xmpExt=\"http://iptc.org/std/Iptc4xmpExt/2008-02-29/\"\n\
-      xmlns:ultravision=\"https://ultravision.local/ns/1.0/\">\n\
+      xmlns:ultravision=\"{marker}\">\n\
       <xmp:Rating>{rating}</xmp:Rating>\n\
       <ultravision:Favorite>{fav}</ultravision:Favorite>\n\
       <ultravision:Kind>{kind}</ultravision:Kind>\n\
 {gps_xml}\
-      <dc:title>\n\
-        <rdf:Alt>\n\
-          <rdf:li xml:lang=\"x-default\">{title}</rdf:li>\n\
-        </rdf:Alt>\n\
-      </dc:title>\n\
-      <dc:subject>\n\
-        <rdf:Bag>\n\
-{subjects}\
-        </rdf:Bag>\n\
-      </dc:subject>\n\
-      <Iptc4xmpExt:PersonInImage>\n\
-        <rdf:Bag>\n\
-{person_bag}\
-        </rdf:Bag>\n\
-      </Iptc4xmpExt:PersonInImage>\n\
+{caption_xml}\
+{subject_xml}\
+{ai_xml}\
+{person_xml}\
     </rdf:Description>\n\
   </rdf:RDF>\n\
 </x:xmpmeta>\n\
 <?xpacket end=\"w\"?>\n",
+        marker = XMP_NAMESPACE_MARKER,
         rating = asset.rating,
         fav = asset.favorite,
         kind = asset.kind.as_str(),
-        title = xml_escape(&asset.file_name),
     )
 }
 

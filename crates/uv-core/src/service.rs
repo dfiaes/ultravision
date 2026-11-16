@@ -378,6 +378,33 @@ pub enum AppCommand {
     ExportXmp {
         assets: Vec<AssetId>,
     },
+    /// Removes one AI-generated tag from a single asset (F5.8).
+    ///
+    /// Only the `asset.ai_tags` evidence entry is dropped; other AI tags, the manual tags and the
+    /// stage provenance of the remaining evidence are untouched. The FTS row is refreshed by the
+    /// persistence path, so the tag stops matching searches immediately.
+    RemoveAiTag {
+        asset: AssetId,
+        tag: String,
+    },
+    /// Renames (corrects) one AI-generated tag of a single asset (F5.8).
+    ///
+    /// The rename is case-insensitive on `from` and never deletes the other AI tags. When `to`
+    /// already exists on the asset (as AI or as a manual tag) the duplicate is collapsed instead of
+    /// creating two rows.
+    RenameAiTag {
+        asset: AssetId,
+        from: String,
+        to: String,
+    },
+    /// Promotes one AI-generated tag to a manual tag of the same asset (F5.8).
+    ///
+    /// The tag becomes user-owned (`asset_tags.source = 'manual'`) and leaves `ai_tags`, so a
+    /// later reindex cannot silently remove the user's correction.
+    PromoteAiTag {
+        asset: AssetId,
+        tag: String,
+    },
     Shutdown,
 }
 
@@ -501,6 +528,17 @@ pub enum AppEvent {
         library: LibraryId,
         count: usize,
         has_more: bool,
+    },
+    /// An XMP sidecar export finished (F5.8).
+    ///
+    /// `written` counts sidecars created/updated by this app, `preserved` counts sidecars that
+    /// already belonged to another tool (they are never overwritten) and `failed` counts writes
+    /// that returned an I/O error. Nothing is reported as exported unless the file really holds
+    /// our payload.
+    XmpExported {
+        written: usize,
+        preserved: usize,
+        failed: usize,
     },
     VolumeStateChanged {
         volume: String,

@@ -1620,6 +1620,41 @@ pub fn apply_autocomplete(text: &str, context: &AutocompleteContext, label: &str
     out
 }
 
+/// Outcome of one inline edit keystroke (F5.8/F5.12).
+///
+/// Shared by the AI tag correction, the inline person rename and the smart folder editor so all
+/// three obey the same rules: Enter confirms a non-empty value, Esc cancels, anything else keeps
+/// the editor open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineEditOutcome {
+    Commit(String),
+    Cancel,
+    KeepEditing,
+}
+
+#[must_use]
+pub fn inline_edit_outcome(enter: bool, escape: bool, text: &str) -> InlineEditOutcome {
+    if escape {
+        return InlineEditOutcome::Cancel;
+    }
+    if enter {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return InlineEditOutcome::Cancel;
+        }
+        return InlineEditOutcome::Commit(trimmed.to_owned());
+    }
+    InlineEditOutcome::KeepEditing
+}
+
+/// Inline correction of one AI tag in the inspector (F5.8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiTagEdit {
+    pub asset: AssetId,
+    pub original: String,
+    pub draft: String,
+}
+
 pub struct UltraVisionGui {
     service: AppService,
     snapshot: UiSnapshot,
@@ -1685,6 +1720,8 @@ pub struct UltraVisionGui {
     similar_limit: usize,
 
     tag_draft: String,
+    /// F5.8: AI tag currently being corrected inline in the inspector.
+    ai_tag_edit: Option<AiTagEdit>,
     /// F5.4: text used by the batch bar to create/apply a new tag.
     batch_tag_draft: String,
     person_rename_drafts: HashMap<PersonId, String>,
@@ -1779,6 +1816,7 @@ impl UltraVisionGui {
             similar_to: None,
             similar_limit: 200,
             tag_draft: String::new(),
+            ai_tag_edit: None,
             batch_tag_draft: String::new(),
             person_rename_drafts: HashMap::new(),
             people_search_filter: String::new(),
@@ -2229,6 +2267,30 @@ impl UltraVisionGui {
                 }
                 AppEvent::AssetPageLoaded { .. } => {
                     need_snapshot = true;
+                }
+                AppEvent::XmpExported {
+                    written,
+                    preserved,
+                    failed,
+                } => {
+                    need_snapshot = true;
+                    let mut message = format!("Sidecar XMP: {written} escrito(s)");
+                    if preserved > 0 {
+                        message.push_str(&format!(
+                            ", {preserved} preservado(s) por pertencer(em) a outra ferramenta"
+                        ));
+                    }
+                    if failed > 0 {
+                        message.push_str(&format!(", {failed} com falha"));
+                    }
+                    message.push('.');
+                    let severity = if failed > 0 {
+                        NotificationSeverity::Warning
+                    } else {
+                        NotificationSeverity::Success
+                    };
+                    self.notifications.push(severity, message.clone());
+                    self.set_toast(message);
                 }
                 AppEvent::CustomTagSaved { tag, .. } => {
                     need_snapshot = true;
@@ -4033,26 +4095,122 @@ impl UltraVisionGui {
                             });
                     }
 
-                    // AI Tags if available
+                    // AI Tags if available (F5.8: remove, correct or promote each one)
                     if !asset.ai_tags.is_empty() {
                         ui.add_space(6.0);
-                        ui.label(RichText::new("🏷 Tags IA (clique para filtrar):").strong().small());
+                        ui.label(RichText::new("🏷 Tags IA (evidência):").strong().small());
+                        ui.label(
+                            RichText::new(
+                                "Clique no nome para filtrar. ✎ corrige o texto, ⬆ promove a manual (uma reindexação não apaga o manual) e ✖ remove só esta tag.",
+                            )
+                            .small()
+                            .color(theme.colors.text_muted),
+                        );
+                        let editing = self
+                            .ai_tag_edit
+                            .clone()
+                            .filter(|edit| edit.asset == asset.id);
+                        let mut start_edit: Option<AiTagEdit> = None;
+                        let mut cancel_edit = false;
+                        let mut command: Option<AppCommand> = None;
+                        let mut filter_tag: Option<String> = None;
                         ui.horizontal_wrapped(|ui| {
                             for tag in &asset.ai_tags {
-                                if ui
-                                    .button(
-                                        RichText::new(format!("#{tag}"))
-                                            .small()
-                                            .color(theme.colors.accent),
-                                    )
-                                    .on_hover_text("Filtrar busca por esta tag IA")
-                                    .clicked()
-                                {
-                                    self.search_query = tag.clone();
-                                    self.trigger_search();
+                                let is_editing = editing
+                                    .as_ref()
+                                    .is_some_and(|edit| edit.original.eq_ignore_ascii_case(tag));
+                                if is_editing {
+                                    let mut draft = editing
+                                        .as_ref()
+                                        .map_or_else(|| tag.clone(), |edit| edit.draft.clone());
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut draft)
+                                            .hint_text("Tag corrigida...")
+                                            .desired_width(120.0),
+                                    );
+                                    let enter = resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                    match inline_edit_outcome(enter, escape, &draft) {
+                                        InlineEditOutcome::Commit(name) => {
+                                            command = Some(AppCommand::RenameAiTag {
+                                                asset: asset.id,
+                                                from: tag.clone(),
+                                                to: name,
+                                            });
+                                            cancel_edit = true;
+                                        }
+                                        InlineEditOutcome::Cancel => cancel_edit = true,
+                                        InlineEditOutcome::KeepEditing => {
+                                            if let Some(edit) = &mut self.ai_tag_edit {
+                                                edit.draft = draft;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button(
+                                                RichText::new(format!("#{tag}"))
+                                                    .small()
+                                                    .color(theme.colors.accent),
+                                            )
+                                            .on_hover_text("Filtrar busca por esta tag IA")
+                                            .clicked()
+                                        {
+                                            filter_tag = Some(tag.clone());
+                                        }
+                                        if ui
+                                            .small_button("✎")
+                                            .on_hover_text("Corrigir (renomear) esta tag de IA")
+                                            .clicked()
+                                        {
+                                            start_edit = Some(AiTagEdit {
+                                                asset: asset.id,
+                                                original: tag.clone(),
+                                                draft: tag.clone(),
+                                            });
+                                        }
+                                        if ui
+                                            .small_button("⬆")
+                                            .on_hover_text(
+                                                "Promover a tag manual: passa a ser sua e sobrevive à reindexação",
+                                            )
+                                            .clicked()
+                                        {
+                                            command = Some(AppCommand::PromoteAiTag {
+                                                asset: asset.id,
+                                                tag: tag.clone(),
+                                            });
+                                        }
+                                        if ui
+                                            .small_button("✖")
+                                            .on_hover_text("Remover esta tag de IA")
+                                            .clicked()
+                                        {
+                                            command = Some(AppCommand::RemoveAiTag {
+                                                asset: asset.id,
+                                                tag: tag.clone(),
+                                            });
+                                        }
+                                    });
                                 }
                             }
                         });
+                        if cancel_edit {
+                            self.ai_tag_edit = None;
+                        }
+                        if let Some(edit) = start_edit {
+                            self.ai_tag_edit = Some(edit);
+                        }
+                        if let Some(tag) = filter_tag {
+                            self.search_query = tag;
+                            self.trigger_search();
+                        }
+                        if let Some(command) = command {
+                            let _ = self.service.send(command);
+                            self.ai_tag_edit = None;
+                        }
                     }
 
                     ui.separator();
@@ -4120,17 +4278,30 @@ impl UltraVisionGui {
 
                     ui.separator();
                     ui.label(RichText::new("Tags").strong());
+                    let mut remove_manual: Option<TagId> = None;
                     ui.horizontal_wrapped(|ui| {
                         for tid in &asset.tags {
                             if let Some(tname) = self.snapshot.tags.get(tid) {
-                                ui.label(
-                                    RichText::new(format!("#{tname}"))
-                                        .small()
-                                        .background_color(theme.colors.selection),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("#{tname}"))
+                                            .small()
+                                            .background_color(theme.colors.selection),
+                                    );
+                                    if ui
+                                        .small_button("✖")
+                                        .on_hover_text("Remover esta tag manual")
+                                        .clicked()
+                                    {
+                                        remove_manual = Some(*tid);
+                                    }
+                                });
                             }
                         }
                     });
+                    if let Some(tid) = remove_manual {
+                        self.remove_tag_many(vec![asset.id], tid);
+                    }
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.tag_draft)
@@ -4843,6 +5014,15 @@ impl UltraVisionGui {
                         self.batch_tag_draft.clear();
                     }
                     ui.separator();
+                    if ui
+                        .button("📄 Exportar XMP")
+                        .on_hover_text(
+                            "Escreve um sidecar .xmp ao lado de cada mídia selecionada (nunca altera o original e nunca sobrescreve um sidecar de outra ferramenta)",
+                        )
+                        .clicked()
+                    {
+                        let _ = self.service.send(AppCommand::ExportXmp { assets: ids.clone() });
+                    }
                     if ui
                         .button("🗑 Remover do catálogo")
                         .on_hover_text("Remove as entradas do catálogo; os arquivos originais NÃO são apagados")
@@ -9496,5 +9676,30 @@ mod tests {
         assert_eq!(chips.len(), 2);
         assert_eq!(chips[0].ts_ms, Some(100));
         assert_eq!(chips[1].ts_ms, Some(200));
+    }
+
+    /// F5.8/F5.12: Enter confirms, Esc cancels and an empty value never commits.
+    #[test]
+    fn inline_edit_commits_on_enter_and_cancels_on_escape() {
+        assert_eq!(
+            inline_edit_outcome(true, false, "  litoral  "),
+            InlineEditOutcome::Commit("litoral".to_owned())
+        );
+        assert_eq!(
+            inline_edit_outcome(false, true, "litoral"),
+            InlineEditOutcome::Cancel
+        );
+        assert_eq!(
+            inline_edit_outcome(true, true, "litoral"),
+            InlineEditOutcome::Cancel
+        );
+        assert_eq!(
+            inline_edit_outcome(true, false, "   "),
+            InlineEditOutcome::Cancel
+        );
+        assert_eq!(
+            inline_edit_outcome(false, false, "litoral"),
+            InlineEditOutcome::KeepEditing
+        );
     }
 }
