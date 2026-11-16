@@ -12,7 +12,7 @@
 | F1 — Responsividade sobre JSON | parcial (split pragmático, D13) | 8/15 |
 | F2 — SQLite como armazenamento único | **concluída** | 19/20 (F2.11 cancelada por D23) |
 | F3 — Qualidade de busca, tags e conteúdo | **concluída** | 13/13 |
-| F4 — Throughput de indexação | **concluída** (F4.9 aberta) | 8/9 |
+| F4 — Throughput de indexação | **concluída** (F4.9/F4.11 abertas) | 9/11 |
 | F5 — UX e produto | **concluída** | 14/14 |
 | F6 — Backlog | backlog condicional (D11) | 0/11 |
 
@@ -88,6 +88,10 @@ SQLite é a fonte de verdade do catálogo (`library.json` virou export/backup), 
 - **F4.7:** pausa/retomada/crash: lease devolvido, reexecução idempotente, OCR/ASR canceláveis.
 - **F4.8:** orçamento de VRAM 5 GiB, estimativa 1,15× pelo manifesto, evicção LRU sem derrubar lease,
   `VramExhausted` em GPU / fail-open em CPU, `VramStats`.
+- **F4.10:** fast lane: no máximo 1 job pesado em voo, deixando a janela para o passo rápido; o
+  progresso mostra “N prontas” antes do enriquecimento.
+- **F4.9:** a taxa total de 1.000 fotos (2,03 img/s) ainda não bate a meta de 2×; medir com provider
+  GPU e atacar o custo de tag/caption/batching.
 
 ## Fase 5 — concluída (14/14)
 
