@@ -200,6 +200,7 @@ impl JobQueue {
         now_ms: i64,
         lease_ms: i64,
     ) -> Result<Option<JobRecord>, UvError> {
+        use job_kinds::*;
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         let kind_placeholders = class
             .kinds()
@@ -236,7 +237,21 @@ impl JobQueue {
                      AND state IN ('queued', 'running')
                  )
                )
-             ORDER BY priority ASC, id ASC
+             ORDER BY priority ASC,
+               CASE kind
+                 WHEN '{SCENE_DETECT}' THEN 0
+                 WHEN '{KEYFRAMES}' THEN 1
+                 WHEN '{VAD}' THEN 2
+                 WHEN '{CAPTION}' THEN 3
+                 WHEN '{TAG}' THEN 4
+                 WHEN '{OCR}' THEN 5
+                 WHEN '{FACES}' THEN 6
+                 WHEN '{ASR}' THEN 7
+                 WHEN '{EMBED_AUDIO}' THEN 8
+                 WHEN '{EMBED_TEXT}' THEN 9
+                 ELSE 10
+               END,
+               id ASC
              LIMIT 1",
             EMBED_VISUAL = job_kinds::EMBED_VISUAL,
             SCENE_DETECT = job_kinds::SCENE_DETECT,
