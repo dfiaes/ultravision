@@ -1,5 +1,14 @@
 # Relatório do Gate M0 — UltraVision (Go / No-Go)
 
+> **Atualização 2026-11-16 (branch `ultravision-opencode`, v1.0.0):**
+> - **F0–F5 concluídas** (F1 parcial por D13). O gate `cargo xtask ci` está **verde**; o remoto segue adiado para F6.11.
+> - O app usa **SQLite (`library.db`, schema v6) como fonte de verdade**; `library.json` é export/backup. Vetores em matriz f16 + fallback SQL (sem `sqlite-vec`).
+> - Ingestão unificada no `IngestOrchestrator` (jobs/leases/retomada), proveniência por etapa, watcher incremental e reindexação preservando edições.
+> - Busca por RRF com canais de legenda/OCR/fala/rosto; tagger aberto sem censura; legenda Florence-2 **real** (sem síntese); score adulto opt-in.
+> - Player com **áudio real (`cpal`)**, PTS/drift < 20 ms, volume e transcrição sincronizada; visualizador com fullscreen nativo.
+> - Instaladores **v1.0.0** (não assinados, D22): 1.516,54 MB / 2.608,65 MB / 21,49 MB, hashes em [`IMPLEMENTATION-STATUS.md`](IMPLEMENTATION-STATUS.md).
+> - O conteúdo abaixo é histórico do gate M0 original e não deve ser lido como estado atual.
+
 > **Atualização 2026-11-15 (branch `ultravision-opencode`):**
 > - O gate atual é `cargo xtask ci` (arquitetura + fmt + clippy + testes) e está **verde**. O gate remoto foi adiado para F6.11; há `cargo xtask ci-local` + hook.
 > - **O Recall@10/nDCG@10 = 1,0 abaixo é inválido:** `fixtures/queries.jsonl` e `fixtures/golden.jsonl` são o mesmo conjunto e o nome do arquivo contém a consulta. A avaliação real será refeita em **F3.1**.
