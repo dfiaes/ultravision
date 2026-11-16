@@ -290,8 +290,25 @@ pub enum AppCommand {
         asset: AssetId,
         rating: i32,
     },
+    /// Sets the same rating on many assets in one write (F5.4 batch bar).
+    ///
+    /// The rating is clamped to `0..=5`. Assets that already carry the value are skipped, so a
+    /// batch action only persists the rows it really changed.
+    SetRatingMany {
+        assets: Vec<AssetId>,
+        rating: i32,
+    },
     ToggleFavorite {
         asset: AssetId,
+    },
+    /// Sets an explicit favorite state on many assets (F5.4/F5.5).
+    ///
+    /// Unlike [`Self::ToggleFavorite`] this is idempotent, which is what the batch bar and the
+    /// favorite undo need: restoring a mixed selection must not flip the assets that already
+    /// matched.
+    SetFavoriteMany {
+        assets: Vec<AssetId>,
+        favorite: bool,
     },
     CreateTag {
         name: String,
@@ -299,6 +316,27 @@ pub enum AppCommand {
     TagAssets {
         assets: Vec<AssetId>,
         tag: TagId,
+    },
+    /// Removes one tag from many assets (F5.4 batch bar and F5.5 tag undo).
+    UntagAssets {
+        assets: Vec<AssetId>,
+        tag: TagId,
+    },
+    /// Removes assets from the visible catalog (F5.4 context menu).
+    ///
+    /// The files on disk are never deleted: the entries move to the detached set (like an ejected
+    /// volume), so they can be restored by re-adding the root. The UI must confirm this action.
+    RemoveAssets {
+        assets: Vec<AssetId>,
+    },
+    /// Scores the catalog against one asset's visual vector (F5.4 "buscar similares").
+    ///
+    /// Only assets with a verified visual embedding are scored; the source asset is excluded from
+    /// the results. The outcome arrives as `SearchStarted`/`SearchFinished`, like any other search.
+    SearchSimilar {
+        asset: AssetId,
+        token: SearchToken,
+        limit: usize,
     },
     RenamePerson {
         person: PersonId,

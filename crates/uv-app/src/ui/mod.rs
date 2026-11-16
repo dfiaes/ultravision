@@ -14,7 +14,7 @@ use eframe::egui::{
 use flume::{Receiver, Sender};
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD,
-    Evidence, Moment, PersonId, SearchMode, SearchRequest, SearchToken, TsMs,
+    Evidence, Moment, PersonId, SearchMode, SearchRequest, SearchToken, TagId, TsMs,
 };
 
 use uv_ml::ExecutionProviderPreference;
@@ -497,6 +497,121 @@ enum ConfirmAction {
     EjectVolume {
         mount_path: PathBuf,
     },
+    /// F5.4: removes assets from the catalog (files stay on disk, entries become detached).
+    RemoveAssets {
+        ids: Vec<AssetId>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// F5.4 — card context menu and batch action bar
+// ---------------------------------------------------------------------------
+
+/// One item of the card context menu (F5.4).
+///
+/// The enum is intentionally free of UI state so the mapping to commands can be unit tested
+/// without an `egui` context. Destructive actions never expose a direct command: the UI must route
+/// them through [`PendingConfirmation`] first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardMenuAction {
+    Open,
+    ToggleFavorite,
+    SetRating(i32),
+    AddTag(TagId),
+    RemoveTag(TagId),
+    SearchSimilar,
+    RevealInExplorer,
+    CopyPath,
+    RemoveFromCatalog,
+}
+
+impl CardMenuAction {
+    /// `true` when the action changes data irreversibly and therefore needs confirmation.
+    pub fn is_destructive(self) -> bool {
+        matches!(self, Self::RemoveFromCatalog)
+    }
+
+    /// Command dispatched by a non-destructive, command-only menu item.
+    ///
+    /// `Open`, `SearchSimilar`, `RevealInExplorer`, `CopyPath` and `RemoveFromCatalog` are handled
+    /// by the UI (player modal, similarity search, shell, clipboard and confirmation), so they
+    /// return `None` here. Destructive actions must never return a command.
+    pub fn direct_command(self, asset: AssetId) -> Option<AppCommand> {
+        if self.is_destructive() {
+            return None;
+        }
+        match self {
+            Self::ToggleFavorite => Some(AppCommand::ToggleFavorite { asset }),
+            Self::SetRating(rating) => Some(AppCommand::SetRating { asset, rating }),
+            Self::AddTag(tag) => Some(AppCommand::TagAssets {
+                assets: vec![asset],
+                tag,
+            }),
+            Self::RemoveTag(tag) => Some(AppCommand::UntagAssets {
+                assets: vec![asset],
+                tag,
+            }),
+            Self::Open
+            | Self::SearchSimilar
+            | Self::RevealInExplorer
+            | Self::CopyPath
+            | Self::RemoveFromCatalog => None,
+        }
+    }
+}
+
+/// One item of the batch action bar shown while several assets are selected (F5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchAction {
+    Favorite,
+    Unfavorite,
+    SetRating(i32),
+    AddTag(TagId),
+    RemoveTag(TagId),
+    RemoveFromCatalog,
+}
+
+impl BatchAction {
+    /// `true` when the action changes data irreversibly and therefore needs confirmation.
+    pub fn is_destructive(self) -> bool {
+        matches!(self, Self::RemoveFromCatalog)
+    }
+
+    /// Command that applies this action to every id in `assets`.
+    ///
+    /// The same `assets` slice is used by every variant, which is what makes "lote aplica a todos
+    /// os ids" true by construction. Destructive actions return `None` (confirmation path).
+    pub fn command(self, assets: &[AssetId]) -> Option<AppCommand> {
+        if assets.is_empty() || self.is_destructive() {
+            return None;
+        }
+        let assets = assets.to_vec();
+        match self {
+            Self::Favorite => Some(AppCommand::SetFavoriteMany {
+                assets,
+                favorite: true,
+            }),
+            Self::Unfavorite => Some(AppCommand::SetFavoriteMany {
+                assets,
+                favorite: false,
+            }),
+            Self::SetRating(rating) => Some(AppCommand::SetRatingMany { assets, rating }),
+            Self::AddTag(tag) => Some(AppCommand::TagAssets { assets, tag }),
+            Self::RemoveTag(tag) => Some(AppCommand::UntagAssets { assets, tag }),
+            Self::RemoveFromCatalog => None,
+        }
+    }
+}
+
+/// The batch bar is only shown for a real multi-selection (F5.4).
+pub fn batch_bar_visible(selected: usize) -> bool {
+    selected >= 2
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CardContextMenu {
+    asset: AssetId,
+    pos: egui::Pos2,
 }
 
 pub struct UltraVisionGui {
@@ -547,8 +662,14 @@ pub struct UltraVisionGui {
     /// F4.6: live stage/rate/ETA of the running scan, mirrored from `UiSnapshot::progress`.
     scan_progress: ProgressView,
     toast_message: Option<(String, Instant)>,
+    /// F5.4: card whose context menu is open and where it was invoked.
+    context_menu: Option<CardContextMenu>,
+    /// F5.4: "buscar similares" result set currently shown in the grid.
+    similar_to: Option<AssetId>,
 
     tag_draft: String,
+    /// F5.4: text used by the batch bar to create/apply a new tag.
+    batch_tag_draft: String,
     person_rename_drafts: HashMap<PersonId, String>,
     people_search_filter: String,
     smart_folder_name_draft: String,
@@ -631,7 +752,10 @@ impl UltraVisionGui {
             pending_scroll_offset: None,
             scan_progress: ProgressView::default(),
             toast_message: None,
+            context_menu: None,
+            similar_to: None,
             tag_draft: String::new(),
+            batch_tag_draft: String::new(),
             person_rename_drafts: HashMap::new(),
             people_search_filter: String::new(),
             smart_folder_name_draft: String::new(),
@@ -656,6 +780,137 @@ impl UltraVisionGui {
 
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast_message = Some((msg.into(), Instant::now()));
+    }
+
+    /// Sets the same rating on the selection (F5.4).
+    fn set_rating_many(&mut self, assets: Vec<AssetId>, rating: i32) {
+        if assets.is_empty() {
+            return;
+        }
+        let _ = self.service.send(AppCommand::SetRatingMany {
+            assets,
+            rating: rating.clamp(0, 5),
+        });
+    }
+
+    /// Sets an explicit favorite state on the selection (F5.4).
+    fn set_favorite_many(&mut self, assets: Vec<AssetId>, favorite: bool) {
+        if assets.is_empty() {
+            return;
+        }
+        let _ = self
+            .service
+            .send(AppCommand::SetFavoriteMany { assets, favorite });
+    }
+
+    /// Toggles the favorite state: a fully favorite selection is cleared, anything else is set.
+    fn toggle_favorite_many(&mut self, assets: Vec<AssetId>) {
+        let all_favorite = assets
+            .iter()
+            .all(|id| self.find_asset(*id).is_some_and(|asset| asset.favorite));
+        self.set_favorite_many(assets, !all_favorite);
+    }
+
+    /// Adds one existing tag to the selection (F5.4).
+    fn add_tag_many(&mut self, assets: Vec<AssetId>, tag: TagId) {
+        if assets.is_empty() {
+            return;
+        }
+        let _ = self.service.send(AppCommand::TagAssets { assets, tag });
+    }
+
+    /// Creates the tag when needed and applies it to the selection (F5.4).
+    fn add_tag_by_name_many(&mut self, assets: Vec<AssetId>, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || assets.is_empty() {
+            return;
+        }
+        let existing = self
+            .snapshot
+            .tags
+            .iter()
+            .find(|(_, value)| value.eq_ignore_ascii_case(name))
+            .map(|(id, _)| *id);
+        let tag = if let Some(tag) = existing {
+            tag
+        } else {
+            let _ = self.service.send(AppCommand::CreateTag {
+                name: name.to_owned(),
+            });
+            // Commands are ordered: `CreateTag` runs before `TagAssets`, and the service assigns
+            // the next id, which is exactly what the snapshot predicts here.
+            self.snapshot.tags.keys().max().copied().unwrap_or(0) + 1
+        };
+        self.add_tag_many(assets, tag);
+    }
+
+    /// Removes one tag from the selection (F5.4).
+    fn remove_tag_many(&mut self, assets: Vec<AssetId>, tag: TagId) {
+        if assets.is_empty() {
+            return;
+        }
+        let _ = self.service.send(AppCommand::UntagAssets { assets, tag });
+    }
+
+    /// Destructive catalog removal always goes through the confirmation modal (F5.4).
+    fn remove_assets_with_confirmation(&mut self, ids: Vec<AssetId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let first_name = self
+            .find_asset(ids[0])
+            .map(|asset| asset.file_name.clone())
+            .unwrap_or_else(|| format!("mídia {}", ids[0]));
+        let message = if ids.len() == 1 {
+            format!(
+                "Remover \"{first_name}\" do catálogo? O arquivo original NÃO será apagado; a entrada fica destacada e pode ser restaurada reanexando a pasta."
+            )
+        } else {
+            format!(
+                "Remover {} mídias do catálogo? Os arquivos originais NÃO serão apagados; as entradas ficam destacadas e podem ser restauradas reanexando a pasta.",
+                ids.len()
+            )
+        };
+        self.request_confirmation(PendingConfirmation {
+            title: "Remover do catálogo".into(),
+            message,
+            confirm_label: "Remover".into(),
+            action: ConfirmAction::RemoveAssets { ids },
+        });
+    }
+
+    /// F5.4: scores the catalog against one asset's visual vector.
+    fn trigger_similar_search(&mut self, asset: &CatalogAsset) {
+        if let Some(previous) = self.search_state.active_token {
+            let _ = self
+                .service
+                .send(AppCommand::CancelSearch { token: previous });
+        }
+        if self.sort_before_search.is_none() && self.sort_by != SortBy::Relevance {
+            self.sort_before_search = Some((self.sort_by, self.sort_order));
+            self.sort_by = SortBy::Relevance;
+            self.sort_order = SortOrder::Desc;
+        }
+        let token = SearchToken(self.search_state.next_token);
+        self.search_state.next_token += 1;
+        self.search_state.active_token = Some(token);
+        self.search_state.in_flight = true;
+        self.search_state.took_ms = None;
+        self.search_state.hits_by_asset.clear();
+        self.search_state.ordered_ids.clear();
+        self.active_custom_tag = None;
+        self.custom_tag_vector_count = 0;
+        self.custom_tag_total = 0;
+        self.similar_to = Some(asset.id);
+        let _ = self.service.send(AppCommand::SearchSimilar {
+            asset: asset.id,
+            token,
+            limit: 200,
+        });
+        self.set_toast(format!(
+            "Buscando mídias similares a \"{}\"...",
+            asset.file_name
+        ));
     }
 
     fn set_watch_directories_auto(&mut self, enabled: bool) {
@@ -696,6 +951,8 @@ impl UltraVisionGui {
                     self.paged_signature = None;
                     self.scan_progress = ProgressView::default();
                     self.thumb_pool.clear();
+                    self.similar_to = None;
+                    self.context_menu = None;
                     self.set_toast(format!(
                         "Biblioteca carregada ({} mídias).",
                         counts.total_assets
@@ -832,8 +1089,10 @@ impl UltraVisionGui {
     fn trigger_search(&mut self) {
         self.search_pending_since = None;
         self.last_dispatched_query = self.search_query.clone();
-        // A real text search supersedes the custom-tag saved query (F3.4).
+        // A real text search supersedes the custom-tag saved query and the similar-assets view
+        // (F3.4/F5.4).
         self.active_custom_tag = None;
+        self.similar_to = None;
         self.custom_tag_vector_count = 0;
         self.custom_tag_total = 0;
         let trimmed = self.search_query.trim();
@@ -903,8 +1162,9 @@ impl UltraVisionGui {
     fn filtered_assets(&self) -> Vec<&CatalogAsset> {
         // A custom tag is rendered as an active query too: its hits live in `search_state`
         // (ordered by visual score) but no real tag or filter was changed (F3.4).
-        let active_search =
-            !self.search_query.trim().is_empty() || self.active_custom_tag.is_some();
+        let active_search = !self.search_query.trim().is_empty()
+            || self.active_custom_tag.is_some()
+            || self.similar_to.is_some();
         // F2.5: in DB mode the grid is served by the keyset pages already loaded. An active
         // search still resolves against the full catalog (F2.6 will page search results too), so
         // it falls back to `assets`.
@@ -930,7 +1190,9 @@ impl UltraVisionGui {
                 .filter_map(|id| by_id.get(id).copied())
                 .collect()
         } else if active_search
-            && (!self.search_state.in_flight || self.active_custom_tag.is_some())
+            && (!self.search_state.in_flight
+                || self.active_custom_tag.is_some()
+                || self.similar_to.is_some())
         {
             // A custom tag starts empty (and shows its "scoring" state) instead of flashing the
             // whole library while the visual score runs (F3.4).
@@ -1129,6 +1391,7 @@ impl UltraVisionGui {
             || self.active_person_filter.is_some()
             || self.active_smart_folder.is_some()
             || self.active_custom_tag.is_some()
+            || self.similar_to.is_some()
     }
 
     fn clear_all_filters(&mut self) {
@@ -1409,7 +1672,9 @@ impl UltraVisionGui {
             self.focus_search_requested = true;
         }
         if esc {
-            if self.palette.open {
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+            } else if self.palette.open {
                 self.palette.open = false;
             } else if self.player_modal.is_some() {
                 self.player_modal = None;
@@ -2130,6 +2395,28 @@ impl UltraVisionGui {
                         }
                     });
                 }
+                if let Some(source) = self.similar_to {
+                    ui.separator();
+                    let name = self
+                        .find_asset(source)
+                        .map(|asset| asset.file_name.clone())
+                        .unwrap_or_else(|| format!("mídia {source}"));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Similares a: {name}"))
+                                .small()
+                                .color(theme.colors.accent),
+                        );
+                        if ui
+                            .small_button("✖")
+                            .on_hover_text("Sair da busca por similares")
+                            .clicked()
+                        {
+                            self.similar_to = None;
+                            self.search_state = SearchResultsState::default();
+                        }
+                    });
+                }
             });
     }
 
@@ -2255,17 +2542,12 @@ impl UltraVisionGui {
                                 .clicked()
                             {
                                 let next = if asset.rating == star { 0 } else { star };
-                                let _ = self.service.send(AppCommand::SetRating {
-                                    asset: asset.id,
-                                    rating: next,
-                                });
+                                self.set_rating_many(vec![asset.id], next);
                             }
                         }
                         let fav_txt = if asset.favorite { "⭐ Favorito" } else { "☆ Favoritar" };
                         if ui.button(fav_txt).clicked() {
-                            let _ = self
-                                .service
-                                .send(AppCommand::ToggleFavorite { asset: asset.id });
+                            self.toggle_favorite_many(vec![asset.id]);
                         }
                     });
 
@@ -2391,27 +2673,7 @@ impl UltraVisionGui {
                         );
                         if ui.button("➕ Tag").clicked() && !self.tag_draft.trim().is_empty() {
                             let tag_name = self.tag_draft.trim().to_owned();
-                            let _ = self.service.send(AppCommand::CreateTag {
-                                name: tag_name.clone(),
-                            });
-                            // Also bind immediately if tag id already exists, or next sync.
-                            if let Some((&tid, _)) = self
-                                .snapshot
-                                .tags
-                                .iter()
-                                .find(|(_, v)| v.eq_ignore_ascii_case(&tag_name))
-                            {
-                                let _ = self.service.send(AppCommand::TagAssets {
-                                    assets: vec![asset.id],
-                                    tag: tid,
-                                });
-                            } else {
-                                let next_tid = self.snapshot.tags.keys().max().copied().unwrap_or(0) + 1;
-                                let _ = self.service.send(AppCommand::TagAssets {
-                                    assets: vec![asset.id],
-                                    tag: next_tid,
-                                });
-                            }
+                            self.add_tag_by_name_many(vec![asset.id], &tag_name);
                             self.tag_draft.clear();
                         }
                     });
@@ -2952,9 +3214,7 @@ impl UltraVisionGui {
                 false,
             ) && let Some(asset) = items.get(index)
             {
-                let _ = self
-                    .service
-                    .send(AppCommand::ToggleFavorite { asset: asset.id });
+                self.toggle_favorite_many(vec![asset.id]);
             }
             return;
         }
@@ -2984,10 +3244,7 @@ impl UltraVisionGui {
                 )
                 && let Some(asset) = items.get(index)
             {
-                let _ = self.service.send(AppCommand::SetRating {
-                    asset: asset.id,
-                    rating: i32::from(rating),
-                });
+                self.set_rating_many(vec![asset.id], i32::from(rating));
                 return;
             }
         }
@@ -3033,6 +3290,265 @@ impl UltraVisionGui {
         }
     }
 
+    /// F5.4: batch action bar for a real multi-selection.
+    fn render_batch_bar(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
+        let ids: Vec<AssetId> = self.selected_assets.iter().copied().collect();
+        let count = ids.len();
+        let tags: Vec<(TagId, String)> = {
+            let mut tags: Vec<(TagId, String)> = self
+                .snapshot
+                .tags
+                .iter()
+                .map(|(id, name)| (*id, name.clone()))
+                .collect();
+            tags.sort_by_key(|a| a.1.to_lowercase());
+            tags
+        };
+        egui::Frame::group(ui.style())
+            .fill(theme.colors.surface)
+            .stroke(Stroke::new(1.5_f32, theme.colors.accent))
+            .corner_radius(theme.radii.card())
+            .inner_margin(theme.spacing.sm)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("🗂 {count} selecionados"))
+                            .strong()
+                            .color(theme.colors.accent),
+                    );
+                    ui.separator();
+                    if ui
+                        .button("⭐ Favoritar")
+                        .on_hover_text("Marcar todas as mídias selecionadas como favoritas")
+                        .clicked()
+                    {
+                        self.set_favorite_many(ids.clone(), true);
+                    }
+                    if ui
+                        .button("☆ Desfavoritar")
+                        .on_hover_text("Desmarcar todas as mídias selecionadas como favoritas")
+                        .clicked()
+                    {
+                        self.set_favorite_many(ids.clone(), false);
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Nota:").small().color(theme.colors.text_muted));
+                    for rating in 0..=5 {
+                        if ui
+                            .small_button(if rating == 0 {
+                                "0".to_owned()
+                            } else {
+                                format!("{rating}★")
+                            })
+                            .on_hover_text(format!("Aplicar nota {rating} a todas as mídias selecionadas"))
+                            .clicked()
+                        {
+                            self.set_rating_many(ids.clone(), rating);
+                        }
+                    }
+                    ui.separator();
+                    egui::ComboBox::from_id_salt("uv_batch_tag_combo")
+                        .selected_text("🏷 Aplicar tag...")
+                        .show_ui(ui, |ui| {
+                            for (tag, name) in &tags {
+                                if ui.selectable_label(false, format!("#{name}")).clicked() {
+                                    self.add_tag_many(ids.clone(), *tag);
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("uv_batch_untag_combo")
+                        .selected_text("🚫 Remover tag...")
+                        .show_ui(ui, |ui| {
+                            for (tag, name) in &tags {
+                                if ui.selectable_label(false, format!("#{name}")).clicked() {
+                                    self.remove_tag_many(ids.clone(), *tag);
+                                }
+                            }
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.batch_tag_draft)
+                            .hint_text("Nova tag em lote...")
+                            .desired_width(140.0),
+                    );
+                    if ui.small_button("➕").clicked() && !self.batch_tag_draft.trim().is_empty() {
+                        let name = self.batch_tag_draft.trim().to_owned();
+                        self.add_tag_by_name_many(ids.clone(), &name);
+                        self.batch_tag_draft.clear();
+                    }
+                    ui.separator();
+                    if ui
+                        .button("🗑 Remover do catálogo")
+                        .on_hover_text("Remove as entradas do catálogo; os arquivos originais NÃO são apagados")
+                        .clicked()
+                        && BatchAction::RemoveFromCatalog.is_destructive()
+                    {
+                        self.remove_assets_with_confirmation(ids.clone());
+                    }
+                    if ui
+                        .small_button("✖ Limpar seleção")
+                        .on_hover_text("Desmarcar todas as mídias")
+                        .clicked()
+                    {
+                        self.selected_assets.clear();
+                        self.primary_selected = None;
+                        self.selection_anchor = None;
+                    }
+                });
+            });
+    }
+
+    /// F5.4: context menu opened by right-clicking a card or list row.
+    fn render_card_context_menu(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.context_menu.clone() else {
+            return;
+        };
+        let Some(asset) = self.find_asset(menu.asset).cloned() else {
+            self.context_menu = None;
+            return;
+        };
+        let theme = self.theme;
+        let mut tags: Vec<(TagId, String)> = self
+            .snapshot
+            .tags
+            .iter()
+            .map(|(id, name)| (*id, name.clone()))
+            .collect();
+        tags.sort_by_key(|a| a.1.to_lowercase());
+        let mut action: Option<CardMenuAction> = None;
+        let area = egui::Area::new(egui::Id::new("uv_card_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu.pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(250.0);
+                    ui.label(RichText::new(&asset.file_name).strong().small());
+                    ui.separator();
+                    if ui.button("🔍 Abrir").clicked() {
+                        action = Some(CardMenuAction::Open);
+                    }
+                    let favorite_label = if asset.favorite {
+                        "⭐ Desfavoritar"
+                    } else {
+                        "☆ Favoritar"
+                    };
+                    if ui.button(favorite_label).clicked() {
+                        action = Some(CardMenuAction::ToggleFavorite);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Nota:").small());
+                        for rating in 0..=5 {
+                            let label = if rating == 0 {
+                                "0".to_owned()
+                            } else {
+                                format!("{rating}★")
+                            };
+                            if ui.selectable_label(asset.rating == rating, label).clicked() {
+                                action = Some(CardMenuAction::SetRating(rating));
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.menu_button("🏷 Adicionar tag", |ui| {
+                        if tags.is_empty() {
+                            ui.label(
+                                RichText::new("Nenhuma tag no catálogo")
+                                    .small()
+                                    .color(theme.colors.text_muted),
+                            );
+                        }
+                        for (tag, name) in &tags {
+                            if ui.selectable_label(false, format!("#{name}")).clicked() {
+                                action = Some(CardMenuAction::AddTag(*tag));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.menu_button("🚫 Remover tag", |ui| {
+                        let mut asset_tags: Vec<(TagId, String)> = asset
+                            .tags
+                            .iter()
+                            .filter_map(|tag| {
+                                self.snapshot.tags.get(tag).map(|name| (*tag, name.clone()))
+                            })
+                            .collect();
+                        asset_tags.sort_by_key(|a| a.1.to_lowercase());
+                        if asset_tags.is_empty() {
+                            ui.label(
+                                RichText::new("A mídia não tem tags")
+                                    .small()
+                                    .color(theme.colors.text_muted),
+                            );
+                        }
+                        for (tag, name) in &asset_tags {
+                            if ui.selectable_label(false, format!("#{name}")).clicked() {
+                                action = Some(CardMenuAction::RemoveTag(*tag));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("🔎 Buscar similares").clicked() {
+                        action = Some(CardMenuAction::SearchSimilar);
+                    }
+                    if ui.button("📁 Revelar no Explorer").clicked() {
+                        action = Some(CardMenuAction::RevealInExplorer);
+                    }
+                    if ui.button("📋 Copiar caminho").clicked() {
+                        action = Some(CardMenuAction::CopyPath);
+                    }
+                    ui.separator();
+                    if ui.button("🗑 Remover do catálogo...").clicked() {
+                        action = Some(CardMenuAction::RemoveFromCatalog);
+                    }
+                });
+            });
+        let mut close =
+            ctx.input(|input| input.pointer.any_click()) && !area.response.contains_pointer();
+        if let Some(action) = action {
+            close = true;
+            self.apply_card_menu_action(&asset, action, ctx);
+        }
+        if close {
+            self.context_menu = None;
+        }
+    }
+
+    fn apply_card_menu_action(
+        &mut self,
+        asset: &CatalogAsset,
+        action: CardMenuAction,
+        ctx: &egui::Context,
+    ) {
+        match action {
+            CardMenuAction::Open => {
+                let jump = self
+                    .search_state
+                    .hits_by_asset
+                    .get(&asset.id)
+                    .and_then(|moment| moment.start_ms);
+                self.open_player_modal(asset, jump);
+            }
+            CardMenuAction::ToggleFavorite => self.toggle_favorite_many(vec![asset.id]),
+            CardMenuAction::SetRating(rating) => self.set_rating_many(vec![asset.id], rating),
+            CardMenuAction::AddTag(tag) => self.add_tag_many(vec![asset.id], tag),
+            CardMenuAction::RemoveTag(tag) => self.remove_tag_many(vec![asset.id], tag),
+            CardMenuAction::SearchSimilar => self.trigger_similar_search(asset),
+            CardMenuAction::RevealInExplorer => {
+                let _ = self.service.show_in_explorer(&asset.path);
+                self.set_toast(format!("Abrindo {} no Explorer.", asset.file_name));
+            }
+            CardMenuAction::CopyPath => {
+                let path = display_clean_path(&asset.path);
+                ctx.copy_text(path.clone());
+                self.set_toast(format!("Caminho copiado: {path}"));
+            }
+            CardMenuAction::RemoveFromCatalog => {
+                self.remove_assets_with_confirmation(vec![asset.id]);
+            }
+        }
+    }
+
     fn render_virtual_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         // F2.5: a library/filter/search change restarts the keyset paging.
         self.sync_paged_filter();
@@ -3050,18 +3566,27 @@ impl UltraVisionGui {
             }
         }
 
+        // F5.4: the batch bar is rendered above the grid and only while a real multi-selection
+        // exists. It reserves its own height, so the grid never scrolls underneath it.
+        if batch_bar_visible(self.selected_assets.len()) {
+            self.render_batch_bar(ui);
+            ui.add_space(4.0);
+        }
+
         // Reserve a strip for the "Carregar mais" button so it never overlaps the grid.
         let paging_footer = self.snapshot.paging_active
             && self.snapshot.page_has_more
             && self.search_query.trim().is_empty()
-            && self.active_custom_tag.is_none();
+            && self.active_custom_tag.is_none()
+            && self.similar_to.is_none();
         let footer_height = if paging_footer { 40.0 } else { 0.0 };
         let grid_height = (ui.available_height() - footer_height).max(80.0);
 
         let items: Vec<CatalogAsset> = self.filtered_assets().into_iter().cloned().collect();
         if items.is_empty() {
-            let active_search =
-                !self.search_query.trim().is_empty() || self.active_custom_tag.is_some();
+            let active_search = !self.search_query.trim().is_empty()
+                || self.active_custom_tag.is_some()
+                || self.similar_to.is_some();
             let custom_tag = self.active_custom_tag.clone();
             ui.vertical_centered(|ui| {
                 ui.add_space(90.0);
@@ -3350,6 +3875,16 @@ impl UltraVisionGui {
                             });
 
                         let row_resp = frame_resp.response.interact(egui::Sense::click());
+                        if row_resp.secondary_clicked() {
+                            let pos = row_resp
+                                .interact_pointer_pos()
+                                .or_else(|| ctx.input(|i| i.pointer.hover_pos()))
+                                .unwrap_or(row_resp.rect.left_top());
+                            self.context_menu = Some(CardContextMenu {
+                                asset: asset.id,
+                                pos,
+                            });
+                        }
                         if row_resp.clicked() {
                             let (ctrl, shift) =
                                 ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
@@ -3581,12 +4116,20 @@ impl UltraVisionGui {
                                         hit_test_card(pos.x, pos.y, &regions)
                                     })
                                 });
+                                if card_resp.secondary_clicked() {
+                                    let pos = card_resp
+                                        .interact_pointer_pos()
+                                        .or_else(|| ctx.input(|i| i.pointer.hover_pos()))
+                                        .unwrap_or(card_resp.rect.left_top());
+                                    self.context_menu = Some(CardContextMenu {
+                                        asset: asset.id,
+                                        pos,
+                                    });
+                                }
                                 if card_resp.clicked() || card_resp.double_clicked() {
                                     match hit {
                                         CardHit::Favorite => {
-                                            let _ = self.service.send(AppCommand::ToggleFavorite {
-                                                asset: asset.id,
-                                            });
+                                            self.toggle_favorite_many(vec![asset.id]);
                                         }
                                         CardHit::ToggleSelection => {
                                             self.toggle_asset_selection(asset, flat_idx);
@@ -3779,12 +4322,20 @@ impl UltraVisionGui {
                                         hit_test_card(pos.x, pos.y, &regions)
                                     })
                                 });
+                                if card_resp.secondary_clicked() {
+                                    let pos = card_resp
+                                        .interact_pointer_pos()
+                                        .or_else(|| ctx.input(|i| i.pointer.hover_pos()))
+                                        .unwrap_or(card_resp.rect.left_top());
+                                    self.context_menu = Some(CardContextMenu {
+                                        asset: asset.id,
+                                        pos,
+                                    });
+                                }
                                 if card_resp.clicked() || card_resp.double_clicked() {
                                     match hit {
                                         CardHit::Favorite => {
-                                            let _ = self.service.send(AppCommand::ToggleFavorite {
-                                                asset: asset.id,
-                                            });
+                                            self.toggle_favorite_many(vec![asset.id]);
                                         }
                                         CardHit::ToggleSelection => {
                                             self.toggle_asset_selection(asset, flat_idx);
@@ -6121,6 +6672,23 @@ impl UltraVisionGui {
                     display_clean_path(&mount_path)
                 ));
             }
+            ConfirmAction::RemoveAssets { ids } => {
+                let count = ids.len();
+                let removed: HashSet<AssetId> = ids.iter().copied().collect();
+                let _ = self.service.send(AppCommand::RemoveAssets {
+                    assets: ids.clone(),
+                });
+                self.selected_assets.retain(|id| !removed.contains(id));
+                if self
+                    .primary_selected
+                    .is_some_and(|id| removed.contains(&id))
+                {
+                    self.primary_selected = None;
+                }
+                self.set_toast(format!(
+                    "{count} mídia(s) removida(s) do catálogo (arquivos preservados)."
+                ));
+            }
         }
     }
 
@@ -6185,6 +6753,7 @@ impl eframe::App for UltraVisionGui {
         self.render_right_inspector(ctx);
         self.render_bottom_bar(ctx);
         self.render_central(ctx);
+        self.render_card_context_menu(ctx);
         self.render_player_modal(ctx);
         self.render_command_palette(ctx);
         self.render_confirmation_modal(ctx);
@@ -6427,5 +6996,108 @@ mod tests {
         let line = empty.progress.summary_line();
         assert!(line.contains("0/0"), "{line}");
         assert!(line.contains("calculando…"), "{line}");
+    }
+
+    // -----------------------------------------------------------------------
+    // F5.4 — context menu and batch action bar
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn card_menu_maps_to_the_expected_commands() {
+        assert_eq!(
+            CardMenuAction::SetRating(4).direct_command(7),
+            Some(AppCommand::SetRating {
+                asset: 7,
+                rating: 4
+            })
+        );
+        assert_eq!(
+            CardMenuAction::ToggleFavorite.direct_command(7),
+            Some(AppCommand::ToggleFavorite { asset: 7 })
+        );
+        assert_eq!(
+            CardMenuAction::AddTag(3).direct_command(7),
+            Some(AppCommand::TagAssets {
+                assets: vec![7],
+                tag: 3
+            })
+        );
+        assert_eq!(
+            CardMenuAction::RemoveTag(3).direct_command(7),
+            Some(AppCommand::UntagAssets {
+                assets: vec![7],
+                tag: 3
+            })
+        );
+        // UI-owned actions have no direct command.
+        for action in [
+            CardMenuAction::Open,
+            CardMenuAction::SearchSimilar,
+            CardMenuAction::RevealInExplorer,
+            CardMenuAction::CopyPath,
+        ] {
+            assert!(action.direct_command(7).is_none(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn destructive_actions_never_expose_a_direct_command() {
+        assert!(CardMenuAction::RemoveFromCatalog.is_destructive());
+        assert!(
+            CardMenuAction::RemoveFromCatalog
+                .direct_command(7)
+                .is_none()
+        );
+        assert!(BatchAction::RemoveFromCatalog.is_destructive());
+        assert!(BatchAction::RemoveFromCatalog.command(&[1, 2]).is_none());
+    }
+
+    #[test]
+    fn batch_commands_apply_to_every_selected_id() {
+        let ids = vec![11, 12, 13];
+        assert_eq!(
+            BatchAction::Favorite.command(&ids),
+            Some(AppCommand::SetFavoriteMany {
+                assets: ids.clone(),
+                favorite: true
+            })
+        );
+        assert_eq!(
+            BatchAction::Unfavorite.command(&ids),
+            Some(AppCommand::SetFavoriteMany {
+                assets: ids.clone(),
+                favorite: false
+            })
+        );
+        assert_eq!(
+            BatchAction::SetRating(3).command(&ids),
+            Some(AppCommand::SetRatingMany {
+                assets: ids.clone(),
+                rating: 3
+            })
+        );
+        assert_eq!(
+            BatchAction::AddTag(5).command(&ids),
+            Some(AppCommand::TagAssets {
+                assets: ids.clone(),
+                tag: 5
+            })
+        );
+        assert_eq!(
+            BatchAction::RemoveTag(5).command(&ids),
+            Some(AppCommand::UntagAssets {
+                assets: ids.clone(),
+                tag: 5
+            })
+        );
+        assert!(BatchAction::Favorite.command(&[]).is_none());
+    }
+
+    #[test]
+    fn batch_bar_only_appears_with_a_real_multi_selection() {
+        assert!(!batch_bar_visible(0));
+        assert!(!batch_bar_visible(1));
+        assert!(batch_bar_visible(2));
+        assert!(batch_bar_visible(10));
     }
 }

@@ -2756,9 +2756,20 @@ impl ServiceActor {
             } => self.load_asset_page(library, filter, cursor, limit),
             AppCommand::OpenAsset { asset, ts_ms } => self.open_asset(asset, ts_ms),
             AppCommand::SetRating { asset, rating } => self.set_rating(asset, rating),
+            AppCommand::SetRatingMany { assets, rating } => self.set_rating_many(&assets, rating),
             AppCommand::ToggleFavorite { asset } => self.toggle_favorite(asset),
+            AppCommand::SetFavoriteMany { assets, favorite } => {
+                self.set_favorite_many(&assets, favorite)
+            }
             AppCommand::CreateTag { name } => self.create_tag(&name),
             AppCommand::TagAssets { assets, tag } => self.tag_assets(&assets, tag),
+            AppCommand::UntagAssets { assets, tag } => self.untag_assets(&assets, tag),
+            AppCommand::RemoveAssets { assets } => self.remove_assets(&assets),
+            AppCommand::SearchSimilar {
+                asset,
+                token,
+                limit,
+            } => self.search_similar(asset, token, limit),
             AppCommand::RenamePerson { person, name } => self.rename_person(person, &name),
             AppCommand::RejectFace { face, person } => self.reject_face(face, person),
             AppCommand::MergePeople { target, sources } => self.merge_people(target, sources),
@@ -5596,6 +5607,98 @@ impl ServiceActor {
         Ok(())
     }
 
+    /// Scores the catalog against one asset's visual vector (F5.4 "buscar similares").
+    ///
+    /// This is a pure catalog operation: it never calls the search orchestrator and never
+    /// reindexes. Only assets with a verified visual embedding (`stages.visual_embedding` done)
+    /// and a vector of the same dimension are scored, so legacy/unverified artifacts cannot fake a
+    /// match (D14). The source asset is excluded from the results.
+    fn search_similar(
+        &mut self,
+        asset: AssetId,
+        token: SearchToken,
+        limit: usize,
+    ) -> Result<(), UvError> {
+        let started = Instant::now();
+        self.emit(AppEvent::SearchStarted { token });
+        let limit = limit.clamp(1, CUSTOM_TAG_LIMIT_MAX);
+        let Some(cat) = self.catalog.as_ref() else {
+            self.emit(AppEvent::SearchFinished {
+                token,
+                items: Vec::new(),
+                took_ms: 0,
+                channels: ChannelStats::default(),
+            });
+            return Ok(());
+        };
+        let Some(source) = cat.assets.iter().find(|entry| entry.id == asset) else {
+            self.emit(AppEvent::Error {
+                message: format!("Buscar similares: mídia {asset} não está no catálogo."),
+            });
+            self.emit(AppEvent::SearchFinished {
+                token,
+                items: Vec::new(),
+                took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                channels: ChannelStats::default(),
+            });
+            return Ok(());
+        };
+        let query = source
+            .visual_vec_f32
+            .as_deref()
+            .filter(|vector| !vector.is_empty() && source.stages.visual_embedding.is_done());
+
+        let mut scored: Vec<(&CatalogAsset, f32)> = Vec::new();
+        if let Some(query) = query {
+            for candidate in cat.assets.iter() {
+                if candidate.id == asset || !candidate.stages.visual_embedding.is_done() {
+                    continue;
+                }
+                let Some(vector) = candidate.visual_vec_f32.as_deref() else {
+                    continue;
+                };
+                if vector.len() != query.len() {
+                    continue;
+                }
+                if let Ok(score) = cosine_similarity_f32(query, vector) {
+                    scored.push((candidate, score));
+                }
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        let visual_hits = scored.len();
+        let items: Vec<Moment> = scored
+            .into_iter()
+            .take(limit)
+            .map(|(candidate, score)| Moment {
+                asset: candidate.id,
+                kind: candidate.kind,
+                start_ms: None,
+                end_ms: None,
+                score,
+                evidence: vec![Evidence::Visual {
+                    score,
+                    scene: None,
+                    ts_ms: None,
+                }],
+                thumbnail: candidate
+                    .thumb_256_path
+                    .clone()
+                    .or_else(|| candidate.thumb_1024_path.clone()),
+            })
+            .collect();
+        self.emit(AppEvent::SearchFinished {
+            token,
+            items,
+            took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            channels: ChannelStats {
+                visual_hits,
+                ..ChannelStats::default()
+            },
+        });
+        Ok(())
+    }
+
     fn open_asset(&mut self, asset: AssetId, _ts_ms: Option<TsMs>) -> Result<(), UvError> {
         let Some(cat) = &self.catalog else {
             return Err(UvError::InvalidInput("no library open".to_owned()));
@@ -5680,6 +5783,124 @@ impl ServiceActor {
         self.refresh_paged_assets(Some(&updated));
         self.sync_snapshot();
         for aid in updated {
+            self.emit(AppEvent::AssetUpdated { asset: aid });
+        }
+        Ok(())
+    }
+
+    /// Sets the same rating on many assets with one persistence pass (F5.4).
+    fn set_rating_many(&mut self, assets: &[AssetId], rating: i32) -> Result<(), UvError> {
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let rating = rating.clamp(0, 5);
+        let mut updated = Vec::new();
+        for asset_id in assets {
+            if let Some(entry) = cat.assets.iter_mut().find(|a| a.id == *asset_id)
+                && entry.rating != rating
+            {
+                entry.rating = rating;
+                updated.push(*asset_id);
+            }
+        }
+        if updated.is_empty() {
+            return Ok(());
+        }
+        self.persist_assets(&updated)?;
+        self.refresh_paged_assets(Some(&updated));
+        self.sync_snapshot();
+        for aid in updated {
+            self.emit(AppEvent::AssetUpdated { asset: aid });
+        }
+        Ok(())
+    }
+
+    /// Sets an explicit favorite state on many assets (F5.4/F5.5).
+    fn set_favorite_many(&mut self, assets: &[AssetId], favorite: bool) -> Result<(), UvError> {
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let mut updated = Vec::new();
+        for asset_id in assets {
+            if let Some(entry) = cat.assets.iter_mut().find(|a| a.id == *asset_id)
+                && entry.favorite != favorite
+            {
+                entry.favorite = favorite;
+                updated.push(*asset_id);
+            }
+        }
+        if updated.is_empty() {
+            return Ok(());
+        }
+        self.persist_assets(&updated)?;
+        self.refresh_paged_assets(Some(&updated));
+        self.sync_snapshot();
+        for aid in updated {
+            self.emit(AppEvent::AssetUpdated { asset: aid });
+        }
+        Ok(())
+    }
+
+    /// Removes one tag from many assets (F5.4/F5.5).
+    fn untag_assets(&mut self, assets: &[AssetId], tag: TagId) -> Result<(), UvError> {
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let mut updated = Vec::new();
+        for asset_id in assets {
+            if let Some(entry) = cat.assets.iter_mut().find(|a| a.id == *asset_id)
+                && entry.tags.contains(&tag)
+            {
+                entry.tags.retain(|t| *t != tag);
+                rebuild_text_blob(entry, &cat.tags, &cat.people);
+                updated.push(*asset_id);
+            }
+        }
+        if updated.is_empty() {
+            return Ok(());
+        }
+        self.persist_assets(&updated)?;
+        self.refresh_paged_assets(Some(&updated));
+        self.sync_snapshot();
+        for aid in updated {
+            self.emit(AppEvent::AssetUpdated { asset: aid });
+        }
+        Ok(())
+    }
+
+    /// Moves assets out of the visible catalog without deleting the files (F5.4).
+    ///
+    /// The entries join `detached_assets`, exactly like an ejected volume, so re-adding the root
+    /// restores them. The caller (UI) is responsible for confirming the destructive action.
+    fn remove_assets(&mut self, assets: &[AssetId]) -> Result<(), UvError> {
+        let Some(cat) = self.catalog.as_mut() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        let wanted: HashSet<AssetId> = assets.iter().copied().collect();
+        let removed: Vec<AssetId> = cat
+            .assets
+            .iter()
+            .filter(|asset| wanted.contains(&asset.id))
+            .map(|asset| asset.id)
+            .collect();
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let removed_set: HashSet<AssetId> = removed.iter().copied().collect();
+        move_assets_to_detached(&mut cat.assets, &mut cat.detached_assets, |asset| {
+            removed_set.contains(&asset.id)
+        });
+        self.persist_assets(&removed)?;
+        {
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snap.paged_assets
+                .retain(|asset| !removed_set.contains(&asset.id));
+        }
+        self.sync_snapshot();
+        for aid in removed {
             self.emit(AppEvent::AssetUpdated { asset: aid });
         }
         Ok(())
