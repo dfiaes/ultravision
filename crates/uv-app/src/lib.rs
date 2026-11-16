@@ -4,6 +4,7 @@
 //! SQLite access (`uv-db`/`rusqlite`) is confined to `service/**` (ADR-0003); no UI module imports
 //! it or writes SQL.
 
+pub mod audio_out;
 pub mod grid;
 pub mod player;
 pub mod review;

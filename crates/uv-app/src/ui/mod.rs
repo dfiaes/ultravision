@@ -23,7 +23,7 @@ use crate::grid::{
     CommandPalette, MAX_ZOOM_PX, MIN_ZOOM_PX, SortBy, SortOrder, ViewMode, ZoomScale,
     calculate_photo_display_size, clamp_photo_zoom, clamp_zoom_px, should_use_high_res_thumb,
 };
-use crate::player::{MomentMarker, VideoPlayerController};
+use crate::player::{MomentMarker, VideoPlayerController, active_segment_index};
 use crate::review::{EvalReviewSet, MAX_GRADE, grade_label};
 use crate::service::{
     ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, ModelInventoryItem,
@@ -369,6 +369,14 @@ struct PlayerModalState {
     zoom_factor: f32,
     is_maximized: bool,
     status_note: Option<String>,
+    /// F5.11: transcript segment highlighted last frame, so the list only auto-scrolls on change.
+    last_active_segment: Option<usize>,
+}
+
+/// F5.11: explains the silent fallback when no audio output device could be opened.
+fn audio_output_note(ctrl: &VideoPlayerController) -> Option<&'static str> {
+    (ctrl.audio_backend() == "null")
+        .then_some("Áudio indisponível (nenhum dispositivo de saída): reproduzindo em silêncio.")
 }
 
 struct SearchResultsState {
@@ -1111,6 +1119,14 @@ impl UltraVisionGui {
                 }
             }
         }
+        if let Some(ctrl) = &controller
+            && let Some(note) = audio_output_note(ctrl)
+        {
+            status_note = Some(match status_note {
+                Some(existing) => format!("{existing} · {note}"),
+                None => note.to_owned(),
+            });
+        }
 
         self.player_modal = Some(PlayerModalState {
             asset_id: asset.id,
@@ -1122,6 +1138,7 @@ impl UltraVisionGui {
             zoom_factor: 0.0,
             is_maximized: false,
             status_note,
+            last_active_segment: None,
         });
     }
 
@@ -1132,6 +1149,7 @@ impl UltraVisionGui {
         modal.last_frame_ts = -1;
         modal.last_tick = Instant::now();
         modal.status_note = None;
+        modal.last_active_segment = None;
 
         let mut markers = Vec::new();
         for sc in &next_asset.scenes {
@@ -1185,6 +1203,14 @@ impl UltraVisionGui {
             }
         } else {
             modal.controller = None;
+        }
+        if let Some(ctrl) = &modal.controller
+            && let Some(note) = audio_output_note(ctrl)
+        {
+            modal.status_note = Some(match modal.status_note.take() {
+                Some(existing) => format!("{existing} · {note}"),
+                None => note.to_owned(),
+            });
         }
     }
 
@@ -5188,6 +5214,27 @@ impl UltraVisionGui {
                             if ui.button("Limpar A/B").clicked() {
                                 ctrl.set_ab_loop(None, None);
                             }
+                            ui.separator();
+                            // F5.11: volume lives on the controller and is applied to the sink.
+                            let mut volume = ctrl.volume();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut volume, 0.0..=1.0)
+                                        .show_value(false)
+                                        .text("🔊 Volume"),
+                                )
+                                .changed()
+                            {
+                                ctrl.set_volume(volume);
+                            }
+                            let muted = ctrl.is_muted();
+                            if ui
+                                .selectable_label(muted, "🔇 Mudo")
+                                .on_hover_text("Silenciar sem perder o volume ajustado")
+                                .clicked()
+                            {
+                                ctrl.set_muted(!muted);
+                            }
                         });
                     });
 
@@ -5208,15 +5255,29 @@ impl UltraVisionGui {
                                     );
                                 }
                                 let markers = ctrl.markers.clone();
-                                for mk in markers {
-                                    if ui
-                                        .selectable_label(
-                                            false,
-                                            format!("[{}] {}", format_ts_ms(mk.start_ms), mk.label),
-                                        )
-                                        .clicked()
-                                    {
+                                let spans: Vec<(TsMs, TsMs)> =
+                                    markers.iter().map(|mk| (mk.start_ms, mk.end_ms)).collect();
+                                // F5.11: highlight the segment being spoken right now.
+                                let active_idx = active_segment_index(&spans, ctrl.position_ms);
+                                let mut active_response = None;
+                                for (idx, mk) in markers.iter().enumerate() {
+                                    let active = active_idx == Some(idx);
+                                    let response = ui.selectable_label(
+                                        active,
+                                        format!("[{}] {}", format_ts_ms(mk.start_ms), mk.label),
+                                    );
+                                    if response.clicked() {
                                         let _ = ctrl.seek(mk.start_ms);
+                                    }
+                                    if active {
+                                        active_response = Some(response);
+                                    }
+                                }
+                                // Follow playback only when the active line changes.
+                                if active_idx != modal.last_active_segment {
+                                    modal.last_active_segment = active_idx;
+                                    if let Some(response) = active_response {
+                                        response.scroll_to_me(Some(egui::Align::Center));
                                     }
                                 }
                             });

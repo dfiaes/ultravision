@@ -13,6 +13,7 @@ uv-media.workspace = true
 uv-ml.workspace = true
 uv-platform.workspace = true
 uv-search.workspace = true
+cpal.workspace = true
 flume.workspace = true
 image.workspace = true
 serde.workspace = true

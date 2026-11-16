@@ -49,6 +49,7 @@ image = "0.25"
 fast_image_resize = "5"
 kamadak-exif = "0.6"
 notify = "7"
+cpal = "0.18"
 
 [profile.dev]
 opt-level = 1
