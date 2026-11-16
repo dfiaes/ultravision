@@ -344,6 +344,9 @@ pub struct ModelInventoryItem {
     /// Measured load time of this model's sessions in milliseconds, when available.
     #[serde(default)]
     pub load_ms: Option<u64>,
+    /// License declared by the model manifest (F5.14), shown during onboarding.
+    #[serde(default)]
+    pub license: String,
 }
 
 /// Live local dependency & model readiness summary.
@@ -380,6 +383,85 @@ pub struct DependencyStatus {
     #[serde(default)]
     pub cuda_notice: Option<String>,
     pub checked_at_unix_ms: i64,
+}
+
+/// Honest summary of what is missing at runtime (F5.14).
+///
+/// The UI shows this as a persistent banner. `ai_available` is only `true` when the manifest is
+/// present **and** every declared model file exists, so the message never promises an AI pipeline
+/// that cannot run. Basic features (grid, rating, manual tags, FTS search) are always available.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DegradedModeStatus {
+    pub active: bool,
+    pub ai_available: bool,
+    /// Human-readable missing items (`FFmpeg`, `3/8 modelos de IA`, ...).
+    pub missing: Vec<String>,
+    /// Names of the models whose files are not on disk.
+    pub missing_models: Vec<String>,
+    pub message: String,
+}
+
+/// Builds the degraded-mode banner state from the last dependency probe (F5.14).
+#[must_use]
+pub fn degraded_mode_status(
+    deps: &DependencyStatus,
+    models: &[ModelInventoryItem],
+) -> DegradedModeStatus {
+    let mut missing: Vec<String> = Vec::new();
+    if !deps.ffmpeg_ok {
+        missing.push("FFmpeg".to_owned());
+    }
+    if !deps.ffprobe_ok {
+        missing.push("FFprobe".to_owned());
+    }
+    let models_total = models.len().max(deps.models_total);
+    let models_present = if models.is_empty() {
+        deps.models_present
+    } else {
+        models.iter().filter(|model| model.files_present).count()
+    };
+    let ai_available =
+        deps.models_manifest_ok && models_total > 0 && models_present == models_total;
+    let missing_models: Vec<String> = models
+        .iter()
+        .filter(|model| !model.files_present)
+        .map(|model| model.name.clone())
+        .collect();
+    if !ai_available {
+        if models_total == 0 {
+            missing.push("modelos de IA (manifesto ausente)".to_owned());
+        } else {
+            missing.push(format!("{models_present}/{models_total} modelos de IA"));
+        }
+    }
+
+    let mut message = String::new();
+    if !missing.is_empty() {
+        message.push_str("Modo degradado: falta ");
+        message.push_str(&missing.join(" · "));
+        message.push_str(". ");
+        if !deps.ffmpeg_ok || !deps.ffprobe_ok {
+            message.push_str(
+                "Sem FFmpeg/FFprobe, miniaturas de vídeo, detecção de cenas e transcrição não funcionam. Instale o FFmpeg e reabra o app. ",
+            );
+        }
+        if !ai_available {
+            message.push_str(
+                "A IA não está disponível: busca visual, legendas automáticas, tags de IA, rostos, OCR e fala não devem ser esperados até os modelos serem instalados em Configurações & Modelos → Provisionar modelos. ",
+            );
+        }
+        message.push_str(
+            "Continuam funcionando: grade, notas, favoritos, tags manuais e busca por texto/FTS.",
+        );
+    }
+
+    DegradedModeStatus {
+        active: !missing.is_empty(),
+        ai_available,
+        missing,
+        missing_models,
+        message,
+    }
 }
 
 /// Serializable catalog entry maintained by `AppService`'s core actor (never exposed as SQL to views).
@@ -676,9 +758,128 @@ pub fn is_asset_fully_indexed(
     true
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct AppStateFile {
-    last_library_dir: Option<PathBuf>,
+/// Persisted application state (`app_state.json` in the app data directory).
+///
+/// F5.14: `onboarding_completed` is what separates a first run from an existing installation. It is
+/// only set when the user finishes (or explicitly skips) the welcome screen, so a crash in the
+/// middle of onboarding shows it again instead of pretending the setup is done.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppState {
+    #[serde(default)]
+    pub last_library_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+}
+
+fn app_state_path() -> PathBuf {
+    default_app_data_dir().join("app_state.json")
+}
+
+/// Loads `app_state.json`, falling back to defaults when it is missing or unreadable.
+#[must_use]
+pub fn load_app_state() -> AppState {
+    let path = app_state_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return AppState::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_else(|error| {
+        tracing::warn!(path = %path.display(), error = %error, "invalid app state; using defaults");
+        AppState::default()
+    })
+}
+
+/// Writes `app_state.json` (best effort: the app must still open when the state file is read-only).
+pub fn save_app_state(state: &AppState) {
+    let app_dir = default_app_data_dir();
+    if fs::create_dir_all(&app_dir).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = fs::write(app_state_path(), json);
+    }
+}
+
+/// What the startup should do with the onboarding screen (F5.14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnboardingDecision {
+    /// No completed onboarding was recorded: show the welcome screen.
+    FirstRun,
+    /// Onboarding is done and the library still exists: open it and show the grid.
+    ExistingLibrary,
+    /// Onboarding is done but the library is gone: ask where it is.
+    NeedsLibrary,
+}
+
+/// Decides the startup path without touching the filesystem (F5.14).
+#[must_use]
+pub fn onboarding_decision(onboarding_completed: bool, library_exists: bool) -> OnboardingDecision {
+    match (onboarding_completed, library_exists) {
+        (true, true) => OnboardingDecision::ExistingLibrary,
+        (true, false) => OnboardingDecision::NeedsLibrary,
+        (false, _) => OnboardingDecision::FirstRun,
+    }
+}
+
+/// How the user left the onboarding screen (F5.14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnboardingChoice {
+    /// Start with the AI pipeline enabled and scan the chosen root.
+    StartWithAi,
+    /// Explicitly continue without AI: no root is scanned and no AI is promised.
+    ContinueWithoutAi,
+}
+
+/// Result of finishing onboarding (F5.14).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnboardingPlan {
+    pub onboarding_completed: bool,
+    /// Root to attach (and scan). `None` when the user chose "continue without AI" or picked none.
+    pub add_root: Option<PathBuf>,
+    /// Whether the AI stages stay enabled.
+    pub ai_enabled: bool,
+}
+
+/// Pure result of the onboarding choice (F5.14).
+///
+/// "Continuar sem IA" never attaches a root, so the app never starts a scan the user did not ask
+/// for; it only marks onboarding as done and leaves the library empty until a folder is added.
+#[must_use]
+pub fn plan_onboarding(choice: OnboardingChoice, root: Option<&Path>) -> OnboardingPlan {
+    match choice {
+        OnboardingChoice::StartWithAi => OnboardingPlan {
+            onboarding_completed: true,
+            add_root: root.map(Path::to_path_buf),
+            ai_enabled: true,
+        },
+        OnboardingChoice::ContinueWithoutAi => OnboardingPlan {
+            onboarding_completed: true,
+            add_root: None,
+            ai_enabled: false,
+        },
+    }
+}
+
+/// Marks onboarding as completed and remembers the library (F5.14).
+pub fn persist_onboarding_completed(library_dir: &Path) {
+    let mut state = load_app_state();
+    state.onboarding_completed = true;
+    state.last_library_dir = Some(library_dir.to_path_buf());
+    save_app_state(&state);
+}
+
+/// Resolves the last opened library directory if present, otherwise `default_library_dir()`.
+#[must_use]
+pub fn resolve_startup_library_dir() -> PathBuf {
+    if let Some(dir) = load_app_state().last_library_dir {
+        return dir;
+    }
+    default_library_dir()
+}
+
+fn persist_last_library_dir(dir: &Path) {
+    let mut state = load_app_state();
+    state.last_library_dir = Some(dir.to_path_buf());
+    save_app_state(&state);
 }
 
 /// Returns `%LOCALAPPDATA%\UltraVision` (or a portable fallback directory if unset).
@@ -701,32 +902,6 @@ pub fn default_app_data_dir() -> PathBuf {
 #[must_use]
 pub fn default_library_dir() -> PathBuf {
     default_app_data_dir().join("libraries").join("default")
-}
-
-/// Resolves the last opened library directory if present, otherwise `default_library_dir()`.
-#[must_use]
-pub fn resolve_startup_library_dir() -> PathBuf {
-    let state_path = default_app_data_dir().join("app_state.json");
-    if let Ok(raw) = fs::read_to_string(&state_path)
-        && let Ok(state) = serde_json::from_str::<AppStateFile>(&raw)
-        && let Some(dir) = state.last_library_dir
-    {
-        return dir;
-    }
-    default_library_dir()
-}
-
-fn persist_last_library_dir(dir: &Path) {
-    let app_dir = default_app_data_dir();
-    if fs::create_dir_all(&app_dir).is_err() {
-        return;
-    }
-    let state = AppStateFile {
-        last_library_dir: Some(dir.to_path_buf()),
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let _ = fs::write(app_dir.join("app_state.json"), json);
-    }
 }
 
 /// Probes `ffmpeg`, `ffprobe`, `models/manifest.json`, and library writability.
@@ -1026,6 +1201,7 @@ pub fn probe_model_inventory_with(manager: Option<&OrtModelManager>) -> Vec<Mode
                         active_provider,
                         dtype,
                         load_ms,
+                        license: m.license.clone(),
                     }
                 })
                 .collect();
@@ -9784,5 +9960,144 @@ mod progress_service_tests {
         );
         // Unknown kinds are leased as Heavy by `StageClass::of`.
         assert_eq!(stage_label("future_kind"), "Pesado: future_kind");
+    }
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::*;
+
+    fn model(name: &str, present: bool) -> ModelInventoryItem {
+        ModelInventoryItem {
+            id: name.to_lowercase(),
+            name: name.to_owned(),
+            role: "tagger".to_owned(),
+            files_present: present,
+            total_bytes: 1024,
+            mode_label: if present { "ONNX Ativo" } else { "Fallback" }.to_owned(),
+            active_provider: "unknown".to_owned(),
+            dtype: "unknown".to_owned(),
+            load_ms: None,
+            license: "Apache-2.0".to_owned(),
+        }
+    }
+
+    /// F5.14: a first run always shows the welcome screen, even when a stale library exists.
+    #[test]
+    fn onboarding_decision_separates_first_run_from_an_existing_installation() {
+        assert_eq!(
+            onboarding_decision(false, false),
+            OnboardingDecision::FirstRun
+        );
+        assert_eq!(
+            onboarding_decision(false, true),
+            OnboardingDecision::FirstRun
+        );
+        assert_eq!(
+            onboarding_decision(true, true),
+            OnboardingDecision::ExistingLibrary
+        );
+        assert_eq!(
+            onboarding_decision(true, false),
+            OnboardingDecision::NeedsLibrary
+        );
+    }
+
+    /// F5.14: "continuar sem IA" never attaches a root, so no scan starts by accident.
+    #[test]
+    fn continue_without_ai_skips_the_root_and_disables_ai() {
+        let root = PathBuf::from("D:/fotos");
+        let plan = plan_onboarding(OnboardingChoice::ContinueWithoutAi, Some(&root));
+        assert!(plan.onboarding_completed);
+        assert_eq!(plan.add_root, None, "no root means no automatic scan");
+        assert!(!plan.ai_enabled);
+
+        let plan = plan_onboarding(OnboardingChoice::StartWithAi, Some(&root));
+        assert!(plan.onboarding_completed);
+        assert_eq!(plan.add_root, Some(root));
+        assert!(plan.ai_enabled);
+
+        let plan = plan_onboarding(OnboardingChoice::StartWithAi, None);
+        assert_eq!(plan.add_root, None);
+    }
+
+    /// F5.14: missing models produce a persistent, honest warning that never promises AI.
+    #[test]
+    fn degraded_mode_reports_missing_models_without_promising_ai() {
+        let deps = DependencyStatus {
+            ffmpeg_ok: true,
+            ffprobe_ok: true,
+            models_manifest_ok: true,
+            models_total: 2,
+            models_present: 1,
+            ..DependencyStatus::default()
+        };
+        let models = vec![model("SigLIP", true), model("Florence-2", false)];
+        let status = degraded_mode_status(&deps, &models);
+        assert!(status.active);
+        assert!(!status.ai_available);
+        assert_eq!(status.missing_models, vec!["Florence-2".to_owned()]);
+        assert!(
+            status.message.contains("não está disponível"),
+            "{}",
+            status.message
+        );
+        assert!(status.message.contains("FFmpeg") || status.message.contains("modelos"));
+        assert!(
+            !status.message.contains("IA disponível") && !status.message.contains("IA ativa"),
+            "the banner must not promise an AI pipeline: {}",
+            status.message
+        );
+        assert!(
+            status.message.contains("grade") && status.message.contains("FTS"),
+            "basic features must be listed: {}",
+            status.message
+        );
+
+        // No manifest at all: still a degraded, AI-free state.
+        let status = degraded_mode_status(&DependencyStatus::default(), &[]);
+        assert!(status.active);
+        assert!(!status.ai_available);
+        assert!(
+            status.message.contains("manifesto ausente"),
+            "{}",
+            status.message
+        );
+
+        // Everything present: no banner.
+        let deps = DependencyStatus {
+            ffmpeg_ok: true,
+            ffprobe_ok: true,
+            models_manifest_ok: true,
+            models_total: 2,
+            models_present: 2,
+            ..DependencyStatus::default()
+        };
+        let status = degraded_mode_status(&deps, &[model("SigLIP", true), model("BGE", true)]);
+        assert!(!status.active);
+        assert!(status.ai_available);
+        assert!(status.message.is_empty());
+    }
+
+    /// F5.14: missing FFmpeg alone is degraded but AI stays available.
+    #[test]
+    fn degraded_mode_without_ffmpeg_keeps_ai_available() {
+        let deps = DependencyStatus {
+            ffmpeg_ok: false,
+            ffprobe_ok: false,
+            models_manifest_ok: true,
+            models_total: 1,
+            models_present: 1,
+            ..DependencyStatus::default()
+        };
+        let status = degraded_mode_status(&deps, &[model("SigLIP", true)]);
+        assert!(status.active);
+        assert!(status.ai_available);
+        assert!(status.message.contains("FFmpeg"), "{}", status.message);
+        assert!(
+            !status.message.contains("A IA não está disponível"),
+            "{}",
+            status.message
+        );
     }
 }

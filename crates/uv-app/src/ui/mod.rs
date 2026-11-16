@@ -31,8 +31,10 @@ use crate::grid::{
 use crate::player::{MomentMarker, VideoPlayerController, active_segment_index};
 use crate::review::{EvalReviewSet, MAX_GRADE, grade_label};
 use crate::service::{
-    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, ModelInventoryItem, ProgressView,
-    RuntimeSettings, SmartFolder, UiSnapshot, default_app_data_dir, resolve_startup_library_dir,
+    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, ModelInventoryItem,
+    OnboardingChoice, OnboardingDecision, ProgressView, RuntimeSettings, SmartFolder, UiSnapshot,
+    default_app_data_dir, degraded_mode_status, load_app_state, onboarding_decision,
+    persist_onboarding_completed, plan_onboarding, resolve_startup_library_dir,
 };
 
 mod theme;
@@ -1674,6 +1676,14 @@ pub struct SmartFolderEdit {
     pub query: String,
 }
 
+/// Welcome screen state while onboarding is not completed (F5.14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnboardingState {
+    pub library_dir: PathBuf,
+    /// Root folder the user explicitly chose; `None` means "no scan".
+    pub root: Option<PathBuf>,
+}
+
 // ---------------------------------------------------------------------------
 // F5.13 — responsive header and date grouping (pure layout rules)
 // ---------------------------------------------------------------------------
@@ -2302,6 +2312,10 @@ pub struct UltraVisionGui {
     review_textures: HashMap<String, Option<TextureHandle>>,
     /// F3.12: last review message (open errors, saved labels, frozen notice).
     review_message: Option<String>,
+    /// F5.14: welcome screen state while onboarding is not completed.
+    onboarding: Option<OnboardingState>,
+    /// F5.14: root chosen in onboarding, attached as soon as the library finishes opening.
+    pending_onboarding_root: Option<PathBuf>,
 }
 
 impl UltraVisionGui {
@@ -2311,14 +2325,24 @@ impl UltraVisionGui {
             compute_embeddings: true,
         });
         let startup_lib = resolve_startup_library_dir();
-        if startup_lib.join("library.json").is_file() {
-            let _ = service.send(AppCommand::OpenLibrary { path: startup_lib });
-        } else {
-            let _ = service.send(AppCommand::CreateLibrary {
-                path: startup_lib,
-                name: "Biblioteca Principal".into(),
-            });
-        }
+        // F5.14: never create a library or start a scan on first run. The welcome screen asks for
+        // the library and the root; only "Começar" attaches a root and triggers a scan.
+        let state = load_app_state();
+        let library_exists =
+            startup_lib.join("library.json").is_file() || startup_lib.join("library.db").is_file();
+        let decision = onboarding_decision(state.onboarding_completed, library_exists);
+        let onboarding = match decision {
+            OnboardingDecision::ExistingLibrary => {
+                let _ = service.send(AppCommand::OpenLibrary { path: startup_lib });
+                None
+            }
+            OnboardingDecision::FirstRun | OnboardingDecision::NeedsLibrary => {
+                Some(OnboardingState {
+                    library_dir: startup_lib,
+                    root: None,
+                })
+            }
+        };
         service.refresh_environment();
         let snapshot = service.snapshot();
 
@@ -2393,6 +2417,8 @@ impl UltraVisionGui {
             review_set: None,
             review_textures: HashMap::new(),
             review_message: None,
+            onboarding,
+            pending_onboarding_root: None,
         }
     }
 
@@ -2716,7 +2742,7 @@ impl UltraVisionGui {
         let mut need_snapshot = false;
         for ev in events {
             match ev {
-                AppEvent::LibraryOpened { counts, .. } => {
+                AppEvent::LibraryOpened { library, counts } => {
                     need_snapshot = true;
                     self.selected_assets.clear();
                     self.primary_selected = None;
@@ -2751,6 +2777,14 @@ impl UltraVisionGui {
                         NotificationSeverity::Info,
                         format!("Biblioteca carregada ({} mídias).", counts.total_assets),
                     );
+                    // F5.14: the root chosen during onboarding is attached only now, because the
+                    // command needs the library id the service just assigned.
+                    if let Some(root) = self.pending_onboarding_root.take() {
+                        let _ = self.service.send(AppCommand::AddRoot {
+                            library,
+                            path: root,
+                        });
+                    }
                 }
                 AppEvent::ScanProgress {
                     done,
@@ -3561,6 +3595,34 @@ impl UltraVisionGui {
                 ui.add_space(4.0);
                 // F5.13: decide which controls stay inline for the current window width.
                 let header = header_layout(ui.available_width());
+                // F5.14: persistent degraded-mode banner, with what is missing and how to fix it.
+                let degraded =
+                    degraded_mode_status(&self.snapshot.dependencies, &self.snapshot.model_inventory);
+                if degraded.active {
+                    egui::Frame::group(ui.style())
+                        .fill(theme.colors.warning.gamma_multiply(0.12))
+                        .stroke(Stroke::new(1.0_f32, theme.colors.warning))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("⚠ Modo degradado")
+                                        .strong()
+                                        .color(theme.colors.warning),
+                                );
+                                ui.label(
+                                    RichText::new(&degraded.message)
+                                        .small()
+                                        .color(theme.colors.text),
+                                );
+                                if ui.button("⚙ Configurações & Modelos").clicked() {
+                                    self.section = SidebarSection::Settings;
+                                    self.service.refresh_environment();
+                                }
+                            });
+                        });
+                    ui.add_space(2.0);
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(!self.sidebar_collapsed, "☰ Painel")
@@ -4246,6 +4308,239 @@ impl UltraVisionGui {
         })
         .response
         .on_hover_text("Mais controles (a janela está estreita para mostrá-los todos)");
+    }
+
+    /// F5.14: welcome screen, library/root choice and model provisioning summary.
+    fn render_onboarding(&mut self, ctx: &egui::Context) {
+        let Some(mut onboarding) = self.onboarding.clone() else {
+            return;
+        };
+        let theme = self.theme;
+        let models = self.snapshot.model_inventory.clone();
+        let degraded = degraded_mode_status(&self.snapshot.dependencies, &models);
+        let mut choice: Option<OnboardingChoice> = None;
+        let mut pick_library = false;
+        let mut pick_root = false;
+        let mut provision = false;
+
+        egui::Modal::new(egui::Id::new("uv-onboarding")).show(ctx, |ui| {
+            ui.set_max_width(720.0);
+            ui.heading("Bem-vindo ao UltraVision");
+            ui.label(
+                RichText::new(
+                    "Antes de indexar qualquer coisa, escolha onde fica a biblioteca e qual pasta será indexada. Nada é escaneado sem essa escolha.",
+                )
+                .small()
+                .color(theme.colors.text_muted),
+            );
+            ui.add_space(8.0);
+
+            egui::Frame::group(ui.style())
+                .fill(theme.colors.surface)
+                .inner_margin(theme.spacing.sm)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("1. Biblioteca").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(display_clean_path(&onboarding.library_dir)).small());
+                        if ui.button("📂 Escolher biblioteca...").clicked() {
+                            pick_library = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Uma biblioteca guarda o catálogo, as miniaturas e o índice. Escolher uma pasta existente com library.json/library.db reabre a biblioteca.",
+                        )
+                        .small()
+                        .color(theme.colors.text_muted),
+                    );
+                });
+            ui.add_space(6.0);
+
+            egui::Frame::group(ui.style())
+                .fill(theme.colors.surface)
+                .inner_margin(theme.spacing.sm)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("2. Pasta raiz (opcional)").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        let label = onboarding
+                            .root
+                            .as_deref()
+                            .map_or_else(|| "Nenhuma pasta escolhida".to_owned(), display_clean_path);
+                        ui.label(RichText::new(label).small());
+                        if ui.button("📁 Escolher pasta raiz...").clicked() {
+                            pick_root = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Sem uma pasta raiz, nenhum scan é iniciado. Você pode adicionar pastas depois em \"➕ Adicionar Pasta\".",
+                        )
+                        .small()
+                        .color(theme.colors.text_muted),
+                    );
+                });
+            ui.add_space(6.0);
+
+            egui::Frame::group(ui.style())
+                .fill(theme.colors.surface)
+                .inner_margin(theme.spacing.sm)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("3. Modelos de IA").strong());
+                        if ui.button("⚙ Provisionar modelos").clicked() {
+                            provision = true;
+                        }
+                    });
+                    let present = models.iter().filter(|model| model.files_present).count();
+                    let total = models.len();
+                    ui.label(
+                        RichText::new(format!("{present}/{total} modelo(s) instalado(s)"))
+                            .small()
+                            .color(if degraded.ai_available {
+                                theme.colors.success
+                            } else {
+                                theme.colors.warning
+                            }),
+                    );
+                    if models.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Nenhum manifesto de modelos encontrado. A IA não está instalada: busca visual, legendas, tags automáticas, rostos, OCR e fala não funcionarão.",
+                            )
+                            .small()
+                            .color(theme.colors.warning),
+                        );
+                    } else {
+                        for model in &models {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(if model.files_present {
+                                    RichText::new("✓").color(theme.colors.success)
+                                } else {
+                                    RichText::new("✗").color(theme.colors.danger)
+                                });
+                                ui.label(RichText::new(&model.name).small().strong());
+                                ui.label(
+                                    RichText::new(format_file_size(model.total_bytes))
+                                        .small()
+                                        .color(theme.colors.text_muted),
+                                );
+                                ui.label(
+                                    RichText::new(if model.license.trim().is_empty() {
+                                        "licença não declarada".to_owned()
+                                    } else {
+                                        format!("licença: {}", model.license)
+                                    })
+                                    .small()
+                                    .color(theme.colors.text_muted),
+                                );
+                            });
+                        }
+                    }
+                    if !degraded.missing_models.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Faltando: {}",
+                                degraded.missing_models.join(", ")
+                            ))
+                            .small()
+                            .color(theme.colors.warning),
+                        );
+                    }
+                    if !degraded.ai_available {
+                        ui.label(
+                            RichText::new(
+                                "Sem todos os modelos, a IA não é prometida. O app continua com grade, notas, favoritos, tags manuais e busca por texto/FTS.",
+                            )
+                            .small()
+                            .color(theme.colors.text_muted),
+                        );
+                    }
+                });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let can_start = onboarding.root.is_some();
+                if ui
+                    .add_enabled(
+                        can_start,
+                        egui::Button::new(RichText::new("Começar").strong()),
+                    )
+                    .on_disabled_hover_text("Escolha uma pasta raiz para indexar")
+                    .clicked()
+                {
+                    choice = Some(OnboardingChoice::StartWithAi);
+                }
+                if ui
+                    .button("Continuar sem IA")
+                    .on_hover_text(
+                        "Conclui o onboarding sem indexar nada e desliga as etapas de IA. Grade, notas, tags manuais e busca FTS continuam funcionando.",
+                    )
+                    .clicked()
+                {
+                    choice = Some(OnboardingChoice::ContinueWithoutAi);
+                }
+            });
+        });
+
+        if pick_library
+            && let Some(folder) = rfd::FileDialog::new()
+                .set_title("Escolher ou criar a pasta da biblioteca")
+                .pick_folder()
+        {
+            onboarding.library_dir = folder;
+        }
+        if pick_root
+            && let Some(folder) = rfd::FileDialog::new()
+                .set_title("Escolher a pasta raiz para indexar")
+                .pick_folder()
+        {
+            onboarding.root = Some(folder);
+        }
+        if provision {
+            self.service.provision_dependencies();
+            self.set_toast("Provisionando modelos... O resumo será atualizado.");
+        }
+
+        if let Some(choice) = choice {
+            self.apply_onboarding_choice(choice, onboarding);
+        } else {
+            self.onboarding = Some(onboarding);
+        }
+    }
+
+    /// Applies the onboarding choice: persists "concluído", opens/creates the library and, only
+    /// when the user asked for it, attaches the root (which is what starts a scan) (F5.14).
+    fn apply_onboarding_choice(&mut self, choice: OnboardingChoice, state: OnboardingState) {
+        let plan = plan_onboarding(choice, state.root.as_deref());
+        persist_onboarding_completed(&state.library_dir);
+        self.pending_onboarding_root = plan.add_root;
+        if !plan.ai_enabled {
+            let mut settings = self.snapshot.runtime_settings.clone();
+            settings.enable_visual_embeddings = false;
+            settings.enable_ocr = false;
+            settings.enable_asr = false;
+            settings.enable_face_detection = false;
+            settings.enable_scene_detection = false;
+            self.snapshot.runtime_settings = settings.clone();
+            self.service.update_settings(settings);
+            self.notifications.push(
+                NotificationSeverity::Warning,
+                "Continuando sem IA: etapas de IA desligadas. Grade, notas, tags manuais e busca FTS continuam disponíveis.",
+            );
+        }
+        let library_exists = state.library_dir.join("library.json").is_file()
+            || state.library_dir.join("library.db").is_file();
+        if library_exists {
+            let _ = self.service.send(AppCommand::OpenLibrary {
+                path: state.library_dir,
+            });
+        } else {
+            let _ = self.service.send(AppCommand::CreateLibrary {
+                path: state.library_dir,
+                name: "Biblioteca Principal".into(),
+            });
+        }
+        self.onboarding = None;
     }
 
     fn render_left_sidebar(&mut self, ctx: &egui::Context) {
@@ -10020,6 +10315,12 @@ impl UltraVisionGui {
 impl eframe::App for UltraVisionGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_service_events();
+        // F5.14: while onboarding is open, keep the model/dependency summary live so the welcome
+        // screen shows what is really installed (and never a stale "all good").
+        if self.onboarding.is_some() {
+            self.snapshot = self.service.snapshot();
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         self.thumb_pool.drain(ctx);
         self.handle_shortcuts_and_drops(ctx);
 
@@ -10047,6 +10348,7 @@ impl eframe::App for UltraVisionGui {
         self.render_player_modal(ctx);
         self.render_command_palette(ctx);
         self.render_confirmation_modal(ctx);
+        self.render_onboarding(ctx);
         self.render_notifications(ctx);
 
         if self.scan_progress.active || self.search_state.in_flight {
