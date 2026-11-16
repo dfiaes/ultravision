@@ -3420,6 +3420,7 @@ impl ServiceActor {
         self.persist_catalog()?;
         self.sync_snapshot();
         self.refresh_heavy_progress();
+        self.maybe_start_face_clustering();
         self.emit_model_loaded();
         self.emit_library_opened();
         if should_auto_resume && let Some(lib_id) = lib_id_for_resume {
@@ -3552,6 +3553,7 @@ impl ServiceActor {
         self.persist_catalog()?;
         self.sync_snapshot();
         self.refresh_heavy_progress();
+        self.maybe_start_face_clustering();
         self.emit_model_loaded();
         self.emit_library_opened();
         if self.catalog_db.is_some() {

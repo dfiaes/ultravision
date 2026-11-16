@@ -9669,7 +9669,10 @@ impl UltraVisionGui {
         let screen_rect = ctx.screen_rect();
         let mut window = egui::Window::new(title)
             .open(&mut keep_open)
-            .collapsible(false);
+            .collapsible(false)
+            // A remembered position from a previous monitor/session must never leave the player
+            // off-screen (which looks exactly like "the player did not open").
+            .constrain_to(screen_rect);
 
         if modal.is_fullscreen {
             window = window
