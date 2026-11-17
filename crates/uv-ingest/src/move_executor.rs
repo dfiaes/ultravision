@@ -802,13 +802,10 @@ fn too_long_path(path: &Path) -> bool {
 fn paths_equal(a: &Path, b: &Path) -> bool {
     let a = normalize_local_path(a);
     let b = normalize_local_path(b);
-    #[cfg(windows)]
-    {
+    if cfg!(windows) {
         a.to_string_lossy()
             .eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         a == b
     }
 }

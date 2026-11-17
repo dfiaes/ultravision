@@ -329,13 +329,10 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 fn same_path(a: &Path, b: &Path) -> bool {
     let a = normalize_local_path(a);
     let b = normalize_local_path(b);
-    #[cfg(windows)]
-    {
+    if cfg!(windows) {
         a.to_string_lossy()
             .eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         a == b
     }
 }
