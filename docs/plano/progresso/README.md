@@ -13,7 +13,7 @@
 | F2 | SQLite como armazenamento único | concluída | 20 | 19 |
 | F3 | Qualidade de busca, tags e conteúdo sem censura | concluída | 13 | 13 |
 | F4 | Throughput de indexação | concluída (F4.9 aberta) | 12 | 11 |
-| F5 | UX e produto | concluída | 24 | 24 |
+| F5 | UX e produto | concluída | 25 | 25 |
 | F6 | Backlog | pendente | 14 | 0 |
 
 Atualizar a contagem sempre que uma tarefa mudar de estado. Uma fase só fecha quando o critério de saída do plano for medido e registrado em `metricas.md`.
@@ -40,19 +40,23 @@ Atualizar a contagem sempre que uma tarefa mudar de estado. Uma fase só fecha q
 1. Orquestrador escolhe a próxima tarefa respeitando dependências e arquivos livres.
 2. Orquestrador escreve um briefing autocontido para o agente executor.
 3. Executor implementa em um commit com o ID no assunto.
-4. Orquestrador lê o diff, roda `cargo fmt`, `cargo check`, `cargo clippy` e os testes do crate.
+4. Orquestrador lê o diff, roda o **gate rápido** (`docs/gate-rapido.md`): `cargo fmt --check`,
+   `clippy`/testes do crate tocado. O `cargo xtask ci` completo fica para fim de fase, release,
+   instalador ou merge.
 5. Se o aceite falhar, a tarefa volta para `em andamento` com a observação.
 6. Se passar, o orquestrador marca `feito`, registra commit e verificação e atualiza `metricas.md` quando aplicável.
 
 ## Definição de pronto
 
-- Código + testes.
+- Código + testes focados no comportamento alterado.
 - `cargo fmt` e `clippy -D warnings` limpos no crate.
+- Teste de regressão para o bug (falha antes, passa depois).
 - Diff revisado pelo orquestrador.
 - Nenhum dado sintético gravado em produção.
 - Proveniência registrada quando gera artefato de IA.
 - Documentação afetada atualizada.
 - Entrada neste diretório atualizada.
+- Gate completo `cargo xtask ci` verde antes de fechar fase/release/instalador.
 
 ## Foco atual
 

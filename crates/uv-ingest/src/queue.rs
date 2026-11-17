@@ -365,6 +365,21 @@ impl JobQueue {
     pub fn recover_expired_leases(conn: &Connection, now_ms: i64) -> Result<usize, UvError> {
         JobRepo::recover_expired_leases(conn, now_ms)
     }
+
+    /// Re-queues every `running` job at process startup.
+    ///
+    /// The desktop app is single-instance, so a `running` row found while opening a library has
+    /// no live worker: it was orphaned by a close/crash. Waiting for the 120 s lease to expire
+    /// leaves the job stuck (and makes the UI look like the work restarted).
+    pub fn recover_orphaned_running(conn: &Connection) -> Result<usize, UvError> {
+        conn.execute(
+            "UPDATE jobs
+             SET state = 'queued', worker = NULL, lease_until = NULL, started_at = NULL
+             WHERE state = 'running'",
+            [],
+        )
+        .map_err(|e| UvError::Database(e.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -451,5 +466,37 @@ mod tests {
                 job_kinds::ASR.to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn orphaned_running_jobs_are_requeued_without_losing_attempts() {
+        let conn = uv_db::open_in_memory().expect("in-memory db");
+        let now = 1_000_i64;
+        JobQueue::enqueue(
+            &conn,
+            &NewJob {
+                kind: job_kinds::TAG.to_owned(),
+                asset_id: None,
+                volume_id: None,
+                priority: JobPriority::BACKGROUND,
+                max_attempts: DEFAULT_MAX_ATTEMPTS,
+                input_key: "orphan".to_owned(),
+                payload_json: None,
+                created_at: now,
+            },
+        )
+        .expect("enqueue");
+        let leased = JobQueue::lease_next(&conn, "worker", None, now, DEFAULT_LEASE_MS)
+            .expect("lease")
+            .expect("job");
+        assert_eq!(leased.state, JobState::Running);
+
+        let recovered = JobQueue::recover_orphaned_running(&conn).expect("recover");
+        assert_eq!(recovered, 1);
+        let after = JobRepo::get(&conn, leased.id).expect("get").expect("row");
+        assert_eq!(after.state, JobState::Queued);
+        assert_eq!(after.attempts, 0);
+        assert!(after.worker.is_none());
+        assert!(after.lease_until.is_none());
     }
 }

@@ -26,6 +26,7 @@
 | F5.22 | Player: cache de áudio decodificado (10 s por processo FFmpeg) em vez de spawn por tick de 250 ms | S | feito | 52ddbfd | teste FFmpeg e2e; áudio reproduz sem travar a UI | Cache em memória (~640 KiB por 10 s); seek para fora do cache decodifica de novo |
 | F5.23 | Relevância: favorito/estrelas viram desempate (não boost de relevância); tag/OCR antes de caption para a busca ganhar evidência cedo | S | feito | 52ddbfd | teste de RRF; fila faces→tag→ocr→caption→asr | Pesos RRF ainda não calibrados no conjunto congelado (F3.1/F6.14) |
 | F5.24 | Grade: culling em coordenadas de tela (fim do espaço em branco ao rolar); cartões de Pessoas com layout vertical, sugestões empilhadas e nome legível | S | feito | 52ddbfd+8f7186b | revisão visual na 1.0.8; `xtask ci` verde | Scroll de mouse sintético não é testável headless; validar na build |
+| F5.25 | Retomada de indexação: não reescanear biblioteca não vazia ao abrir; recuperar jobs `running` órfãos de um fechamento/crash | S | feito | pendente | teste de órfão; revisão do fluxo de open; gate completo | Arquivos novos com app fechado entram por “Atualizar Indexação” ou watcher |
 
 ## Aceite
 

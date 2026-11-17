@@ -3567,9 +3567,18 @@ impl ServiceActor {
                     // Work is queued from a previous session: resume the drain instead of
                     // walking the roots again. The open returns immediately either way.
                     self.resume_db_ingest(lib_id);
-                } else {
+                } else if self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|catalog| catalog.assets.is_empty())
+                {
+                    // First open of an empty DB library: populate it once. A non-empty library
+                    // must not walk every root on every launch just to discover no changes; the
+                    // watcher covers changes while open and "Atualizar Indexação" is explicit.
                     self.db_resume_started = true;
                     let _ = self.scan_now(lib_id);
+                } else {
+                    self.db_resume_started = true;
                 }
             }
         } else if should_auto_resume && let Some(lib_id) = lib_id_for_resume {
@@ -4452,7 +4461,12 @@ impl ServiceActor {
     /// Requeues `running` jobs whose worker lease expired (F2.8 open-time recovery).
     fn recover_db_leases(&mut self) -> Result<usize, UvError> {
         let pipeline = self.db_ingest_pipeline()?;
-        pipeline.orchestrator.recover_expired_leases()
+        // First count the retry for leases that really expired, then requeue any remaining
+        // `running` row: with the single-instance guard it has no live worker even if its
+        // lease_until is still in the future (app closed/crashed moments ago).
+        let expired = pipeline.orchestrator.recover_expired_leases()?;
+        let orphaned = pipeline.orchestrator.recover_orphaned_leases()?;
+        Ok(expired + orphaned)
     }
 
     /// Counts `queued`/`running` jobs for every root of the open DB library.

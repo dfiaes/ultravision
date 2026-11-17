@@ -306,6 +306,12 @@ impl IngestOrchestrator {
             .write_bulk(move |conn| JobQueue::recover_expired_leases(conn, now_ms))
     }
 
+    /// Re-queues every `running` job when a library is opened (single-instance startup).
+    pub fn recover_orphaned_leases(&self) -> Result<usize, UvError> {
+        self.db
+            .write_bulk(|conn| JobQueue::recover_orphaned_running(conn))
+    }
+
     /// Resolves (or registers a deterministic fallback) [`VolumeRecord`] for `root`.
     pub fn ensure_volume_for_root(&self, root: &Path) -> Result<String, UvError> {
         let now_ms = now_unix_ms();

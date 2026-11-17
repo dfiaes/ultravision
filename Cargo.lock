@@ -5035,7 +5035,7 @@ dependencies = [
 
 [[package]]
 name = "uv-app"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "cpal",
  "eframe",
@@ -5062,7 +5062,7 @@ dependencies = [
 
 [[package]]
 name = "uv-cli"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "blake3",
  "clap",
@@ -5087,7 +5087,7 @@ dependencies = [
 
 [[package]]
 name = "uv-core"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -5095,7 +5095,7 @@ dependencies = [
 
 [[package]]
 name = "uv-db"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "flume",
  "hex",
@@ -5109,7 +5109,7 @@ dependencies = [
 
 [[package]]
 name = "uv-index"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "half",
  "rusqlite",
@@ -5121,7 +5121,7 @@ dependencies = [
 
 [[package]]
 name = "uv-ingest"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "blake3",
  "hex",
@@ -5140,7 +5140,7 @@ dependencies = [
 
 [[package]]
 name = "uv-media"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "fast_image_resize",
  "hex",
@@ -5155,7 +5155,7 @@ dependencies = [
 
 [[package]]
 name = "uv-ml"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "blake3",
  "flate2",
@@ -5175,7 +5175,7 @@ dependencies = [
 
 [[package]]
 name = "uv-platform"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "notify",
  "tracing",
@@ -5185,7 +5185,7 @@ dependencies = [
 
 [[package]]
 name = "uv-search"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "rusqlite",
  "serde",
@@ -6048,7 +6048,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "clap",
