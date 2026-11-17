@@ -16,7 +16,7 @@
 | F6.10 | Crash reporting e telemetria opt-in, desligados por padrão | pendente | — |
 | F6.11 | CI remoto (adiado de F0.17; sem remote/`gh`) | pendente | Condicional; ver ADR 0002 |
 | F6.12 | Reaproveitar artefatos de duplicata exata: nova cópia entra como `duplicate_of` sem rodar modelos | pendente | Design em `docs/duplicatas-e-reorganizacao.md` (F5.24 do doc) |
-| F6.13 | Reorganização física com dry-run, move same/cross-volume, journal/undo, watcher gate e preservação de `asset_id` | pendente | Design e grill-me em `docs/duplicatas-e-reorganizacao.md` |
+| F6.13 | Reorganização física com dry-run, move same/cross-volume, journal/undo, watcher gate e preservação de `asset_id` | em andamento | Fase A: `uv-ingest::move_plan` (planner puro, template, sanitização, colisão, path budget) implementado; executor/DB/journal pendentes |
 | F6.14 | Calibrar RRF/MMR/diversidade no conjunto congelado; reduzir resultados quase-duplicados | pendente | Depende da revisão humana da F3.1 |
 
 ## Aceite

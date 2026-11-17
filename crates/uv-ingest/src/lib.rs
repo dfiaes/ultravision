@@ -1,11 +1,16 @@
 //! Idempotent ingestion job queue, lease recovery, and multimodal pipeline orchestration.
 
+pub mod move_plan;
 pub mod orchestrator;
 pub mod organize;
 pub mod pipeline;
 pub mod queue;
 pub mod scanner;
 
+pub use move_plan::{
+    CollisionPolicy, MoveCriterion, MoveGrouping, MoveMode, MovePlan, MovePlanOptions, PlannedMove,
+    SkippedMove, plan_moves, sanitize_component, sanitize_file_name,
+};
 pub use orchestrator::IngestOrchestrator;
 pub use orchestrator::ReindexBatchStats;
 pub use organize::{

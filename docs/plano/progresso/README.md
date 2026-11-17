@@ -14,7 +14,7 @@
 | F3 | Qualidade de busca, tags e conteúdo sem censura | concluída | 13 | 13 |
 | F4 | Throughput de indexação | concluída (F4.9 aberta) | 12 | 11 |
 | F5 | UX e produto | concluída | 25 | 25 |
-| F6 | Backlog | pendente | 14 | 0 |
+| F6 | Backlog | pendente (F6.13 fase A em andamento) | 14 | 0 |
 
 Atualizar a contagem sempre que uma tarefa mudar de estado. Uma fase só fecha quando o critério de saída do plano for medido e registrado em `metricas.md`.
 

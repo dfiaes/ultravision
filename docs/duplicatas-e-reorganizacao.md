@@ -56,7 +56,10 @@ Objetivo: incluir a cópia na biblioteca (o usuário pode querer as duas pastas)
 - Busca e inspetor da cópia funcionam com os dados do canônico.
 - Se o canônico sumir, a cópia continua pesquisável.
 
-## 3. F6.13 — Reorganização física com preservação de índice
+## 3. F6.13 - Reorganização física com preservação de índice
+
+> Fase A implementada em `uv-ingest/src/move_plan.rs`: planner puro com template, sanitização,
+> colisão e orçamento de caminho; testes em `move_plan::tests`. Executor/DB/journal ainda pendentes.
 
 ### 3.1 Princípios
 
