@@ -14,7 +14,7 @@
 | F3 — Qualidade de busca, tags e conteúdo | **concluída** | 13/13 |
 | F4 — Throughput de indexação | **concluída** (F4.9 aberta) | 11/12 |
 | F5 — UX e produto | **concluída** | 25/25 |
-| F6 — Backlog | backlog condicional (D11) | 0/14 |
+| F6 — Backlog | backlog condicional (D11) | 0/19 (F6.12–F6.17 implementados; F6.14/F6.18/F6.19 pendentes) |
 
 O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace) está verde.
 O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local` + hook de pré-push.
@@ -37,8 +37,8 @@ seguem no arquivo grande. F1.2–F1.4, F1.7 (parcial), F1.10 e F1.11 continuam p
 
 SQLite é a fonte de verdade do catálogo (`library.json` virou export/backup), com:
 
-- migrações 0002–0006 (`asset_stage_status`, `asset_tags.model_id`, legenda no FTS, `preview_unavailable`,
-  `locked_person`, `adult_score`, `person_merges`), `schema_version=6`;
+- migrações 0002–0007 (`asset_stage_status`, `asset_tags.model_id`, legenda no FTS, `preview_unavailable`,
+  `locked_person`, `adult_score`, `person_merges`, `asset_duplicates`), `schema_version=7`;
 - importador `library.json` → `library.db` idempotente (IA legada como `legacy_unverified`, fora do FTS/ranking);
 - `CatalogDbStore` com load/save, round-trip de cenas/OCR/transcrição e metadados de OCR;
 - grade keyset (sem `OFFSET`) com “Carregar mais” e `paged_assets`;

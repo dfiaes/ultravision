@@ -368,6 +368,17 @@ Legenda: **M** = modelo (`H` Haiku, `S` Sonnet). **Dep** = dependências.
 | F6.8 | Índice ANN, somente depois de medir a força bruta em 50k |
 | F6.9 | `LICENSE`, `CONTRIBUTING`, `SECURITY` e política de privacidade |
 | F6.10 | Crash reporting e telemetria opt-in, desligados por padrão |
+| F6.12 | Duplicata exata: reutilizar artefatos do canônico sem rodar modelos na cópia |
+| F6.13 | Reorganização física com dry-run, move same/cross-volume, journal/undo, watcher gate e preservação de `asset_id` |
+| F6.14 | Calibrar RRF/MMR/diversidade no conjunto congelado; reduzir resultados quase-duplicados |
+| F6.15 | Inspetor: largura máxima, truncamento de caminhos/tags e scroll próprio, sem invadir a grade |
+| F6.16 | Grade: margem para inspetor/scrollbar e colunas responsivas sem cortar a última coluna |
+| F6.17 | Evidências da busca no card: chips compactos abaixo do nome, detalhe no hover e resumo “por que apareceu” |
+| F6.18 | Busca por região: selecionar retângulo na foto/frame e buscar objetos/semelhantes só no recorte |
+| F6.19 | Refino NSFW/adulto: partes do corpo, poses, anatomia, ações/interações e falas explícitas, com contexto e proveniência |
+
+> Desenho e decisões de F6.12/F6.13 em [`duplicatas-e-reorganizacao.md`](../duplicatas-e-reorganizacao.md).
+> Pesquisa e desenho de F6.18/F6.19 em [`busca-por-regiao-e-nsfw.md`](../busca-por-regiao-e-nsfw.md).
 
 > Se D7 impedir o CI remoto, ele volta para cá como F6.11, sem bloquear a Fase 0.
 >
