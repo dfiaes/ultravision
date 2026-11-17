@@ -31,9 +31,11 @@ o custo de indexação de uma cópia nova. Isso é o F6.12 proposto abaixo.
 
 ## 2. F6.12 - Reaproveitar artefatos de duplicata exata
 
-> Implementado para **fotos**: migração 0007 (`asset_duplicates`), `AssetDuplicateRepo`, resolução de
-> artefatos no load e cópia do vetor visual/tags/caption no scan, sem jobs de modelo. Vídeos ainda
-> caem no caminho normal; promoção automática se o canônico for removido fica pendente.
+> Implementado para **fotos e vídeos**: migração 0007 (`asset_duplicates`), `AssetDuplicateRepo`,
+> resolução de artefatos no load e cópia do vetor visual (fotos)/tags/caption no scan, sem jobs de
+> modelo. A cópia de vídeo reaproveita frames, cenas, OCR e transcrição do canônico; a busca vetorial
+> continua devolvendo a canônica (não uma segunda linha idêntica). Promoção automática se o canônico
+> for removido fica pendente.
 
 Objetivo: incluir a cópia na biblioteca (o usuário pode querer as duas pastas) sem rodar modelos.
 
@@ -166,10 +168,11 @@ UI (Duplicatas & Limpeza / Nova organização)
 - Avaliação: usar `uv-cli eval build/freeze/run` e a “Revisão de avaliação” para medir Recall@10,
   MRR e nDCG@10 antes/depois de cada mudança.
 
-### 4.1 F6.14 — diversidade e calibração (harness implementado, calibração real pendente)
+### 4.1 F6.14 — diversidade e calibração (medição real concluída; defaults mantidos)
 
-O código do F6.14 já existe, mas **nenhum número de calibração real foi medido**: isso depende do
-conjunto congelado com revisão humana da F3.1/F3.12. O que está implementado:
+O código do F6.14 já existe e a medição real foi concluída em 2026-11-17 no conjunto
+`E:\avaliacao-uv` congelado e revisado (200 mídias, 52 consultas, 757 rótulos humanos). O que está
+implementado:
 
 - **Diversidade depois do RRF**: `SearchDiversityConfig` (`uv-index`) roda depois da fusão e antes
   de fechar a lista de `Moment`s. Duas mídias diferentes com `assets.phash` a uma distância de
@@ -188,10 +191,17 @@ conjunto congelado com revisão humana da F3.1/F3.12. O que está implementado:
   houver `source = "ai_prelabel"`, ele recusa a execução a menos que `--allow-prelabels` seja
   passado; nesse caso o relatório sai com `label_source: "prelabels"` e `human_reviewed: false`.
   Ele **não** promove `labels.draft.jsonl` sozinho nem chama pré-rótulo de revisão humana.
-- **O que falta**: rodar o sweep no conjunto congelado revisado pelo usuário (dev e depois test),
-  escolher os pesos/limiares com ganho medido e só então alterar os defaults do `RrfConfig` e do
-  `SearchDiversityConfig`. Até lá, `pHash <= 4` e `MMR λ 0.9` são priors documentados, não valores
-  calibrados.
+- **Primeira medição real**: dev (41 consultas) baseline Recall@10 `0,0347`, MRR `0,0957`, nDCG@10
+  `0,0353`; melhor candidato `w.visual=0.6` com `0,0372 / 0,0990 / 0,0374`. Test (11 consultas)
+  confirmou o mesmo candidato (`0,0300 / 0,0583 / 0,0249`).
+- **Decisão**: a medição foi concluída; os números não justificam mudar defaults. A cobertura de rótulos cobre só
+  os pares sugeridos pelo `eval build` (mídias não rotuladas contam como irrelevantes) e o top 10 é
+  dominado por frames de vídeo sem deduplicação por asset. O F6.20
+  ([`avaliacao-proativa-e-feedback.md`](avaliacao-proativa-e-feedback.md)) fecha a lacuna de rótulos
+  com julgamentos reais de busca; o F6.22
+  ([`duplicatas-video-finetuning-adulto.md`](duplicatas-video-finetuning-adulto.md)) trata a
+  duplicata de vídeo na busca/avaliação. Eles são melhorias futuras, não bloqueiam o instalador.
+  Até uma nova calibração, `pHash <= 4`, `MMR λ 0.9` e `visual=1.0` continuam priors, não valores calibrados.
 
 ## 5. Performance de indexação — onde atacar
 

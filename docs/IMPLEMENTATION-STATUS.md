@@ -1,6 +1,6 @@
 # UltraVision — Estado da implementação
 
-> Branch `ultravision-opencode` · atualizado em 2026-11-16
+> Branch `ultravision-opencode` · atualizado em 2026-11-17
 > Fonte de verdade do escopo: [`plano/PLANO.md`](plano/PLANO.md).
 > Progresso operacional: [`plano/progresso/`](plano/progresso/).
 
@@ -14,7 +14,7 @@
 | F3 — Qualidade de busca, tags e conteúdo | **concluída** | 13/13 |
 | F4 — Throughput de indexação | **concluída** (F4.9 aberta) | 11/12 |
 | F5 — UX e produto | **concluída** | 25/25 |
-| F6 — Backlog | backlog condicional (D11) | 0/19 (F6.12–F6.17 implementados; F6.14/F6.18/F6.19 pendentes) |
+| F6 — Backlog | backlog condicional (D11) | 6/22 implementados (F6.12–F6.17; F6.14 com medição real e defaults mantidos; F6.18/F6.19 pesquisados; F6.20–F6.22 planejados com gate de grill-me) |
 
 O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace) está verde.
 O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local` + hook de pré-push.
@@ -56,8 +56,10 @@ SQLite é a fonte de verdade do catálogo (`library.json` virou export/backup), 
 
 - **F3.1/F3.12:** `uv-cli eval build/freeze/run` (seleção determinística, nomes neutros, split dev/test,
   métricas graduadas) + fila de revisão no app (0–3, Enter, Ctrl+S, conjunto congelado somente leitura).
-  O conjunto real de ~200 mídias depende da biblioteca do usuário e da revisão humana; nada sintético foi
-  comitado como real.
+  Conjunto real construído em 2026-11-17: 200 mídias, 52 consultas, 757 rótulos humanos, `frozen.json`
+  `1368a3f4…f875`; nada sintético foi comitado como real. Calibração F6.14 medida e encerrada com
+  defaults mantidos em [`plano/progresso/metricas.md`](plano/progresso/metricas.md); a cobertura de
+  rótulos ainda é o limite principal, tratado por F6.20.
 - **F3.2:** SigLIP 2 calibrado (`sigmoid(logit_scale·dot + logit_bias)`), antialias por média de área,
   variante fp16 no manifesto com fallback int8, confiança derivada de evidência (sem `0.92`), `model_id` 1.1.
 - **F3.3:** tagger híbrido de vocabulário aberto (tags livres do VLM + SigLIP para termos arbitrários),
@@ -124,6 +126,29 @@ e os cartões de Pessoas empilham as sugestões de fusão sem sobrepor botões (
 uma biblioteca já indexada não revarre mais todas as raízes: retoma jobs pendentes e requeueia
 leases órfãos de um fechamento/crash, sem reiniciar o progresso (F5.25).
 
+## Fase 6 — backlog condicional (D11)
+
+- **F6.12 — implementado (fotos e vídeos):** `asset_duplicates` (migração 0007), resolução de
+  artefatos pelo canônico no load, cópia `Ready` sem jobs, vetor visual para foto, FTS/tags/caption
+  para a cópia. Vídeo reaproveita frames/cenas/OCR/transcrição do canônico; a busca vetorial ainda
+  devolve a canônica. Promoção automática e resolução de grupo na UI ficam em F6.22.
+- **F6.13 — implementado (fases A–C):** planner, move same/cross-volume, journal/undo, quarentena,
+  selo/filtro “Duplicata” e guarda da canônica. Fase D (UUID de volume, rede/OneDrive) pendente.
+- **F6.14 — feito (medição real; defaults mantidos):** conjunto congelado `1368a3f4…f875` (200 mídias,
+  52 consultas, 757 rótulos humanos). Dev: baseline Recall@10 0,0347 / MRR 0,0957 / nDCG@10 0,0353;
+  `w.visual=0.6` 0,0372 / 0,0990 / 0,0374. Test confirmou `w.visual=0.6` (0,0300 / 0,0583 / 0,0249).
+  Defaults **não** alterados: cobertura de rótulos e dominância de frames de vídeo ainda limitam a
+  medição. F6.20/F6.22 ficam como melhorias futuras, não bloqueiam o instalador.
+- **F6.15/F6.16/F6.17 — implementados (validação visual pendente):** largura/scroll do inspetor,
+  margem/colunas da grade e chips de evidência no card.
+- **F6.18/F6.19 — pesquisados; desenho registrado:** busca por região e refino adulto. F6.19 tem
+  alternativas de detector (NudeNet opcional/AGPL vs Grounding DINO/Florence-2) e exige avaliação
+  humana antes de default.
+- **F6.20/F6.21/F6.22 — planejados, com gate de grill-me:** feedback no inspetor, aprendizado
+  ativo/fine-tuning opcional e resolução de duplicata de vídeo na busca/avaliação. Ver
+  [`duplicatas-video-finetuning-adulto.md`](duplicatas-video-finetuning-adulto.md) e
+  [`avaliacao-proativa-e-feedback.md`](avaliacao-proativa-e-feedback.md).
+
 ## Medições relevantes
 
 | Métrica | Resultado | Origem |
@@ -133,9 +158,12 @@ leases órfãos de um fechamento/crash, sem reiniciar o progresso (F5.25).
 | Matriz f16 768d | ~1.556 B/linha (~77 MB/50k, ~307 MB/200k) | F2.7 |
 | Orçamento de VRAM | 5 GiB, 1,15× estimativa | F4.8 |
 | Baseline F0 (real 56 / 10k) | abertura 392,9/1.812,4 ms; busca p95 1,2/65,8 ms | F0.18 |
+| Calibração F6.14 (dev/test) | Recall@10 0,0347/0,0100; nDCG@10 0,0353/0,0110; melhor `w.visual=0.6` | F6.14, 2026-11-17 |
 
 A meta de aceite da F2 com 50k sintéticos **não foi medida nesta máquina**; o caminho foi validado por
-testes de keyset, matriz e concorrência. A linha de base da F3.1 também depende do conjunto real revisado.
+testes de keyset, matriz e concorrência. A linha de base da F3.1 foi construída e congelada em
+2026-11-17 (200 mídias, 52 consultas, 757 rótulos humanos), mas a cobertura de rótulos ainda limita a
+calibração (F6.20/F6.22).
 
 ## Limitações conhecidas
 
@@ -147,6 +175,11 @@ testes de keyset, matriz e concorrência. A linha de base da F3.1 também depend
 - `xmp_exported` só persiste no modo JSON; no DB fica em memória.
 - fp16 do SigLIP não foi executado localmente (só seleção/manifesto); `vram_bytes` é estimativa.
 - Player: velocidade ≠ 1.0 reproduz sem áudio; fullscreen não é testável headless.
+- Duplicata de vídeo: a cópia reaproveita artefatos, mas a busca **vetorial** devolve a canônica;
+  o FTS/caption/tags podem devolver a cópia. Promoção quando a canônica desaparece e resolução de
+  grupo na UI ficam em F6.22.
+- A primeira calibração F6.14 ainda é limitada pela cobertura de rótulos (só pares do draft) e pela
+  dominância de frames de vídeo; não promover `w.visual=0.6` a default antes de F6.20/F6.22.
 - Instaladores v1.x são **não assinados** (D22): o SmartScreen pode avisar.
 
 ## Artefatos v1.0.9 (2026-11-17)

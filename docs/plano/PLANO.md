@@ -376,9 +376,18 @@ Legenda: **M** = modelo (`H` Haiku, `S` Sonnet). **Dep** = dependências.
 | F6.17 | Evidências da busca no card: chips compactos abaixo do nome, detalhe no hover e resumo “por que apareceu” |
 | F6.18 | Busca por região: selecionar retângulo na foto/frame e buscar objetos/semelhantes só no recorte |
 | F6.19 | Refino NSFW/adulto: partes do corpo, poses, anatomia, ações/interações e falas explícitas, com contexto e proveniência |
+| F6.20 | Avaliação proativa no inspetor: marcar resultados relevante/irrelevante (individual ou lote), registrar termos/contexto e exportar como rótulos humanos para o conjunto de avaliação |
+| F6.21 | Aprendizado ativo e fine-tuning opcional: calibração → reranker linear/GBDT → fine-tune neural → embeddings, sempre offline e com ganho medido em dev/test |
+| F6.22 | Duplicatas de vídeo na busca e avaliação: resolver grupo canônico, incluir a canônica no eval, mapear rótulos e promover a cópia quando a canônica sumir |
 
 > Desenho e decisões de F6.12/F6.13 em [`duplicatas-e-reorganizacao.md`](../duplicatas-e-reorganizacao.md).
 > Pesquisa e desenho de F6.18/F6.19 em [`busca-por-regiao-e-nsfw.md`](../busca-por-regiao-e-nsfw.md).
+> Desenho de F6.20 em [`avaliacao-proativa-e-feedback.md`](../avaliacao-proativa-e-feedback.md).
+> Aprofundamento de F6.12/F6.14/F6.19/F6.20/F6.21/F6.22, com alternativas e checklist de
+> grill-me, em [`duplicatas-video-finetuning-adulto.md`](../duplicatas-video-finetuning-adulto.md).
+>
+> **Gate de implementação F6.20–F6.22/F6.19:** antes de escrever código, o agente deve conduzir
+> o grill-me detalhado do documento acima e registrar as escolhas em `progresso/decisoes.md`.
 
 > Se D7 impedir o CI remoto, ele volta para cá como F6.11, sem bloquear a Fase 0.
 >

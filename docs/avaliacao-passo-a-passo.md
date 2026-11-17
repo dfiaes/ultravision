@@ -2,6 +2,12 @@
 
 > Guia prático para construir, revisar, congelar e medir o conjunto de avaliação da F3.1.
 > O conjunto é usado para comparar busca Fast/Deep, pesos RRF, modelos e mudanças de indexação.
+>
+> **Estado real em 2026-11-17:** `E:\avaliacao-uv` foi construído, revisado e congelado
+> (`1368a3f4…f875`): 200 mídias, 52 consultas, 757 rótulos humanos. A primeira calibração
+> dev/test está em [`plano/progresso/metricas.md`](plano/progresso/metricas.md). Os números ainda
+> são limitados pela cobertura de rótulos e pela dominância de frames de vídeo; não promova
+> defaults antes de F6.20/F6.22.
 
 ## 0. Pré-requisitos
 
@@ -15,6 +21,14 @@
   ```powershell
   & "E:\projetos\ultavision-max\target\release\uv-cli.exe" --help
   ```
+- **Confirme que o binário tem `calibrate`** (builds antigas não têm):
+  ```powershell
+  cargo build --release -p uv-cli
+  cargo build --release -p uv-app
+  & "E:\projetos\ultavision-max\target\release\uv-cli.exe" eval --help
+  ```
+  A saída precisa listar `build`, `freeze`, `run` **e** `calibrate`. Se faltar `calibrate`, o
+  binário é antigo: rode o `cargo build` acima e use o caminho de `target\release` nos comandos.
 - Espaço em disco para `media/` (o build copia as mídias reais, não gera dados sintéticos).
 
 ## 1. Construir o conjunto
@@ -81,17 +95,70 @@ Dicas:
 - Consultas negativas (`negative: true`) devem ter nota alta quando a mídia **não** corresponde.
 - Não invente notas para “fechar” o conjunto; itens sem certeza podem ficar para uma segunda passada.
 
+### 3.1 O que conta como revisão humana
+
+O `eval build` grava duas coisas diferentes:
+
+- `labels.draft.jsonl`: sugestões da IA, todas com `source: "ai_prelabel"`. **Não** são revisão.
+- `labels.jsonl`: começa vazio. Só o app escreve aqui, e o item que você nota (`0`–`3`) ou aceita
+  com `Enter` é gravado com `source: "human"`.
+
+Por isso `eval calibrate` recusa um conjunto cujo `labels.jsonl` ainda contenha `ai_prelabel`: ele
+não trata sugestão de IA como se fosse humana. A saída do erro diz exatamente isso — é o
+comportamento correto, não um bug.
+
+Antes de congelar, confira no PowerShell:
+
+```powershell
+# 1. O labels.jsonl tem itens? (precisa ser > 0)
+(Get-Content "E:\avaliacao-uv\labels.jsonl" | Measure-Object -Line).Lines
+
+# 2. Ainda há algum pré-rótulo de IA? (precisa ser 0)
+(Select-String -Path "E:\avaliacao-uv\labels.jsonl" -Pattern 'ai_prelabel' -SimpleMatch).Count
+```
+
+Se o item 2 for maior que zero, volte ao app e revise/aceite esses pares; o `Ctrl+S` regrava
+`labels.jsonl` com `source: "human"` para tudo que foi tocado.
+
+**Ação humana obrigatória:** nesta etapa nenhum comando ou IA pode substituir você. O `eval` não
+sabe se a mídia responde à consulta; ele só sabe ler as notas que você salvou.
+
+### 3.2 Promover a lista de consultas
+
+O `eval build` grava as sugestões em `queries.draft.jsonl`; o `eval freeze` exige
+`queries.jsonl` (lista aprovada). O app usa o draft enquanto o aprovado não existe, mas **não**
+cria o `queries.jsonl` por você. Depois de conferir as consultas no seletor da revisão, promova:
+
+```powershell
+# O parser de consultas ignora os campos extras do draft (source/relevance).
+Copy-Item "E:\avaliacao-uv\queries.draft.jsonl" "E:\avaliacao-uv\queries.jsonl"
+```
+
+Se você remover ou reescrever uma consulta, remova também os rótulos dela em `labels.jsonl` antes
+de congelar. O `freeze` recusa rótulos que apontem para consultas fora da lista aprovada.
+
 ## 4. Congelar
 
 Depois de revisar (ou antes de comparar versões):
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\UltraVision\uv-cli.exe" eval freeze --set "E:\avaliacao-uv"
+& "E:\projetos\ultavision-max\target\release\uv-cli.exe" eval freeze --set "E:\avaliacao-uv"
 ```
+
+Antes de gravar, o `freeze` valida que toda consulta positiva tem pelo menos uma mídia com nota
+`>= 1`. Se ele reclamar de consultas sem mídia relevante, volte ao app e nota/aceite ao menos um
+item relevante de cada consulta listada — não preencha “no escuro” só para passar.
 
 O `frozen.json` grava o hash de `media/**` e dos labels. A partir daí o app recusa notas
 (`Ctrl+S` e botões ficam desabilitados). Para revisar de novo, edite uma cópia do conjunto ou
 use `--force` conscientemente.
+
+Confira o congelamento:
+
+```powershell
+Test-Path "E:\avaliacao-uv\frozen.json"   # precisa ser True
+Get-Content "E:\avaliacao-uv\frozen.json" | Select-String 'set_sha256|label_count|media_count'
+```
 
 ## 5. Rodar a linha de base
 

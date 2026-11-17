@@ -57,8 +57,8 @@
 
 | Métrica | Linha de base | Meta | Medido | Data |
 |---|---:|---:|---:|---|
-| Recall@10 | — | acima da base | — | Conjunto real pendente de revisão (F3.1/F3.12) |
-| nDCG@10 | — | acima da base | — | idem |
+| Recall@10 | — | acima da base | 0,0347 dev / 0,0100 test | F6.14, 2026-11-17; cobertura de rótulos ainda baixa (F6.20) |
+| nDCG@10 | — | acima da base | 0,0353 dev / 0,0110 test | F6.14, 2026-11-17; idem |
 | Cobertura de tags | 12,4% | ≥ 95% | — | depende da reindexação no catálogo real |
 | Consultas fora do vocabulário | — | relevantes | — | tagger aberto implementado (F3.3) |
 | Consultas adultas | — | relevantes | — | filtro opt-in (F3.8) |
@@ -74,3 +74,27 @@
 | Arquivo novo | — | só ele | ok | Testes F4.5 (watcher por caminho) |
 | Keyframes de vídeo | N seeks | 1 passada | 107 ms vs 416 ms (~3,9×) | F4.3, clipe 4 s 64×64 |
 | Pico de VRAM | — | sem OOM | estimativa 5 GiB / 1,15× | F4.8; medição real do driver pendente |
+
+## Fase 6 — avaliação e calibração (2026-11-17)
+
+Conjunto real `E:\avaliacao-uv`: 200 mídias (157 fotos, 43 vídeos), 52 consultas (41 dev / 11 test;
+50 positivas + 2 negativas), 757 rótulos humanos, `frozen.json` `1368a3f4…f875`.
+Hardware: referência (Ryzen 7 5800H, RTX 3060 Laptop 6 GB, Windows 11, Rust 1.100.0).
+Comando: `uv-cli eval calibrate --set E:\avaliacao-uv --split <dev|test> --out ...` (modo `fast`).
+
+| Split | Config | Recall@10 | MRR | nDCG@10 | p50 ms | Observação |
+|---|---|---:|---:|---:|---:|---|
+| dev (41) | baseline | 0,0347 | 0,0957 | 0,0353 | 14,94 | top 10 dominado por vídeos |
+| dev (41) | `w.visual=0.6` (melhor) | 0,0372 | 0,0990 | 0,0374 | 13,94 | candidato, não default |
+| test (11) | baseline | 0,0100 | 0,0333 | 0,0110 | 17,06 | confirmação |
+| test (11) | `w.visual=0.6` (melhor) | 0,0300 | 0,0583 | 0,0249 | 16,81 | confirma o mesmo candidato |
+
+> **Limite:** os rótulos cobrem apenas os pares sugeridos pelo `eval build` (não todo o top 10), e
+> mídias não rotuladas contam como irrelevantes no cálculo. Além disso, frames de vídeo dominam os
+> primeiros lugares sem deduplicação por asset. Os números são uma linha de base honesta do
+> conjunto atual, **não** uma justificativa para alterar `RrfConfig`/`SearchDiversityConfig`.
+> Próximo passo: F6.20 (feedback de busca real) e investigação do flooding de vídeo antes de nova
+> calibração; só então promover `w.visual=0.6` se o ganho se mantiver.
+
+> **Decisão (2026-11-17):** F6.14 encerrado como medição real; defaults mantidos. F6.20/F6.22 são
+> melhorias futuras e não bloqueiam o instalador.

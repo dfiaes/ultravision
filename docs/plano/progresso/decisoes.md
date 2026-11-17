@@ -41,3 +41,7 @@
 | D8 | Distribuição/licença dos modelos | Download sob demanda + hash; bundle offline opcional | F3.2, F3.5 |
 | D9 | Hardware de referência | Windows 11, 16 GB, RTX 3060 6 GB, NVMe | Fases 1–4 |
 | D10 | Conteúdo adulto | Score local, filtro opcional desligado por padrão | F3.8 |
+| D31 | F6.20: escopo do feedback no inspetor/lote e política de dados | Registrar localmente, export explícito, sem telemetria; grill-me de UX/dados antes de codar | F6.20 |
+| D32 | F6.21: caminho de aprendizado (calibração → reranker → fine-tune neural/embeddings) | Começar por calibração e reranker leve; offline; promoção manual após dev+test; grill-me de modelo/stack/ganho | F6.21 |
+| D33 | F6.22: duplicata de vídeo na busca/avaliação e promoção da cópia | Resolver grupo canônico na UI/avaliação primeiro; promoção quando a canônica sumir; clonar vetores só se necessário; grill-me de UX/avaliação | F6.22 |
+| D34 | F6.19: NudeNet vs alternativas permissivas e empacotamento | NudeNet como pacote opcional após revisão AGPL; Grounding DINO/Florence-2 como alternativas; refino gated e opt-in; grill-me de licença/produto | F6.19 |
