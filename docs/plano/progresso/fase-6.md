@@ -17,7 +17,7 @@
 | F6.11 | CI remoto (adiado de F0.17; sem remote/`gh`) | pendente | Condicional; ver ADR 0002 |
 | F6.12 | Reaproveitar artefatos de duplicata exata: nova cópia entra como `duplicate_of` sem rodar modelos | pendente | Design em `docs/duplicatas-e-reorganizacao.md` (F5.24 do doc) |
 | F6.13 | Reorganização física com dry-run, move same/cross-volume, journal/undo, watcher gate e preservação de `asset_id` | em andamento | Fase A: `uv-ingest::move_plan` (planner puro, template, sanitização, colisão, path budget) implementado em `fb87926`; executor/DB/journal pendentes |
-| F6.14 | Calibrar RRF/MMR/diversidade no conjunto congelado; reduzir resultados quase-duplicados | pendente | Depende da revisão humana da F3.1 |
+| F6.14 | Calibrar RRF/MMR/diversidade no conjunto congelado; reduzir resultados quase-duplicados | em andamento | Harness implementado: diversidade pHash/MMR em `uv-index`/`uv-search` (pHash ≤ 4 e MMR λ 0.9 por padrão; quase-duplicatas vão para o fim, nunca são descartadas) e `uv-cli eval calibrate` (sweep de pesos/limiares, exige `frozen.json` + rótulos humanos; pré-rótulos de IA só com `--allow-prelabels` e o relatório é marcado `prelabels`). Calibração real pendente do conjunto congelado revisado (F3.1/F3.12); nenhum número real foi medido. |
 
 ## Aceite
 

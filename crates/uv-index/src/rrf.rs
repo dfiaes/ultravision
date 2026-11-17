@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
 use uv_core::{AssetId, Evidence, SceneId, TsMs};
 
 /// Retrieval channel contributing ranked hits to Reciprocal Rank Fusion.
@@ -52,9 +54,10 @@ pub struct AssetMetadataHint {
 
 /// Configuration for Reciprocal Rank Fusion (`k = 60` default) and composite boosts.
 ///
-/// Defaults are documented starting points, not tuned values: F3.1 owns the dev-set sweep that
-/// calibrates them against the frozen evaluation set.
-#[derive(Clone, Debug)]
+/// Defaults are documented starting points, not tuned values: `uv-cli eval calibrate` (F6.14)
+/// sweeps them against a frozen, human-reviewed set. Until that set exists, every value here is a
+/// documented prior, not a calibrated number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RrfConfig {
     pub k: f32,
     pub visual_weight: f32,

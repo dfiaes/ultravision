@@ -1,5 +1,6 @@
 //! UltraVision CLI library exposing M0 gate checks, indexing, search, benchmarks, and evaluation.
 
+pub mod calibrate;
 pub mod cli;
 pub mod commands;
 pub mod eval_set;
@@ -9,12 +10,15 @@ pub mod library_ops;
 pub mod metrics;
 pub mod report;
 
+pub use calibrate::{
+    CalibrationReport, CalibrationRun, render_calibration_table, run_eval_calibrate,
+};
 pub use cli::{
     BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
     CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
-    DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalBuildArgs, EvalCommand, EvalFreezeArgs,
-    EvalRunArgs, EvalSplit, ExportJsonArgs, ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs,
-    SetupArgs,
+    DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalBuildArgs, EvalCalibrateArgs, EvalCommand,
+    EvalFreezeArgs, EvalRunArgs, EvalSplit, ExportJsonArgs, ImportJsonArgs, IndexArgs, PeopleArgs,
+    SearchArgs, SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,

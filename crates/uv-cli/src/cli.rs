@@ -297,6 +297,8 @@ pub enum EvalCommand {
     Freeze(EvalFreezeArgs),
     /// Run a frozen split through the search orchestrator and write a baseline.
     Run(EvalRunArgs),
+    /// Sweep RRF weights and diversity thresholds against a frozen, human-labeled set (F6.14).
+    Calibrate(EvalCalibrateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -374,6 +376,52 @@ impl EvalSplit {
             Self::Test => "test",
         }
     }
+}
+
+/// Arguments for `uv-cli eval calibrate` (F6.14).
+#[derive(Debug, Args)]
+pub struct EvalCalibrateArgs {
+    /// Frozen evaluation set directory with human-reviewed labels.
+    #[arg(long, value_name = "DIR")]
+    pub set: PathBuf,
+    /// JSON report destination. A Markdown table is written next to it (`<out>.md`).
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+    /// Split to calibrate.
+    #[arg(long, value_enum, default_value_t = EvalSplit::Dev)]
+    pub split: EvalSplit,
+    #[arg(long, value_enum, default_value_t = CliSearchMode::Fast)]
+    pub mode: CliSearchMode,
+    /// Channel weights to try, one channel at a time (CSV).
+    #[arg(
+        long,
+        value_name = "CSV",
+        value_delimiter = ',',
+        default_value = "0.6,1.0,1.4"
+    )]
+    pub weight_values: Vec<f32>,
+    /// pHash Hamming thresholds for near-duplicate suppression (CSV; `0` disables the pass).
+    #[arg(
+        long,
+        value_name = "CSV",
+        value_delimiter = ',',
+        default_value = "0,4,6"
+    )]
+    pub diversity_phash: Vec<u32>,
+    /// MMR lambda values (CSV; `1.0` keeps pure relevance order).
+    #[arg(
+        long,
+        value_name = "CSV",
+        value_delimiter = ',',
+        default_value = "0.9,1.0"
+    )]
+    pub mmr_lambdas: Vec<f32>,
+    /// Accept AI prelabels (`source = "ai_prelabel"`) and mark the report as `prelabels`.
+    #[arg(long)]
+    pub allow_prelabels: bool,
+    /// Print the report as JSON instead of the Markdown table.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

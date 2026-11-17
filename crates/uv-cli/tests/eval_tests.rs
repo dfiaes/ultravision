@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::params;
 use serde_json::{Value, json};
 use uv_cli::{
-    CliProfile, CliSearchMode, EvalBuildArgs, EvalFreezeArgs, EvalRunArgs, EvalSplit, IndexArgs,
-    ensure_photos_fixture, run_eval_build, run_eval_freeze, run_eval_set, run_index,
+    CliProfile, CliSearchMode, EvalBuildArgs, EvalCalibrateArgs, EvalFreezeArgs, EvalRunArgs,
+    EvalSplit, IndexArgs, ensure_photos_fixture, run_eval_build, run_eval_calibrate,
+    run_eval_freeze, run_eval_set, run_index,
 };
 
 struct TempDirGuard(PathBuf);
@@ -401,4 +402,172 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
     })
     .unwrap();
     assert_ne!(forced.set_sha256, frozen.set_sha256);
+}
+
+/// Hand-written labels for the tiny fixture set: one relevant media per positive query, explicit
+/// zeros for every other media (so Recall is not inflated).
+fn write_human_labels(set: &Path) {
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(set.join("manifest.json")).unwrap()).unwrap();
+    let media: Vec<String> = manifest["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["neutral"].as_str().unwrap().to_owned())
+        .collect();
+    let positives: Vec<Value> = draft_queries(set)
+        .into_iter()
+        .filter(|draft| !draft["negative"].as_bool().unwrap())
+        .collect();
+
+    let mut lines = Vec::new();
+    for (position, draft) in positives.iter().enumerate() {
+        let query_id = draft["id"].as_str().unwrap();
+        let relevant = &media[position % media.len()];
+        for neutral in &media {
+            let grade = if neutral == relevant { 3 } else { 0 };
+            lines.push(
+                json!({
+                    "query_id": query_id,
+                    "media": neutral,
+                    "grade": grade,
+                    "source": "human",
+                })
+                .to_string(),
+            );
+        }
+    }
+    fs::write(set.join("labels.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+}
+
+fn mark_labels_as_prelabels(set: &Path) {
+    let path = set.join("labels.jsonl");
+    let lines: Vec<String> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            value["source"] = Value::String("ai_prelabel".to_owned());
+            value.to_string()
+        })
+        .collect();
+    fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+}
+
+fn calibrate_args(set: &Path, out: PathBuf) -> EvalCalibrateArgs {
+    EvalCalibrateArgs {
+        set: set.to_path_buf(),
+        out,
+        split: EvalSplit::Dev,
+        mode: CliSearchMode::Fast,
+        // Keep the integration test small; the full default grid is exercised by unit tests.
+        weight_values: vec![1.0],
+        diversity_phash: vec![0],
+        mmr_lambdas: vec![1.0],
+        allow_prelabels: false,
+        json: true,
+    }
+}
+
+/// F6.14: the harness refuses unfrozen/unlabeled sets, marks AI prelabels honestly and produces a
+/// deterministic sweep report from hand-written labels.
+#[test]
+fn eval_calibrate_needs_frozen_human_labels_and_is_deterministic() {
+    let tmp = TempDirGuard::new("calibrate");
+    let library = make_library(tmp.path());
+    let set = build_set(tmp.path(), &library, "set");
+    write_reviewed_queries(&set);
+
+    // No labels at all: calibrate must not invent metrics.
+    let err =
+        run_eval_calibrate(&calibrate_args(&set, tmp.path().join("no-labels.json"))).unwrap_err();
+    assert!(err.to_string().contains("labels.jsonl"), "{err}");
+
+    // Hand-written labels, but no `frozen.json`: still refused.
+    write_human_labels(&set);
+    let err =
+        run_eval_calibrate(&calibrate_args(&set, tmp.path().join("no-frozen.json"))).unwrap_err();
+    assert!(err.to_string().contains("frozen.json"), "{err}");
+
+    run_eval_freeze(&EvalFreezeArgs {
+        set: set.clone(),
+        force: false,
+        accept_prelabels: false,
+        json: true,
+    })
+    .unwrap();
+
+    let report =
+        run_eval_calibrate(&calibrate_args(&set, tmp.path().join("calibration.json"))).unwrap();
+    assert!(report.frozen);
+    assert_eq!(report.label_source, "human");
+    assert!(report.human_reviewed);
+    assert_eq!(report.prelabel_count, 0);
+    assert!(report.queries_evaluated >= 1);
+    assert!(report.best_id.is_some());
+    assert!(Path::new(&report.report_path).is_file());
+    assert!(Path::new(&report.table_path).is_file());
+
+    // Deterministic generation order: baseline, then one-at-a-time weights, then diversity.
+    let ids: Vec<&str> = report.runs.iter().map(|run| run.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "baseline",
+            "w.fts=1",
+            "w.caption=1",
+            "w.ocr=1",
+            "w.speech=1",
+            "w.face=1",
+            "diversity=off",
+        ]
+    );
+    assert_eq!(report.runs[0].id, report.baseline_id);
+    let best = report
+        .runs
+        .iter()
+        .find(|run| Some(&run.id) == report.best_id.as_ref())
+        .expect("best run must be in the report");
+    assert!(best.summary.ndcg_at_10.is_finite());
+
+    let recorded: Value =
+        serde_json::from_str(&fs::read_to_string(&report.report_path).unwrap()).unwrap();
+    assert_eq!(recorded["label_source"], "human");
+    assert_eq!(recorded["human_reviewed"], true);
+    assert_eq!(
+        recorded["runs"].as_array().unwrap().len(),
+        report.runs.len()
+    );
+    let table = fs::read_to_string(&report.table_path).unwrap();
+    assert!(table.contains("baseline"));
+    assert!(table.contains("nDCG@10"));
+
+    // AI prelabels are refused without the explicit flag, and marked `prelabels` with it.
+    mark_labels_as_prelabels(&set);
+    run_eval_freeze(&EvalFreezeArgs {
+        set: set.clone(),
+        force: true,
+        accept_prelabels: false,
+        json: true,
+    })
+    .unwrap();
+    let err = run_eval_calibrate(&calibrate_args(
+        &set,
+        tmp.path().join("prelabels-refused.json"),
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("pré-IA"), "{err}");
+    assert!(err.to_string().contains("allow-prelabels"), "{err}");
+
+    let mut prelabel_args = calibrate_args(&set, tmp.path().join("prelabels.json"));
+    prelabel_args.allow_prelabels = true;
+    prelabel_args.weight_values.clear();
+    prelabel_args.diversity_phash.clear();
+    prelabel_args.mmr_lambdas.clear();
+    let prelabel_report = run_eval_calibrate(&prelabel_args).unwrap();
+    assert_eq!(prelabel_report.label_source, "prelabels");
+    assert!(!prelabel_report.human_reviewed);
+    assert!(prelabel_report.prelabel_count > 0);
+    assert!(prelabel_report.runs.iter().all(|run| run.id == "baseline"));
 }

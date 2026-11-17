@@ -24,6 +24,7 @@ use uv_ml::{
 };
 use uv_search::SearchOrchestrator;
 
+use crate::calibrate::{render_calibration_table, run_eval_calibrate};
 use crate::cli::{
     BenchAppArgs, BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs,
     Cli, CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
@@ -525,6 +526,15 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                             result.query
                         );
                     }
+                }
+            }
+            Some(EvalCommand::Calibrate(calibrate_args)) => {
+                let out = run_eval_calibrate(&calibrate_args)?;
+                if calibrate_args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    print!("{}", render_calibration_table(&out));
+                    println!("\nJSON: {}\nTabela: {}", out.report_path, out.table_path);
                 }
             }
             None => {

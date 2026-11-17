@@ -20,7 +20,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uv_core::{
-    AssetFilter, CancelToken, Reranker, SearchMode, SearchRequest, SearchToken, UvError, model_ids,
+    AssetFilter, AssetId, CancelToken, Reranker, SearchMode, SearchRequest, SearchToken, UvError,
+    model_ids,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::IngestProfile;
@@ -196,6 +197,14 @@ pub struct EvalBaseline {
     pub model_ids: BTreeMap<String, String>,
     pub summary: EvalSetSummary,
     pub per_query: Vec<EvalSetQueryResult>,
+}
+
+/// One query executed against a prepared evaluation library, with its ranked neutral media names.
+#[derive(Clone, Debug)]
+pub(crate) struct EvalRankedQuery {
+    pub query: EvalQuery,
+    pub ranked: Vec<String>,
+    pub took_ms: f64,
 }
 
 fn default_lang() -> String {
@@ -474,23 +483,8 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
     }
 
     let (frozen, set_sha256) = verify_frozen_if_present(set)?;
-    let media_dir = set.join("media");
-    if !media_dir.is_dir() {
-        return Err(invalid(format!(
-            "media/ ausente em {}: rode eval build",
-            set.display()
-        )));
-    }
-
     // Throwaway library, rebuilt on every run so the baseline never reuses stale vectors.
-    let run_root = set.join(".eval").join(split);
-    if run_root.exists() {
-        fs::remove_dir_all(&run_root)?;
-    }
-    fs::create_dir_all(&run_root)?;
-    let db_path = run_root.join("library.db");
-    let cache_dir = run_root.join("cache");
-    ingest_directory_into_library(&db_path, &cache_dir, &media_dir, IngestProfile::M0Default)?;
+    let db_path = prepare_eval_library(set, split)?;
 
     let index = Arc::new(SqliteVecIndex::open(&db_path)?);
     let rel_map = load_asset_rel_map(&index)?;
@@ -505,115 +499,10 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
         CliSearchMode::Deep => SearchMode::Deep,
     };
 
-    let mut grades_by_query: HashMap<&str, HashMap<String, u8>> = HashMap::new();
-    for label in &labels {
-        grades_by_query
-            .entry(label.query_id.as_str())
-            .or_default()
-            .insert(label.media.clone(), label.grade);
-    }
-
     let cancel = CancelToken::new();
-    let mut per_query = Vec::with_capacity(split_queries.len());
-    let mut latencies = Vec::with_capacity(split_queries.len());
-    let mut sum_recall = 0.0;
-    let mut sum_mrr = 0.0;
-    let mut sum_ndcg = 0.0;
-    let mut positive_queries = 0usize;
-    let mut negative_queries = 0usize;
-    let mut negative_with_hits = 0usize;
-    let mut judged_media = 0usize;
-
-    for (position, query) in split_queries.iter().enumerate() {
-        let grades = grades_by_query
-            .get(query.id.as_str())
-            .cloned()
-            .unwrap_or_default();
-        let started = Instant::now();
-        let out = orchestrator.search(
-            &SearchRequest {
-                query: query.query.clone(),
-                mode,
-                filters: AssetFilter::default(),
-                limit: 20,
-                group_into_moments: true,
-            },
-            SearchToken((position + 1) as u64),
-            &cancel,
-            &mut |_| {},
-        )?;
-        let took_ms = started.elapsed().as_secs_f64() * 1000.0;
-        latencies.push(took_ms);
-
-        let mut ranked = Vec::new();
-        let mut seen = HashSet::new();
-        for moment in &out.moments {
-            if let Some(rel_path) = rel_map.get(&moment.asset)
-                && seen.insert(rel_path.clone())
-            {
-                ranked.push(rel_path.clone());
-            }
-        }
-
-        let judged = grades.len();
-        judged_media += judged;
-        if query.negative {
-            negative_queries += 1;
-            let top10 = &ranked[..ranked.len().min(10)];
-            if !top10.is_empty() {
-                negative_with_hits += 1;
-            }
-            per_query.push(EvalSetQueryResult {
-                id: query.id.clone(),
-                query: query.query.clone(),
-                lang: query.lang.clone(),
-                split: query.split.clone(),
-                negative: true,
-                recall_at_10: 0.0,
-                mrr: 0.0,
-                ndcg_at_10: 0.0,
-                took_ms,
-                judged,
-                relevant: 0,
-                returned_top10: top10.to_vec(),
-            });
-            continue;
-        }
-
-        let relevant = grades.values().filter(|grade| **grade >= 1).count();
-        let (recall_at_10, mrr, ndcg_at_10) = score_graded_ranking(&ranked, &grades);
-        positive_queries += 1;
-        sum_recall += recall_at_10;
-        sum_mrr += mrr;
-        sum_ndcg += ndcg_at_10;
-        per_query.push(EvalSetQueryResult {
-            id: query.id.clone(),
-            query: query.query.clone(),
-            lang: query.lang.clone(),
-            split: query.split.clone(),
-            negative: false,
-            recall_at_10,
-            mrr,
-            ndcg_at_10,
-            took_ms,
-            judged,
-            relevant,
-            returned_top10: ranked.iter().take(10).cloned().collect(),
-        });
-    }
-
-    let denominator = positive_queries.max(1) as f64;
-    let summary = EvalSetSummary {
-        queries_evaluated: split_queries.len(),
-        positive_queries,
-        negative_queries,
-        negative_with_hits,
-        recall_at_10: sum_recall / denominator,
-        mrr: sum_mrr / denominator,
-        ndcg_at_10: sum_ndcg / denominator,
-        judged_media,
-        latency: LatencySummary::from_samples(&latencies),
-    };
+    let ranked_queries =
+        collect_ranked_queries(&orchestrator, &split_queries, &rel_map, mode, &cancel)?;
+    let (summary, per_query) = score_ranked_queries(&ranked_queries, &labels);
 
     let baseline = EvalBaseline {
         version: EVAL_SET_VERSION,
@@ -633,6 +522,167 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
     };
     write_json_pretty(&set.join(format!("baseline-{split}.json")), &baseline)?;
     Ok(baseline)
+}
+
+/// Builds the throwaway library used by `eval run` and `eval calibrate`.
+///
+/// `run_tag` names the directory under `.eval/`; it is deliberately outside the frozen file list
+/// (`media/**`, `queries.jsonl`, `labels.jsonl`), so preparing a run never invalidates the freeze.
+pub(crate) fn prepare_eval_library(set: &Path, run_tag: &str) -> Result<PathBuf, UvError> {
+    let media_dir = set.join("media");
+    if !media_dir.is_dir() {
+        return Err(invalid(format!(
+            "media/ ausente em {}: rode eval build",
+            set.display()
+        )));
+    }
+    let run_root = set.join(".eval").join(run_tag);
+    if run_root.exists() {
+        fs::remove_dir_all(&run_root)?;
+    }
+    fs::create_dir_all(&run_root)?;
+    let db_path = run_root.join("library.db");
+    let cache_dir = run_root.join("cache");
+    ingest_directory_into_library(&db_path, &cache_dir, &media_dir, IngestProfile::M0Default)?;
+    Ok(db_path)
+}
+
+/// Executes every query against `orchestrator` and returns the ranked neutral media names.
+///
+/// Shared by `eval run` and `eval calibrate` so both measure the exact same search path.
+pub(crate) fn collect_ranked_queries(
+    orchestrator: &SearchOrchestrator,
+    queries: &[&EvalQuery],
+    rel_map: &HashMap<AssetId, String>,
+    mode: SearchMode,
+    cancel: &CancelToken,
+) -> Result<Vec<EvalRankedQuery>, UvError> {
+    let mut ranked_queries = Vec::with_capacity(queries.len());
+    for (position, query) in queries.iter().enumerate() {
+        let started = Instant::now();
+        let out = orchestrator.search(
+            &SearchRequest {
+                query: query.query.clone(),
+                mode,
+                filters: AssetFilter::default(),
+                limit: 20,
+                group_into_moments: true,
+            },
+            SearchToken((position + 1) as u64),
+            cancel,
+            &mut |_| {},
+        )?;
+        let took_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let mut ranked = Vec::new();
+        let mut seen = HashSet::new();
+        for moment in &out.moments {
+            if let Some(rel_path) = rel_map.get(&moment.asset)
+                && seen.insert(rel_path.clone())
+            {
+                ranked.push(rel_path.clone());
+            }
+        }
+        ranked_queries.push(EvalRankedQuery {
+            query: (*query).clone(),
+            ranked,
+            took_ms,
+        });
+    }
+    Ok(ranked_queries)
+}
+
+/// Scores ranked queries with the same graded metrics used by `eval run`.
+pub(crate) fn score_ranked_queries(
+    ranked_queries: &[EvalRankedQuery],
+    labels: &[EvalLabel],
+) -> (EvalSetSummary, Vec<EvalSetQueryResult>) {
+    let mut grades_by_query: HashMap<&str, HashMap<String, u8>> = HashMap::new();
+    for label in labels {
+        grades_by_query
+            .entry(label.query_id.as_str())
+            .or_default()
+            .insert(label.media.clone(), label.grade);
+    }
+
+    let mut per_query = Vec::with_capacity(ranked_queries.len());
+    let mut latencies = Vec::with_capacity(ranked_queries.len());
+    let mut sum_recall = 0.0;
+    let mut sum_mrr = 0.0;
+    let mut sum_ndcg = 0.0;
+    let mut positive_queries = 0usize;
+    let mut negative_queries = 0usize;
+    let mut negative_with_hits = 0usize;
+    let mut judged_media = 0usize;
+
+    for ranked_query in ranked_queries {
+        let query = &ranked_query.query;
+        let grades = grades_by_query
+            .get(query.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        latencies.push(ranked_query.took_ms);
+
+        let judged = grades.len();
+        judged_media += judged;
+        if query.negative {
+            negative_queries += 1;
+            let top10 = &ranked_query.ranked[..ranked_query.ranked.len().min(10)];
+            if !top10.is_empty() {
+                negative_with_hits += 1;
+            }
+            per_query.push(EvalSetQueryResult {
+                id: query.id.clone(),
+                query: query.query.clone(),
+                lang: query.lang.clone(),
+                split: query.split.clone(),
+                negative: true,
+                recall_at_10: 0.0,
+                mrr: 0.0,
+                ndcg_at_10: 0.0,
+                took_ms: ranked_query.took_ms,
+                judged,
+                relevant: 0,
+                returned_top10: top10.to_vec(),
+            });
+            continue;
+        }
+
+        let relevant = grades.values().filter(|grade| **grade >= 1).count();
+        let (recall_at_10, mrr, ndcg_at_10) = score_graded_ranking(&ranked_query.ranked, &grades);
+        positive_queries += 1;
+        sum_recall += recall_at_10;
+        sum_mrr += mrr;
+        sum_ndcg += ndcg_at_10;
+        per_query.push(EvalSetQueryResult {
+            id: query.id.clone(),
+            query: query.query.clone(),
+            lang: query.lang.clone(),
+            split: query.split.clone(),
+            negative: false,
+            recall_at_10,
+            mrr,
+            ndcg_at_10,
+            took_ms: ranked_query.took_ms,
+            judged,
+            relevant,
+            returned_top10: ranked_query.ranked.iter().take(10).cloned().collect(),
+        });
+    }
+
+    let denominator = positive_queries.max(1) as f64;
+    let summary = EvalSetSummary {
+        queries_evaluated: ranked_queries.len(),
+        positive_queries,
+        negative_queries,
+        negative_with_hits,
+        recall_at_10: sum_recall / denominator,
+        mrr: sum_mrr / denominator,
+        ndcg_at_10: sum_ndcg / denominator,
+        judged_media,
+        latency: LatencySummary::from_samples(&latencies),
+    };
+    (summary, per_query)
 }
 
 /// Graded relevance metrics: Recall@10, MRR and nDCG@10 (`grade` 0..=3).
@@ -1383,7 +1433,7 @@ fn is_en_stopword(token: &str) -> bool {
     )
 }
 
-fn validate_set(
+pub(crate) fn validate_set(
     manifest: &EvalManifest,
     queries: &[EvalQuery],
     labels: &[EvalLabel],
@@ -1573,7 +1623,7 @@ fn hash_file_list(files: &[FrozenFile]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn verify_frozen_if_present(set: &Path) -> Result<(bool, Option<String>), UvError> {
+pub(crate) fn verify_frozen_if_present(set: &Path) -> Result<(bool, Option<String>), UvError> {
     let frozen_path = set.join("frozen.json");
     if !frozen_path.is_file() {
         eprintln!(
@@ -1592,7 +1642,7 @@ fn verify_frozen_if_present(set: &Path) -> Result<(bool, Option<String>), UvErro
     Ok((true, Some(frozen.set_sha256)))
 }
 
-fn load_manifest(set: &Path) -> Result<EvalManifest, UvError> {
+pub(crate) fn load_manifest(set: &Path) -> Result<EvalManifest, UvError> {
     let path = set.join("manifest.json");
     if !path.is_file() {
         return Err(invalid(format!(
@@ -1604,7 +1654,7 @@ fn load_manifest(set: &Path) -> Result<EvalManifest, UvError> {
     serde_json::from_str(&raw).map_err(|error| invalid(format!("manifest.json inválido: {error}")))
 }
 
-fn load_queries(path: &Path) -> Result<Vec<EvalQuery>, UvError> {
+pub(crate) fn load_queries(path: &Path) -> Result<Vec<EvalQuery>, UvError> {
     if !path.is_file() {
         return Err(invalid(format!(
             "queries.jsonl ausente em {}: revise queries.draft.jsonl e salve as consultas aprovadas",
@@ -1614,7 +1664,7 @@ fn load_queries(path: &Path) -> Result<Vec<EvalQuery>, UvError> {
     read_jsonl(path)
 }
 
-fn load_labels(path: &Path) -> Result<Vec<EvalLabel>, UvError> {
+pub(crate) fn load_labels(path: &Path) -> Result<Vec<EvalLabel>, UvError> {
     if !path.is_file() {
         return Err(invalid(
             "labels.jsonl ausente: rotule as consultas (0–3) antes de rodar",
@@ -1628,7 +1678,10 @@ fn load_frozen(set: &Path) -> Result<FrozenSet, UvError> {
     serde_json::from_str(&raw).map_err(|error| invalid(format!("frozen.json inválido: {error}")))
 }
 
-fn collect_model_ids(index: &SqliteVecIndex, mode: CliSearchMode) -> BTreeMap<String, String> {
+pub(crate) fn collect_model_ids(
+    index: &SqliteVecIndex,
+    mode: CliSearchMode,
+) -> BTreeMap<String, String> {
     let mut models = BTreeMap::new();
     models.insert(
         "embed_text".to_owned(),

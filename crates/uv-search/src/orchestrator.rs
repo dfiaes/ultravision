@@ -15,9 +15,9 @@ use uv_db::{
     TagAlbumRepo, now_unix_ms,
 };
 use uv_index::{
-    AssetMetadataHint, CandidateFeatures, ChannelBreakdown, ChannelHit, DuplicateGroup,
-    DuplicateOptions, FusedCandidate, LinearPersonalizer, RrfChannel, RrfConfig, SqliteVecIndex,
-    find_duplicates, fuse_rrf,
+    AssetMetadataHint, CandidateFeatures, ChannelBreakdown, ChannelHit, DiversityItem,
+    DuplicateGroup, DuplicateOptions, FusedCandidate, LinearPersonalizer, RrfChannel, RrfConfig,
+    SearchDiversityConfig, SqliteVecIndex, diversity_order, find_duplicates, fuse_rrf,
 };
 use uv_ml::EmbeddingGemma2Embedder;
 
@@ -111,6 +111,7 @@ pub struct SearchOrchestrator {
     reranker: Option<Arc<dyn Reranker>>,
     personalizer: Arc<Mutex<LinearPersonalizer>>,
     rrf_config: RrfConfig,
+    diversity_config: SearchDiversityConfig,
     moment_window_ms: TsMs,
 }
 
@@ -126,6 +127,7 @@ impl SearchOrchestrator {
             reranker,
             personalizer: Arc::new(Mutex::new(LinearPersonalizer::default())),
             rrf_config: RrfConfig::default(),
+            diversity_config: SearchDiversityConfig::default(),
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
         }
     }
@@ -141,12 +143,29 @@ impl SearchOrchestrator {
             reranker,
             personalizer: Arc::new(Mutex::new(LinearPersonalizer::default())),
             rrf_config: RrfConfig::default(),
+            diversity_config: SearchDiversityConfig::default(),
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
         }
     }
 
     pub fn personalizer(&self) -> &Arc<Mutex<LinearPersonalizer>> {
         &self.personalizer
+    }
+
+    pub fn rrf_config(&self) -> &RrfConfig {
+        &self.rrf_config
+    }
+
+    pub fn set_rrf_config(&mut self, config: RrfConfig) {
+        self.rrf_config = config;
+    }
+
+    pub fn diversity_config(&self) -> &SearchDiversityConfig {
+        &self.diversity_config
+    }
+
+    pub fn set_diversity_config(&mut self, config: SearchDiversityConfig) {
+        self.diversity_config = config;
     }
 
     /// Convenience synchronous wrapper returning ranked `Moment`s.
@@ -327,13 +346,25 @@ impl SearchOrchestrator {
         }
         let mut fused = fuse_rrf(&channel_hits, &meta_hints, &rrf_cfg);
 
-        // Emit SearchPartial immediately before Deep cross-encoder reranking.
-        let partial_moments = build_moments(
-            &fused,
-            &channel_hits,
+        // Emit SearchPartial immediately before Deep cross-encoder reranking. The cap over-fetches
+        // when diversity is enabled so the pass can replace near-duplicates with distinct results
+        // that sit just below the requested limit.
+        let moment_cap = if self.diversity_config.enabled {
+            limit.saturating_mul(4)
+        } else {
+            limit
+        };
+        let partial_moments = apply_diversity(
+            build_moments(
+                &fused,
+                &channel_hits,
+                &asset_ctx,
+                request.group_into_moments,
+                self.moment_window_ms,
+                moment_cap,
+            ),
             &asset_ctx,
-            request.group_into_moments,
-            self.moment_window_ms,
+            &self.diversity_config,
             limit,
         );
         on_event(AppEvent::SearchPartial {
@@ -403,13 +434,19 @@ impl SearchOrchestrator {
             })
             .collect();
 
-        // 6. Group into Moments (5s windows for video) + attach Evidence & thumbnails
-        let moments = build_moments(
-            &reordered_fused,
-            &channel_hits,
+        // 6. Group into Moments (5s windows for video) + attach Evidence & thumbnails, then apply
+        // the F6.14 diversity pass on the final order.
+        let moments = apply_diversity(
+            build_moments(
+                &reordered_fused,
+                &channel_hits,
+                &asset_ctx,
+                request.group_into_moments,
+                self.moment_window_ms,
+                moment_cap,
+            ),
             &asset_ctx,
-            request.group_into_moments,
-            self.moment_window_ms,
+            &self.diversity_config,
             limit,
         );
 
@@ -765,6 +802,8 @@ struct AssetCtx {
     note: Option<String>,
     rating: i32,
     favorite: bool,
+    /// 64-bit perceptual hash (`assets.phash`), used by the F6.14 diversity pass.
+    phash: Option<i64>,
     thumbnail: Option<String>,
     places: Vec<String>,
     scenes: HashMap<SceneId, (TsMs, TsMs)>,
@@ -1275,6 +1314,7 @@ fn load_asset_context(
                 note: rec.note,
                 rating: rec.rating,
                 favorite: rec.favorite,
+                phash: rec.phash,
                 thumbnail,
                 places,
                 scenes,
@@ -1337,6 +1377,35 @@ fn build_candidate_features(
         favorite,
         click_boost: 0.0,
     }
+}
+
+fn apply_diversity(
+    moments: Vec<Moment>,
+    asset_ctx: &HashMap<AssetId, AssetCtx>,
+    config: &SearchDiversityConfig,
+    limit: usize,
+) -> Vec<Moment> {
+    if !config.enabled || moments.len() <= 1 {
+        return moments.into_iter().take(limit).collect();
+    }
+    let phashes: HashMap<AssetId, i64> = asset_ctx
+        .iter()
+        .filter_map(|(asset_id, ctx)| ctx.phash.map(|hash| (*asset_id, hash)))
+        .collect();
+    if phashes.is_empty() {
+        return moments.into_iter().take(limit).collect();
+    }
+    let items: Vec<DiversityItem> = moments
+        .iter()
+        .map(|moment| DiversityItem {
+            asset_id: moment.asset,
+            score: moment.score,
+        })
+        .collect();
+    diversity_order(&items, &phashes, config, limit)
+        .into_iter()
+        .filter_map(|index| moments.get(index).cloned())
+        .collect()
 }
 
 fn build_moments(
@@ -1669,5 +1738,106 @@ mod tests {
             }
             other => panic!("expected caption evidence, got {other:?}"),
         }
+    }
+
+    fn asset_ctx(phash: Option<i64>) -> AssetCtx {
+        AssetCtx {
+            kind: AssetKind::Photo,
+            file_name: "asset.jpg".to_owned(),
+            note: None,
+            rating: 0,
+            favorite: false,
+            phash,
+            thumbnail: None,
+            places: Vec::new(),
+            scenes: HashMap::new(),
+        }
+    }
+
+    fn moment(asset: AssetId, score: f32) -> Moment {
+        Moment {
+            asset,
+            kind: AssetKind::Photo,
+            start_ms: None,
+            end_ms: None,
+            score,
+            evidence: Vec::new(),
+            thumbnail: None,
+        }
+    }
+
+    /// F6.14: `assets.phash` reaches the search context and feeds the diversity pass.
+    #[test]
+    fn asset_context_loads_the_stored_phash() {
+        let index = SqliteVecIndex::in_memory().unwrap();
+        index
+            .with_conn(|conn| {
+                let asset = seed_test_asset(conn, "phash.jpg", None);
+                conn.execute(
+                    "UPDATE assets SET phash = ?1 WHERE id = ?2",
+                    params![123_i64, asset],
+                )
+                .map_db()?;
+                let ctx = load_asset_context(conn, &[asset])?;
+                assert_eq!(ctx.get(&asset).and_then(|ctx| ctx.phash), Some(123));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// F6.14: near-duplicates move to the tail and distinct results keep their place.
+    #[test]
+    fn diversity_pass_collapses_near_duplicates_and_keeps_distinct_results() {
+        let asset_ctx = HashMap::from([
+            (1, asset_ctx(Some(0))),
+            (2, asset_ctx(Some(1))),
+            (3, asset_ctx(Some(0x5555_5555_5555_5555_u64 as i64))),
+            (4, asset_ctx(Some(0x3333_3333_3333_3333_u64 as i64))),
+        ]);
+        let moments = vec![
+            moment(1, 1.0),
+            moment(2, 0.99),
+            moment(3, 0.9),
+            moment(4, 0.8),
+        ];
+        let config = SearchDiversityConfig {
+            enabled: true,
+            phash_max_distance: 4,
+            mmr_lambda: 1.0,
+        };
+
+        let diversified = apply_diversity(moments, &asset_ctx, &config, 10);
+        assert_eq!(
+            diversified
+                .iter()
+                .map(|moment| moment.asset)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4, 2]
+        );
+    }
+
+    /// F6.14: when every result is a near-duplicate, the pass fills instead of dropping them.
+    #[test]
+    fn diversity_pass_fills_from_skipped_near_duplicates() {
+        let asset_ctx = HashMap::from([
+            (1, asset_ctx(Some(0))),
+            (2, asset_ctx(Some(1))),
+            (3, asset_ctx(Some(2))),
+        ]);
+        let moments = vec![moment(1, 1.0), moment(2, 0.9), moment(3, 0.8)];
+        let config = SearchDiversityConfig {
+            enabled: true,
+            phash_max_distance: 4,
+            mmr_lambda: 1.0,
+        };
+
+        let diversified = apply_diversity(moments, &asset_ctx, &config, 3);
+        assert_eq!(
+            diversified
+                .iter()
+                .map(|moment| moment.asset)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
     }
 }

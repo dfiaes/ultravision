@@ -151,6 +151,33 @@ UI (Duplicatas & Limpeza / Nova organização)
 - Avaliação: usar `uv-cli eval build/freeze/run` e a “Revisão de avaliação” para medir Recall@10,
   MRR e nDCG@10 antes/depois de cada mudança.
 
+### 4.1 F6.14 — diversidade e calibração (harness implementado, calibração real pendente)
+
+O código do F6.14 já existe, mas **nenhum número de calibração real foi medido**: isso depende do
+conjunto congelado com revisão humana da F3.1/F3.12. O que está implementado:
+
+- **Diversidade depois do RRF**: `SearchDiversityConfig` (`uv-index`) roda depois da fusão e antes
+  de fechar a lista de `Moment`s. Duas mídias diferentes com `assets.phash` a uma distância de
+  Hamming `<= 4` são quase-duplicatas; a primeira fica e as demais vão para o **fim** da lista (nunca
+  são descartadas). Se sobrarem poucos resultados distintos, as quase-duplicatas preenchem as vagas
+  na ordem original. Mídia sem `phash` não é comparada nem colapsada.
+- **MMR simples e determinístico**: `mmr_lambda = 0.9` por padrão; a similaridade vem só do `phash`
+  (`1 - distância / 64`) e empates mantêm a ordem de relevância. Não usa favoritos/estrelas: eles
+  continuam apenas como desempate (`favorite_boost = 0.0001`).
+- **Harness de calibração**: `uv-cli eval calibrate --set <DIR> --out <FILE>` varre, um canal por
+  vez, `visual/text/fts/caption/ocr/speech/face` e limiares de diversidade (`--diversity-phash`,
+  `--mmr-lambdas`), calcula Recall@10, MRR e nDCG@10 com o mesmo `score_graded_ranking` do
+  `eval run` e grava JSON + tabela Markdown. A ordem do relatório é determinística; o “melhor” é
+  escolhido por nDCG@10, depois MRR, depois Recall@10.
+- **Honestidade dos rótulos**: o comando exige `frozen.json` e `labels.jsonl` com rótulos. Se
+  houver `source = "ai_prelabel"`, ele recusa a execução a menos que `--allow-prelabels` seja
+  passado; nesse caso o relatório sai com `label_source: "prelabels"` e `human_reviewed: false`.
+  Ele **não** promove `labels.draft.jsonl` sozinho nem chama pré-rótulo de revisão humana.
+- **O que falta**: rodar o sweep no conjunto congelado revisado pelo usuário (dev e depois test),
+  escolher os pesos/limiares com ganho medido e só então alterar os defaults do `RrfConfig` e do
+  `SearchDiversityConfig`. Até lá, `pHash <= 4` e `MMR λ 0.9` são priors documentados, não valores
+  calibrados.
+
 ## 5. Performance de indexação — onde atacar
 
 - **Fila**: tag antes de caption (tag usa o embedding visual já pronto; caption é autoregressivo e
@@ -259,5 +286,15 @@ UI (Duplicatas & Limpeza / Nova organização)
    ```
 9. **Compare** Recall@10, MRR e nDCG@10 entre Fast/Deep e entre versões. Só mude pesos/RRF depois
    de ter uma linha de base revisada; caso contrário, é ajuste no escuro.
-10. **Não use `--accept-prelabels`** para chamar de revisão humana: ele promove pré-rótulos de IA e
+10. **Calibre candidatos (F6.14)** no split `dev` e confirme no `test`:
+    ```powershell
+    & "$env:LOCALAPPDATA\Programs\UltraVision\uv-cli.exe" eval calibrate `
+      --set "E:\avaliacao-uv" --out "E:\avaliacao-uv\calibracao-dev.json" --split dev
+    ```
+    O comando exige `frozen.json` e rótulos humanos; se `labels.jsonl` ainda tiver
+    `source: "ai_prelabel"`, ele recusa, a menos que você passe `--allow-prelabels` — e então o
+    relatório sai marcado como `prelabels`, não como revisão humana. O sweep grava JSON + tabela
+    Markdown, mas **não** altera defaults: promover um vencedor a default exige mudança de código
+    e uma nova rodada de avaliação.
+11. **Não use `--accept-prelabels`** para chamar de revisão humana: ele promove pré-rótulos de IA e
     serve só para destravar um teste consciente.

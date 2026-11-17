@@ -1,5 +1,6 @@
 //! Vector index, RRF fusion, 768d Matryoshka re-ranking, and lightweight linear personalization.
 
+pub mod diversity;
 pub mod duplicates;
 pub mod f16;
 pub mod matrix;
@@ -7,6 +8,10 @@ pub mod personalizer;
 pub mod rrf;
 pub mod vec_index;
 
+pub use diversity::{
+    DEFAULT_SEARCH_MMR_LAMBDA, DEFAULT_SEARCH_PHASH_MAX_DISTANCE, DiversityItem,
+    SearchDiversityConfig, diversity_order, phash_hamming_distance,
+};
 pub use duplicates::{
     DuplicateAssetInfo, DuplicateGroup, DuplicateMatchKind, DuplicateOptions, decode_stored_vector,
     find_duplicates,
