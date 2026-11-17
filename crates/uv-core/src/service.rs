@@ -181,7 +181,7 @@ pub struct ReindexReport {
 
 /// Serializable request for the physical organization planner (F6.13 phase C).
 ///
-/// The service builds the [`MoveGrouping`] list from the open catalog and the pure planner, so the
+/// The service builds the `MoveGrouping` list from the open catalog and the pure planner, so the
 /// UI never needs to know the database layout. `template` accepts the criterion keys in folder
 /// order: `person`, `person_group`, `query`, `similar`, `year_month`, `camera`, `place`, `kind`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
