@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -228,7 +229,7 @@ pub fn run_eval_calibrate(args: &EvalCalibrateArgs) -> Result<CalibrationReport,
         .map(|summary| summary.negative_queries)
         .unwrap_or(0);
 
-    let table_path = args.out.with_extension("md");
+    let table_path = table_path_for(&args.out);
     let mut notes = vec![
         "Métricas calculadas apenas sobre os rótulos fornecidos; o harness não inventa rótulos."
             .to_owned(),
@@ -444,6 +445,15 @@ fn build_calibration_grid(
     Ok(out)
 }
 
+fn table_path_for(out: &Path) -> PathBuf {
+    let mut table = out.with_extension("md");
+    if table == out {
+        // `--out report.md` must not make the Markdown table overwrite the JSON report.
+        table = out.with_extension("table.md");
+    }
+    table
+}
+
 fn set_channel_weight(config: &mut RrfConfig, channel: &str, value: f32) {
     match channel {
         "visual" => config.visual_weight = value,
@@ -492,6 +502,22 @@ mod tests {
         assert!(build_calibration_grid(&[0.0], &[0], &[1.0]).is_err());
         assert!(build_calibration_grid(&[1.0], &[0], &[1.5]).is_err());
         assert!(build_calibration_grid(&[1.0], &[65], &[1.0]).is_err());
+    }
+
+    #[test]
+    fn table_path_never_overwrites_the_json_report() {
+        assert_eq!(
+            table_path_for(Path::new("calibration.json")),
+            PathBuf::from("calibration.md")
+        );
+        assert_eq!(
+            table_path_for(Path::new("calibration")),
+            PathBuf::from("calibration.md")
+        );
+        assert_eq!(
+            table_path_for(Path::new("report.md")),
+            PathBuf::from("report.table.md")
+        );
     }
 
     #[test]

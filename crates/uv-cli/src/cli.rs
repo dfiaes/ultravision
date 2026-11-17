@@ -31,7 +31,8 @@ pub enum Command {
     /// Evaluate retrieval quality (Recall@10, MRR, nDCG@10) over labeled queries.
     ///
     /// Without a subcommand it runs the legacy `golden.jsonl` evaluation. With
-    /// `build`, `freeze` or `run` it manages a real, frozen evaluation set (F3.1).
+    /// `build`, `freeze`, `run` or `calibrate` it manages a real, frozen evaluation set
+    /// (F3.1/F6.14).
     Eval {
         #[command(subcommand)]
         action: Option<EvalCommand>,
