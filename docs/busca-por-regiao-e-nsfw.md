@@ -182,6 +182,11 @@ O parser de busca preserva os termos livres (D19) e ganha prefixos estritos opci
 `adulto:sim/não`, `parte:peitos`, `pose:sensual`, `acao:sexo_oral`, `fala:explicita`,
 `corpo:magra`. Sem prefixo, o termo continua sendo texto livre e não é censurado.
 
+> **Idade aparente:** se entrar no refino, é uma estimativa descritiva de baixa confiança,
+> nunca uma decisão automática. Ela não deve bloquear, recomendar ou afirmar a idade real, e o
+> filtro adulto não pode depender dela. Qualquer tag desse grupo exige revisão humana e
+> proveniência explícita.
+
 ### 2.4 Avaliação e limiares
 
 - Conjunto humano com ~200 mídias adultas e ~200 negativas difíceis: praia, piscina, academia,

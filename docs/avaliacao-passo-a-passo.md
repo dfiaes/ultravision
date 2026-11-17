@@ -111,6 +111,24 @@ Métricas:
 
 Compare sempre o mesmo conjunto/split. Mudou o conjunto? Refaça a linha de base.
 
+## 5.1 Calibrar RRF, MMR e diversidade
+
+O harness `eval calibrate` varre pesos de canais e limiares de diversidade no conjunto
+**congelado**. Ele exige `frozen.json` e `labels.jsonl` com rótulos humanos:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\UltraVision\uv-cli.exe" eval calibrate `
+  --set "E:\avaliacao-uv" --split dev --out "E:\avaliacao-uv\calibracao-dev.json"
+```
+
+- Use `--split dev` para escolher os candidatos e confirme o vencedor em `--split test`.
+- O relatório JSON e a tabela `.md` mostram nDCG@10, MRR e Recall@10 por candidato.
+- Se o conjunto só tiver `labels.draft.jsonl` (pré-rótulos de IA), o comando **recusa**. O flag
+  `--allow-prelabels` gera um relatório marcado `prelabels`, que não é revisão humana e não
+  serve para declarar calibração real.
+- Ajuste os defaults de `RrfConfig`/`SearchDiversityConfig` somente depois de confirmar o
+  vencedor no split de teste; registre os números em `metricas.md`.
+
 ## 6. Usar o resultado para melhorar a busca
 
 1. Rode Fast e Deep; se Deep for claramente melhor em consultas contextuais, use-o como padrão
