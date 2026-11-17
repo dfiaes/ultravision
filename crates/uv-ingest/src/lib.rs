@@ -1,5 +1,6 @@
 //! Idempotent ingestion job queue, lease recovery, and multimodal pipeline orchestration.
 
+pub mod move_executor;
 pub mod move_plan;
 pub mod orchestrator;
 pub mod organize;
@@ -7,6 +8,14 @@ pub mod pipeline;
 pub mod queue;
 pub mod scanner;
 
+pub use move_executor::{
+    DEFAULT_MOVE_UNDO_RETENTION_DAYS, MOVE_JOURNAL_FILE, MoveExecutorOptions, MoveItemReport,
+    MoveItemStatus, MoveJournalEntry, MoveJournalMode, MoveJournalStatus, MoveRunReport,
+    MoveUndoItemReport, MoveUndoOptions, MoveUndoReport, append_move_journal_entry,
+    default_move_undo_retention, ensure_root_volume, execute_move_plan,
+    execute_move_plan_on_connection, read_move_journal, root_volume_id, same_volume, undo_moves,
+    undo_moves_on_connection,
+};
 pub use move_plan::{
     CollisionPolicy, MoveCriterion, MoveGrouping, MoveMode, MovePlan, MovePlanOptions, PlannedMove,
     SkippedMove, plan_moves, sanitize_component, sanitize_file_name,
