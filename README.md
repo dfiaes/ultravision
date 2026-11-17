@@ -7,15 +7,15 @@ Aplicativo desktop local-first, privado e rápido em Rust para catalogar, organi
 > **Progresso por fase:** [`docs/plano/progresso/`](docs/plano/progresso/)
 > **Estado da implementação:** [`docs/IMPLEMENTATION-STATUS.md`](docs/IMPLEMENTATION-STATUS.md)
 
-## Estado atual (2026-11-16)
+## Estado atual (2026-11-17)
 
 - **Fase 0 (integridade e gate): concluída** — 19/19, `cargo xtask ci` verde.
 - **Fase 1 (responsividade): parcial** — parser, debounce/cache, pool de miniaturas, scan indexado e benchmark; modularização e snapshot `Arc` pendentes.
-- **Fase 2 (SQLite como fonte de verdade): concluída** — 19/20 (F2.11 cancelada por D23), migrações até v6, grade keyset, busca pelo orquestrador, matriz f16, ingestão com jobs/leases, writer incremental e backup/restore.
-- **Fase 3 (qualidade de busca/tags): concluída** — 13/13, SigLIP calibrado, tagger aberto sem censura, legenda Florence-2 real, RRF por canal, vídeo/keyframes, score adulto, rostos e reindexação.
-- **Fase 4 (throughput): concluída** — 8/8 (F4.9 aberta para recuperar a taxa de ingestão), pipeline por estágios com backpressure, passo rápido, um FFmpeg por vídeo, provider real por modelo, watcher incremental, progresso/ETA, retomada e orçamento de VRAM.
-- **Fase 5 (UX): concluída** — 14/14, tema, grade cover, teclado, menus/lote, notificações/desfazer, evidências, facetas, XMP, similares, visualizador, áudio real, pessoas/duplicatas/pastas, cabeçalho e onboarding.
-- **Fase 6:** backlog condicional (D11). Gate local `cargo xtask ci`; CI remoto adiado para F6.11.
+- **Fase 2 (SQLite como fonte de verdade): concluída** — 19/20 (F2.11 cancelada por D23), migrações até v7, grade keyset, busca pelo orquestrador, matriz f16, ingestão com jobs/leases, writer incremental e backup/restore.
+- **Fase 3 (qualidade de busca/tags): concluída** — 13/13, SigLIP calibrado, tagger aberto sem censura, legenda Florence-2 real, RRF por canal, vídeo/keyframes, score adulto, rostos e reindexação. Conjunto real de avaliação construído, revisado e congelado em 2026-11-17 (200 mídias, 52 consultas, 757 rótulos humanos).
+- **Fase 4 (throughput): concluída** — 11/12 (F4.9 aberta para recuperar a taxa de ingestão), pipeline por estágios com backpressure, passo rápido, um FFmpeg por vídeo, provider real por modelo, watcher incremental, progresso/ETA, retomada e orçamento de VRAM.
+- **Fase 5 (UX): concluída** — 25/25, tema, grade cover, teclado, menus/lote, notificações/desfazer, evidências, facetas, XMP, similares, visualizador, áudio real, pessoas/duplicatas/pastas, cabeçalho e onboarding.
+- **Fase 6:** backlog condicional (D11). F6.12–F6.17 implementados; F6.14 medido com defaults mantidos; F6.18/F6.19 pesquisados e F6.20–F6.22 planejados com gate de grill-me. Gate local `cargo xtask ci`; CI remoto adiado para F6.11.
 
 ## Arquitetura
 
@@ -32,7 +32,7 @@ O workspace usa `edition = "2024"` e separa domínio puro, persistência, mídia
 | `uv-search` | Normalizador PT-BR, parser determinístico sem censura, BM25/IDF, fusão multimodal e `Moment`/`Evidence`. |
 | `uv-platform` | Único crate com `#[cfg(windows)]`: volumes, watcher, instância única, processo/DLL e integração com o shell. |
 | `uv-app` | App `eframe`/`egui` + `AppService` assíncrono (`flume`), grade, inspetor, visualizador, player, pessoas, duplicatas e configurações. |
-| `uv-cli` | CLI headless: `setup`, `db check/backup/restore`, `index`, `search`, `duplicates`, `people`, `import-json`, `export-json`, `bench` e `eval build/freeze/run`. |
+| `uv-cli` | CLI headless: `setup`, `db check/backup/restore`, `index`, `search`, `duplicates`, `people`, `import-json`, `export-json`, `bench` e `eval build/freeze/run/calibrate`. |
 | `xtask` | `ci`, `ci-local`, `models pin`, `fixtures` e checagens de arquitetura. |
 
 ## Integridade de dados e proveniência
@@ -77,7 +77,7 @@ O workspace usa `edition = "2024"` e separa domínio puro, persistência, mídia
 O script [`installer/build-installer.ps1`](installer/build-installer.ps1) gera as variantes em `dist/`, preservando `%LOCALAPPDATA%\UltraVision`:
 
 ```powershell
-.\installer\build-installer.ps1 -Variant All -Version 1.0.9 -SkipTests
+.\installer\build-installer.ps1 -Variant All -Version 1.0.10 -SkipTests
 ```
 
 | Variante | Artefato | Tamanho | Conteúdo |
@@ -115,7 +115,9 @@ cargo run -p uv-cli -- bench app --library "%LOCALAPPDATA%\UltraVision\libraries
 - Reexecução de `faces` pode duplicar detecções (pins preservados); reindexação normaliza.
 - fp16 do SigLIP não foi executado localmente (seleção/manifesto testados); `vram_bytes` é estimativa.
 - Player: velocidade ≠ 1.0 reproduz sem áudio; fullscreen não é testável headless.
-- Instaladores v1.0.0 são **não assinados** (D22): o SmartScreen pode avisar.
+- Duplicata de vídeo: a cópia reaproveita artefatos, mas a busca **vetorial** continua devolvendo a canônica; só o FTS/caption/tags podem devolver a cópia. Promoção automática quando a canônica desaparece e resolução de grupo na UI estão em F6.22.
+- A primeira calibração F6.14 (Recall@10 3,47% dev / 1,00% test) ainda é limitada pela cobertura de rótulos e pela dominância de frames de vídeo; não use esses números para mudar defaults antes de F6.20/F6.22.
+- Instaladores v1.x são **não assinados** (D22): o SmartScreen pode avisar.
 
 ## Documentação
 
@@ -123,4 +125,6 @@ cargo run -p uv-cli -- bench app --library "%LOCALAPPDATA%\UltraVision\libraries
 - [`docs/plano/progresso/README.md`](docs/plano/progresso/README.md) — status por fase.
 - [`docs/plano/progresso/metricas.md`](docs/plano/progresso/metricas.md) — medições.
 - [`docs/IMPLEMENTATION-STATUS.md`](docs/IMPLEMENTATION-STATUS.md) — tarefas feitas/pendentes e commits.
+- [`docs/avaliacao-proativa-e-feedback.md`](docs/avaliacao-proativa-e-feedback.md) — F6.20 (feedback no inspetor).
+- [`docs/duplicatas-video-finetuning-adulto.md`](docs/duplicatas-video-finetuning-adulto.md) — duplicata de vídeo, fine-tuning e NudeNet (F6.19/F6.21/F6.22).
 - [`docs/adr/`](docs/adr/) — decisões arquiteturais.
