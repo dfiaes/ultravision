@@ -40,6 +40,25 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $RepoRoot
 
+function Invoke-Cargo {
+    param(
+        [Parameter(ValueFromRemainingArguments = $true)]
+        [string[]]$CargoArgs
+    )
+    # Windows PowerShell 5.1 turns native stderr into a terminating error when
+    # $ErrorActionPreference is Stop; cargo writes progress to stderr.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & cargo @CargoArgs
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo $($CargoArgs -join ' ') failed with exit code $LASTEXITCODE"
+    }
+}
+
 try {
     if ([string]::IsNullOrWhiteSpace($Version)) {
         $cargoToml = Get-Content -Path (Join-Path $RepoRoot "Cargo.toml") -Raw
@@ -73,11 +92,8 @@ try {
     # 2. Run verification tests
     if (-not $SkipTests) {
         Write-Host "[2/4] Running tests (uv-ml, uv-app)..." -ForegroundColor Yellow
-        cargo test -p uv-ml
-        if ($LASTEXITCODE -ne 0) { throw "cargo test -p uv-ml failed with exit code $LASTEXITCODE" }
-
-        cargo test -p uv-app -- --test-threads=1
-        if ($LASTEXITCODE -ne 0) { throw "cargo test -p uv-app failed with exit code $LASTEXITCODE" }
+        Invoke-Cargo test -p uv-ml
+        Invoke-Cargo test -p uv-app -- --test-threads=1
     } else {
         Write-Host "[2/4] Skipping tests (-SkipTests)." -ForegroundColor DarkGray
     }
@@ -85,8 +101,7 @@ try {
     # 3. Build release binaries
     if (-not $SkipBuild) {
         Write-Host "[3/4] Building release binaries (uv-app, uv-cli)..." -ForegroundColor Yellow
-        cargo build --release -p uv-app -p uv-cli
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed with exit code $LASTEXITCODE" }
+        Invoke-Cargo build --release -p uv-app -p uv-cli
     } else {
         Write-Host "[3/4] Skipping release build (-SkipBuild)." -ForegroundColor DarkGray
     }
