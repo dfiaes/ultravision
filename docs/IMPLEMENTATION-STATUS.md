@@ -151,9 +151,9 @@ testes de keyset, matriz e concorrência. A linha de base da F3.1 também depend
 
 | Variante | Arquivo | Tamanho | SHA-256 |
 |---|---|---:|---|
-| Offline DirectML + CPU | `dist/UltraVision-Setup.exe` | 1.516,20 MB | `02F4862A0533D6A8BCE341D8C7094A5B86745D3F6D40592422550D57BB873DF1` |
-| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.608,30 MB | `D81EE95FDA05794B4ED8C60E8DDB0F2F15B77D5AD00DF93146145E316B085AD5` |
-| Online | `dist/UltraVision-Setup-Online.exe` | 21,14 MB | `FADE0DE3EC7B411197D043C47F288CEE1CA6157161DA015C203E04322AD289A7` |
+| Offline DirectML + CPU | `dist/UltraVision-Setup.exe` | 1.516,20 MB | `76CF16D59C792F8DFD81D7EAF87F350ACF7FF22E55307C6EE1CFED900752C1F7` |
+| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.608,31 MB | `9F9B2D023F0F476B3D1E365B566D4B167E8F9F37E3F39F01B5E34137AD722074` |
+| Online | `dist/UltraVision-Setup-Online.exe` | 21,14 MB | `72331324A6BD82709B0B3A43D0466E687C2644F79B6283278374E60E84918E67` |
 
 Não assinados (D22): o SmartScreen pode avisar. Os instaladores preservam `%LOCALAPPDATA%\UltraVision`
 e atualizam versões anteriores in-place.
