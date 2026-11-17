@@ -553,11 +553,13 @@ impl IngestOrchestrator {
             } else if let Some(canonical) = candidates
                 .into_iter()
                 .find(|old| old.status == AssetStatus::Ready && old.kind == file.kind)
-                .filter(|_| file.kind == AssetKind::Photo)
+                .filter(|_| matches!(file.kind, AssetKind::Photo | AssetKind::Video))
             {
-                // F6.12: an exact copy of a Ready photo is a first-class asset but does not run
-                // any model. It resolves artifacts from the canonical row and gets its own visual
-                // vector so kNN search can return it too.
+                // F6.12: an exact copy of a Ready photo/video is a first-class asset but does not
+                // run any model. It resolves artifacts (frames, scenes, OCR, transcript, tags,
+                // caption) from the canonical row through `duplicate_of`. Photos additionally get
+                // their own visual vector so kNN search can return the copy; videos keep using the
+                // canonical's frame vectors, which already produce the same media.
                 let asset_id = self.upsert_asset_record(
                     &volume_id,
                     &file,

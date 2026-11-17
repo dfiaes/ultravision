@@ -10,9 +10,9 @@ use uv_core::{
     truncate_l2_normalize_and_quantize_i8,
 };
 use uv_db::{
-    AssetRepo, AssetStatus, DbWriterActor, DerivativeKind, DerivativeRepo, FrameReason, FrameRepo,
-    JobRepo, JobState, NewAsset, NewFace, NewFrame, NewJob, PersonFaceRepo, SceneRepo, SearchRepo,
-    StageStatusRepo, VolumeRecord, VolumeRepo, WriterConfig, now_unix_ms,
+    AssetDuplicateRepo, AssetRepo, AssetStatus, DbWriterActor, DerivativeKind, DerivativeRepo,
+    FrameReason, FrameRepo, JobRepo, JobState, NewAsset, NewFace, NewFrame, NewJob, PersonFaceRepo,
+    SceneRepo, SearchRepo, StageStatusRepo, VolumeRecord, VolumeRepo, WriterConfig, now_unix_ms,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::{
@@ -2539,4 +2539,127 @@ fn exact_duplicate_photo_reuses_artifacts_without_enqueuing_jobs() {
         )
         .expect("duplicate vectors");
     assert_eq!(vectors, 1, "the visual vector must be reused for search");
+}
+
+#[test]
+fn exact_duplicate_video_reuses_artifacts_without_enqueuing_jobs() {
+    let temp = TempDir::new("duplicate_video_fastpath");
+    let root = temp.path.join("duplicate_videos");
+    fs::create_dir_all(&root).expect("mkdir root");
+    let (orch, db, _) = orchestrator_without_models(&temp, IngestProfile::M0Default);
+
+    // Registers the volume row the seeded canonical will belong to.
+    orch.ingest_root(&root, &CancelToken::new(), None)
+        .expect("register volume");
+    let volume_id = {
+        let conn = db.read_conn().expect("read db");
+        VolumeRepo::list(&conn)
+            .expect("volumes")
+            .into_iter()
+            .next()
+            .expect("volume")
+            .id
+    };
+
+    let canonical_path = root.join("clip.mp4");
+    fs::write(&canonical_path, b"synthetic-mp4-container").expect("write canonical");
+    let size_bytes = i64::try_from(
+        fs::metadata(&canonical_path)
+            .expect("canonical metadata")
+            .len(),
+    )
+    .expect("canonical size");
+    let content_hash = uv_media::content_hash(&canonical_path)
+        .expect("content hash")
+        .to_vec();
+    let now_ms = now_unix_ms();
+    let canonical_id = db
+        .write_bulk(move |conn| {
+            AssetRepo::upsert(
+                conn,
+                &NewAsset {
+                    volume_id,
+                    rel_path: "clip.mp4".to_owned(),
+                    file_name: "clip.mp4".to_owned(),
+                    ext: Some("mp4".to_owned()),
+                    kind: AssetKind::Video,
+                    mime: Some("video/mp4".to_owned()),
+                    size_bytes,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    content_hash: Some(content_hash),
+                    quick_hash: None,
+                    phash: None,
+                    dominant_color: None,
+                    aspect_ratio: None,
+                    burst_group_id: None,
+                    width: Some(1280),
+                    height: Some(720),
+                    duration_ms: Some(2400),
+                    orientation: None,
+                    rotation: None,
+                    has_audio: Some(true),
+                    captured_at: None,
+                    captured_src: None,
+                    gps_lat: None,
+                    gps_lon: None,
+                    gps_alt: None,
+                    camera_make: None,
+                    camera_model: None,
+                    lens: None,
+                    iso: None,
+                    f_number: None,
+                    exposure: None,
+                    focal_len: None,
+                    codec_video: Some("h264".to_owned()),
+                    codec_audio: Some("aac".to_owned()),
+                    fps: Some(30.0),
+                    bitrate_bps: Some(1_000_000),
+                    color_primaries: None,
+                    hdr: None,
+                    rating: 0,
+                    favorite: false,
+                    note: None,
+                    status: AssetStatus::Ready,
+                    error: None,
+                    indexed_at: Some(now_ms),
+                    now_ms,
+                },
+            )
+        })
+        .expect("seed canonical video");
+
+    fs::copy(&canonical_path, root.join("copy.mp4")).expect("copy duplicate");
+    let stats = orch
+        .ingest_root(&root, &CancelToken::new(), None)
+        .expect("ingest duplicate video");
+    assert_eq!(stats.added, 1);
+    assert_eq!(stats.duplicates_reused, 1);
+    assert_eq!(stats.jobs_enqueued, 0);
+
+    let conn = db.read_conn().expect("read db");
+    let duplicate_id: i64 = conn
+        .query_row("SELECT asset_id FROM asset_duplicates", [], |row| {
+            row.get(0)
+        })
+        .expect("duplicate id");
+    assert_ne!(duplicate_id, canonical_id);
+    assert_eq!(
+        AssetDuplicateRepo::canonical_of(&conn, duplicate_id).expect("canonical"),
+        Some(canonical_id)
+    );
+    let duplicate = AssetRepo::get_by_id(&conn, duplicate_id)
+        .expect("read duplicate")
+        .expect("duplicate row");
+    assert_eq!(duplicate.kind, AssetKind::Video);
+    assert_eq!(duplicate.duration_ms, Some(2400));
+    assert_eq!(duplicate.codec_video.as_deref(), Some("h264"));
+    let jobs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE asset_id = ?1",
+            [duplicate_id],
+            |row| row.get(0),
+        )
+        .expect("duplicate jobs");
+    assert_eq!(jobs, 0, "the video copy must not enqueue any model job");
 }
