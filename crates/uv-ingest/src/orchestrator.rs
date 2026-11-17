@@ -20,11 +20,11 @@ use uv_core::{
     WatchEventKind, model_ids,
 };
 use uv_db::{
-    AssetRecord, AssetRepo, AssetStatus, CapturedSrc, DbHandle, DerivativeKind, DerivativeRepo,
-    FrameReason, FrameRepo, JobRecord, NewAsset, NewDerivative, NewFace, NewFrame, NewJob,
-    NewOcrBlock, NewScene, NewTranscriptSegment, NewTranscriptWord, PersonFaceRepo, SceneRepo,
-    SearchRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
-    now_unix_ms,
+    AssetDuplicateRepo, AssetRecord, AssetRepo, AssetStatus, CapturedSrc, DbHandle, DerivativeKind,
+    DerivativeRepo, FrameReason, FrameRepo, JobRecord, NewAsset, NewDerivative, NewFace, NewFrame,
+    NewJob, NewOcrBlock, NewScene, NewTranscriptSegment, NewTranscriptWord, PersonFaceRepo,
+    SceneRepo, SearchRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord,
+    VolumeRepo, now_unix_ms,
 };
 use uv_index::SqliteVecIndex;
 use uv_media::{
@@ -506,11 +506,14 @@ impl IngestOrchestrator {
             let chash = content_hash(&file.abs_path)?;
             let candidates = self.find_assets_by_content_hash(&chash)?;
 
-            let moved_match = candidates.into_iter().find(|old| {
-                old.volume_id == volume_id
-                    && !seen_rel_paths.contains(&old.rel_path)
-                    && !claimed_ids.contains(&old.id)
-            });
+            let moved_match = candidates
+                .iter()
+                .find(|old| {
+                    old.volume_id == volume_id
+                        && !seen_rel_paths.contains(&old.rel_path)
+                        && !claimed_ids.contains(&old.id)
+                })
+                .cloned();
 
             if let Some(old) = moved_match {
                 claimed_ids.insert(old.id);
@@ -547,6 +550,30 @@ impl IngestOrchestrator {
                 })?;
 
                 stats.moved_or_renamed += 1;
+            } else if let Some(canonical) = candidates
+                .into_iter()
+                .find(|old| old.status == AssetStatus::Ready && old.kind == file.kind)
+                .filter(|_| file.kind == AssetKind::Photo)
+            {
+                // F6.12: an exact copy of a Ready photo is a first-class asset but does not run
+                // any model. It resolves artifacts from the canonical row and gets its own visual
+                // vector so kNN search can return it too.
+                let asset_id = self.upsert_asset_record(
+                    &volume_id,
+                    &file,
+                    &qhash,
+                    &chash,
+                    AssetStatus::Ready,
+                )?;
+                let canonical_id = canonical.id;
+                let now_ms = now_unix_ms();
+                self.db.write_bulk(move |conn| {
+                    AssetDuplicateRepo::set(conn, asset_id, canonical_id, now_ms)?;
+                    AssetDuplicateRepo::clone_artifacts(conn, asset_id, canonical_id)
+                })?;
+                stats.duplicates_reused += 1;
+                stats.added += 1;
+                touched_assets.push((asset_id, file.abs_path, file.rel_path));
             } else {
                 let asset_id = self.upsert_asset_record(
                     &volume_id,

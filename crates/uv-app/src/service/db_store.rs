@@ -60,10 +60,11 @@ use uv_core::{
 };
 use uv_db::rusqlite::Connection;
 use uv_db::{
-    AssetRecord, AssetRepo, AssetStatus, DbHandle, DbWriterActor, DerivativeKind, DerivativeRepo,
-    FaceRecord, NewAsset, NewDerivative, NewFace, NewOcrBlock, NewScene, NewTranscriptSegment,
-    NewVectorEntry, PersonFaceRepo, SceneRepo, SearchRepo, StageStatusRecord, StageStatusRepo,
-    TagAlbumRepo, VolumeRecord, VolumeRepo, WriterConfig, db_err, with_savepoint,
+    AssetDuplicateRepo, AssetRecord, AssetRepo, AssetStatus, DbHandle, DbWriterActor,
+    DerivativeKind, DerivativeRepo, FaceRecord, NewAsset, NewDerivative, NewFace, NewOcrBlock,
+    NewScene, NewTranscriptSegment, NewVectorEntry, PersonFaceRepo, SceneRepo, SearchRepo,
+    StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord, VolumeRepo, WriterConfig,
+    db_err, with_savepoint,
 };
 use uv_ml::{adult_score, adult_score_model_id, adult_tag_score, skin_ratio};
 use uv_platform::normalize_local_path;
@@ -132,6 +133,8 @@ struct CatalogMeta {
 struct LoadedAsset {
     record: AssetRecord,
     catalog_id: AssetId,
+    /// Canonical asset whose artifacts back this row (the row itself for non-duplicates).
+    artifact_id: AssetId,
     stages: AssetStages,
     manual_tag_ids: Vec<TagId>,
     ai_tags: Vec<String>,
@@ -265,6 +268,7 @@ impl CatalogDbStore {
         let meta = read_meta(&conn);
         let id_map = read_asset_id_map(&conn);
         self.set_asset_id_map(id_map.clone());
+        let duplicate_map = AssetDuplicateRepo::canonical_map(&conn)?;
 
         let mut volumes: Vec<VolumeRecord> = VolumeRepo::list(&conn)?;
         volumes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -285,10 +289,12 @@ impl CatalogDbStore {
 
         for record in AssetRepo::list_all(&conn)? {
             let catalog_id = id_map.get(&record.id).copied().unwrap_or(record.id);
+            let artifact_id = duplicate_map.get(&record.id).copied().unwrap_or(record.id);
             loaded.push(load_loaded_asset(
                 &conn,
                 record,
                 catalog_id,
+                artifact_id,
                 &mut tags,
                 &mut visual_models,
                 &mut face_models,
@@ -459,6 +465,7 @@ impl CatalogDbStore {
             .collect();
 
         let page = AssetRepo::list_page(&conn, filter, cursor, limit)?;
+        let duplicate_map = AssetDuplicateRepo::canonical_map(&conn)?;
 
         let mut tags: HashMap<TagId, String> = HashMap::new();
         let mut visual_models: HashSet<String> = HashSet::new();
@@ -469,11 +476,13 @@ impl CatalogDbStore {
         let mut assets = Vec::with_capacity(page.records.len());
         for record in page.records {
             let catalog_id = id_map.get(&record.id).copied().unwrap_or(record.id);
+            let artifact_id = duplicate_map.get(&record.id).copied().unwrap_or(record.id);
             let (path, rel_path, _detached) = location_for(&record, &volume_map);
             let item = load_loaded_asset(
                 &conn,
                 record,
                 catalog_id,
+                artifact_id,
                 &mut tags,
                 &mut visual_models,
                 &mut face_models,
@@ -949,7 +958,7 @@ fn build_catalog_asset(
     }
 
     let visual_vec_f32 = if stages.visual_embedding.is_done() {
-        visual_vectors.get(&record.id).cloned()
+        visual_vectors.get(&item.artifact_id).cloned()
     } else {
         None
     };
@@ -1015,11 +1024,21 @@ fn load_loaded_asset(
     conn: &Connection,
     record: AssetRecord,
     catalog_id: AssetId,
+    artifact_id: AssetId,
     tags: &mut HashMap<TagId, String>,
     visual_models: &mut HashSet<String>,
     face_models: &mut HashSet<String>,
 ) -> Result<LoadedAsset, UvError> {
-    let stages = load_stages(conn, record.id)?;
+    let mut record = record;
+    if artifact_id != record.id
+        && let Some(canonical) = AssetRepo::get_by_id(conn, artifact_id)?
+    {
+        record.ai_caption = canonical.ai_caption;
+        record.preview_unavailable = canonical.preview_unavailable;
+        record.adult_score = canonical.adult_score;
+        record.adult_score_model = canonical.adult_score_model;
+    }
+    let stages = load_stages(conn, artifact_id)?;
 
     let mut manual_tag_ids = Vec::new();
     let mut ai_tags = Vec::new();
@@ -1037,7 +1056,7 @@ fn load_loaded_asset(
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map([record.id], |row| {
+            .query_map([artifact_id], |row| {
                 Ok((
                     row.get::<_, TagId>(0)?,
                     row.get::<_, String>(1)?,
@@ -1063,14 +1082,14 @@ fn load_loaded_asset(
         visual_models.insert(model_id.clone());
     }
 
-    let faces = PersonFaceRepo::list_faces_for_asset(conn, record.id)?;
+    let faces = PersonFaceRepo::list_faces_for_asset(conn, artifact_id)?;
     for face in &faces {
         face_models.insert(face.embedding_model.clone());
     }
 
     let mut thumb_256_path = None;
     let mut thumb_1024_path = None;
-    for derivative in DerivativeRepo::list_for_asset(conn, record.id)? {
+    for derivative in DerivativeRepo::list_for_asset(conn, artifact_id)? {
         match derivative.kind {
             DerivativeKind::Thumb256 => {
                 thumb_256_path.get_or_insert(derivative.rel_path);
@@ -1087,7 +1106,7 @@ fn load_loaded_asset(
     // F2.14: scenes/OCR/transcript are reconstructed from their tables. They are loaded for every
     // stage status (an imported `legacy_unverified` row is still evidence the inspector shows), and
     // a re-save mirrors exactly what was loaded.
-    let scenes: Vec<SceneSnippet> = SceneRepo::list_for_asset(conn, record.id)?
+    let scenes: Vec<SceneSnippet> = SceneRepo::list_for_asset(conn, artifact_id)?
         .into_iter()
         .map(|scene| SceneSnippet {
             start_ms: scene.start_ms,
@@ -1099,7 +1118,7 @@ fn load_loaded_asset(
             caption: None,
         })
         .collect();
-    let ocr_blocks: Vec<OcrSnippet> = SearchRepo::list_ocr_blocks_for_asset(conn, record.id)?
+    let ocr_blocks: Vec<OcrSnippet> = SearchRepo::list_ocr_blocks_for_asset(conn, artifact_id)?
         .into_iter()
         .map(|block| OcrSnippet {
             block_id: block.id,
@@ -1117,7 +1136,7 @@ fn load_loaded_asset(
         })
         .collect();
     let transcript_segments: Vec<TranscriptSnippet> =
-        SearchRepo::list_transcript_segments_for_asset(conn, record.id)?
+        SearchRepo::list_transcript_segments_for_asset(conn, artifact_id)?
             .into_iter()
             .map(|segment| TranscriptSnippet {
                 segment_id: segment.id,
@@ -1132,6 +1151,7 @@ fn load_loaded_asset(
     Ok(LoadedAsset {
         record,
         catalog_id,
+        artifact_id,
         stages,
         manual_tag_ids,
         ai_tags,

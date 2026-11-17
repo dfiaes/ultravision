@@ -2483,3 +2483,60 @@ fn video_ocr_writes_blocks_for_every_kept_keyframe() {
 
     db.shutdown().expect("shutdown");
 }
+
+#[test]
+fn exact_duplicate_photo_reuses_artifacts_without_enqueuing_jobs() {
+    let temp = TempDir::new("duplicate_fastpath");
+    let root = temp.path.join("duplicates");
+    fs::create_dir_all(&root).expect("mkdir root");
+    let first = root.join("a.png");
+    let second = root.join("b.png");
+    write_unique_png(&first, 7, 0);
+
+    let (orch, db, _) = orchestrator_without_models(&temp, IngestProfile::M0Default);
+    let initial = orch
+        .ingest_root(&root, &CancelToken::new(), None)
+        .expect("ingest canonical");
+    assert_eq!(initial.added, 1);
+
+    fs::copy(&first, &second).expect("copy duplicate");
+    let stats = orch
+        .ingest_root(&root, &CancelToken::new(), None)
+        .expect("ingest duplicate");
+    assert_eq!(stats.added, 1);
+    assert_eq!(stats.duplicates_reused, 1);
+    assert_eq!(stats.moved_or_renamed, 0);
+
+    let conn = db.read_conn().expect("read db");
+    let assets: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets", [], |row| row.get(0))
+        .expect("assets");
+    assert_eq!(assets, 2);
+    let duplicates: i64 = conn
+        .query_row("SELECT COUNT(*) FROM asset_duplicates", [], |row| {
+            row.get(0)
+        })
+        .expect("duplicates");
+    assert_eq!(duplicates, 1);
+    let duplicate_id: i64 = conn
+        .query_row("SELECT asset_id FROM asset_duplicates", [], |row| {
+            row.get(0)
+        })
+        .expect("duplicate id");
+    let jobs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE asset_id = ?1",
+            [duplicate_id],
+            |row| row.get(0),
+        )
+        .expect("duplicate jobs");
+    assert_eq!(jobs, 0, "the copy must not enqueue any model job");
+    let vectors: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM vec_map WHERE asset_id = ?1 AND space = 'visual'",
+            [duplicate_id],
+            |row| row.get(0),
+        )
+        .expect("duplicate vectors");
+    assert_eq!(vectors, 1, "the visual vector must be reused for search");
+}

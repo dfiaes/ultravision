@@ -651,7 +651,7 @@ fn restore_after_corruption_passes_integrity_check() {
     assert!(report.integrity_ok);
     assert!(report.foreign_keys_ok);
     assert_eq!(report.journal_mode.to_lowercase(), "wal");
-    assert_eq!(report.schema_version, 6);
+    assert_eq!(report.schema_version, 7);
     assert_eq!(
         AssetRepo::counts(&restored).expect("counts").photos,
         ROWS as u64

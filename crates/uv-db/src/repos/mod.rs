@@ -1,4 +1,5 @@
 pub mod asset;
+pub mod duplicate;
 pub mod job;
 pub mod media;
 pub mod model;
@@ -13,6 +14,7 @@ pub use asset::{
     AssetPage, AssetRecord, AssetRepo, AssetStatus, CapturedSrc, NewAsset,
     append_asset_filter_clauses,
 };
+pub use duplicate::AssetDuplicateRepo;
 pub use job::{JobRecord, JobRepo, JobState, NewJob};
 pub use media::{
     DerivativeKind, DerivativeRecord, DerivativeRepo, FrameReason, FrameRecord, FrameRepo,

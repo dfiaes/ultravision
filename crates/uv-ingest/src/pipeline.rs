@@ -326,6 +326,8 @@ pub struct IngestStats {
     pub scanned: usize,
     pub skipped_unchanged: usize,
     pub added: usize,
+    /// Exact duplicates added by reusing a canonical asset's artifacts (F6.12).
+    pub duplicates_reused: usize,
     pub moved_or_renamed: usize,
     pub modified: usize,
     pub missing_marked: usize,

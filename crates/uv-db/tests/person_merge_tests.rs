@@ -19,7 +19,7 @@ fn sample_merge() -> NewPersonMerge {
 }
 
 #[test]
-fn person_merges_migration_is_idempotent_and_reaches_version_six() {
+fn person_merges_migration_is_idempotent_and_reaches_current_version() {
     let mut conn = open_in_memory().expect("open in-memory db");
     let version: u32 = conn
         .query_row(
@@ -28,10 +28,10 @@ fn person_merges_migration_is_idempotent_and_reaches_version_six() {
             |row| row.get(0),
         )
         .expect("schema version");
-    assert_eq!(version, 6, "migration 0006 must be applied");
+    assert_eq!(version, 7, "migration 0007 must be applied");
     assert_eq!(
         run_migrations(&mut conn).expect("re-run migrations"),
-        6,
+        7,
         "a second run must be a no-op"
     );
     let table: i64 = conn
