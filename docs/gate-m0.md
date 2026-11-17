@@ -1,5 +1,8 @@
 # Relatório do Gate M0 — UltraVision (Go / No-Go)
 
+> **Atualização 2026-11-17 (branch `ultravision-opencode`, v1.0.10):**
+> - Instalador **CUDA v1.0.10** (não assinado, D22): 2.609,12 MB; DirectML/Online permanecem v1.0.8. Hashes em [`IMPLEMENTATION-STATUS.md`](IMPLEMENTATION-STATUS.md).
+
 > **Atualização 2026-11-16 (branch `ultravision-opencode`, v1.0.0):**
 > - **F0–F5 concluídas** (F1 parcial por D13). O gate `cargo xtask ci` está **verde**; o remoto segue adiado para F6.11.
 > - O app usa **SQLite (`library.db`, schema v6) como fonte de verdade**; `library.json` é export/backup. Vetores em matriz f16 + fallback SQL (sem `sqlite-vec`).

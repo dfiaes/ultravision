@@ -182,15 +182,15 @@ calibração (F6.20/F6.22).
   dominância de frames de vídeo; não promover `w.visual=0.6` a default antes de F6.20/F6.22.
 - Instaladores v1.x são **não assinados** (D22): o SmartScreen pode avisar.
 
-## Artefatos v1.0.9 (2026-11-17)
+## Artefatos v1.0.10 (2026-11-17)
 
 | Variante | Arquivo | Tamanho | SHA-256 |
 |---|---|---:|---|
 | Offline DirectML + CPU | `dist/UltraVision-Setup.exe` | 1.516,20 MB | `76CF16D59C792F8DFD81D7EAF87F350ACF7FF22E55307C6EE1CFED900752C1F7` |
-| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.608,31 MB | `C38FED73F40617867166E921C2DD0DBE8441190289F8DEB4C963702B7EE4EF6B` |
+| Offline CUDA 13 + cuDNN 9 | `dist/UltraVision-Setup-CUDA.exe` | 2.609,12 MB | `29AC7C9498121BE0C215F87A1DF6824C5D820D8A93DB52EC34CE0FAD63324439` |
 | Online | `dist/UltraVision-Setup-Online.exe` | 21,14 MB | `72331324A6BD82709B0B3A43D0466E687C2644F79B6283278374E60E84918E67` |
 
-Não assinados (D22): o SmartScreen pode avisar. Nesta sessão somente o **CUDA 1.0.9** foi
+Não assinados (D22): o SmartScreen pode avisar. Nesta sessão somente o **CUDA 1.0.10** foi
 reconstruído; DirectML e Online continuam 1.0.8. Os instaladores preservam `%LOCALAPPDATA%\UltraVision`
 e atualizam versões anteriores in-place.
 
