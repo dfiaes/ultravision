@@ -13,8 +13,8 @@
 | F2 — SQLite como armazenamento único | **concluída** | 19/20 (F2.11 cancelada por D23) |
 | F3 — Qualidade de busca, tags e conteúdo | **concluída** | 13/13 |
 | F4 — Throughput de indexação | **concluída** (F4.9 aberta) | 11/12 |
-| F5 — UX e produto | **concluída** | 21/21 |
-| F6 — Backlog | backlog condicional (D11) | 0/11 |
+| F5 — UX e produto | **concluída** | 24/24 |
+| F6 — Backlog | backlog condicional (D11) | 0/14 |
 
 O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace) está verde.
 O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local` + hook de pré-push.
@@ -117,7 +117,10 @@ por `find_asset`, os hits cruzam catálogo + página, e o painel mostra “Index
 completas” (F5.19). A fila pesada passou a agrupar por etapa (faces→caption→tag→ocr→asr), o
 clustering de rostos roda sozinho ao fim da detecção, e o ArcFace alinhado por landmarks substituiu
 o crop 1×1 que colapsava todas as identidades (F5.20). O ícone do app está embutido no executável,
-na janela e nos atalhos do instalador (F5.21).
+na janela e nos atalhos do instalador (F5.21). O player passou a cachear áudio em blocos de 10 s
+em vez de abrir um FFmpeg por tick (F5.22); favoritos/estrelas viraram apenas desempate no ranking
+e a fila coloca tag/OCR antes de caption (F5.23); a grade corrigiu o culling em coordenadas de tela
+e os cartões de Pessoas empilham as sugestões de fusão sem sobrepor botões (F5.24).
 
 ## Medições relevantes
 
@@ -144,7 +147,7 @@ testes de keyset, matriz e concorrência. A linha de base da F3.1 também depend
 - Player: velocidade ≠ 1.0 reproduz sem áudio; fullscreen não é testável headless.
 - Instaladores v1.x são **não assinados** (D22): o SmartScreen pode avisar.
 
-## Artefatos v1.0.7 (2026-11-16)
+## Artefatos v1.0.8 (2026-11-16)
 
 | Variante | Arquivo | Tamanho | SHA-256 |
 |---|---|---:|---|

@@ -524,6 +524,11 @@ pub struct FfmpegVideoSession {
     current_ts_ms: TsMs,
     frames_in_pipe: u64,
     pipe: Option<ActivePipe>,
+    /// F5.22: decoded mono 16 kHz audio kept across `audio_samples` calls. Without this cache every
+    /// 250 ms playback tick spawned a new FFmpeg process and blocked the UI thread.
+    audio_cache: Vec<f32>,
+    audio_cache_start_ms: TsMs,
+    audio_cache_end_ms: TsMs,
 }
 
 struct ActivePipe {
@@ -580,6 +585,9 @@ impl FfmpegVideoSession {
             current_ts_ms: 0,
             frames_in_pipe: 0,
             pipe: None,
+            audio_cache: Vec::new(),
+            audio_cache_start_ms: 0,
+            audio_cache_end_ms: 0,
         })
     }
 
@@ -801,9 +809,41 @@ impl VideoSession for FfmpegVideoSession {
             });
         }
 
-        let start_sec = (start_ms as f64) / 1000.0;
-        let dur_sec = ((end_ms - start_ms) as f64) / 1000.0;
+        // Keep a multi-second chunk so playback does not spawn FFmpeg on every tick. The cache is
+        // still bounded (mono 16 kHz f32: ~640 KiB for 10 s) and is reused across calls.
+        let covered = !self.audio_cache.is_empty()
+            && start_ms >= self.audio_cache_start_ms
+            && end_ms <= self.audio_cache_end_ms;
+        if !covered {
+            let mut cache_end = start_ms.saturating_add(10_000).max(end_ms);
+            if self.duration_ms > 0 {
+                cache_end = cache_end.min(self.duration_ms);
+            }
+            self.audio_cache = self.decode_audio_chunk(start_ms, cache_end)?;
+            self.audio_cache_start_ms = start_ms;
+            self.audio_cache_end_ms = cache_end;
+        }
 
+        let rate = i64::from(DEFAULT_AUDIO_SAMPLE_RATE_HZ);
+        let first = (((start_ms - self.audio_cache_start_ms) * rate) / 1_000)
+            .clamp(0, self.audio_cache.len() as i64) as usize;
+        let last = (((end_ms - self.audio_cache_start_ms) * rate) / 1_000)
+            .clamp(0, self.audio_cache.len() as i64) as usize;
+        Ok(AudioSamples {
+            sample_rate_hz: DEFAULT_AUDIO_SAMPLE_RATE_HZ,
+            samples: self.audio_cache[first..last.max(first)].to_vec(),
+        })
+    }
+}
+
+impl FfmpegVideoSession {
+    /// Decodes `[start_ms, end_ms)` as mono 16 kHz f32 using one FFmpeg process.
+    fn decode_audio_chunk(&self, start_ms: TsMs, end_ms: TsMs) -> Result<Vec<f32>, UvError> {
+        let start_sec = (start_ms as f64) / 1000.0;
+        let dur_sec = ((end_ms - start_ms).max(0) as f64) / 1000.0;
+        if dur_sec <= 0.0 {
+            return Ok(Vec::new());
+        }
         let output = Command::new(&self.ffmpeg_path)
             .args([
                 "-v",
@@ -827,18 +867,13 @@ impl VideoSession for FfmpegVideoSession {
             )));
         }
 
-        let samples: Vec<f32> = output
+        Ok(output
             .stdout
             .as_chunks::<4>()
             .0
             .iter()
             .map(|c| f32::from_le_bytes(*c))
-            .collect();
-
-        Ok(AudioSamples {
-            sample_rate_hz: DEFAULT_AUDIO_SAMPLE_RATE_HZ,
-            samples,
-        })
+            .collect())
     }
 }
 

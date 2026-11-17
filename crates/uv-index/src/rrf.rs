@@ -109,8 +109,11 @@ impl Default for RrfConfig {
             temporal_window_ms: 5_000,
             temporal_intersection_boost: 0.015,
             rare_fts_boost: 0.012,
-            favorite_boost: 0.008,
-            rating_boost_per_star: 0.002,
+            // F5.23: favorites/ratings are tie-breakers, not relevance signals. The old 0.008
+            // boost was ~20% of a typical RRF score and made unrelated favorites outrank the
+            // actual query match.
+            favorite_boost: 0.0001,
+            rating_boost_per_star: 0.00002,
         }
     }
 }
@@ -335,4 +338,39 @@ fn has_temporal_intersection(points: &[(RrfChannel, TsMs)], window_ms: TsMs) -> 
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(asset_id: AssetId, rank: usize) -> ChannelHit {
+        ChannelHit {
+            asset_id,
+            scene_id: None,
+            ts_ms: None,
+            channel: RrfChannel::Visual,
+            rank,
+            raw_score: 0.9,
+            evidence: None,
+            is_rare_fts_term: false,
+        }
+    }
+
+    #[test]
+    fn favorite_is_a_tie_breaker_not_a_relevance_boost() {
+        let hits = vec![hit(1, 1), hit(2, 0)];
+        let metadata = HashMap::from([(
+            1,
+            AssetMetadataHint {
+                favorite: true,
+                rating: 5,
+            },
+        )]);
+        let fused = fuse_rrf(&hits, &metadata, &RrfConfig::default());
+        assert_eq!(
+            fused[0].asset_id, 2,
+            "the better-ranked non-favorite must win"
+        );
+    }
 }

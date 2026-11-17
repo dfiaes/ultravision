@@ -2195,6 +2195,13 @@ fn render_grouped_rows(
         ui.set_height(total_height);
         let origin = ui.max_rect().left_top();
         let width = ui.available_width();
+        // `viewport` is in content coordinates while `rect` below is in screen coordinates.
+        // Comparing them directly culled the wrong rows when the scroll offset was non-zero
+        // (visible rows disappeared and left blank space).
+        let viewport_screen = egui::Rect::from_min_max(
+            origin + viewport.min.to_vec2(),
+            origin + viewport.max.to_vec2(),
+        );
         let active = sticky_header_row(rows, viewport.min.y);
         for (index, row) in rows.iter().enumerate() {
             let rect = egui::Rect::from_min_size(
@@ -2207,12 +2214,15 @@ fn render_grouped_rows(
                     .is_some_and(|(active_label, active_top, _)| {
                         active_label == label && (active_top - row.top).abs() < 0.5
                     });
-                if !pinned && rect.bottom() >= viewport.min.y && rect.top() <= viewport.max.y {
+                if !pinned
+                    && rect.bottom() >= viewport_screen.min.y
+                    && rect.top() <= viewport_screen.max.y
+                {
                     paint_date_header(ui, rect, label, theme);
                 }
                 continue;
             }
-            if rect.bottom() < viewport.min.y || rect.top() > viewport.max.y {
+            if rect.bottom() < viewport_screen.min.y || rect.top() > viewport_screen.max.y {
                 continue;
             }
             ui.allocate_new_ui(
@@ -7679,7 +7689,7 @@ impl UltraVisionGui {
         }
 
         let card_w = 210.0_f32;
-        let card_h = 340.0_f32;
+        let card_h = 380.0_f32;
         let spacing = 12.0_f32;
         let avail_w = ui.available_width().max(card_w + 16.0);
         let cols = ((avail_w + spacing) / (card_w + spacing)).floor().max(1.0) as usize;
@@ -7777,8 +7787,9 @@ impl UltraVisionGui {
                                         .or_insert_with(|| person.name.clone());
                                     ui.horizontal(|ui| {
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(draft).desired_width(120.0),
+                                            egui::TextEdit::singleline(draft).desired_width(150.0),
                                         );
+                                        let resp = resp.on_hover_text(draft.as_str());
                                         let enter = resp.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                         let escape =
@@ -7847,7 +7858,10 @@ impl UltraVisionGui {
                                         ui.add_space(2.0);
                                         for sug in &person.suggested_merges {
                                             let pct = (sug.similarity * 100.0).round() as i32;
-                                            ui.horizontal(|ui| {
+                                            // Stack the suggestion and its action: the old
+                                            // horizontal row overflowed the 190 px card and the
+                                            // "Mesclar" button overlapped the label.
+                                            ui.vertical(|ui| {
                                                 ui.label(
                                                     RichText::new(format!("{}: {}%", sug.name, pct))
                                                         .size(10.0)

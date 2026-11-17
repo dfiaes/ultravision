@@ -243,9 +243,9 @@ impl JobQueue {
                  WHEN '{KEYFRAMES}' THEN 1
                  WHEN '{VAD}' THEN 2
                  WHEN '{FACES}' THEN 3
-                 WHEN '{CAPTION}' THEN 4
-                 WHEN '{TAG}' THEN 5
-                 WHEN '{OCR}' THEN 6
+                 WHEN '{TAG}' THEN 4
+                 WHEN '{OCR}' THEN 5
+                 WHEN '{CAPTION}' THEN 6
                  WHEN '{ASR}' THEN 7
                  WHEN '{EMBED_AUDIO}' THEN 8
                  WHEN '{EMBED_TEXT}' THEN 9
@@ -446,8 +446,8 @@ mod tests {
             leased,
             vec![
                 job_kinds::FACES.to_owned(),
-                job_kinds::CAPTION.to_owned(),
                 job_kinds::TAG.to_owned(),
+                job_kinds::CAPTION.to_owned(),
                 job_kinds::ASR.to_owned()
             ]
         );
