@@ -19,22 +19,24 @@ use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats,
     DuplicateGroupAction, Evidence, FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD,
     FaceDetector, FaceReclusterOptions, FaceReclusterReport, FileWatcher, KnnQuery, LibraryCounts,
-    LibraryId, MediaProbe, ModelState, Moment, Ocr, PersonId, PipelineEvent, ProgressSink,
-    QueryPlanner, ReindexReport, Reranker, SceneDetector, SceneId, SceneOptions, SearchMode,
-    SearchRequest, SearchToken, ShellIntegration, Space, TagId, TextInput, TextRole, ThumbRequest,
-    ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions,
-    VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEvent, WatchEventKind,
+    LibraryId, MediaProbe, ModelState, Moment, MovePlanSpec, Ocr, PersonId, PipelineEvent,
+    ProgressSink, QueryPlanner, ReindexReport, Reranker, SceneDetector, SceneId, SceneOptions,
+    SearchMode, SearchRequest, SearchToken, ShellIntegration, Space, TagId, TextInput, TextRole,
+    ThumbRequest, ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector,
+    VadOptions, VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEvent, WatchEventKind,
     WatchSession, cosine_similarity_f32, model_ids,
 };
 use uv_db::rusqlite::{Connection, params};
 use uv_db::{
-    AssetRepo, DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge, OptionalExt,
-    PersonMergeRecord, PersonMergeRepo, SqliteResultExt, WriterConfig, WriterQueueStats,
+    AssetDuplicateRepo, AssetRepo, DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge,
+    OptionalExt, PersonMergeRecord, PersonMergeRepo, SqliteResultExt, WriterConfig,
+    WriterQueueStats,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::{
-    FaceClusterOptions, IngestConfig, IngestOrchestrator, IngestProfile, IngestStats, StageClass,
-    scan_directory,
+    FaceClusterOptions, IngestConfig, IngestOrchestrator, IngestProfile, IngestStats,
+    MOVE_JOURNAL_FILE, MoveExecutorOptions, MoveUndoOptions, StageClass, execute_move_plan,
+    same_volume, scan_directory, undo_moves,
 };
 use uv_media::{
     DefaultMediaProbe, DefaultThumbnailer, FfmpegSceneDetector, content_addressed_rel_path,
@@ -54,6 +56,7 @@ use uv_platform::{
 use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, tokenize_ptbr};
 
 mod db_store;
+mod move_organize;
 mod persistence;
 mod progress;
 mod stages;
@@ -62,6 +65,10 @@ mod watch;
 pub use db_store::{
     ASR_MODEL_FALLBACK, CatalogAssetPage, CatalogDbStore, OCR_MODEL_FALLBACK,
     SCENE_DETECTOR_FALLBACK, SaveStats, backfill_adult_scores,
+};
+pub use move_organize::{
+    BuiltMovePlan, MOVE_CRITERIA, build_move_plan, dominant_person_name, move_criterion_label,
+    parse_move_template, quarantine_move_spec, year_month_utc,
 };
 use persistence::*;
 pub use progress::*;
@@ -299,6 +306,13 @@ pub struct RuntimeSettings {
     /// blurred. It never removes, hides or reorders anything, and it is off by default.
     #[serde(default)]
     pub discrete_mode: bool,
+    /// F6.13: how many days a move journal entry can be undone (default 7).
+    #[serde(default = "default_move_retention_days")]
+    pub move_journal_retention_days: u64,
+}
+
+fn default_move_retention_days() -> u64 {
+    uv_ingest::DEFAULT_MOVE_UNDO_RETENTION_DAYS
 }
 
 impl Default for RuntimeSettings {
@@ -317,6 +331,7 @@ impl Default for RuntimeSettings {
             watch_debounce_ms: watch::DEFAULT_WATCH_DEBOUNCE_MS,
             adult_filter_default: false,
             discrete_mode: false,
+            move_journal_retention_days: default_move_retention_days(),
         }
     }
 }
@@ -574,6 +589,9 @@ pub struct UiSnapshot {
     pub tags: HashMap<TagId, String>,
     pub people_names: HashMap<PersonId, String>,
     pub people: Vec<PersonClusterView>,
+    /// F6.12/F6.13: exact-duplicate map (`duplicate asset id -> canonical asset id`) for the badge
+    /// and the "mostrar duplicatas" filter.
+    pub duplicates: HashMap<AssetId, AssetId>,
     pub duplicate_groups: Vec<DuplicateGroupView>,
     pub smart_folders: Vec<SmartFolder>,
     /// Saved free-text tags (F3.4); they are queries, not real tags.
@@ -1388,6 +1406,25 @@ enum ServiceExtraCmd {
         generation: u64,
         report: Box<ReindexReport>,
     },
+    /// F6.13: the background move worker finished.
+    MovePlanFinished {
+        library_dir: PathBuf,
+        generation: u64,
+        result: Box<Result<uv_ingest::MoveRunReport, UvError>>,
+    },
+    /// F6.13: the background undo worker finished.
+    MovesUndone {
+        library_dir: PathBuf,
+        generation: u64,
+        result: Box<Result<uv_ingest::MoveUndoReport, UvError>>,
+    },
+    /// F6.13: the background duplicate-delete worker finished.
+    AssetsDeleted {
+        library_dir: PathBuf,
+        generation: u64,
+        deleted: usize,
+        failures: Vec<String>,
+    },
 }
 
 impl AppService {
@@ -1611,6 +1648,26 @@ impl AppService {
     /// Undoes one recorded `MergePeople` (F3.9).
     pub fn undo_merge(&self, library: LibraryId, merge_id: i64) -> Result<(), UvError> {
         self.send(AppCommand::UndoMerge { library, merge_id })
+    }
+
+    /// Builds a dry-run move plan for the open library (F6.13 phase C).
+    pub fn preview_move_plan(&self, library: LibraryId, spec: MovePlanSpec) -> Result<(), UvError> {
+        self.send(AppCommand::PreviewMovePlan { library, spec })
+    }
+
+    /// Executes a move plan on a background worker (F6.13 phase C).
+    pub fn execute_move_plan(&self, library: LibraryId, spec: MovePlanSpec) -> Result<(), UvError> {
+        self.send(AppCommand::ExecuteMovePlan { library, spec })
+    }
+
+    /// Reverses the move journal entries inside the configured retention (F6.13).
+    pub fn undo_moves(&self, library: LibraryId) -> Result<(), UvError> {
+        self.send(AppCommand::UndoMoves { library })
+    }
+
+    /// Deletes media files and their catalog rows (F6.13 duplicate cleanup).
+    pub fn delete_assets(&self, library: LibraryId, assets: Vec<AssetId>) -> Result<(), UvError> {
+        self.send(AppCommand::DeleteAssets { library, assets })
     }
 
     /// Purges detached index records and unreferenced thumbnail cache files.
@@ -2039,6 +2096,13 @@ struct ServiceActor {
     /// Stored in `<library>/duplicate_choices.json` because `DuplicateGroupView.group_id` is
     /// regenerated on every duplicate pass and the DB asset rows have no column for it.
     duplicate_choices: Vec<DuplicateGroupChoice>,
+    /// F6.12/F6.13: exact-duplicate map keyed by catalog asset id.
+    duplicates: HashMap<AssetId, AssetId>,
+    /// F6.13: single physical-organization worker and its cancellation token.
+    move_worker: Option<JoinHandle<()>>,
+    move_cancel: Option<CancelToken>,
+    /// Bumped when a move/undo/delete starts, so a stale worker result is dropped.
+    move_generation: u64,
     /// F4.6: stage label of the last job the pipeline started.
     scan_stage: Option<String>,
     /// F4.6: sliding-window rate/ETA of the running scan.
@@ -2129,6 +2193,10 @@ impl ServiceActor {
             person_merges: Vec::new(),
             next_merge_id: 1,
             duplicate_choices: Vec::new(),
+            duplicates: HashMap::new(),
+            move_worker: None,
+            move_cancel: None,
+            move_generation: 0,
             scan_stage: None,
             scan_progress: ScanProgressTracker::new(),
             scan_ready_count: 0,
@@ -2279,6 +2347,11 @@ impl ServiceActor {
             .as_ref()
             .is_some_and(|handle| !handle.is_finished());
         self.watch_worker = None;
+        // F6.13: the move/undo/delete worker also holds a clone of this writer.
+        let move_running = self
+            .move_worker
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
         *self
             .db_save_stats
             .lock()
@@ -2298,10 +2371,11 @@ impl ServiceActor {
         drop(store);
         drop(pipeline);
 
-        if worker_running || watch_running {
+        if worker_running || watch_running || move_running {
             tracing::debug!(
                 scan_worker = worker_running,
                 watch_worker = watch_running,
+                move_worker = move_running,
                 "deferring the db writer shutdown: a worker still holds it"
             );
             return;
@@ -2323,6 +2397,15 @@ impl ServiceActor {
         // running must stop before the writer of that library is closed.
         self.discard_watch_state();
         self.pending_watch_rescan = false;
+        // F6.13: a move/undo/delete worker belongs to the library being left behind.
+        if let Some(cancel) = self.move_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(handle) = self.move_worker.take() {
+            let _ = handle.join();
+        }
+        self.move_generation = self.move_generation.wrapping_add(1);
+        self.duplicates.clear();
         // F3.9/F3.10: reports and the merge log belong to the library being left behind.
         self.face_recluster_report = None;
         self.reindex_report = None;
@@ -3053,6 +3136,110 @@ impl ServiceActor {
                 // unless new events showed up after the batch was taken.
                 self.flush_watch_buffer();
             }
+            ServiceExtraCmd::MovePlanFinished {
+                library_dir,
+                generation,
+                result,
+            } => {
+                if !self.is_current_move_event(&library_dir, generation) {
+                    return;
+                }
+                self.move_cancel = None;
+                self.move_worker = None;
+                self.reload_catalog_from_db();
+                self.refresh_active_watcher();
+                self.sync_snapshot();
+                self.export_json_backup_now();
+                match *result {
+                    Ok(report) => {
+                        let failures = report.failure_messages(20);
+                        if report.failed > 0 {
+                            self.emit(AppEvent::Error {
+                                message: format!(
+                                    "Organização: {} move(s) falharam. {}",
+                                    report.failed,
+                                    failures.first().cloned().unwrap_or_default()
+                                ),
+                            });
+                        }
+                        self.emit(AppEvent::MovePlanExecuted {
+                            library: self
+                                .catalog
+                                .as_ref()
+                                .map(|cat| cat.library_id.clone())
+                                .unwrap_or_else(|| LibraryId::new("lib-1")),
+                            moved: report.moved,
+                            copied: report.copied,
+                            failed: report.failed,
+                            skipped: report.skipped,
+                            bytes: report.bytes,
+                            warnings: report.warnings,
+                            failures,
+                        });
+                    }
+                    Err(err) => self.emit(AppEvent::Error {
+                        message: format!("Falha na organização: {err}"),
+                    }),
+                }
+            }
+            ServiceExtraCmd::MovesUndone {
+                library_dir,
+                generation,
+                result,
+            } => {
+                if !self.is_current_move_event(&library_dir, generation) {
+                    return;
+                }
+                self.move_cancel = None;
+                self.move_worker = None;
+                self.reload_catalog_from_db();
+                self.refresh_active_watcher();
+                self.sync_snapshot();
+                self.export_json_backup_now();
+                match *result {
+                    Ok(report) => {
+                        self.emit(AppEvent::MovesUndone {
+                            library: self
+                                .catalog
+                                .as_ref()
+                                .map(|cat| cat.library_id.clone())
+                                .unwrap_or_else(|| LibraryId::new("lib-1")),
+                            undone: report.undone,
+                            failed: report.failed,
+                            skipped: report.skipped,
+                            warnings: report.warnings,
+                        });
+                    }
+                    Err(err) => self.emit(AppEvent::Error {
+                        message: format!("Falha ao desfazer a organização: {err}"),
+                    }),
+                }
+            }
+            ServiceExtraCmd::AssetsDeleted {
+                library_dir,
+                generation,
+                deleted,
+                failures,
+            } => {
+                if !self.is_current_move_event(&library_dir, generation) {
+                    return;
+                }
+                self.move_worker = None;
+                self.reload_catalog_from_db();
+                self.refresh_active_watcher();
+                self.sync_snapshot();
+                self.export_json_backup_now();
+                self.emit(AppEvent::AssetsDeleted {
+                    library: self
+                        .catalog
+                        .as_ref()
+                        .map(|cat| cat.library_id.clone())
+                        .unwrap_or_else(|| LibraryId::new("lib-1")),
+                    deleted,
+                    failed: failures.len(),
+                    failures,
+                });
+            }
         }
     }
 
@@ -3134,6 +3321,14 @@ impl ServiceActor {
                 signature,
                 action,
             } => self.resolve_duplicate_group(&library, &signature, action),
+            AppCommand::PreviewMovePlan { library, spec } => {
+                self.preview_move_plan(&library, &spec)
+            }
+            AppCommand::ExecuteMovePlan { library, spec } => {
+                self.execute_move_plan(&library, &spec)
+            }
+            AppCommand::UndoMoves { library } => self.undo_moves(&library),
+            AppCommand::DeleteAssets { library, assets } => self.delete_assets(&library, &assets),
             AppCommand::Shutdown => {
                 if let Some(tok) = self.active_scan_cancel.take() {
                     tok.cancel();
@@ -3145,6 +3340,13 @@ impl ServiceActor {
                 // buffered batch (it belongs to a library that is closing).
                 self.discard_watch_state();
                 if let Some(handle) = self.watch_worker.take() {
+                    let _ = handle.join();
+                }
+                // F6.13: a move/undo/delete worker holds the DB writer and must finish first.
+                if let Some(cancel) = self.move_cancel.take() {
+                    cancel.cancel();
+                }
+                if let Some(handle) = self.move_worker.take() {
                     let _ = handle.join();
                 }
                 if let Some(mut w) = self.active_watcher.take() {
@@ -3360,6 +3562,7 @@ impl ServiceActor {
             snap.tags = cat.tags.clone();
             snap.people_names = cat.people.clone();
             snap.people = build_person_views(cat);
+            snap.duplicates = self.duplicates.clone();
             snap.duplicate_groups = build_duplicate_views(cat, &self.duplicate_choices);
             snap.smart_folders = cat.smart_folders.clone();
             snap.custom_tags = cat.custom_tags.clone();
@@ -3506,6 +3709,7 @@ impl ServiceActor {
         // F5.12: keep/ignore decisions live in their own file, keyed by group signature.
         self.duplicate_choices = load_duplicate_choices(&lib_dir);
         self.catalog_db = catalog_store;
+        self.refresh_duplicate_map();
         // F5.9: one long-lived read-only index per DB library, so similar searches reuse the
         // resident `fp16` matrix instead of rebuilding it on every click.
         self.similar_index = self
@@ -3797,6 +4001,11 @@ impl ServiceActor {
         root: Option<PathBuf>,
         force_reprocess: bool,
     ) -> Result<(), UvError> {
+        if self.move_worker_running() {
+            return Err(UvError::InvalidInput(
+                "aguarde a organização de arquivos terminar antes de indexar".to_owned(),
+            ));
+        }
         let Some(lib_dir) = self.active_library_dir.clone() else {
             return Err(UvError::InvalidInput(
                 "no library is currently open".to_owned(),
@@ -4768,7 +4977,10 @@ impl ServiceActor {
             return;
         };
         match store.load() {
-            Ok(catalog) => self.catalog = Some(catalog),
+            Ok(catalog) => {
+                self.catalog = Some(catalog);
+                self.refresh_duplicate_map();
+            }
             Err(err) => {
                 tracing::error!(error = %err, "failed to reload the catalog from library.db");
                 self.emit(AppEvent::Error {
@@ -5437,6 +5649,12 @@ impl ServiceActor {
     }
 
     fn pause_indexing(&mut self, library: LibraryId, paused: bool) -> Result<(), UvError> {
+        if !paused && self.move_worker_running() {
+            return Err(UvError::InvalidInput(
+                "aguarde a organização de arquivos terminar antes de retomar a indexação"
+                    .to_owned(),
+            ));
+        }
         {
             let Some(cat) = self.catalog.as_mut() else {
                 return Err(UvError::InvalidInput("no library open".to_owned()));
@@ -7381,6 +7599,466 @@ impl ServiceActor {
         Ok(())
     }
 
+    /// F6.12/F6.13: loads the exact-duplicate map into the catalog-id space used by the UI.
+    fn refresh_duplicate_map(&mut self) {
+        self.duplicates.clear();
+        let Some(store) = self.catalog_db.as_ref() else {
+            return;
+        };
+        let Ok(conn) = store.db().read_conn() else {
+            return;
+        };
+        let Ok(map) = AssetDuplicateRepo::canonical_map(&conn) else {
+            return;
+        };
+        let id_map = store.asset_id_map();
+        for (duplicate, canonical) in map {
+            self.duplicates.insert(
+                id_map.get(&duplicate).copied().unwrap_or(duplicate),
+                id_map.get(&canonical).copied().unwrap_or(canonical),
+            );
+        }
+    }
+
+    fn move_worker_running(&self) -> bool {
+        self.move_worker
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+
+    fn is_current_move_event(&self, library_dir: &Path, generation: u64) -> bool {
+        generation == self.move_generation
+            && self.active_library_dir.as_deref() == Some(library_dir)
+    }
+
+    fn move_retention(&self) -> Duration {
+        Duration::from_secs(
+            self.runtime_settings
+                .move_journal_retention_days
+                .saturating_mul(24 * 60 * 60),
+        )
+    }
+
+    /// Stops the watcher before a destructive filesystem batch and drops the buffered events that
+    /// describe paths the batch is about to change. Nothing is reindexed as a side effect.
+    fn pause_watcher_for_move(&mut self) {
+        if let Some(mut watcher) = self.active_watcher.take() {
+            let _ = watcher.stop();
+        }
+        if let Some(buffer) = self.watch_buffer.as_mut() {
+            buffer.clear();
+        }
+        self.pending_watch_rescan = false;
+    }
+
+    /// F6.13: builds the dry-run plan and publishes counts/warnings without touching anything.
+    fn preview_move_plan(&self, library: &LibraryId, spec: &MovePlanSpec) -> Result<(), UvError> {
+        let Some(cat) = self.catalog.as_ref() else {
+            return Err(UvError::InvalidInput(
+                "no library is currently open".to_owned(),
+            ));
+        };
+        if cat.library_id != *library {
+            return Err(UvError::InvalidInput(format!(
+                "unknown library id {library}"
+            )));
+        }
+        let built = build_move_plan(&cat.assets, &cat.people, spec)?;
+        let free_bytes = self
+            .volumes
+            .identify(&spec.destination_root)
+            .ok()
+            .and_then(|volume| volume.free_bytes);
+        let mut warnings = built.warnings.clone();
+        let registered = cat
+            .roots
+            .iter()
+            .any(|root| same_local_path(root, &spec.destination_root));
+        if !registered {
+            warnings.push(
+                "a pasta de destino ainda não é uma raiz registrada; ela será anexada ao executar"
+                    .to_owned(),
+            );
+        }
+        if let Some(free) = free_bytes
+            && built.total_bytes > free
+        {
+            warnings.push(format!(
+                "espaço livre insuficiente no destino: {} necessários, {} disponíveis",
+                format_bytes(built.total_bytes),
+                format_bytes(free)
+            ));
+        }
+        let sample = built
+            .plan
+            .moves
+            .iter()
+            .take(8)
+            .map(|planned| {
+                format!(
+                    "{} → {}",
+                    planned.from.display(),
+                    built.plan.absolute_to(planned).display()
+                )
+            })
+            .collect();
+        let cross_volume = built
+            .plan
+            .moves
+            .iter()
+            .filter(|planned| !same_volume(&planned.from, &built.plan.absolute_to(planned)))
+            .count();
+        self.emit(AppEvent::MovePlanPreview {
+            library: library.clone(),
+            moves: built.plan.moves.len(),
+            skipped: built.plan.skipped.len(),
+            total_bytes: built.total_bytes,
+            free_bytes,
+            cross_volume,
+            warnings,
+            sample,
+        });
+        Ok(())
+    }
+
+    /// F6.13: attaches the destination root, builds the plan and runs it on a worker.
+    fn execute_move_plan(
+        &mut self,
+        library: &LibraryId,
+        spec: &MovePlanSpec,
+    ) -> Result<(), UvError> {
+        let Some(lib_dir) = self.active_library_dir.clone() else {
+            return Err(UvError::InvalidInput(
+                "no library is currently open".to_owned(),
+            ));
+        };
+        {
+            let Some(cat) = self.catalog.as_ref() else {
+                return Err(UvError::InvalidInput(
+                    "no library is currently open".to_owned(),
+                ));
+            };
+            if cat.library_id != *library {
+                return Err(UvError::InvalidInput(format!(
+                    "unknown library id {library}"
+                )));
+            }
+        }
+        if self.active_scan_cancel.is_some() {
+            return Err(UvError::InvalidInput(
+                "aguarde a indexação terminar antes de organizar arquivos".to_owned(),
+            ));
+        }
+        if self.watch_worker_running() {
+            return Err(UvError::InvalidInput(
+                "aguarde o lote atual do monitor terminar antes de organizar arquivos".to_owned(),
+            ));
+        }
+        if self.move_worker_running() {
+            return Err(UvError::InvalidInput(
+                "já existe uma organização em andamento".to_owned(),
+            ));
+        }
+        let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) else {
+            return Err(UvError::InvalidInput(
+                "a organização física exige uma biblioteca com library.db".to_owned(),
+            ));
+        };
+
+        let destination = normalize_local_path(&spec.destination_root);
+        if destination.as_os_str().is_empty() {
+            return Err(UvError::InvalidInput(
+                "escolha uma pasta de destino".to_owned(),
+            ));
+        }
+        fs::create_dir_all(&destination)?;
+        let canonical = normalize_local_path(
+            &destination
+                .canonicalize()
+                .unwrap_or_else(|_| destination.clone()),
+        );
+
+        let root_added = {
+            let Some(cat) = self.catalog.as_mut() else {
+                return Err(UvError::InvalidInput(
+                    "no library is currently open".to_owned(),
+                ));
+            };
+            if cat.roots.iter().any(|root| {
+                same_local_path(root, &destination) || same_local_path(root, &canonical)
+            }) {
+                false
+            } else {
+                cat.roots.push(canonical.clone());
+                true
+            }
+        };
+        if root_added {
+            self.persist_catalog()?;
+        }
+        let volume_root = canonical.clone();
+        db.write_interactive(move |conn| {
+            uv_ingest::ensure_root_volume(conn, &volume_root).map(|_| ())
+        })?;
+
+        let built = {
+            let Some(cat) = self.catalog.as_ref() else {
+                return Err(UvError::InvalidInput(
+                    "no library is currently open".to_owned(),
+                ));
+            };
+            build_move_plan(&cat.assets, &cat.people, spec)?
+        };
+        if built.plan.moves.is_empty() {
+            self.sync_snapshot();
+            self.emit(AppEvent::MovePlanExecuted {
+                library: library.clone(),
+                moved: 0,
+                copied: 0,
+                failed: 0,
+                skipped: built.plan.skipped.len(),
+                bytes: 0,
+                warnings: built.warnings,
+                failures: Vec::new(),
+            });
+            return Ok(());
+        }
+
+        self.pause_watcher_for_move();
+        self.move_generation = self.move_generation.wrapping_add(1);
+        let generation = self.move_generation;
+        let cancel = CancelToken::new();
+        self.move_cancel = Some(cancel.clone());
+        let source_roots = self
+            .catalog
+            .as_ref()
+            .map(|cat| cat.roots.clone())
+            .unwrap_or_default();
+        let options = MoveExecutorOptions {
+            journal_path: lib_dir.join(MOVE_JOURNAL_FILE),
+            source_roots,
+            verify_hash: true,
+            cancel: Some(cancel),
+        };
+        let extra_tx = self.extra_tx.clone();
+        let library_dir = lib_dir.clone();
+        let plan = built.plan;
+        let handle = thread::Builder::new()
+            .name("uv-move-worker".to_owned())
+            .spawn(move || {
+                let result = execute_move_plan(&db, &plan, &options);
+                let _ = extra_tx.send(ServiceExtraCmd::MovePlanFinished {
+                    library_dir,
+                    generation,
+                    result: Box::new(result),
+                });
+            })
+            .map_err(UvError::Io)?;
+        self.move_worker = Some(handle);
+        Ok(())
+    }
+
+    /// F6.13: reverses the journal entries inside the configured retention on a worker.
+    fn undo_moves(&mut self, library: &LibraryId) -> Result<(), UvError> {
+        let Some(lib_dir) = self.active_library_dir.clone() else {
+            return Err(UvError::InvalidInput(
+                "no library is currently open".to_owned(),
+            ));
+        };
+        {
+            let Some(cat) = self.catalog.as_ref() else {
+                return Err(UvError::InvalidInput(
+                    "no library is currently open".to_owned(),
+                ));
+            };
+            if cat.library_id != *library {
+                return Err(UvError::InvalidInput(format!(
+                    "unknown library id {library}"
+                )));
+            }
+        }
+        if self.active_scan_cancel.is_some() || self.watch_worker_running() {
+            return Err(UvError::InvalidInput(
+                "aguarde a indexação terminar antes de desfazer a organização".to_owned(),
+            ));
+        }
+        if self.move_worker_running() {
+            return Err(UvError::InvalidInput(
+                "já existe uma organização em andamento".to_owned(),
+            ));
+        }
+        let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) else {
+            return Err(UvError::InvalidInput(
+                "desfazer organização exige uma biblioteca com library.db".to_owned(),
+            ));
+        };
+        let journal_path = lib_dir.join(MOVE_JOURNAL_FILE);
+        if !journal_path.is_file() {
+            return Err(UvError::InvalidInput(
+                "não há journal de organização para desfazer".to_owned(),
+            ));
+        }
+
+        self.pause_watcher_for_move();
+        self.move_generation = self.move_generation.wrapping_add(1);
+        let generation = self.move_generation;
+        let cancel = CancelToken::new();
+        self.move_cancel = Some(cancel.clone());
+        let options = MoveUndoOptions {
+            retention: self.move_retention(),
+            move_ids: None,
+            cancel: Some(cancel),
+        };
+        let extra_tx = self.extra_tx.clone();
+        let library_dir = lib_dir.clone();
+        let handle = thread::Builder::new()
+            .name("uv-move-undo-worker".to_owned())
+            .spawn(move || {
+                let result = undo_moves(&db, &journal_path, &options);
+                let _ = extra_tx.send(ServiceExtraCmd::MovesUndone {
+                    library_dir,
+                    generation,
+                    result: Box::new(result),
+                });
+            })
+            .map_err(UvError::Io)?;
+        self.move_worker = Some(handle);
+        Ok(())
+    }
+
+    /// F6.13: deletes files and catalog rows, refusing to orphan exact duplicates.
+    fn delete_assets(&mut self, library: &LibraryId, assets: &[AssetId]) -> Result<(), UvError> {
+        if assets.is_empty() {
+            return Ok(());
+        }
+        let Some(lib_dir) = self.active_library_dir.clone() else {
+            return Err(UvError::InvalidInput(
+                "no library is currently open".to_owned(),
+            ));
+        };
+        {
+            let Some(cat) = self.catalog.as_ref() else {
+                return Err(UvError::InvalidInput(
+                    "no library is currently open".to_owned(),
+                ));
+            };
+            if cat.library_id != *library {
+                return Err(UvError::InvalidInput(format!(
+                    "unknown library id {library}"
+                )));
+            }
+        }
+        if self.active_scan_cancel.is_some() || self.watch_worker_running() {
+            return Err(UvError::InvalidInput(
+                "aguarde a indexação terminar antes de apagar arquivos".to_owned(),
+            ));
+        }
+        if self.move_worker_running() {
+            return Err(UvError::InvalidInput(
+                "já existe uma organização em andamento".to_owned(),
+            ));
+        }
+        let Some(store) = self.catalog_db.as_ref() else {
+            return Err(UvError::InvalidInput(
+                "apagar arquivos exige uma biblioteca com library.db".to_owned(),
+            ));
+        };
+        let db = store.db().clone();
+        let id_map = store.asset_id_map();
+        let reverse: HashMap<AssetId, AssetId> = id_map
+            .iter()
+            .map(|(database, catalog)| (*catalog, *database))
+            .collect();
+        let database_ids: Vec<AssetId> = assets
+            .iter()
+            .map(|asset| reverse.get(asset).copied().unwrap_or(*asset))
+            .collect();
+        let deleting: HashSet<AssetId> = database_ids.iter().copied().collect();
+
+        let conn = db.read_conn()?;
+        let canonical_map = AssetDuplicateRepo::canonical_map(&conn)?;
+        let mut blocked = Vec::new();
+        for (duplicate, canonical) in &canonical_map {
+            if deleting.contains(canonical) && !deleting.contains(duplicate) {
+                blocked.push((*canonical, *duplicate));
+            }
+        }
+        if !blocked.is_empty() {
+            let catalog_id = |id: AssetId| id_map.get(&id).copied().unwrap_or(id);
+            let details: Vec<String> = blocked
+                .iter()
+                .take(5)
+                .map(|(canonical, duplicate)| {
+                    format!(
+                        "asset {} (duplicata {})",
+                        catalog_id(*canonical),
+                        catalog_id(*duplicate)
+                    )
+                })
+                .collect();
+            return Err(UvError::InvalidInput(format!(
+                "não é possível apagar a canônica de uma duplicata: {}. Apague as duplicatas primeiro.",
+                details.join(", ")
+            )));
+        }
+        drop(conn);
+
+        // Duplicates first, so deleting a whole exact group in one batch cannot hit the FK.
+        let mut paths: Vec<(AssetId, Option<PathBuf>)> = assets
+            .iter()
+            .map(|asset| {
+                let database = reverse.get(asset).copied().unwrap_or(*asset);
+                let path = self
+                    .catalog
+                    .as_ref()
+                    .and_then(|cat| cat.assets.iter().find(|candidate| candidate.id == *asset))
+                    .map(|catalog| catalog.path.clone());
+                (database, path)
+            })
+            .collect();
+        paths.sort_by_key(|(asset, _)| u8::from(!canonical_map.contains_key(asset)));
+
+        self.pause_watcher_for_move();
+        self.move_generation = self.move_generation.wrapping_add(1);
+        let generation = self.move_generation;
+        let extra_tx = self.extra_tx.clone();
+        let library_dir = lib_dir.clone();
+        let handle = thread::Builder::new()
+            .name("uv-delete-worker".to_owned())
+            .spawn(move || {
+                let mut deleted = 0usize;
+                let mut failures = Vec::new();
+                for (asset, path) in paths {
+                    if let Some(path) = &path
+                        && let Err(err) = fs::remove_file(path)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        failures.push(format!("{}: {err}", path.display()));
+                        continue;
+                    }
+                    match db.write_interactive(move |conn| AssetRepo::delete(conn, asset)) {
+                        Ok(()) => deleted += 1,
+                        Err(err) => failures.push(format!(
+                            "{}: {err}",
+                            path.as_ref().map_or_else(
+                                || format!("asset {asset}"),
+                                |path| path.display().to_string()
+                            )
+                        )),
+                    }
+                }
+                let _ = extra_tx.send(ServiceExtraCmd::AssetsDeleted {
+                    library_dir,
+                    generation,
+                    deleted,
+                    failures,
+                });
+            })
+            .map_err(UvError::Io)?;
+        self.move_worker = Some(handle);
+        Ok(())
+    }
+
     /// Applies "manter melhor" / "ignorar grupo" / "restaurar" to one duplicate group (F5.12).
     ///
     /// The decision is keyed by the group signature (sorted asset ids) and written to
@@ -7503,6 +8181,11 @@ impl ServiceActor {
     fn refresh_active_watcher(&mut self) {
         if let Some(mut w) = self.active_watcher.take() {
             let _ = w.stop();
+        }
+        // F6.13: the move/undo/delete worker owns the paths it changes; restarting the watcher in
+        // the middle of the batch would enqueue a reindex cascade for files that are being moved.
+        if self.move_worker_running() {
+            return;
         }
 
         let Some(cat) = self.catalog.as_ref() else {
@@ -8975,6 +9658,34 @@ fn save_duplicate_choices(dir: &Path, choices: &[DuplicateGroupChoice]) -> Resul
 /// duplicate pass, so it cannot key a persisted decision. The sorted ids are stable as long as the
 /// group has the same members.
 #[must_use]
+/// Case-insensitive path comparison on Windows, exact elsewhere.
+fn same_local_path(a: &Path, b: &Path) -> bool {
+    let a = normalize_local_path(a);
+    let b = normalize_local_path(b);
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// Compact byte count for the dry-run preview (`1,2 GB`).
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 pub fn duplicate_group_signature(ids: &[AssetId]) -> String {
     let mut sorted: Vec<AssetId> = ids.to_vec();
     sorted.sort_unstable();

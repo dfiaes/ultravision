@@ -14,8 +14,8 @@ use eframe::egui::{
 use flume::{Receiver, Sender};
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD,
-    DuplicateGroupAction, Evidence, LibraryId, Moment, PersonId, SearchMode, SearchRequest,
-    SearchToken, TagId, TsMs,
+    DuplicateGroupAction, Evidence, LibraryId, Moment, MovePlanSpec, PersonId, SearchMode,
+    SearchRequest, SearchToken, TagId, TsMs,
 };
 use uv_search::normalize_ptbr;
 
@@ -31,11 +31,11 @@ use crate::grid::{
 use crate::player::{MomentMarker, VideoPlayerController, active_segment_index};
 use crate::review::{EvalReviewSet, MAX_GRADE, grade_label};
 use crate::service::{
-    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, HeavyProgressView,
+    ASSET_PAGE_SIZE, AppService, AppServiceConfig, CatalogAsset, HeavyProgressView, MOVE_CRITERIA,
     ModelInventoryItem, OnboardingChoice, OnboardingDecision, ProgressView, RuntimeSettings,
     SmartFolder, UiSnapshot, default_app_data_dir, degraded_mode_status, load_app_state,
-    onboarding_decision, persist_onboarding_completed, plan_onboarding,
-    resolve_startup_library_dir,
+    move_criterion_label, onboarding_decision, persist_onboarding_completed, plan_onboarding,
+    quarantine_move_spec, resolve_startup_library_dir,
 };
 use uv_platform::normalize_local_path;
 
@@ -920,7 +920,27 @@ impl Default for SearchResultsState {
     }
 }
 
-/// Interactive desktop GUI controller implementing `eframe::App`.
+/// F6.13: which assets the "Organizar..." panel plans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OrganizeScope {
+    #[default]
+    Selected,
+    All,
+    ComparedGroup,
+}
+
+/// F6.13: dry-run counts shown by the organize panel.
+#[derive(Clone, Debug, Default)]
+struct MovePlanPreviewView {
+    moves: usize,
+    skipped: usize,
+    total_bytes: u64,
+    free_bytes: Option<u64>,
+    cross_volume: usize,
+    warnings: Vec<String>,
+    sample: Vec<String>,
+}
+
 /// Destructive action waiting for explicit user confirmation.
 #[derive(Clone, Debug)]
 struct PendingConfirmation {
@@ -951,6 +971,11 @@ enum ConfirmAction {
     },
     /// F5.4: removes assets from the catalog (files stay on disk, entries become detached).
     RemoveAssets {
+        ids: Vec<AssetId>,
+    },
+    /// F6.13: permanently deletes the files and their catalog rows.
+    DeleteFiles {
+        library: uv_core::LibraryId,
         ids: Vec<AssetId>,
     },
     /// F5.12: merges people after an explicit confirmation (suggestions never merge silently).
@@ -2321,6 +2346,17 @@ pub struct UltraVisionGui {
     duplicate_compare: Option<String>,
     /// F5.12: whether groups the user ignored are listed.
     show_ignored_duplicates: bool,
+    /// F6.13: show exact duplicates in the grid (they keep their "Duplicata" badge).
+    show_duplicates: bool,
+    /// F6.13: "Organizar..." dry-run/execution panel.
+    organize_open: bool,
+    organize_destination: String,
+    organize_template: Vec<String>,
+    organize_copy: bool,
+    organize_scope: OrganizeScope,
+    organize_preview: Option<MovePlanPreviewView>,
+    organize_cross_volume_ok: bool,
+    organize_status: String,
     custom_tag_name_draft: String,
     custom_tag_threshold_draft: f32,
 
@@ -2432,6 +2468,15 @@ impl UltraVisionGui {
             smart_folder_edit: None,
             duplicate_compare: None,
             show_ignored_duplicates: false,
+            show_duplicates: true,
+            organize_open: false,
+            organize_destination: String::new(),
+            organize_template: uv_core::MovePlanSpec::default_template(),
+            organize_copy: false,
+            organize_scope: OrganizeScope::Selected,
+            organize_preview: None,
+            organize_cross_volume_ok: false,
+            organize_status: String::new(),
             custom_tag_name_draft: String::new(),
             custom_tag_threshold_draft: DEFAULT_CUSTOM_TAG_THRESHOLD,
             palette: CommandPalette::default(),
@@ -2671,6 +2716,117 @@ impl UltraVisionGui {
                 added: false,
             },
         );
+    }
+
+    /// F6.13: opens the organize panel, pre-filling the first registered root.
+    fn open_organize_panel(&mut self) {
+        if self.organize_destination.trim().is_empty()
+            && let Some(root) = self.snapshot.roots.first()
+        {
+            self.organize_destination = root.display().to_string();
+        }
+        if self.organize_scope == OrganizeScope::ComparedGroup && self.duplicate_compare.is_none() {
+            self.organize_scope = OrganizeScope::Selected;
+        }
+        if self.organize_scope == OrganizeScope::Selected && self.selected_assets.is_empty() {
+            self.organize_scope = OrganizeScope::All;
+        }
+        self.organize_open = true;
+        self.organize_preview = None;
+        self.organize_status.clear();
+    }
+
+    /// Asset ids the organize panel will plan.
+    fn organize_asset_ids(&self) -> Vec<AssetId> {
+        match self.organize_scope {
+            OrganizeScope::Selected => self.selected_assets.iter().copied().collect(),
+            OrganizeScope::All => self.snapshot.assets.iter().map(|asset| asset.id).collect(),
+            OrganizeScope::ComparedGroup => self
+                .duplicate_compare
+                .as_deref()
+                .and_then(|signature| {
+                    self.snapshot
+                        .duplicate_groups
+                        .iter()
+                        .find(|group| group.signature == signature)
+                })
+                .map(|group| group.asset_ids.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Serializable spec sent to the service for preview/execution.
+    fn current_move_spec(&self) -> MovePlanSpec {
+        MovePlanSpec {
+            destination_root: PathBuf::from(self.organize_destination.trim()),
+            template: self.organize_template.clone(),
+            copy_instead_of_move: self.organize_copy,
+            asset_ids: self.organize_asset_ids(),
+            query: {
+                let query = self.search_query.trim();
+                (!query.is_empty()).then(|| query.to_owned())
+            },
+            similar_group: None,
+        }
+    }
+
+    /// F6.13: quarantine every exact-duplicate member except the kept one.
+    fn quarantine_duplicate_group(&mut self, group: &crate::service::DuplicateGroupView) {
+        let Some(root) = self.snapshot.roots.first().cloned() else {
+            self.set_toast(
+                "Nenhuma raiz registrada: anexe uma pasta antes de mover para a quarentena.",
+            );
+            return;
+        };
+        let keep = group
+            .best_asset_id
+            .or_else(|| group.asset_ids.first().copied());
+        let Some(spec) = quarantine_move_spec(root, &group.group_id, keep, &group.asset_ids) else {
+            self.set_toast("Nada para mover: o grupo tem uma única mídia.");
+            return;
+        };
+        let Some(library) = self.snapshot.library_id.clone() else {
+            return;
+        };
+        if let Err(err) = self.service.execute_move_plan(library, spec) {
+            self.set_toast(format!("Falha ao mover para a quarentena: {err}"));
+            return;
+        }
+        self.set_toast(format!(
+            "Movendo {} duplicata(s) para _Duplicatas/{}...",
+            group.asset_ids.len().saturating_sub(1),
+            group.group_id
+        ));
+    }
+
+    /// F6.13: destructive file deletion always goes through the confirmation modal.
+    fn request_delete_files(&mut self, ids: Vec<AssetId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(library) = self.snapshot.library_id.clone() else {
+            return;
+        };
+        let first_name = self
+            .find_asset(ids[0])
+            .map(|asset| asset.file_name.clone())
+            .unwrap_or_else(|| format!("mídia {}", ids[0]));
+        let message = if ids.len() == 1 {
+            format!(
+                "Apagar \"{first_name}\" definitivamente do disco? Esta ação não pode ser desfeita. Se a mídia for canônica de uma duplicata, a exclusão será recusada."
+            )
+        } else {
+            format!(
+                "Apagar {} arquivo(s) definitivamente do disco? Esta ação não pode ser desfeita. Se alguma mídia for canônica de uma duplicata, a exclusão será recusada.",
+                ids.len()
+            )
+        };
+        self.request_confirmation(PendingConfirmation {
+            title: "Apagar arquivos".into(),
+            message,
+            confirm_label: "Apagar".into(),
+            action: ConfirmAction::DeleteFiles { library, ids },
+        });
     }
 
     /// Destructive catalog removal always goes through the confirmation modal (F5.4).
@@ -2985,6 +3141,118 @@ impl UltraVisionGui {
                         ));
                     }
                 }
+                AppEvent::MovePlanPreview {
+                    moves,
+                    skipped,
+                    total_bytes,
+                    free_bytes,
+                    cross_volume,
+                    warnings,
+                    sample,
+                    ..
+                } => {
+                    self.organize_preview = Some(MovePlanPreviewView {
+                        moves,
+                        skipped,
+                        total_bytes,
+                        free_bytes,
+                        cross_volume,
+                        warnings: warnings.clone(),
+                        sample,
+                    });
+                    self.organize_cross_volume_ok = cross_volume == 0;
+                    self.organize_status =
+                        format!("Pré-visualização: {moves} move(s), {skipped} fora do plano.");
+                    if !warnings.is_empty() {
+                        self.notifications.push(
+                            NotificationSeverity::Warning,
+                            format!("Organização: {}", warnings.join(" · ")),
+                        );
+                    }
+                }
+                AppEvent::MovePlanExecuted {
+                    moved,
+                    copied,
+                    failed,
+                    skipped,
+                    bytes,
+                    warnings,
+                    failures,
+                    ..
+                } => {
+                    need_snapshot = true;
+                    self.organize_preview = None;
+                    let message = format!(
+                        "Organização concluída: {moved} movido(s), {copied} copiado(s), {failed} falha(s), {skipped} ignorado(s) — {}.",
+                        format_file_size(bytes)
+                    );
+                    self.organize_status = message.clone();
+                    let severity = if failed > 0 {
+                        NotificationSeverity::Warning
+                    } else {
+                        NotificationSeverity::Success
+                    };
+                    self.notifications.push(severity, message.clone());
+                    if !warnings.is_empty() {
+                        self.notifications.push(
+                            NotificationSeverity::Info,
+                            format!("Avisos: {}", warnings.join(" · ")),
+                        );
+                    }
+                    for failure in failures.iter().take(5) {
+                        self.recent_errors.push(failure.clone());
+                    }
+                    self.set_toast(message);
+                }
+                AppEvent::MovesUndone {
+                    undone,
+                    failed,
+                    skipped,
+                    warnings,
+                    ..
+                } => {
+                    need_snapshot = true;
+                    let message = format!(
+                        "Organização desfeita: {undone} restaurado(s), {failed} falha(s), {skipped} ignorado(s)."
+                    );
+                    self.organize_status = message.clone();
+                    let severity = if failed > 0 {
+                        NotificationSeverity::Warning
+                    } else {
+                        NotificationSeverity::Success
+                    };
+                    self.notifications.push(severity, message.clone());
+                    if !warnings.is_empty() {
+                        self.notifications.push(
+                            NotificationSeverity::Info,
+                            format!("Avisos: {}", warnings.join(" · ")),
+                        );
+                    }
+                    self.set_toast(message);
+                }
+                AppEvent::AssetsDeleted {
+                    deleted,
+                    failed,
+                    failures,
+                    ..
+                } => {
+                    need_snapshot = true;
+                    let message = if failed > 0 {
+                        format!("Limpeza: {deleted} apagada(s), {failed} falha(s).")
+                    } else {
+                        format!("Limpeza: {deleted} mídia(s) apagada(s) definitivamente.")
+                    };
+                    let severity = if failed > 0 {
+                        NotificationSeverity::Warning
+                    } else {
+                        NotificationSeverity::Success
+                    };
+                    self.notifications.push(severity, message.clone());
+                    for failure in failures.iter().take(5) {
+                        self.recent_errors.push(failure.clone());
+                    }
+                    self.set_toast(message);
+                }
                 AppEvent::VolumeStateChanged { .. } | AppEvent::ModelStateChanged { .. } => {
                     need_snapshot = true;
                 }
@@ -3156,6 +3424,7 @@ impl UltraVisionGui {
                     .is_none_or(|pid| a.people.contains(&pid))
             })
             .filter(|a| !self.adult_default_hides(a))
+            .filter(|a| self.show_duplicates || !self.snapshot.duplicates.contains_key(&a.id))
             .filter(|a| color_matches_filter(a.dominant_color.as_deref(), self.color_filter))
             .collect();
         if active_search && self.search_state.in_flight && self.search_state.ordered_ids.is_empty()
@@ -3240,6 +3509,22 @@ impl UltraVisionGui {
             .iter()
             .find(|asset| asset.id == id)
             .or_else(|| self.snapshot.assets.iter().find(|asset| asset.id == id))
+    }
+
+    /// F6.12/F6.13: canonical asset of an exact duplicate, when the map has it.
+    fn duplicate_canonical(&self, asset: &CatalogAsset) -> Option<&CatalogAsset> {
+        let canonical = self.snapshot.duplicates.get(&asset.id)?;
+        self.find_asset(*canonical)
+    }
+
+    /// Hover text of the "Duplicata" badge: canonical file name and path.
+    fn duplicate_hover_text(&self, asset: &CatalogAsset) -> Option<String> {
+        let canonical = self.duplicate_canonical(asset)?;
+        Some(format!(
+            "Duplicata de \"{}\"\n{}",
+            canonical.file_name,
+            display_clean_path(&canonical.path)
+        ))
     }
 
     /// DB-side filter pushed into the keyset page (F2.5).
@@ -4095,6 +4380,10 @@ impl UltraVisionGui {
                             ui.toggle_value(&mut self.favorite_only, "⭐ Favoritos")
                                 .on_hover_text(
                                     "Mostrar apenas mídias marcadas como favoritas.",
+                                );
+                            ui.toggle_value(&mut self.show_duplicates, "👥 Duplicatas")
+                                .on_hover_text(
+                                    "Mostrar cópias exatas. Desligue para filtrar as mídias marcadas como duplicata.",
                                 );
                         }
                         if header.has(HeaderItem::Speech) {
@@ -5175,6 +5464,15 @@ impl UltraVisionGui {
                             .small()
                             .color(theme.colors.text_muted),
                     );
+                    if let Some(hover) = self.duplicate_hover_text(&asset) {
+                        ui.label(
+                            RichText::new("👥 Duplicata")
+                                .small()
+                                .strong()
+                                .color(theme.colors.accent),
+                        )
+                        .on_hover_text(hover);
+                    }
                     if asset.preview_unavailable {
                         ui.label(
                             RichText::new("Sem preview: formato sem decodificador disponível")
@@ -5809,6 +6107,38 @@ impl UltraVisionGui {
         }
         self.selection_anchor = Some(flat_idx);
         self.primary_selected = Some(asset.id);
+    }
+
+    /// F6.13: small always-visible "Duplicata" badge with the canonical path on hover.
+    fn paint_duplicate_badge(
+        &self,
+        ui: &egui::Ui,
+        image_rect: egui::Rect,
+        asset: &CatalogAsset,
+        theme: &ThemeTokens,
+    ) {
+        let Some(hover) = self.duplicate_hover_text(asset) else {
+            return;
+        };
+        let badge = egui::Rect::from_min_size(
+            image_rect.left_bottom() + egui::vec2(6.0, -19.0),
+            egui::vec2(76.0, 15.0),
+        );
+        ui.painter()
+            .rect_filled(badge, CornerRadius::same(4), Color32::from_black_alpha(180));
+        ui.painter().text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            "👥 Duplicata",
+            egui::FontId::proportional(9.0),
+            theme.colors.text,
+        );
+        ui.interact(
+            badge,
+            ui.id().with(("uv_dup_badge", asset.id)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(hover);
     }
 
     /// Paints the hover overlay and returns the action rectangles in screen coordinates.
@@ -6912,6 +7242,14 @@ impl UltraVisionGui {
                                                         .color(Color32::from_rgb(134, 239, 172)),
                                                 );
                                             }
+                                            if let Some(hover) = self.duplicate_hover_text(asset) {
+                                                ui.label(
+                                                    RichText::new("👥 Duplicata")
+                                                        .small()
+                                                        .color(Color32::from_rgb(96, 165, 250)),
+                                                )
+                                                .on_hover_text(hover);
+                                            }
                                         });
 
                                         ui.horizontal(|ui| {
@@ -7198,6 +7536,7 @@ impl UltraVisionGui {
                                                 theme.colors.success,
                                             );
                                         }
+                                        self.paint_duplicate_badge(ui, img_rect, asset, &theme);
 
                                         let (favorite_rect, select_rect) = self.paint_card_overlay(
                                             ui,
@@ -7434,13 +7773,14 @@ impl UltraVisionGui {
                                         }
                                         if asset.is_best_shot {
                                             ui.painter().text(
-                                                img_rect.left_bottom() + egui::vec2(6.0, -4.0),
-                                                egui::Align2::LEFT_BOTTOM,
+                                                img_rect.left_top() + egui::vec2(6.0, 6.0),
+                                                egui::Align2::LEFT_TOP,
                                                 "✨ Melhor",
                                                 egui::FontId::proportional(11.0),
                                                 theme.colors.success,
                                             );
                                         }
+                                        self.paint_duplicate_badge(ui, img_rect, asset, &theme);
 
                                         let (favorite_rect, select_rect) = self.paint_card_overlay(
                                             ui,
@@ -7915,13 +8255,22 @@ impl UltraVisionGui {
 
     fn render_duplicates_view(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        let mut open_organize = false;
         ui.horizontal(|ui| {
             ui.heading("🧹 Duplicatas & Limpeza Inteligente");
+            if ui
+                .button("🗂 Organizar...")
+                .on_hover_text("Dry-run, mover/copiar por template e desfazer pelo journal")
+                .clicked()
+            {
+                open_organize = true;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.checkbox(
                     &mut self.show_ignored_duplicates,
                     "Mostrar grupos ignorados",
                 );
+                ui.checkbox(&mut self.show_duplicates, "Mostrar duplicatas na grade");
             });
         });
         ui.label(
@@ -7958,6 +8307,9 @@ impl UltraVisionGui {
         let mut next_compare: Option<String> = None;
         let mut inspect: Option<AssetId> = None;
         let mut reveal: Option<PathBuf> = None;
+        let mut quarantine_group: Option<crate::service::DuplicateGroupView> = None;
+        let mut delete_group: Option<crate::service::DuplicateGroupView> = None;
+        let mut delete_one: Option<AssetId> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for grp in &visible {
@@ -8015,6 +8367,26 @@ impl UltraVisionGui {
                                             ));
                                         }
                                     } else {
+                                        if grp.is_exact
+                                            && ui
+                                                .button("📦 Quarentena")
+                                                .on_hover_text(
+                                                    "Move as cópias (menos a mantida) para _Duplicatas/<grupo>/ usando o executor, sem reindexar.",
+                                                )
+                                                .clicked()
+                                        {
+                                            quarantine_group = Some((*grp).clone());
+                                        }
+                                        if grp.is_exact
+                                            && ui
+                                                .button("🗑 Apagar não mantidas")
+                                                .on_hover_text(
+                                                    "Apaga os arquivos das cópias (menos a mantida). Pede confirmação.",
+                                                )
+                                                .clicked()
+                                        {
+                                            delete_group = Some((*grp).clone());
+                                        }
                                         if ui.button("🚫 Ignorar grupo").clicked() {
                                             command = Some((
                                                 grp.signature.clone(),
@@ -8162,6 +8534,16 @@ impl UltraVisionGui {
                                                 if ui.small_button("Explorer").clicked() {
                                                     reveal = Some(asset.path.clone());
                                                 }
+                                                if grp.is_exact
+                                                    && ui
+                                                        .small_button("🗑")
+                                                        .on_hover_text(
+                                                            "Apagar este arquivo definitivamente (confirmação)",
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    delete_one = Some(*aid);
+                                                }
                                             });
                                         });
                                     }
@@ -8172,6 +8554,27 @@ impl UltraVisionGui {
             }
         });
 
+        if open_organize {
+            self.open_organize_panel();
+        }
+        if let Some(group) = quarantine_group {
+            self.quarantine_duplicate_group(&group);
+        }
+        if let Some(group) = delete_group {
+            let keep = group
+                .best_asset_id
+                .or_else(|| group.asset_ids.first().copied());
+            let ids: Vec<AssetId> = group
+                .asset_ids
+                .iter()
+                .copied()
+                .filter(|asset| Some(*asset) != keep)
+                .collect();
+            self.request_delete_files(ids);
+        }
+        if let Some(asset) = delete_one {
+            self.request_delete_files(vec![asset]);
+        }
         match next_compare {
             Some(signature) if signature.is_empty() => self.duplicate_compare = None,
             Some(signature) => self.duplicate_compare = Some(signature),
@@ -10311,6 +10714,28 @@ impl UltraVisionGui {
                     display_clean_path(&mount_path)
                 ));
             }
+            ConfirmAction::DeleteFiles { library, ids } => {
+                let count = ids.len();
+                let removed: HashSet<AssetId> = ids.iter().copied().collect();
+                let _ = self.service.send(AppCommand::DeleteAssets {
+                    library,
+                    assets: ids,
+                });
+                self.selected_assets.retain(|id| !removed.contains(id));
+                if self
+                    .primary_selected
+                    .is_some_and(|id| removed.contains(&id))
+                {
+                    self.primary_selected = None;
+                }
+                self.set_toast(format!("Apagando {count} arquivo(s) definitivamente..."));
+                self.notifications.push(
+                    NotificationSeverity::Warning,
+                    format!(
+                        "{count} arquivo(s) serão apagados do disco. Esta ação não pode ser desfeita."
+                    ),
+                );
+            }
             ConfirmAction::RemoveAssets { ids } => {
                 let count = ids.len();
                 let removed: HashSet<AssetId> = ids.iter().copied().collect();
@@ -10351,6 +10776,232 @@ impl UltraVisionGui {
                 self.smart_folder_edit = None;
                 self.set_toast(format!("Smart folder \"{name}\" removida."));
             }
+        }
+    }
+
+    /// F6.13: dry-run preview, template order, move/copy and destination root.
+    fn render_organize_panel(&mut self, ctx: &egui::Context) {
+        if !self.organize_open {
+            return;
+        }
+        let theme = self.theme;
+        let mut open = self.organize_open;
+        let mut pick_folder = false;
+        let mut action: Option<AppCommand> = None;
+        egui::Window::new("🗂 Organizar mídias")
+            .open(&mut open)
+            .default_width(560.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Dry-run primeiro. Nada é reindexado: o asset_id, as derivadas e os vetores continuam válidos; só o caminho e o FTS mudam.",
+                    )
+                    .small()
+                    .color(theme.colors.text_muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Destino:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.organize_destination)
+                            .desired_width(380.0)
+                            .hint_text("E:\\Organizado"),
+                    );
+                    if ui.button("Escolher...").clicked() {
+                        pick_folder = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Modo:");
+                    ui.selectable_value(&mut self.organize_copy, false, "Mover (padrão)");
+                    ui.selectable_value(&mut self.organize_copy, true, "Copiar (teste)");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Escopo:");
+                    ui.radio_value(
+                        &mut self.organize_scope,
+                        OrganizeScope::Selected,
+                        format!("Selecionados ({})", self.selected_assets.len()),
+                    );
+                    ui.radio_value(
+                        &mut self.organize_scope,
+                        OrganizeScope::All,
+                        format!("Todas ({})", self.snapshot.assets.len()),
+                    );
+                    ui.add_enabled_ui(self.duplicate_compare.is_some(), |ui| {
+                        ui.radio_value(
+                            &mut self.organize_scope,
+                            OrganizeScope::ComparedGroup,
+                            "Grupo comparado",
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("Ordem das pastas (marque e reordene):").strong());
+                for key in MOVE_CRITERIA {
+                    let checked = self.organize_template.iter().any(|item| item == key);
+                    let position = self
+                        .organize_template
+                        .iter()
+                        .position(|item| item == key);
+                    ui.horizontal(|ui| {
+                        let mut is_checked = checked;
+                        if ui
+                            .checkbox(&mut is_checked, move_criterion_label(key))
+                            .changed()
+                        {
+                            if is_checked {
+                                if !self.organize_template.iter().any(|item| item == key) {
+                                    self.organize_template.push(key.to_owned());
+                                }
+                            } else {
+                                self.organize_template.retain(|item| item != key);
+                            }
+                        }
+                        if let Some(index) = position {
+                            if ui.small_button("↑").on_hover_text("Subir").clicked() && index > 0 {
+                                self.organize_template.swap(index, index - 1);
+                            }
+                            if ui.small_button("↓").on_hover_text("Descer").clicked()
+                                && index + 1 < self.organize_template.len()
+                            {
+                                self.organize_template.swap(index, index + 1);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                let library = self.snapshot.library_id.clone();
+                ui.horizontal(|ui| {
+                    let ids = self.organize_asset_ids();
+                    if ui.button("🔎 Pré-visualizar").clicked()
+                        && let Some(library) = library.clone()
+                    {
+                        if ids.is_empty() {
+                            self.organize_status =
+                                "Nenhuma mídia no escopo escolhido.".to_owned();
+                        } else if self.organize_template.is_empty() {
+                            self.organize_status =
+                                "Escolha pelo menos um critério de pasta.".to_owned();
+                        } else {
+                            action = Some(AppCommand::PreviewMovePlan {
+                                library,
+                                spec: self.current_move_spec(),
+                            });
+                        }
+                    }
+                    if ui.button("🗂 Organizar agora").clicked()
+                        && let Some(library) = library.clone()
+                    {
+                        if self.organize_destination.trim().is_empty() {
+                            self.organize_status =
+                                "Escolha uma pasta de destino antes de organizar.".to_owned();
+                        } else if ids.is_empty() {
+                            self.organize_status =
+                                "Nenhuma mídia no escopo escolhido.".to_owned();
+                        } else if self.organize_template.is_empty() {
+                            self.organize_status =
+                                "Escolha pelo menos um critério de pasta.".to_owned();
+                        } else if self
+                            .organize_preview
+                            .as_ref()
+                            .is_some_and(|preview| preview.cross_volume > 0)
+                            && !self.organize_cross_volume_ok
+                        {
+                            self.organize_status =
+                                "Confirme a movimentação entre volumes antes de executar."
+                                    .to_owned();
+                        } else {
+                            action = Some(AppCommand::ExecuteMovePlan {
+                                library,
+                                spec: self.current_move_spec(),
+                            });
+                        }
+                    }
+                    if ui
+                        .button("↶ Desfazer última organização")
+                        .on_hover_text(
+                            "Reverte os moves do journal dentro do prazo configurado (padrão 7 dias).",
+                        )
+                        .clicked()
+                        && let Some(library) = library
+                    {
+                        action = Some(AppCommand::UndoMoves { library });
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Desfazer disponível por {} dia(s) (retenção do journal em runtime_settings.json).",
+                        self.snapshot.runtime_settings.move_journal_retention_days
+                    ))
+                    .small()
+                    .color(theme.colors.text_muted),
+                );
+                if let Some(preview) = &self.organize_preview {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "Pré-visualização: {} move(s) · {} fora do plano · {}",
+                            preview.moves,
+                            preview.skipped,
+                            format_file_size(preview.total_bytes)
+                        ))
+                        .strong(),
+                    );
+                    if let Some(free) = preview.free_bytes {
+                        ui.label(
+                            RichText::new(format!("Espaço livre no destino: {}", format_file_size(free)))
+                                .small()
+                                .color(theme.colors.text_muted),
+                        );
+                    }
+                    if preview.cross_volume > 0 {
+                        ui.checkbox(
+                            &mut self.organize_cross_volume_ok,
+                            format!(
+                                "Confirmo mover {} mídia(s) entre volumes (cópia verificada por hash antes de apagar a origem)",
+                                preview.cross_volume
+                            ),
+                        );
+                    }
+                    for warning in &preview.warnings {
+                        ui.label(
+                            RichText::new(format!("⚠ {warning}"))
+                                .small()
+                                .color(theme.colors.warning),
+                        );
+                    }
+                    if !preview.sample.is_empty() {
+                        ui.collapsing("Primeiros destinos", |ui| {
+                            for line in &preview.sample {
+                                ui.label(RichText::new(line).small());
+                            }
+                        });
+                    }
+                }
+                if !self.organize_status.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(&self.organize_status)
+                            .small()
+                            .color(theme.colors.text_muted),
+                    );
+                }
+            });
+        self.organize_open = open;
+        if pick_folder
+            && let Some(folder) = rfd::FileDialog::new()
+                .set_directory(&self.organize_destination)
+                .pick_folder()
+        {
+            self.organize_destination = normalize_local_path(&folder).display().to_string();
+            self.organize_preview = None;
+        }
+        if let Some(command) = action
+            && let Err(err) = self.service.send(command)
+        {
+            self.set_toast(format!("Falha ao organizar: {err}"));
         }
     }
 
@@ -10424,6 +11075,7 @@ impl eframe::App for UltraVisionGui {
         self.render_card_context_menu(ctx);
         self.render_player_modal(ctx);
         self.render_command_palette(ctx);
+        self.render_organize_panel(ctx);
         self.render_confirmation_modal(ctx);
         self.render_onboarding(ctx);
         self.render_notifications(ctx);

@@ -179,6 +179,43 @@ pub struct ReindexReport {
     pub failures: Vec<String>,
 }
 
+/// Serializable request for the physical organization planner (F6.13 phase C).
+///
+/// The service builds the [`MoveGrouping`] list from the open catalog and the pure planner, so the
+/// UI never needs to know the database layout. `template` accepts the criterion keys in folder
+/// order: `person`, `person_group`, `query`, `similar`, `year_month`, `camera`, `place`, `kind`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovePlanSpec {
+    /// Registered root (or a new folder that will be attached) where the tree is created.
+    pub destination_root: PathBuf,
+    /// Folder levels, in order. Empty means the default `person/year_month/kind`.
+    pub template: Vec<String>,
+    /// Copy instead of move. Copy mode never changes the catalog location.
+    #[serde(default)]
+    pub copy_instead_of_move: bool,
+    /// Assets to organize. Empty means every asset of the library.
+    #[serde(default)]
+    pub asset_ids: Vec<AssetId>,
+    /// Free-text query used by the `query` criterion (the current search term).
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Folder name used by the `similar` criterion instead of the generated duplicate group id.
+    #[serde(default)]
+    pub similar_group: Option<String>,
+}
+
+impl MovePlanSpec {
+    /// Default template of the organize panel.
+    #[must_use]
+    pub fn default_template() -> Vec<String> {
+        vec![
+            "person".to_owned(),
+            "year_month".to_owned(),
+            "kind".to_owned(),
+        ]
+    }
+}
+
 /// Commands sent from the UI layer (`uv-app`) to the core `AppService`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AppCommand {
@@ -415,6 +452,33 @@ pub enum AppCommand {
         signature: String,
         action: DuplicateGroupAction,
     },
+    /// Builds a dry-run move plan and publishes the counts/warnings (F6.13 phase C).
+    PreviewMovePlan {
+        library: LibraryId,
+        spec: MovePlanSpec,
+    },
+    /// Executes a move plan on a background worker (F6.13 phase C).
+    ///
+    /// The watcher is stopped before the first rename and restarted after the last database
+    /// update, so a move never triggers an incremental reindex cascade. The asset ids, derivatives
+    /// and vectors are preserved; only `volume_id`, `rel_path`, `file_name` and the FTS row change.
+    ExecuteMovePlan {
+        library: LibraryId,
+        spec: MovePlanSpec,
+    },
+    /// Reverses the move journal entries inside `RuntimeSettings::move_journal_retention_days`.
+    UndoMoves {
+        library: LibraryId,
+    },
+    /// Deletes media files from disk and removes their catalog rows (F6.13 duplicate cleanup).
+    ///
+    /// The command refuses to delete an asset that is the canonical row of an exact duplicate:
+    /// the `asset_duplicates` foreign key is `ON DELETE RESTRICT`, so removing it would lose the
+    /// duplicate's artifact resolution. Delete the duplicates first.
+    DeleteAssets {
+        library: LibraryId,
+        assets: Vec<AssetId>,
+    },
     Shutdown,
 }
 
@@ -588,6 +652,47 @@ pub enum AppEvent {
         written: usize,
         preserved: usize,
         failed: usize,
+    },
+    /// A dry-run move plan was built (F6.13 phase C).
+    ///
+    /// `sample` holds up to eight `origem → destino` lines for the preview; `free_bytes` is the
+    /// free space of the destination volume when it could be identified.
+    MovePlanPreview {
+        library: LibraryId,
+        moves: usize,
+        skipped: usize,
+        total_bytes: u64,
+        free_bytes: Option<u64>,
+        /// Moves whose source and destination are on different volumes (copy + verify path).
+        cross_volume: usize,
+        warnings: Vec<String>,
+        sample: Vec<String>,
+    },
+    /// A move plan finished (F6.13 phase C).
+    MovePlanExecuted {
+        library: LibraryId,
+        moved: usize,
+        copied: usize,
+        failed: usize,
+        skipped: usize,
+        bytes: u64,
+        warnings: Vec<String>,
+        failures: Vec<String>,
+    },
+    /// The move journal undo finished (F6.13 phase C).
+    MovesUndone {
+        library: LibraryId,
+        undone: usize,
+        failed: usize,
+        skipped: usize,
+        warnings: Vec<String>,
+    },
+    /// A destructive duplicate cleanup finished (F6.13 phase C).
+    AssetsDeleted {
+        library: LibraryId,
+        deleted: usize,
+        failed: usize,
+        failures: Vec<String>,
     },
     VolumeStateChanged {
         volume: String,

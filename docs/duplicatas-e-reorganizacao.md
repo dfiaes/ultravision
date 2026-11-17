@@ -29,7 +29,11 @@ ASR...). O `find_duplicates` só **detecta** o grupo depois; ele não reaproveit
 **Resposta curta:** o sistema evita retrabalho em reindexação e em move/rename, mas **não** evita
 o custo de indexação de uma cópia nova. Isso é o F6.12 proposto abaixo.
 
-## 2. F6.12 — Reaproveitar artefatos de duplicata exata
+## 2. F6.12 - Reaproveitar artefatos de duplicata exata
+
+> Implementado para **fotos**: migração 0007 (`asset_duplicates`), `AssetDuplicateRepo`, resolução de
+> artefatos no load e cópia do vetor visual/tags/caption no scan, sem jobs de modelo. Vídeos ainda
+> caem no caminho normal; promoção automática se o canônico for removido fica pendente.
 
 Objetivo: incluir a cópia na biblioteca (o usuário pode querer as duas pastas) sem rodar modelos.
 
@@ -58,8 +62,19 @@ Objetivo: incluir a cópia na biblioteca (o usuário pode querer as duas pastas)
 
 ## 3. F6.13 - Reorganização física com preservação de índice
 
-> Fase A implementada em `uv-ingest/src/move_plan.rs`: planner puro com template, sanitização,
-> colisão e orçamento de caminho; testes em `move_plan::tests`. Executor/DB/journal ainda pendentes.
+> Fases A-C implementadas. Fase A: planner puro em `uv-ingest/src/move_plan.rs` (template,
+> sanitização, colisão e orçamento de caminho). Fase B: executor/journal/undo em
+> `uv-ingest/src/move_executor.rs` (rename same-volume, copy+fsync+hash+delete cross-volume,
+> atualização transacional de `volume_id`/`rel_path`/`file_name` + FTS, journal JSONL e undo de
+> 7 dias). Fase C: painel "Organizar..." e quarentena `_Duplicatas/<grupo>/` em `uv-app`, selo
+> "Duplicata" e filtro na grade, exclusão com guarda da canônica. Rede/OneDrive e identidade de
+> volume por UUID continuam na fase D.
+>
+> Limitações conhecidas: `person_group` e `place` não têm dados no catálogo atual e são pulados;
+> o modo copiar não cria uma linha nova de asset (é um caminho de teste/exportação, sem
+> reindexação); eventos do watcher ocorridos durante o move são descartados (os caminhos do plano
+> são atualizados direto no DB); um crash entre a cópia e a atualização do DB pode deixar um
+> `.uv-move-*.tmp` órfão, que nunca é apagado pela undo porque não há entrada `done`.
 
 ### 3.1 Princípios
 

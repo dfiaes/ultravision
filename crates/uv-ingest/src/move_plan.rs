@@ -248,7 +248,19 @@ fn criterion_values(item: &MoveGrouping, criterion: MoveCriterion) -> Vec<String
         MoveCriterion::Person => item.person.iter().cloned().collect(),
         MoveCriterion::PersonGroup => item.person_group.iter().cloned().collect(),
         MoveCriterion::Query => item.query.iter().cloned().collect(),
-        MoveCriterion::Similar => item.similar_group.iter().cloned().collect(),
+        // Similar group names may carry one nesting level (`_Duplicatas/<grupo>`), so the same
+        // slash split used by `YearMonth` keeps quarantine folders readable.
+        MoveCriterion::Similar => item
+            .similar_group
+            .as_deref()
+            .map(|value| {
+                value
+                    .split('/')
+                    .filter(|part| !part.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
         MoveCriterion::YearMonth => item
             .year_month
             .as_deref()
@@ -513,6 +525,19 @@ mod tests {
         let plan = plan_moves(&[item(6)], &opts);
         assert!(plan.moves.is_empty());
         assert!(plan.skipped[0].reason.contains("excede"));
+    }
+
+    #[test]
+    fn similar_group_splits_one_nesting_level() {
+        let mut entry = item(8);
+        entry.similar_group = Some("_Duplicatas/dup-exact-1".to_owned());
+        let plan = plan_moves(&[entry], &options(vec![MoveCriterion::Similar]));
+        assert_eq!(
+            plan.moves[0].to,
+            PathBuf::from("_Duplicatas")
+                .join("dup-exact-1")
+                .join("a8.jpg")
+        );
     }
 
     #[test]
