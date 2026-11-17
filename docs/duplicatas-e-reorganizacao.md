@@ -189,26 +189,72 @@ UI (Duplicatas & Limpeza / Nova organização)
 15. **Avaliação**: você vai revisar ~200 mídias × 50 consultas? Sem isso, não há como calibrar
     pesos/RRF com honestidade.
 
-## 7. Avaliação — como usar a “Revisão de avaliação”
+## 7. Decisões do grill-me (2026-11-17)
 
-1. Construa o conjunto (não congela ainda):
+1. **Duplicata exata**: manter as duas cópias na biblioteca, com selo “duplicata” e
+   `duplicate_of`; a cópia reaproveita os artefatos da canônica.
+2. **Mover/copiar**: escolher por plano na confirmação; dry-run sempre disponível.
+3. **Escopo**: permitir entre volumes, com confirmação extra e verificação de hash/espaço.
+4. **Destino**: sempre dentro de raiz registrada; criar/anexar a raiz automaticamente se preciso.
+5. **Critério**: combinação personalizada, com prioridade para pessoa, grupo de pessoas, termo
+   pesquisado e semelhantes/duplicatas.
+6. **Template**: ordem configurável de pastas; cada critério vira subpasta quando existir.
+7. **Duplicatas físicas**: marcar para filtrar, apagar uma ou em lote, ou mover para quarentena.
+8. **Undo**: configurável, padrão 7 dias.
+9. **Pessoas**: rostos automáticos + nomes/grupos manuais por padrão; configurável para perguntar
+   por plano.
+10. **Sem rosto**: deixar fora do plano, listando como “sem evidência”.
+11. **Volume**: identidade por UUID/serial com fallback de caminho.
+12. **Indexação durante move**: pausar e reaplicar eventos ao terminar.
+13. **Arquivo em uso**: falhar o item e continuar o lote; relatório com o motivo.
+14. **Colisão de nome**: sufixo ` (2)`.
+15. **Rede/OneDrive/offline**: local primeiro; rede/OneDrive em fase posterior com copy+verify.
+16. **Busca**: relevância pura + MMR; favoritos/estrelas só desempatam.
+17. **Avaliação**: revisar ~200 mídias × 50 consultas; tutorial na seção 8.
+
+### Ordem de implementação acordada
+
+1. Planner + dry-run + move same-volume + DB location + journal/undo + watcher gate.
+2. Cross-volume com confirmação extra, copy+verify+delete e retomada após crash.
+3. Templates por pessoa/grupo/termo/semelhantes, quarentena e filtros de duplicatas.
+4. Identidade de volume por UUID + ejeta/religa + rede/OneDrive.
+
+## 8. Avaliação passo a passo (revisão humana)
+
+1. **Espere a indexação pesada terminar** (tag, OCR, caption, ASR). Consultas derivadas de
+   caption/tag incompletas tornam o conjunto enviesado.
+2. **Confirme a versão** do `uv-cli` (use o da build 1.0.8):
    ```powershell
-   uv-cli eval build --library "%LOCALAPPDATA%\UltraVision\libraries\default" `
-     --root "E:\download\pt1" --out "E:\avaliacao-uv" --count 200 --queries 50
+   & "$env:LOCALAPPDATA\Programs\UltraVision\uv-cli.exe" --help
    ```
-2. No app: **Avaliação → Revisão de avaliação**, escolha `E:\avaliacao-uv`, **Abrir**. Para cada
-   par consulta/mídia, dê nota 0–3 (0 irrelevante, 3 muito relevante). `Ctrl+S` grava
-   `labels.jsonl`.
-3. Congele:
+3. **Construa o conjunto**:
    ```powershell
-   uv-cli eval freeze --set "E:\avaliacao-uv"
+   & "$env:LOCALAPPDATA\Programs\UltraVision\uv-cli.exe" eval build `
+     --library "$env:LOCALAPPDATA\UltraVision\libraries\default" `
+     --root "E:\download\pt1" `
+     --out "E:\avaliacao-uv" `
+     --count 200 --queries 50 --force
    ```
-   O `frozen.json` guarda o hash de `media/**` e dos labels; a partir daí o app não escreve mais.
-4. Rode a linha de base:
+   `--root` é a pasta que foi indexada; sem ele o DB pode só ter o volume `root:...`.
+4. **Confira a saída**: `manifest.json`, `queries.draft.jsonl`/`queries.jsonl`,
+   `labels.draft.jsonl`/`labels.jsonl` e `media/`. Nada de mídia sintética: o build copia mídia real.
+5. **Abra no app**: Avaliação → Revisão de avaliação → escolha `E:\avaliacao-uv` → **Abrir**.
+6. **Revise**:
+   - `0` = irrelevante; `1` = pouco relevante; `2` = relevante; `3` = muito relevante.
+   - Use os botões `0..3` ou as teclas `0..3`.
+   - `Enter` aceita o pré-rótulo de IA; `Espaço`/`→` avança; `←` volta; `Ctrl+S` salva.
+   - O progresso mostra “N de M revisados”; o app recusa notas se o conjunto já estiver congelado.
+7. **Congele**:
    ```powershell
-   uv-cli eval run --set "E:\avaliacao-uv" --split test --mode fast
-   uv-cli eval run --set "E:\avaliacao-uv" --split test --mode deep
+   & "$env:LOCALAPPDATA\Programs\UltraVision\uv-cli.exe" eval freeze --set "E:\avaliacao-uv"
    ```
-   Compare Recall@10, MRR e nDCG@10. Use o mesmo conjunto para medir cada mudança de peso/modelo.
-5. Só depois de revisar o conjunto, promova os labels de IA (`--accept-prelabels` é uma exceção
-   consciente; o padrão é revisão humana).
+   O `frozen.json` guarda o hash de `media/**` e dos labels. A partir daqui, só leitura.
+8. **Rode a linha de base**:
+   ```powershell
+   & "$env:LOCALAPPDATA\Programs\UltraVision\uv-cli.exe" eval run --set "E:\avaliacao-uv" --split test --mode fast
+   & "$env:LOCALAPPDATA\Programs\UltraVision\uv-cli.exe" eval run --set "E:\avaliacao-uv" --split test --mode deep
+   ```
+9. **Compare** Recall@10, MRR e nDCG@10 entre Fast/Deep e entre versões. Só mude pesos/RRF depois
+   de ter uma linha de base revisada; caso contrário, é ajuste no escuro.
+10. **Não use `--accept-prelabels`** para chamar de revisão humana: ele promove pré-rótulos de IA e
+    serve só para destravar um teste consciente.
