@@ -7719,6 +7719,10 @@ impl UltraVisionGui {
                                 .show(ui, |ui| {
                                     ui.set_min_size(Vec2::new(card_w - 20.0, card_h - 20.0));
                                     ui.set_max_size(Vec2::new(card_w - 20.0, card_h - 20.0));
+                                    // The card lives inside the grid's horizontal row; without an
+                                    // explicit top-down layout every control is laid out sideways
+                                    // and overflows the 190 px content width.
+                                    ui.vertical(|ui| {
 
                                     // Top row with multi-select checkbox and count
                                     ui.horizontal(|ui| {
@@ -7900,6 +7904,7 @@ impl UltraVisionGui {
                                         self.active_person_filter = Some(person.person_id);
                                         self.section = SidebarSection::Library;
                                     }
+                                    });
                                 });
                         }
                     });
