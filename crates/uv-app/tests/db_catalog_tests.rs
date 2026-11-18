@@ -15,11 +15,13 @@ use uv_app::service::{
     StageStatus, TranscriptSnippet, backfill_adult_scores,
 };
 use uv_core::{
-    AppCommand, AppEvent, AssetFilter, AssetKind, CancelToken, LibraryId, Moment, SearchMode,
-    SearchRequest, SearchToken, TextRole, VolumeKind, VolumeState, dequantize_i8, model_ids,
+    AppCommand, AppEvent, AssetFilter, AssetKind, CancelToken, EvalFeedbackVerdict, LibraryId,
+    Moment, SearchMode, SearchRequest, SearchToken, TextRole, VolumeKind, VolumeState,
+    dequantize_i8, model_ids,
 };
 use uv_db::{
-    AssetRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
+    AssetRepo, EvalFeedbackRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord,
+    VolumeRepo,
 };
 use uv_ml::{EmbeddingGemma2Embedder, ModelLoadPolicy, ModelManagerConfig, OrtModelManager};
 
@@ -406,7 +408,7 @@ fn catalog_round_trips_through_library_db() {
             .expect("read locked_person");
         assert_eq!(locked, 1);
         let report = uv_db::db_check(&conn).expect("db_check");
-        assert_eq!(report.schema_version, 7);
+        assert_eq!(report.schema_version, 8);
     }
 
     // Stage provenance and artifacts.
@@ -2518,5 +2520,122 @@ fn adult_score_backfill_uses_persisted_tag_confidence() {
     assert_eq!(
         backfill_adult_scores(&db, &cache_dir, &CancelToken::new()).expect("second backfill"),
         0
+    );
+}
+
+/// F6.20: the service persists, reloads and deletes human feedback for the current query.
+#[test]
+fn app_service_persists_human_eval_feedback() {
+    let workspace = TempWorkspace::new("service_eval_feedback");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+    let catalog = catalog_with_assets(&root, 1);
+    let db_path = lib_dir.join("library.db");
+    {
+        let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+        store.save(&catalog).expect("seed library.db");
+    }
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("send open library");
+    let opened = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    assert!(
+        opened
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. })),
+        "the DB library must open: {opened:?}"
+    );
+    service.drain_events();
+
+    service
+        .send(AppCommand::SetEvalFeedback {
+            query: "praia".to_owned(),
+            asset: 1,
+            grade: Some(2),
+            verdict: EvalFeedbackVerdict::Graded,
+            terms: vec!["biquini".to_owned()],
+            context: Some("não era piscina".to_owned()),
+            mode: SearchMode::Fast,
+        })
+        .expect("send feedback");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::EvalFeedbackSaved { .. }))
+    });
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::EvalFeedbackSaved { .. })),
+        "SetEvalFeedback must emit EvalFeedbackSaved: {events:?}"
+    );
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open db");
+        let row = EvalFeedbackRepo::get(&conn, "praia", 1)
+            .expect("read feedback")
+            .expect("feedback row");
+        assert_eq!(row.grade, Some(2));
+        assert_eq!(row.verdict, "graded");
+        assert_eq!(row.source, "human");
+        assert_eq!(row.terms_json.as_deref(), Some(r#"["biquini"]"#));
+    }
+
+    service.drain_events();
+    service
+        .send(AppCommand::LoadEvalFeedback {
+            query: "praia".to_owned(),
+        })
+        .expect("send load feedback");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::EvalFeedbackLoaded { .. }))
+    });
+    let loaded = events
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::EvalFeedbackLoaded { items, .. } => Some(items),
+            _ => None,
+        })
+        .expect("EvalFeedbackLoaded event");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].grade, Some(2));
+
+    service.drain_events();
+    service
+        .send(AppCommand::DeleteEvalFeedback {
+            query: "praia".to_owned(),
+            asset: 1,
+        })
+        .expect("send delete feedback");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::EvalFeedbackDeleted { .. }))
+    });
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::EvalFeedbackDeleted { .. })),
+        "DeleteEvalFeedback must emit EvalFeedbackDeleted: {events:?}"
+    );
+    let conn = uv_db::open_rw(&db_path).expect("open db");
+    assert!(
+        EvalFeedbackRepo::get(&conn, "praia", 1)
+            .expect("read feedback")
+            .is_none()
     );
 }

@@ -18,6 +18,8 @@ const MIGRATION_0006_NAME: &str = "0006_person_merges";
 const MIGRATION_0006_SQL: &str = include_str!("../migrations/0006_person_merges.sql");
 const MIGRATION_0007_NAME: &str = "0007_asset_duplicates";
 const MIGRATION_0007_SQL: &str = include_str!("../migrations/0007_asset_duplicates.sql");
+const MIGRATION_0008_NAME: &str = "0008_eval_feedback";
+const MIGRATION_0008_SQL: &str = include_str!("../migrations/0008_eval_feedback.sql");
 
 /// Summary returned by [`db_check`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,7 +118,8 @@ pub fn run_migrations(conn: &mut Connection) -> Result<u32, UvError> {
     apply_migration(conn, 5, MIGRATION_0005_NAME, MIGRATION_0005_SQL)?;
     apply_migration(conn, 6, MIGRATION_0006_NAME, MIGRATION_0006_SQL)?;
     apply_migration(conn, 7, MIGRATION_0007_NAME, MIGRATION_0007_SQL)?;
-    Ok(7)
+    apply_migration(conn, 8, MIGRATION_0008_NAME, MIGRATION_0008_SQL)?;
+    Ok(8)
 }
 
 fn apply_migration(

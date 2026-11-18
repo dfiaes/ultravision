@@ -14,8 +14,8 @@ use eframe::egui::{
 use flume::{Receiver, Sender};
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD,
-    DuplicateGroupAction, Evidence, LibraryId, Moment, MovePlanSpec, PersonId, SearchMode,
-    SearchRequest, SearchToken, TagId, TsMs,
+    DuplicateGroupAction, EvalFeedbackVerdict, EvalFeedbackView, Evidence, LibraryId, Moment,
+    MovePlanSpec, PersonId, SearchMode, SearchRequest, SearchToken, TagId, TsMs,
 };
 use uv_search::normalize_ptbr;
 
@@ -554,6 +554,18 @@ pub fn duplicate_group_members(
     (members.len() > 1).then_some((canonical, members))
 }
 
+/// Splits the optional feedback term field into unique, non-empty terms.
+#[must_use]
+pub fn parse_feedback_terms(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    text.split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .filter(|term| seen.insert(term.to_lowercase()))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Best-effort image aspect ratio for cover cropping.
 ///
 /// Prefers the indexed `aspect_ratio`, falls back to width/height, and finally to 1.0 (square) so a
@@ -923,6 +935,8 @@ struct SearchResultsState {
     next_token: u64,
     in_flight: bool,
     took_ms: Option<u64>,
+    /// Query that produced the current results; empty for similar/custom-tag views.
+    query: String,
     hits_by_asset: HashMap<AssetId, Moment>,
     ordered_ids: Vec<AssetId>,
     last_channels: Option<uv_core::ChannelStats>,
@@ -935,11 +949,30 @@ impl Default for SearchResultsState {
             next_token: 1,
             in_flight: false,
             took_ms: None,
+            query: String::new(),
             hits_by_asset: HashMap::new(),
             ordered_ids: Vec::new(),
             last_channels: None,
         }
     }
+}
+
+/// F6.20: one reversible feedback action.
+#[derive(Clone, Debug)]
+struct FeedbackUndo {
+    query: String,
+    query_norm: String,
+    asset: AssetId,
+    previous: Option<EvalFeedbackView>,
+}
+
+/// F6.20: values collected by the optional-detail form.
+#[derive(Clone, Debug)]
+struct FeedbackSave {
+    grade: Option<u8>,
+    verdict: EvalFeedbackVerdict,
+    terms: Vec<String>,
+    context: Option<String>,
 }
 
 /// F6.13: which assets the "Organizar..." panel plans.
@@ -2403,6 +2436,15 @@ pub struct UltraVisionGui {
     review_textures: HashMap<String, Option<TextureHandle>>,
     /// F3.12: last review message (open errors, saved labels, frozen notice).
     review_message: Option<String>,
+    /// F6.20: human judgments for the current search query, keyed by catalog asset.
+    feedback_by_asset: HashMap<AssetId, EvalFeedbackView>,
+    /// Asset whose optional-detail draft is currently loaded.
+    feedback_draft_asset: Option<AssetId>,
+    feedback_grade: Option<u8>,
+    feedback_terms: String,
+    feedback_context: String,
+    /// F6.20: last feedback action, reversible from the inspector.
+    last_feedback_undo: Option<FeedbackUndo>,
     /// F5.14: welcome screen state while onboarding is not completed.
     onboarding: Option<OnboardingState>,
     /// F5.14: root chosen in onboarding, attached as soon as the library finishes opening.
@@ -2517,6 +2559,12 @@ impl UltraVisionGui {
             review_set: None,
             review_textures: HashMap::new(),
             review_message: None,
+            feedback_by_asset: HashMap::new(),
+            feedback_draft_asset: None,
+            feedback_grade: None,
+            feedback_terms: String::new(),
+            feedback_context: String::new(),
+            last_feedback_undo: None,
             onboarding,
             pending_onboarding_root: None,
         }
@@ -2895,6 +2943,7 @@ impl UltraVisionGui {
         let token = SearchToken(self.search_state.next_token);
         self.search_state.next_token += 1;
         self.search_state.active_token = Some(token);
+        self.search_state.query.clear();
         self.search_state.in_flight = true;
         self.search_state.took_ms = None;
         self.search_state.hits_by_asset.clear();
@@ -2969,6 +3018,12 @@ impl UltraVisionGui {
                     self.search_query.clear();
                     self.last_dispatched_query.clear();
                     self.search_state = SearchResultsState::default();
+                    self.feedback_by_asset.clear();
+                    self.feedback_draft_asset = None;
+                    self.feedback_grade = None;
+                    self.feedback_terms.clear();
+                    self.feedback_context.clear();
+                    self.last_feedback_undo = None;
                     self.tag_draft.clear();
                     self.people_search_filter.clear();
                     self.settings_draft = None;
@@ -3082,6 +3137,29 @@ impl UltraVisionGui {
                         self.search_state.took_ms = Some(took_ms);
                         self.search_state.last_channels = Some(channels);
                         self.apply_search_moments(items);
+                        let query = self.search_state.query.trim().to_owned();
+                        if !query.is_empty() {
+                            let _ = self.service.send(AppCommand::LoadEvalFeedback { query });
+                        }
+                    }
+                }
+                AppEvent::EvalFeedbackLoaded { query, items } => {
+                    if query == normalize_ptbr(self.search_state.query.trim()) {
+                        self.feedback_by_asset =
+                            items.into_iter().map(|item| (item.asset, item)).collect();
+                        self.feedback_draft_asset = None;
+                    }
+                }
+                AppEvent::EvalFeedbackSaved { query, item } => {
+                    if query == normalize_ptbr(self.search_state.query.trim()) {
+                        self.feedback_by_asset.insert(item.asset, item);
+                        self.set_toast("Feedback salvo.".to_owned());
+                    }
+                }
+                AppEvent::EvalFeedbackDeleted { query, asset } => {
+                    if query == normalize_ptbr(self.search_state.query.trim()) {
+                        self.feedback_by_asset.remove(&asset);
+                        self.set_toast("Feedback removido.".to_owned());
                     }
                 }
                 AppEvent::AssetUpdated { .. } => {
@@ -3320,6 +3398,7 @@ impl UltraVisionGui {
         self.custom_tag_vector_count = 0;
         self.custom_tag_total = 0;
         let trimmed = self.search_query.trim();
+        self.search_state.query = trimmed.to_owned();
         if trimmed.is_empty() && self.active_smart_folder.is_none() {
             self.search_state.active_token = None;
             self.search_state.hits_by_asset.clear();
@@ -3591,6 +3670,190 @@ impl UltraVisionGui {
                 NotificationSeverity::Info,
                 format!("{} cópias exatas selecionadas.", members.len()),
             );
+        }
+    }
+
+    /// F6.20: saves a human judgment for the selected result and current query.
+    fn save_eval_feedback(
+        &mut self,
+        asset: AssetId,
+        grade: Option<u8>,
+        verdict: EvalFeedbackVerdict,
+        terms: Vec<String>,
+        context: Option<String>,
+    ) {
+        let query = self.search_state.query.trim().to_owned();
+        if query.is_empty() {
+            self.set_toast("Faça uma busca para avaliar um resultado.".to_owned());
+            return;
+        }
+        let query_norm = normalize_ptbr(&query);
+        let previous = self.feedback_by_asset.get(&asset).cloned();
+        let undo = FeedbackUndo {
+            query: query.clone(),
+            query_norm,
+            asset,
+            previous,
+        };
+        let mode = self.search_mode;
+        match self.service.send(AppCommand::SetEvalFeedback {
+            query,
+            asset,
+            grade,
+            verdict,
+            terms,
+            context,
+            mode,
+        }) {
+            Ok(()) => self.last_feedback_undo = Some(undo),
+            Err(err) => self.set_toast(format!("Falha ao salvar feedback: {err}")),
+        }
+    }
+
+    /// F6.20: restores the previous judgment (or removes a first-time one).
+    fn undo_eval_feedback(&mut self) {
+        let Some(undo) = self.last_feedback_undo.take() else {
+            return;
+        };
+        match undo.previous {
+            Some(previous) => {
+                let _ = self.service.send(AppCommand::SetEvalFeedback {
+                    query: undo.query,
+                    asset: undo.asset,
+                    grade: previous.grade,
+                    verdict: previous.verdict,
+                    terms: previous.terms,
+                    context: previous.context,
+                    mode: self.search_mode,
+                });
+            }
+            None => {
+                let _ = self.service.send(AppCommand::DeleteEvalFeedback {
+                    query: undo.query,
+                    asset: undo.asset,
+                });
+            }
+        }
+    }
+
+    /// F6.20: one-click relevance with optional grade/terms/context.
+    fn render_eval_feedback(&mut self, ui: &mut egui::Ui, asset: &CatalogAsset) {
+        let query = self.search_state.query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        let theme = self.theme;
+        let existing = self.feedback_by_asset.get(&asset.id).cloned();
+        if self.feedback_draft_asset != Some(asset.id) {
+            self.feedback_draft_asset = Some(asset.id);
+            self.feedback_grade = existing.as_ref().and_then(|feedback| feedback.grade);
+            self.feedback_terms = existing
+                .as_ref()
+                .map(|feedback| feedback.terms.join(", "))
+                .unwrap_or_default();
+            self.feedback_context = existing
+                .as_ref()
+                .and_then(|feedback| feedback.context.clone())
+                .unwrap_or_default();
+        }
+        let query_norm = normalize_ptbr(&query);
+        let mut save: Option<FeedbackSave> = None;
+        let mut undo = false;
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Avaliação desta busca").strong().small());
+        ui.label(
+            RichText::new(format!("Consulta: {query}"))
+                .small()
+                .color(theme.colors.text_muted),
+        );
+        if let Some(feedback) = &existing {
+            let label = match feedback.verdict {
+                EvalFeedbackVerdict::Irrelevant => "irrelevante",
+                EvalFeedbackVerdict::Relevant => "relevante",
+                EvalFeedbackVerdict::Graded => "com nota",
+            };
+            let grade = feedback
+                .grade
+                .map(|grade| format!(" (nota {grade})"))
+                .unwrap_or_default();
+            ui.label(
+                RichText::new(format!("Avaliado: {label}{grade}"))
+                    .small()
+                    .color(theme.colors.success),
+            );
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Relevante").clicked() {
+                save = Some(FeedbackSave {
+                    grade: Some(1),
+                    verdict: EvalFeedbackVerdict::Relevant,
+                    terms: Vec::new(),
+                    context: None,
+                });
+            }
+            if ui.button("Irrelevante").clicked() {
+                save = Some(FeedbackSave {
+                    grade: Some(0),
+                    verdict: EvalFeedbackVerdict::Irrelevant,
+                    terms: Vec::new(),
+                    context: None,
+                });
+            }
+            if self
+                .last_feedback_undo
+                .as_ref()
+                .is_some_and(|undo| undo.query_norm == query_norm)
+                && ui.small_button("Desfazer").clicked()
+            {
+                undo = true;
+            }
+        });
+        ui.collapsing("Detalhes opcionais", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Nota:");
+                for grade in 0..=3 {
+                    if ui
+                        .selectable_label(self.feedback_grade == Some(grade), grade.to_string())
+                        .clicked()
+                    {
+                        self.feedback_grade = Some(grade);
+                    }
+                }
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.feedback_terms)
+                    .hint_text("Termos (opcional, separados por vírgula)"),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut self.feedback_context)
+                    .hint_text("Contexto (opcional)")
+                    .desired_rows(2),
+            );
+            if ui.button("Salvar detalhes").clicked() {
+                let terms = parse_feedback_terms(&self.feedback_terms);
+                let context = (!self.feedback_context.trim().is_empty())
+                    .then(|| self.feedback_context.trim().to_owned());
+                let grade = self.feedback_grade;
+                let verdict = match grade {
+                    Some(0) => EvalFeedbackVerdict::Irrelevant,
+                    Some(_) => EvalFeedbackVerdict::Graded,
+                    None => EvalFeedbackVerdict::Relevant,
+                };
+                save = Some(FeedbackSave {
+                    grade,
+                    verdict,
+                    terms,
+                    context,
+                });
+            }
+        });
+        if undo {
+            self.undo_eval_feedback();
+        }
+        if let Some(save) = save {
+            self.save_eval_feedback(asset.id, save.grade, save.verdict, save.terms, save.context);
         }
     }
 
@@ -5664,6 +5927,8 @@ impl UltraVisionGui {
                             });
                         ui.add_space(6.0);
                     }
+
+                    self.render_eval_feedback(ui, &asset);
 
                     // Rating & Favorite
                     ui.horizontal(|ui| {
@@ -11295,6 +11560,19 @@ mod tests {
             Some((8, vec![8, 9]))
         );
         assert_eq!(duplicate_group_members(&duplicates, 99), None);
+    }
+
+    #[test]
+    fn feedback_terms_are_split_trimmed_and_deduplicated() {
+        assert_eq!(
+            parse_feedback_terms("praia, piscina; Praia\n biquíni ,, "),
+            vec![
+                "praia".to_owned(),
+                "piscina".to_owned(),
+                "biquíni".to_owned()
+            ]
+        );
+        assert!(parse_feedback_terms("  , ; \n ").is_empty());
     }
 
     #[test]

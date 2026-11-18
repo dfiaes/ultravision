@@ -303,7 +303,7 @@ Tiny ou Florence-2 como alternativa permissiva. Medir antes de ativar default.
 
 | Item | Conteúdo | Depende de | Gate |
 |---|---|---|---|
-| F6.20 | Avaliação proativa no inspetor + `eval_feedback` + export | F3.12, F6.14 | Grill-me de UX/dados |
+| F6.20 | Avaliação proativa no inspetor + `eval_feedback` + export (fases 1-2 feitas: migração, repo, Set/Delete/Load e seção de um clique) | F3.12, F6.14 | Grill-me de UX/dados |
 | F6.21 | Aprendizado ativo e fine-tuning opcional (calibração → reranker → embeddings) | F6.20, dataset | Grill-me de modelo/stack/ganho |
 | F6.22 | Duplicatas de vídeo na busca/avaliação + promoção | F6.12, F6.14 | Grill-me de UX/avaliação |
 | F6.19 | Refino adulto; NudeNet opcional/alternativas | F3.8, F6.18 | Grill-me de licença/produto |

@@ -118,13 +118,13 @@ fn migrations_are_idempotent_and_db_check_passes_in_wal_mode() {
     let report = db_check(&conn).expect("db_check should pass");
     assert!(report.integrity_ok);
     assert!(report.foreign_keys_ok);
-    assert_eq!(report.schema_version, 7);
+    assert_eq!(report.schema_version, 8);
     assert_eq!(report.journal_mode.to_lowercase(), "wal");
 
     // Re-running migrations must be a safe idempotent no-op.
     let v = run_migrations(&mut conn).expect("idempotent re-migration should succeed");
-    assert_eq!(v, 7);
-    assert_eq!(db_check(&conn).unwrap().schema_version, 7);
+    assert_eq!(v, 8);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 8);
 
     // Read-only connection should read cleanly and reject writes.
     seed_volume(&conn, "vol-main");
@@ -181,7 +181,7 @@ fn migration_v2_adds_stage_status_tag_model_and_caption_fts() {
         )
         .expect("query caption");
     assert!(caption.contains("gato"));
-    assert_eq!(db_check(&conn).unwrap().schema_version, 7);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 8);
 }
 
 #[test]
@@ -234,7 +234,7 @@ fn migration_v4_adds_asset_preview_and_face_lock_flags() {
     PersonFaceRepo::set_face_locked(&conn, face_id, true).expect("set face lock");
     let faces = PersonFaceRepo::list_faces_for_asset(&conn, asset_id).expect("list faces");
     assert!(faces[0].locked_person);
-    assert_eq!(db_check(&conn).unwrap().schema_version, 7);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 8);
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn migration_v5_persists_local_adult_score_and_filters_it() {
 
     // 4. Invalid scores are rejected instead of being clamped silently.
     assert!(AssetRepo::set_adult_score(&conn, adult, Some(1.5), None).is_err());
-    assert_eq!(db_check(&conn).unwrap().schema_version, 7);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 8);
 }
 
 #[test]
@@ -389,7 +389,7 @@ fn stage_status_tag_model_and_caption_are_persisted() {
     AssetRepo::set_ai_caption(&conn, asset_id, Some("um gato na praia")).expect("caption");
     let hits = SearchRepo::search_asset_fts(&conn, "gato", 10).expect("fts caption search");
     assert!(hits.iter().any(|hit| hit.asset_id == asset_id));
-    assert_eq!(db_check(&conn).unwrap().schema_version, 7);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 8);
 }
 
 /// F3.3: AI tags are versioned by `model_id` and never overwrite a tag the user owns.
@@ -484,7 +484,7 @@ fn ai_tagging_never_overwrites_manual_tags() {
     assert_eq!(source, "ai");
     assert_eq!(model.as_deref(), Some("siglip2-base-224@1.2@fp16"));
     assert_eq!(confidence, Some(0.79));
-    assert_eq!(db_check(&conn).unwrap().schema_version, 7);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 8);
 }
 
 #[test]

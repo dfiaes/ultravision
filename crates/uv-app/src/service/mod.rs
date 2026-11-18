@@ -17,20 +17,21 @@ use serde::{Deserialize, Serialize};
 pub use uv_core::CustomTag;
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats,
-    DuplicateGroupAction, Evidence, FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD,
-    FaceDetector, FaceReclusterOptions, FaceReclusterReport, FileWatcher, KnnQuery, LibraryCounts,
-    LibraryId, MediaProbe, ModelState, Moment, MovePlanSpec, Ocr, PersonId, PipelineEvent,
-    ProgressSink, QueryPlanner, ReindexReport, Reranker, SceneDetector, SceneId, SceneOptions,
-    SearchMode, SearchRequest, SearchToken, ShellIntegration, Space, TagId, TextInput, TextRole,
-    ThumbRequest, ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector,
-    VadOptions, VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEvent, WatchEventKind,
+    DuplicateGroupAction, EvalFeedbackVerdict, EvalFeedbackView, Evidence,
+    FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD, FaceDetector,
+    FaceReclusterOptions, FaceReclusterReport, FileWatcher, KnnQuery, LibraryCounts, LibraryId,
+    MediaProbe, ModelState, Moment, MovePlanSpec, Ocr, PersonId, PipelineEvent, ProgressSink,
+    QueryPlanner, ReindexReport, Reranker, SceneDetector, SceneId, SceneOptions, SearchMode,
+    SearchRequest, SearchToken, ShellIntegration, Space, TagId, TextInput, TextRole, ThumbRequest,
+    ThumbVariant, TranscribeOptions, Transcriber, TsMs, UvError, VadDetector, VadOptions,
+    VideoDecoder, VolumeInfo, VolumeProvider, VolumeState, WatchEvent, WatchEventKind,
     WatchSession, cosine_similarity_f32, model_ids,
 };
 use uv_db::rusqlite::{Connection, params};
 use uv_db::{
-    AssetDuplicateRepo, AssetRepo, DbHandle, DbWriterActor, MergeFaceState, NewPersonMerge,
-    OptionalExt, PersonMergeRecord, PersonMergeRepo, SqliteResultExt, WriterConfig,
-    WriterQueueStats,
+    AssetDuplicateRepo, AssetRepo, DbHandle, DbWriterActor, EvalFeedbackRecord, EvalFeedbackRepo,
+    MergeFaceState, NewEvalFeedback, NewPersonMerge, OptionalExt, PersonMergeRecord,
+    PersonMergeRepo, SqliteResultExt, WriterConfig, WriterQueueStats,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::{
@@ -2029,6 +2030,17 @@ pub struct DbWriterDiagnostics {
     pub queue: WriterQueueStats,
 }
 
+/// F6.20: values sent by the UI for one human judgment.
+struct EvalFeedbackInput {
+    query: String,
+    asset: AssetId,
+    grade: Option<u8>,
+    verdict: EvalFeedbackVerdict,
+    terms: Vec<String>,
+    context: Option<String>,
+    mode: SearchMode,
+}
+
 struct ServiceActor {
     config: AppServiceConfig,
     event_tx: Sender<AppEvent>,
@@ -3282,6 +3294,27 @@ impl ServiceActor {
             AppCommand::OpenAsset { asset, ts_ms } => self.open_asset(asset, ts_ms),
             AppCommand::SetRating { asset, rating } => self.set_rating(asset, rating),
             AppCommand::SetRatingMany { assets, rating } => self.set_rating_many(&assets, rating),
+            AppCommand::SetEvalFeedback {
+                query,
+                asset,
+                grade,
+                verdict,
+                terms,
+                context,
+                mode,
+            } => self.set_eval_feedback(EvalFeedbackInput {
+                query,
+                asset,
+                grade,
+                verdict,
+                terms,
+                context,
+                mode,
+            }),
+            AppCommand::DeleteEvalFeedback { query, asset } => {
+                self.delete_eval_feedback(&query, asset)
+            }
+            AppCommand::LoadEvalFeedback { query } => self.load_eval_feedback(&query),
             AppCommand::ToggleFavorite { asset } => self.toggle_favorite(asset),
             AppCommand::SetFavoriteMany { assets, favorite } => {
                 self.set_favorite_many(&assets, favorite)
@@ -6528,6 +6561,127 @@ impl ServiceActor {
         for aid in updated {
             self.emit(AppEvent::AssetUpdated { asset: aid });
         }
+        Ok(())
+    }
+
+    /// F6.20: saves one human relevance judgment for the active search query.
+    fn set_eval_feedback(&mut self, input: EvalFeedbackInput) -> Result<(), UvError> {
+        let EvalFeedbackInput {
+            query,
+            asset,
+            grade,
+            verdict,
+            terms,
+            context,
+            mode,
+        } = input;
+        let Some(cat) = self.catalog.as_ref() else {
+            return Err(UvError::InvalidInput("no library open".to_owned()));
+        };
+        if !cat.assets.iter().any(|entry| entry.id == asset) {
+            return Err(UvError::StaleAsset(format!("asset {asset} not found")));
+        }
+        let query_text = query.trim().to_owned();
+        if query_text.is_empty() {
+            return Err(UvError::InvalidInput(
+                "o feedback precisa de uma consulta ativa".to_owned(),
+            ));
+        }
+        let grade = grade.map(|value| value.min(3));
+        let terms: Vec<String> = terms
+            .iter()
+            .map(|term| term.trim())
+            .filter(|term| !term.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let terms_json = if terms.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&terms)
+                    .map_err(|error| UvError::InvalidInput(error.to_string()))?,
+            )
+        };
+        let query_norm = normalize_ptbr(&query_text);
+        let query_norm_for_event = query_norm.clone();
+        let mode_label = match mode {
+            SearchMode::Fast => "fast",
+            SearchMode::Deep => "deep",
+        }
+        .to_owned();
+        let now = now_ms();
+        let record = NewEvalFeedback {
+            query_norm,
+            query_text: query_text.clone(),
+            asset_id: asset,
+            grade,
+            verdict: verdict.as_str().to_owned(),
+            terms_json,
+            context: context.clone(),
+            search_mode: Some(mode_label.clone()),
+            model_ids_json: None,
+            now_ms: now,
+        };
+        let view = EvalFeedbackView {
+            query: query_text,
+            query_norm: query_norm_for_event.clone(),
+            asset,
+            grade,
+            verdict,
+            terms,
+            context,
+            search_mode: Some(mode_label),
+            updated_at_ms: now,
+        };
+        let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) else {
+            return Err(UvError::InvalidInput(
+                "feedback exige uma biblioteca com library.db".to_owned(),
+            ));
+        };
+        db.write_interactive(move |conn| EvalFeedbackRepo::upsert(conn, &record))?;
+        self.emit(AppEvent::EvalFeedbackSaved {
+            query: query_norm_for_event,
+            item: view,
+        });
+        Ok(())
+    }
+
+    /// F6.20: removes one human judgment (session undo of a first-time feedback).
+    fn delete_eval_feedback(&mut self, query: &str, asset: AssetId) -> Result<(), UvError> {
+        let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) else {
+            return Err(UvError::InvalidInput(
+                "feedback exige uma biblioteca com library.db".to_owned(),
+            ));
+        };
+        let query_norm = normalize_ptbr(query);
+        let query_norm_for_event = query_norm.clone();
+        db.write_interactive(move |conn| {
+            EvalFeedbackRepo::delete(conn, &query_norm, asset)?;
+            Ok(())
+        })?;
+        self.emit(AppEvent::EvalFeedbackDeleted {
+            query: query_norm_for_event,
+            asset,
+        });
+        Ok(())
+    }
+
+    /// F6.20: loads the human judgments for one query.
+    fn load_eval_feedback(&mut self, query: &str) -> Result<(), UvError> {
+        let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) else {
+            return Err(UvError::InvalidInput(
+                "feedback exige uma biblioteca com library.db".to_owned(),
+            ));
+        };
+        let query_norm = normalize_ptbr(query);
+        let conn = db.read_conn()?;
+        let records = EvalFeedbackRepo::list_for_query(&conn, &query_norm)?;
+        drop(conn);
+        let items: Vec<EvalFeedbackView> = records.into_iter().map(eval_feedback_view).collect();
+        self.emit(AppEvent::EvalFeedbackLoaded {
+            query: query_norm,
+            items,
+        });
         Ok(())
     }
 
@@ -10455,6 +10609,26 @@ fn compute_counts(cat: &LibraryCatalog) -> LibraryCounts {
         }
     }
     counts
+}
+
+fn eval_feedback_view(record: EvalFeedbackRecord) -> EvalFeedbackView {
+    let terms = record
+        .terms_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default();
+    EvalFeedbackView {
+        query: record.query_text,
+        query_norm: record.query_norm,
+        asset: record.asset_id,
+        grade: record.grade,
+        verdict: EvalFeedbackVerdict::from_db(&record.verdict)
+            .unwrap_or(EvalFeedbackVerdict::Graded),
+        terms,
+        context: record.context,
+        search_mode: record.search_mode,
+        updated_at_ms: record.updated_at_ms,
+    }
 }
 
 fn now_ms() -> i64 {

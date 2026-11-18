@@ -216,6 +216,51 @@ impl MovePlanSpec {
     }
 }
 
+/// How a human judged one search result for the current query (F6.20).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalFeedbackVerdict {
+    Irrelevant,
+    Relevant,
+    Graded,
+}
+
+impl EvalFeedbackVerdict {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Irrelevant => "irrelevant",
+            Self::Relevant => "relevant",
+            Self::Graded => "graded",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "irrelevant" => Some(Self::Irrelevant),
+            "relevant" => Some(Self::Relevant),
+            "graded" => Some(Self::Graded),
+            _ => None,
+        }
+    }
+}
+
+/// One persisted human judgment for a `(query_norm, asset)` pair (F6.20).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvalFeedbackView {
+    pub query: String,
+    pub query_norm: String,
+    pub asset: AssetId,
+    pub grade: Option<u8>,
+    pub verdict: EvalFeedbackVerdict,
+    #[serde(default)]
+    pub terms: Vec<String>,
+    pub context: Option<String>,
+    pub search_mode: Option<String>,
+    pub updated_at_ms: i64,
+}
+
 /// Commands sent from the UI layer (`uv-app`) to the core `AppService`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AppCommand {
@@ -334,6 +379,29 @@ pub enum AppCommand {
     SetRatingMany {
         assets: Vec<AssetId>,
         rating: i32,
+    },
+    /// Saves one human relevance judgment for the current search (F6.20).
+    ///
+    /// `grade` is optional; the one-click inspector path uses `Some(1)`/`Some(0)` with
+    /// [`EvalFeedbackVerdict::Relevant`]/[`EvalFeedbackVerdict::Irrelevant`]. Terms and context are
+    /// optional and never enter the search ranking automatically.
+    SetEvalFeedback {
+        query: String,
+        asset: AssetId,
+        grade: Option<u8>,
+        verdict: EvalFeedbackVerdict,
+        terms: Vec<String>,
+        context: Option<String>,
+        mode: SearchMode,
+    },
+    /// Removes one human judgment (session undo of a first-time feedback).
+    DeleteEvalFeedback {
+        query: String,
+        asset: AssetId,
+    },
+    /// Loads the human judgments for one query so the inspector can show the current state.
+    LoadEvalFeedback {
+        query: String,
     },
     ToggleFavorite {
         asset: AssetId,
@@ -590,6 +658,21 @@ pub enum AppEvent {
         items: Vec<Moment>,
         took_ms: u64,
         channels: ChannelStats,
+    },
+    /// Human judgments for one normalized query were loaded (F6.20).
+    EvalFeedbackLoaded {
+        query: String,
+        items: Vec<EvalFeedbackView>,
+    },
+    /// One human judgment was saved or updated (F6.20).
+    EvalFeedbackSaved {
+        query: String,
+        item: EvalFeedbackView,
+    },
+    /// One human judgment was removed by undo (F6.20).
+    EvalFeedbackDeleted {
+        query: String,
+        asset: AssetId,
     },
     AssetUpdated {
         asset: AssetId,

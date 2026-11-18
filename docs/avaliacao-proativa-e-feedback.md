@@ -7,6 +7,11 @@
 > O que vem depois do feedback (calibração → reranker → fine-tuning opcional) e o checklist de
 > grill-me estão em [`duplicatas-video-finetuning-adulto.md`](duplicatas-video-finetuning-adulto.md).
 > Nenhuma implementação começa sem esse grill-me.
+>
+> **Status 2026-11-17:** fases 1–2 implementadas — migração 0008 (`eval_feedback`), repositório,
+> comandos Set/Delete/Load e seção no inspetor com Relevante/Irrelevante em um clique, nota/termos/
+> contexto opcionais e desfazer. Fases 3–6 (lote, selo/filtro, export/stats, expansão opt-in)
+> pendentes.
 
 ## 1. Problema
 

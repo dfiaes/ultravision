@@ -13,15 +13,15 @@ pub use conn::{
 pub use error::{OptionalExt, SqliteResultExt, db_err, now_unix_ms, with_savepoint};
 pub use repos::{
     AlbumRecord, AssetDuplicateRepo, AssetFtsHit, AssetPage, AssetRecord, AssetRepo, AssetStatus,
-    CapturedSrc, DerivativeKind, DerivativeRecord, DerivativeRepo, FaceRecord, FrameReason,
-    FrameRecord, FrameRepo, JobRecord, JobRepo, JobState, MergeFaceState, ModelRecord, ModelRepo,
-    NewAsset, NewDerivative, NewFace, NewFrame, NewJob, NewOcrBlock, NewPersonMerge, NewPlace,
-    NewScene, NewSearchEvent, NewSearchImpression, NewTranscriptSegment, NewTranscriptWord,
-    NewVectorEntry, OcrBlockRecord, OcrFtsHit, PersonFaceRepo, PersonMergeRecord, PersonMergeRepo,
-    PersonRecord, PersonSummary, SceneRecord, SceneRepo, SearchRepo, SmartFolderRecord,
-    StageStatusRecord, StageStatusRepo, StoredVectorRow, TagAlbumRepo, TagRecord, TranscriptFtsHit,
-    TranscriptSegmentRecord, VolumeRecord, VolumeRepo, append_asset_filter_clauses,
-    sanitize_fts5_query,
+    CapturedSrc, DerivativeKind, DerivativeRecord, DerivativeRepo, EvalFeedbackRecord,
+    EvalFeedbackRepo, FaceRecord, FrameReason, FrameRecord, FrameRepo, JobRecord, JobRepo,
+    JobState, MergeFaceState, ModelRecord, ModelRepo, NewAsset, NewDerivative, NewEvalFeedback,
+    NewFace, NewFrame, NewJob, NewOcrBlock, NewPersonMerge, NewPlace, NewScene, NewSearchEvent,
+    NewSearchImpression, NewTranscriptSegment, NewTranscriptWord, NewVectorEntry, OcrBlockRecord,
+    OcrFtsHit, PersonFaceRepo, PersonMergeRecord, PersonMergeRepo, PersonRecord, PersonSummary,
+    SceneRecord, SceneRepo, SearchRepo, SmartFolderRecord, StageStatusRecord, StageStatusRepo,
+    StoredVectorRow, TagAlbumRepo, TagRecord, TranscriptFtsHit, TranscriptSegmentRecord,
+    VolumeRecord, VolumeRepo, append_asset_filter_clauses, sanitize_fts5_query,
 };
 
 /// Re-exported so crates that must hold a `Connection` (ADR-0003) do not need a

@@ -28,10 +28,10 @@ fn person_merges_migration_is_idempotent_and_reaches_current_version() {
             |row| row.get(0),
         )
         .expect("schema version");
-    assert_eq!(version, 7, "migration 0007 must be applied");
+    assert_eq!(version, 8, "migration 0008 must be applied");
     assert_eq!(
         run_migrations(&mut conn).expect("re-run migrations"),
-        7,
+        8,
         "a second run must be a no-op"
     );
     let table: i64 = conn
