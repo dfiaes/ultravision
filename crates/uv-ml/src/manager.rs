@@ -409,15 +409,19 @@ pub struct VramStats {
 ///
 /// One entry per committed ONNX session (or per deterministic slot when no session exists).
 /// `provider` is the execution provider that committed the session, never the requested
-/// preference; `dtype` is the weight variant actually selected on disk. `vram_bytes` stays
-/// `None` until a real measurement exists — the manager's budget estimates are deliberately
-/// not reported as measurements.
+/// preference; `dtype` is the weight variant actually selected on disk. `compact` records
+/// whether the committed session is an UltraVision compact placeholder (generated when real
+/// weights are unavailable), so callers can refuse to treat it as real evidence. `vram_bytes`
+/// stays `None` until a real measurement exists — the manager's budget estimates are
+/// deliberately not reported as measurements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelRuntimeInfo {
     pub model_id: String,
     pub role: ModelRole,
     pub provider: ExecutionProviderKind,
     pub dtype: String,
+    /// `true` when the committed ONNX session is a compact placeholder, not real weights.
+    pub compact: bool,
     pub loaded_at_ms: i64,
     pub load_ms: Option<u64>,
     pub vram_bytes: Option<u64>,
@@ -611,6 +615,7 @@ impl OrtModelManager {
                         .dtype
                         .clone()
                         .unwrap_or_else(|| "deterministic".to_owned()),
+                    compact: false,
                     loaded_at_ms: slot.loaded_at_ms,
                     load_ms: None,
                     vram_bytes: None,
@@ -623,6 +628,7 @@ impl OrtModelManager {
                     role: *role,
                     provider: session.handle.provider(),
                     dtype: session.dtype.clone(),
+                    compact: session.handle.is_compact_model(),
                     loaded_at_ms: slot.loaded_at_ms,
                     load_ms: session.load_ms,
                     vram_bytes: None,

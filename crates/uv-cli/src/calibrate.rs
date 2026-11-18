@@ -11,20 +11,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use uv_core::{CancelToken, Reranker, SearchMode, UvError};
-use uv_index::{RrfConfig, SearchDiversityConfig, SqliteVecIndex};
-use uv_ml::{BgeReranker, EmbeddingGemma2Embedder};
-use uv_search::SearchOrchestrator;
+use uv_core::{CancelToken, SearchMode, UvError};
+use uv_index::{RrfConfig, SearchDiversityConfig};
 
 use crate::cli::{CliSearchMode, EvalCalibrateArgs};
 use crate::commands::load_asset_rel_map_canonical;
 use crate::eval_set::{
-    EvalQuery, EvalSetQueryResult, EvalSetSummary, collect_model_ids, collect_ranked_queries,
-    load_labels, load_manifest, load_queries, prepare_eval_library, score_ranked_queries,
-    validate_set, verify_frozen_if_present,
+    EvalQuery, EvalRoleProvenance, EvalSetQueryResult, EvalSetSummary, collect_model_ids,
+    collect_provenance, collect_ranked_queries, load_labels, load_manifest, load_queries,
+    prepare_eval_library, score_ranked_queries, validate_set, verify_frozen_if_present,
 };
 use crate::report::write_json_pretty;
 
@@ -66,6 +63,9 @@ pub struct CalibrationReport {
     pub created_at_ms: i64,
     pub library_db: String,
     pub model_ids: BTreeMap<String, String>,
+    /// Model/provider/dtype/mode actually committed for every search role and index space.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provenance: BTreeMap<String, EvalRoleProvenance>,
     pub queries_evaluated: usize,
     pub positive_queries: usize,
     pub negative_queries: usize,
@@ -157,27 +157,31 @@ pub fn run_eval_calibrate(args: &EvalCalibrateArgs) -> Result<CalibrationReport,
         &args.mmr_lambdas,
     )?;
 
-    let db_path = prepare_eval_library(set, &format!("calibrate-{split}"))?;
-    let index = Arc::new(SqliteVecIndex::open(&db_path)?);
-    let rel_map = load_asset_rel_map_canonical(&index)?;
-    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
-    let reranker = match args.mode {
-        CliSearchMode::Deep => Some(Arc::new(BgeReranker::default()) as Arc<dyn Reranker>),
-        CliSearchMode::Fast => None,
-    };
-    let mut orchestrator = SearchOrchestrator::new(Arc::clone(&index), embedder, reranker);
+    // Strict by default (G0); `--allow-deterministic` is the only explicit escape hatch.
+    let require_real = args.require_real || !args.allow_deterministic;
+    let prepared = prepare_eval_library(set, &format!("calibrate-{split}"), require_real)?;
     let mode = match args.mode {
         CliSearchMode::Fast => SearchMode::Fast,
         CliSearchMode::Deep => SearchMode::Deep,
     };
+    // UV2-02: sweep on the same runtime used by `eval run`; a missing model fails here.
+    let mut runtime = prepared.open_runtime(mode, require_real)?;
+    let rel_map = load_asset_rel_map_canonical(runtime.index())?;
     let cancel = CancelToken::new();
 
     let mut runs = Vec::with_capacity(grid.len());
     for entry in &grid {
-        orchestrator.set_rrf_config(entry.rrf.clone());
-        orchestrator.set_diversity_config(entry.diversity);
-        let ranked_queries =
-            collect_ranked_queries(&orchestrator, &split_queries, &rel_map, mode, &cancel)?;
+        runtime.orchestrator_mut().set_rrf_config(entry.rrf.clone());
+        runtime
+            .orchestrator_mut()
+            .set_diversity_config(entry.diversity);
+        let ranked_queries = collect_ranked_queries(
+            runtime.orchestrator(),
+            &split_queries,
+            &rel_map,
+            mode,
+            &cancel,
+        )?;
         let (summary, per_query) = score_ranked_queries(&ranked_queries, &labels);
         runs.push(CalibrationRun {
             id: entry.id.clone(),
@@ -260,8 +264,9 @@ pub fn run_eval_calibrate(args: &EvalCalibrateArgs) -> Result<CalibrationReport,
         human_reviewed,
         prelabel_count,
         created_at_ms: uv_db::now_unix_ms(),
-        library_db: db_path.display().to_string(),
-        model_ids: collect_model_ids(&index, args.mode),
+        library_db: prepared.db_path.display().to_string(),
+        model_ids: collect_model_ids(runtime.index(), args.mode),
+        provenance: collect_provenance(&runtime),
         queries_evaluated,
         positive_queries,
         negative_queries,
@@ -543,8 +548,55 @@ mod tests {
                 assert_eq!(args.mmr_lambdas, vec![0.9, 1.0]);
                 assert_eq!(args.split, crate::cli::EvalSplit::Dev);
                 assert!(!args.allow_prelabels);
+                assert!(!args.require_real);
+                assert!(!args.allow_deterministic);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn eval_flags_default_to_strict_and_are_mutually_exclusive() {
+        use clap::Parser;
+
+        let default =
+            crate::cli::Cli::try_parse_from(["uv-cli", "eval", "run", "--set", "set"]).unwrap();
+        match default.command {
+            crate::cli::Command::Eval {
+                action: Some(crate::cli::EvalCommand::Run(args)),
+                ..
+            } => {
+                assert!(!args.require_real, "strict is the default, not an opt-in");
+                assert!(!args.allow_deterministic);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let explicit = crate::cli::Cli::try_parse_from([
+            "uv-cli",
+            "eval",
+            "run",
+            "--set",
+            "set",
+            "--require-real",
+        ]);
+        assert!(
+            explicit.is_ok(),
+            "--require-real must parse for the G0 command"
+        );
+
+        let conflict = crate::cli::Cli::try_parse_from([
+            "uv-cli",
+            "eval",
+            "run",
+            "--set",
+            "set",
+            "--require-real",
+            "--allow-deterministic",
+        ]);
+        assert!(
+            conflict.is_err(),
+            "--require-real and --allow-deterministic must conflict"
+        );
     }
 }

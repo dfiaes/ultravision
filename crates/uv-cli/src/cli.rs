@@ -30,9 +30,9 @@ pub enum Command {
     },
     /// Evaluate retrieval quality (Recall@10, MRR, nDCG@10) over labeled queries.
     ///
-    /// Without a subcommand it runs the legacy `golden.jsonl` evaluation. With
-    /// `build`, `freeze`, `run` or `calibrate` it manages a real, frozen evaluation set
-    /// (F3.1/F6.14).
+    /// Without a subcommand it runs the legacy `golden.jsonl` evaluation. With a
+    /// subcommand (`build`, `freeze`, `run`, `calibrate`, `audit`, `feedback`) it
+    /// manages a real, frozen evaluation set (F3.1/F6.14).
     Eval {
         #[command(subcommand)]
         action: Option<EvalCommand>,
@@ -300,6 +300,8 @@ pub enum EvalCommand {
     Run(EvalRunArgs),
     /// Sweep RRF weights and diversity thresholds against a frozen, human-labeled set (F6.14).
     Calibrate(EvalCalibrateArgs),
+    /// Audit coverage, models and provenance of a recorded baseline (UV2-04, G0).
+    Audit(EvalAuditArgs),
     /// Inspect or export the human feedback captured in the app (F6.20).
     Feedback(EvalFeedbackArgs),
 }
@@ -404,6 +406,14 @@ pub struct EvalRunArgs {
     pub split: EvalSplit,
     #[arg(long, value_enum, default_value_t = CliSearchMode::Fast)]
     pub mode: CliSearchMode,
+    /// Require real ONNX weights for query embeddings (default; named for the G0 command).
+    #[arg(long, conflicts_with = "allow_deterministic")]
+    pub require_real: bool,
+    /// Explicitly allow the deterministic offline fallback when weights are missing.
+    ///
+    /// Escape hatch for CI/tests without model weights; never use it to measure quality.
+    #[arg(long, conflicts_with = "require_real")]
+    pub allow_deterministic: bool,
     /// Print the baseline as JSON instead of a table.
     #[arg(long)]
     pub json: bool,
@@ -466,7 +476,52 @@ pub struct EvalCalibrateArgs {
     /// Accept AI prelabels (`source = "ai_prelabel"`) and mark the report as `prelabels`.
     #[arg(long)]
     pub allow_prelabels: bool,
+    /// Require real ONNX weights for query embeddings (default; named for the G0 command).
+    #[arg(long, conflicts_with = "allow_deterministic")]
+    pub require_real: bool,
+    /// Explicitly allow the deterministic offline fallback when weights are missing.
+    ///
+    /// Escape hatch for CI/tests without model weights; never use it to measure quality.
+    #[arg(long, conflicts_with = "require_real")]
+    pub allow_deterministic: bool,
     /// Print the report as JSON instead of the Markdown table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `uv-cli eval audit` (UV2-04).
+#[derive(Debug, Args)]
+pub struct EvalAuditArgs {
+    /// Evaluation set directory with a `baseline-<split>.json` (produced by `eval run`).
+    #[arg(long, value_name = "DIR")]
+    pub set: PathBuf,
+    /// Split whose baseline is audited.
+    #[arg(long, value_enum, default_value_t = EvalSplit::Test)]
+    pub split: EvalSplit,
+    /// Library database to audit; defaults to the `library_db` recorded in the baseline.
+    #[arg(long, value_name = "DB")]
+    pub library: Option<PathBuf>,
+    /// Require real ONNX weights for the embedding roles and the visual/text indexes.
+    #[arg(long, conflicts_with = "allow_deterministic")]
+    pub require_real: bool,
+    /// Explicitly allow the deterministic offline fallback when weights are missing.
+    ///
+    /// Escape hatch for CI/tests without model weights; never use it to validate quality.
+    #[arg(long, conflicts_with = "require_real")]
+    pub allow_deterministic: bool,
+    /// Fail when any provenance entry is not `onnx` or is compact (default: on).
+    ///
+    /// Accepts `--fail-on-deterministic` (on, the default) or `--fail-on-deterministic false`.
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub fail_on_deterministic: bool,
+    /// Print the audit report as JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -537,4 +592,87 @@ pub struct ImportJsonArgs {
     /// Print the import report as JSON.
     #[arg(long)]
     pub json_output: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("uv-cli").chain(argv.iter().copied()))
+    }
+
+    fn audit_args(argv: &[&str]) -> EvalAuditArgs {
+        match parse(argv).expect("parse").command {
+            Command::Eval {
+                action: Some(EvalCommand::Audit(args)),
+                ..
+            } => args,
+            other => panic!("expected `eval audit`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eval_audit_defaults_to_test_split_and_strict_provenance() {
+        let args = audit_args(&["eval", "audit", "--set", "E:\\avaliacao-uv"]);
+        assert_eq!(args.set, PathBuf::from("E:\\avaliacao-uv"));
+        assert_eq!(args.split, EvalSplit::Test);
+        assert!(args.library.is_none());
+        assert!(!args.require_real);
+        assert!(!args.allow_deterministic);
+        assert!(args.fail_on_deterministic);
+        assert!(!args.json);
+    }
+
+    #[test]
+    fn eval_audit_parses_require_real_and_json() {
+        let args = audit_args(&[
+            "eval",
+            "audit",
+            "--set",
+            "E:\\avaliacao-uv",
+            "--split",
+            "dev",
+            "--library",
+            "E:\\tmp\\library.db",
+            "--require-real",
+            "--fail-on-deterministic",
+            "--json",
+        ]);
+        assert_eq!(args.split, EvalSplit::Dev);
+        assert_eq!(args.library, Some(PathBuf::from("E:\\tmp\\library.db")));
+        assert!(args.require_real);
+        assert!(!args.allow_deterministic);
+        assert!(args.fail_on_deterministic);
+        assert!(args.json);
+    }
+
+    #[test]
+    fn eval_audit_fail_on_deterministic_can_be_disabled_explicitly() {
+        let args = audit_args(&[
+            "eval",
+            "audit",
+            "--set",
+            "set",
+            "--allow-deterministic",
+            "--fail-on-deterministic",
+            "false",
+        ]);
+        assert!(args.allow_deterministic);
+        assert!(!args.fail_on_deterministic);
+    }
+
+    #[test]
+    fn eval_audit_rejects_require_real_with_allow_deterministic() {
+        let error = parse(&[
+            "eval",
+            "audit",
+            "--set",
+            "set",
+            "--require-real",
+            "--allow-deterministic",
+        ])
+        .expect_err("--require-real and --allow-deterministic must conflict");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 }

@@ -776,6 +776,10 @@ fn runtime_inventory_reports_the_deterministic_fallback_provider() {
             "a deterministic slot must never claim a hardware provider"
         );
         assert_eq!(entry.dtype, "deterministic");
+        assert!(
+            !entry.compact,
+            "a deterministic slot is not a compact ONNX placeholder"
+        );
         assert_eq!(
             entry.model_id,
             uv_ml::primary_model_id_for_role(ModelRole::EmbedVision)
@@ -812,6 +816,71 @@ fn runtime_inventory_uses_one_distinct_id_per_loaded_model() {
             assert_eq!(entry.provider, ExecutionProviderKind::DeterministicOffline);
             assert_eq!(entry.dtype, "deterministic");
         }
+    }
+}
+
+/// UV2-01: a compact placeholder session must be flagged so provenance never reports it as real.
+#[test]
+fn runtime_inventory_marks_compact_sessions() {
+    let temp = TempTestDir::new("compact-inventory");
+    let models_dir = temp.path().join("models");
+    let report = ensure_models_provisioned(
+        Some(&models_dir),
+        Some(&workspace_manifest_path()),
+        &ProvisionOptions {
+            allow_download: false,
+            generate_compact_fallback: true,
+            timeout_secs: 5,
+            force_reverify: false,
+            ..ProvisionOptions::default()
+        },
+    )
+    .expect("compact provisioning must succeed");
+
+    // Initialize ORT from the workspace models dir (it carries the dynamic library), then prove
+    // the generated vision file really loads as a compact session.
+    let workspace_models = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("models");
+    let compact_vision = models_dir.join("vision").join("model.onnx");
+    let Ok(seed) = uv_ml::OrtSessionHandle::load(
+        &compact_vision,
+        ExecutionProviderPreference::Cpu,
+        1,
+        Some(&workspace_models),
+    ) else {
+        eprintln!("skipping compact inventory test: ONNX Runtime unavailable");
+        return;
+    };
+    assert!(seed.is_compact_model());
+    drop(seed);
+
+    let manifest = ModelManifest::load(&report.manifest_path).expect("provisioned manifest");
+    let manager = OrtModelManager::new(ModelManagerConfig {
+        load_policy: ModelLoadPolicy::StrictManifest,
+        models_dir: Some(models_dir),
+        manifest: Some(manifest),
+        ep_preference: ExecutionProviderPreference::Cpu,
+        intra_threads: 1,
+        ..ModelManagerConfig::default()
+    });
+    {
+        let _guard = manager
+            .acquire_at(ModelRole::EmbedVision, Instant::now())
+            .expect("compact vision session must load");
+        let inventory = manager.runtime_inventory();
+        let vision = inventory
+            .iter()
+            .find(|entry| entry.role == ModelRole::EmbedVision)
+            .expect("vision session in inventory");
+        assert!(
+            vision.compact,
+            "a generated placeholder must be reported as compact"
+        );
+        assert_eq!(vision.provider, ExecutionProviderKind::Cpu);
     }
 }
 

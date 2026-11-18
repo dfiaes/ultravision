@@ -363,6 +363,8 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
         set: set.clone(),
         split: EvalSplit::Dev,
         mode: CliSearchMode::Fast,
+        require_real: false,
+        allow_deterministic: true,
         json: true,
     })
     .unwrap_err();
@@ -404,6 +406,8 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
         set: set.clone(),
         split: EvalSplit::Dev,
         mode: CliSearchMode::Fast,
+        require_real: false,
+        allow_deterministic: true,
         json: true,
     })
     .unwrap();
@@ -458,6 +462,8 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
         set: set.clone(),
         split: EvalSplit::Dev,
         mode: CliSearchMode::Fast,
+        require_real: false,
+        allow_deterministic: true,
         json: true,
     })
     .unwrap_err();
@@ -544,6 +550,8 @@ fn calibrate_args(set: &Path, out: PathBuf) -> EvalCalibrateArgs {
         diversity_phash: vec![0],
         mmr_lambdas: vec![1.0],
         allow_prelabels: false,
+        require_real: false,
+        allow_deterministic: true,
         json: true,
     }
 }
@@ -807,4 +815,34 @@ fn feedback_stats_and_export_merge_human_labels() {
     })
     .unwrap_err();
     assert!(err.to_string().contains("congelado"), "{err}");
+}
+
+/// G0: `--require-real` must fail with `ModelUnavailable` when the weights are absent, before any
+/// query runs. The models directory is intentionally empty, so this test is hermetic.
+#[test]
+fn require_real_with_an_empty_models_dir_returns_model_unavailable() {
+    use std::sync::Arc;
+
+    use uv_core::{SearchMode, UvError};
+    use uv_index::SqliteVecIndex;
+    use uv_ml::{ModelLoadPolicy, ModelManagerConfig, ModelManifest, OrtModelManager};
+    use uv_search::SearchRuntime;
+
+    let tmp = TempDirGuard::new("require-real");
+    let db_path = tmp.path().join("library.db");
+    SqliteVecIndex::open(&db_path).expect("empty library db");
+    let models_dir = tmp.path().join("empty-models");
+    fs::create_dir_all(&models_dir).unwrap();
+    let manifest = ModelManifest::parse_str(uv_ml::embedded_default_manifest_json())
+        .expect("embedded manifest");
+    let manager = Arc::new(OrtModelManager::new(ModelManagerConfig {
+        load_policy: ModelLoadPolicy::StrictManifest,
+        models_dir: Some(models_dir),
+        manifest: Some(manifest),
+        ..ModelManagerConfig::default()
+    }));
+
+    let err = SearchRuntime::from_manager(&db_path, manager, SearchMode::Fast, true)
+        .expect_err("require_real must fail without weights on disk");
+    assert!(matches!(err, UvError::ModelUnavailable(_)), "{err}");
 }

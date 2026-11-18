@@ -21,12 +21,13 @@ use uv_ingest::{
 };
 use uv_media::{DefaultThumbnailer, content_addressed_rel_path};
 use uv_ml::{
-    BgeReranker, EmbeddingGemma2Embedder, ProvisionOptions, SystemOcrEngine,
+    ModelManagerConfig, OrtModelManager, ProvisionOptions, SystemOcrEngine,
     check_system_ocr_available, detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned,
     ensure_directml_runtime_provisioned, ensure_models_provisioned, inspect_cuda_runtime,
 };
-use uv_search::SearchOrchestrator;
+use uv_search::{SearchRuntime, SearchRuntimeOptions};
 
+use crate::audit::{render_eval_audit_table, run_eval_audit};
 use crate::calibrate::{render_calibration_table, run_eval_calibrate};
 use crate::cli::{
     BenchAppArgs, BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs,
@@ -547,6 +548,14 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     println!("\nJSON: {}\nTabela: {}", out.report_path, out.table_path);
                 }
             }
+            Some(EvalCommand::Audit(audit_args)) => {
+                let out = run_eval_audit(&audit_args)?;
+                if audit_args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    print!("{}", render_eval_audit_table(&out));
+                }
+            }
             Some(EvalCommand::Feedback(feedback_args)) => match feedback_args.action {
                 EvalFeedbackCommand::Stats(stats_args) => {
                     let out = run_eval_feedback_stats(&stats_args)?;
@@ -925,29 +934,19 @@ pub fn run_index(args: &IndexArgs) -> Result<IndexOut, UvError> {
 
 pub fn run_search(args: &SearchArgs) -> Result<SearchOut, UvError> {
     let (db_path, _) = resolve_library_paths(&args.library);
-    if !db_path.is_file() {
-        return Err(UvError::InvalidInput(format!(
-            "library database not found: {}",
-            db_path.display()
-        )));
-    }
-    let index = Arc::new(SqliteVecIndex::open(&db_path)?);
-    let manager = Arc::new(uv_ml::OrtModelManager::from_default_models(
-        uv_ml::ModelManagerConfig::default(),
-    ));
-    let embedder = Arc::new(EmbeddingGemma2Embedder::new(Arc::clone(&manager)));
-    let reranker = match args.mode {
-        CliSearchMode::Deep => {
-            Some(Arc::new(BgeReranker::new(manager)) as Arc<dyn uv_core::Reranker>)
-        }
-        CliSearchMode::Fast => None,
-    };
-    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), embedder, reranker);
-
     let mode = match args.mode {
         CliSearchMode::Fast => SearchMode::Fast,
         CliSearchMode::Deep => SearchMode::Deep,
     };
+    let runtime = SearchRuntime::open(
+        &db_path,
+        SearchRuntimeOptions {
+            mode,
+            require_real: false,
+            manager_config: None,
+        },
+    )?;
+
     let req = SearchRequest {
         query: args.query.clone(),
         mode,
@@ -956,8 +955,8 @@ pub fn run_search(args: &SearchArgs) -> Result<SearchOut, UvError> {
         group_into_moments: true,
     };
     let cancel = CancelToken::new();
-    let out = orchestrator.search(&req, SearchToken(1), &cancel, &mut |_| {})?;
-    let rel_map = load_asset_rel_map(&index)?;
+    let out = runtime.search(&req, SearchToken(1), &cancel, &mut |_| {})?;
+    let rel_map = load_asset_rel_map(runtime.index())?;
 
     let moments = out
         .moments
@@ -1082,16 +1081,15 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         .unwrap_or(&queries[0]);
     let cold_first_start = Instant::now();
     {
-        let cold_idx = Arc::new(SqliteVecIndex::open(&db_path)?);
-        let cold_emb = Arc::new(EmbeddingGemma2Embedder::default());
-        let cold_rerank = match args.mode {
-            CliSearchMode::Deep => {
-                Some(Arc::new(BgeReranker::default()) as Arc<dyn uv_core::Reranker>)
-            }
-            CliSearchMode::Fast => None,
-        };
-        let cold_orch = SearchOrchestrator::new(cold_idx, cold_emb, cold_rerank);
-        let _ = cold_orch.search(
+        let cold_runtime = SearchRuntime::open(
+            &db_path,
+            SearchRuntimeOptions {
+                mode,
+                require_real: false,
+                manager_config: None,
+            },
+        )?;
+        let _ = cold_runtime.search(
             &SearchRequest {
                 query: first_q.query.clone(),
                 mode,
@@ -1107,18 +1105,15 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let cold_first_query_ms = cold_first_start.elapsed().as_secs_f64() * 1000.0;
 
     // Cold pass across all benchmark queries on a fresh connection before warmup.
-    let index = Arc::new(SqliteVecIndex::open(&db_path)?);
-    let manager = Arc::new(uv_ml::OrtModelManager::from_default_models(
-        uv_ml::ModelManagerConfig::default(),
-    ));
-    let embedder = Arc::new(EmbeddingGemma2Embedder::new(Arc::clone(&manager)));
-    let reranker = match args.mode {
-        CliSearchMode::Deep => {
-            Some(Arc::new(BgeReranker::new(manager)) as Arc<dyn uv_core::Reranker>)
-        }
-        CliSearchMode::Fast => None,
-    };
-    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), embedder, reranker);
+    let runtime = SearchRuntime::open(
+        &db_path,
+        SearchRuntimeOptions {
+            mode,
+            require_real: false,
+            manager_config: None,
+        },
+    )?;
+    let orchestrator = runtime.orchestrator();
 
     let mut cold_samples = Vec::with_capacity(queries.len());
     for (idx, q) in queries.iter().enumerate() {
@@ -1268,19 +1263,20 @@ pub fn run_eval(args: &EvalArgs) -> Result<EvalOut, UvError> {
 
     let (db_path, _) = resolve_or_ensure_bench_library(args.library.as_deref())?;
 
-    let index = Arc::new(SqliteVecIndex::open(&db_path)?);
-    let rel_map = load_asset_rel_map(&index)?;
-    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
-    let reranker = match args.mode {
-        CliSearchMode::Deep => Some(Arc::new(BgeReranker::default()) as Arc<dyn uv_core::Reranker>),
-        CliSearchMode::Fast => None,
-    };
-    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), embedder, reranker);
-
     let mode = match args.mode {
         CliSearchMode::Fast => SearchMode::Fast,
         CliSearchMode::Deep => SearchMode::Deep,
     };
+    let runtime = SearchRuntime::open(
+        &db_path,
+        SearchRuntimeOptions {
+            mode,
+            require_real: false,
+            manager_config: None,
+        },
+    )?;
+    let rel_map = load_asset_rel_map(runtime.index())?;
+    let orchestrator = runtime.orchestrator();
     let cancel = CancelToken::new();
 
     let mut per_query = Vec::with_capacity(queries.len());
@@ -1430,10 +1426,29 @@ pub(crate) fn ingest_directory_into_library(
     root: &Path,
     profile: IngestProfile,
 ) -> Result<IngestStats, UvError> {
+    let manager = Arc::new(OrtModelManager::from_default_models(
+        ModelManagerConfig::default(),
+    ));
+    ingest_directory_into_library_with_manager(db_path, cache_dir, root, profile, manager)
+}
+
+/// Ingests `root` reusing `manager` instead of building a default (fallback-prone) one.
+///
+/// Evaluation must index and query with the same real models (UV2-02), so the harness passes a
+/// `StrictManifest` manager to both [`IngestOrchestrator::with_model_manager`] and
+/// [`uv_search::SearchRuntime::from_manager`].
+pub(crate) fn ingest_directory_into_library_with_manager(
+    db_path: &Path,
+    cache_dir: &Path,
+    root: &Path,
+    profile: IngestProfile,
+    manager: Arc<OrtModelManager>,
+) -> Result<IngestStats, UvError> {
     let db = DbWriterActor::spawn(db_path, WriterConfig::default())?;
     let vec_index = Arc::new(SqliteVecIndex::open(db_path)?);
     let config = IngestConfig::with_profile(cache_dir, profile);
-    let orchestrator = IngestOrchestrator::new(db.clone(), vec_index, config);
+    let orchestrator =
+        IngestOrchestrator::with_model_manager(db.clone(), vec_index, config, manager);
     let cancel = CancelToken::new();
     let res = orchestrator.ingest_root(root, &cancel, None);
     let shutdown_res = db.shutdown();

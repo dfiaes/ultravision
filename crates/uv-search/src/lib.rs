@@ -3,6 +3,7 @@
 pub mod normalizer;
 pub mod orchestrator;
 pub mod parser;
+pub mod runtime;
 
 pub use normalizer::{fold_diacritics_char, normalize_ptbr, tokenize_ptbr};
 pub use orchestrator::{
@@ -10,5 +11,6 @@ pub use orchestrator::{
     parse_smart_folder_query,
 };
 pub use parser::{DetailedQueryPlan, DeterministicQueryPlanner, days_from_civil};
+pub use runtime::{SearchRuntime, SearchRuntimeOptions, provenance_key_for_role};
 pub use uv_db::{PersonSummary, SmartFolderRecord};
 pub use uv_index::{DuplicateAssetInfo, DuplicateGroup, DuplicateMatchKind, DuplicateOptions};

@@ -16,20 +16,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use rusqlite::OptionalExtension;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uv_core::{
-    AssetFilter, AssetId, CancelToken, Reranker, SearchMode, SearchRequest, SearchToken, UvError,
-    model_ids,
+    AssetFilter, AssetId, CancelToken, SearchMode, SearchRequest, SearchToken, UvError, model_ids,
 };
 use uv_index::SqliteVecIndex;
 use uv_ingest::IngestProfile;
-use uv_ml::{BgeReranker, EmbeddingGemma2Embedder};
-use uv_search::SearchOrchestrator;
+use uv_ml::{ExecutionProviderKind, ModelLoadPolicy, ModelManagerConfig, OrtModelManager};
+use uv_search::{SearchOrchestrator, SearchRuntime, provenance_key_for_role};
 
 use crate::cli::{CliSearchMode, EvalBuildArgs, EvalFreezeArgs, EvalRunArgs};
-use crate::commands::{ingest_directory_into_library, load_asset_rel_map_canonical};
+use crate::commands::{ingest_directory_into_library_with_manager, load_asset_rel_map_canonical};
 use crate::fixtures::resolve_library_paths;
 use crate::import_json::load_catalog;
 use crate::metrics::LatencySummary;
@@ -186,6 +186,25 @@ pub struct EvalSetQueryResult {
     pub returned_top10: Vec<String>,
 }
 
+/// One search role as the manager actually committed it.
+///
+/// `mode` is derived from the committed session, never from the requested preference:
+/// `deterministic` (offline fallback), `compact` (UltraVision placeholder ONNX) or `onnx`
+/// (real weights). Index entries use `provider = "index"` and describe the vectors stored in
+/// `vec_map` instead of an ONNX session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalRoleProvenance {
+    pub model_id: String,
+    pub provider: String,
+    pub dtype: String,
+    /// `onnx`, `deterministic` or `compact`.
+    pub mode: String,
+    pub compact: bool,
+    /// Logical vector dimension; only present for `index.*` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim: Option<u32>,
+}
+
 /// `baseline-<split>.json`: the recorded line of results for one split.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvalBaseline {
@@ -197,7 +216,11 @@ pub struct EvalBaseline {
     pub created_at_ms: i64,
     pub library_db: String,
     pub mode: String,
+    /// Compatibility map kept from v1; [`EvalBaseline::provenance`] carries the real evidence.
     pub model_ids: BTreeMap<String, String>,
+    /// Model/provider/dtype/mode actually committed for every search role and index space.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provenance: BTreeMap<String, EvalRoleProvenance>,
     pub summary: EvalSetSummary,
     pub per_query: Vec<EvalSetQueryResult>,
 }
@@ -495,26 +518,29 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
     }
 
     let (frozen, set_sha256) = verify_frozen_if_present(set)?;
+    // Strict by default (G0); `--allow-deterministic` is the only explicit escape hatch.
+    let require_real = args.require_real || !args.allow_deterministic;
     // Throwaway library, rebuilt on every run so the baseline never reuses stale vectors.
-    let db_path = prepare_eval_library(set, split)?;
-
-    let index = Arc::new(SqliteVecIndex::open(&db_path)?);
-    let rel_map = load_asset_rel_map_canonical(&index)?;
-    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
-    let reranker = match args.mode {
-        CliSearchMode::Deep => Some(Arc::new(BgeReranker::default()) as Arc<dyn Reranker>),
-        CliSearchMode::Fast => None,
-    };
-    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), embedder, reranker);
+    let prepared = prepare_eval_library(set, split, require_real)?;
     let mode = match args.mode {
         CliSearchMode::Fast => SearchMode::Fast,
         CliSearchMode::Deep => SearchMode::Deep,
     };
+    // UV2-02: query with the same models that indexed the set, and fail before searching
+    // when a required role is missing instead of silently using the deterministic fallback.
+    let runtime = prepared.open_runtime(mode, require_real)?;
+    let rel_map = load_asset_rel_map_canonical(runtime.index())?;
 
     let cancel = CancelToken::new();
-    let ranked_queries =
-        collect_ranked_queries(&orchestrator, &split_queries, &rel_map, mode, &cancel)?;
+    let ranked_queries = collect_ranked_queries(
+        runtime.orchestrator(),
+        &split_queries,
+        &rel_map,
+        mode,
+        &cancel,
+    )?;
     let (summary, per_query) = score_ranked_queries(&ranked_queries, &labels);
+    let provenance = collect_provenance(&runtime);
 
     let baseline = EvalBaseline {
         version: EVAL_SET_VERSION,
@@ -523,12 +549,13 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
         frozen,
         set_sha256,
         created_at_ms: uv_db::now_unix_ms(),
-        library_db: db_path.display().to_string(),
+        library_db: prepared.db_path.display().to_string(),
         mode: match args.mode {
             CliSearchMode::Fast => "fast".to_owned(),
             CliSearchMode::Deep => "deep".to_owned(),
         },
-        model_ids: collect_model_ids(&index, args.mode),
+        model_ids: collect_model_ids(runtime.index(), args.mode),
+        provenance,
         summary,
         per_query,
     };
@@ -536,11 +563,42 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
     Ok(baseline)
 }
 
+/// Throwaway eval library plus the strict manager shared by ingestion and querying.
+///
+/// UV2-02: indexing the set with one manager and searching with another was the root cause of
+/// the invalid Recall@10 baseline, so both phases must reuse this exact [`OrtModelManager`].
+pub(crate) struct PreparedEvalLibrary {
+    pub db_path: PathBuf,
+    pub manager: Arc<OrtModelManager>,
+}
+
+impl PreparedEvalLibrary {
+    /// Opens the shared runtime over the freshly ingested library.
+    ///
+    /// `require_real` mirrors the ingestion policy: strict evaluation verifies the required
+    /// roles on construction and fails before searching when any of them has no real session.
+    pub(crate) fn open_runtime(
+        &self,
+        mode: SearchMode,
+        require_real: bool,
+    ) -> Result<SearchRuntime, UvError> {
+        SearchRuntime::from_manager(&self.db_path, Arc::clone(&self.manager), mode, require_real)
+    }
+}
+
 /// Builds the throwaway library used by `eval run` and `eval calibrate`.
 ///
 /// `run_tag` names the directory under `.eval/`; it is deliberately outside the frozen file list
 /// (`media/**`, `queries.jsonl`, `labels.jsonl`), so preparing a run never invalidates the freeze.
-pub(crate) fn prepare_eval_library(set: &Path, run_tag: &str) -> Result<PathBuf, UvError> {
+///
+/// The library is ingested with `StrictManifest` when `require_real` is set: if the SigLIP 2
+/// text/vision weights are missing, ingestion fails here instead of producing vectors in the
+/// deterministic space. The same manager is reused by the query runtime.
+pub(crate) fn prepare_eval_library(
+    set: &Path,
+    run_tag: &str,
+    require_real: bool,
+) -> Result<PreparedEvalLibrary, UvError> {
     let media_dir = set.join("media");
     if !media_dir.is_dir() {
         return Err(invalid(format!(
@@ -555,8 +613,23 @@ pub(crate) fn prepare_eval_library(set: &Path, run_tag: &str) -> Result<PathBuf,
     fs::create_dir_all(&run_root)?;
     let db_path = run_root.join("library.db");
     let cache_dir = run_root.join("cache");
-    ingest_directory_into_library(&db_path, &cache_dir, &media_dir, IngestProfile::M0Default)?;
-    Ok(db_path)
+    let load_policy = if require_real {
+        ModelLoadPolicy::StrictManifest
+    } else {
+        ModelLoadPolicy::DeterministicFallback
+    };
+    let manager = Arc::new(OrtModelManager::from_default_models(ModelManagerConfig {
+        load_policy,
+        ..ModelManagerConfig::default()
+    }));
+    ingest_directory_into_library_with_manager(
+        &db_path,
+        &cache_dir,
+        &media_dir,
+        IngestProfile::M0Default,
+        Arc::clone(&manager),
+    )?;
+    Ok(PreparedEvalLibrary { db_path, manager })
 }
 
 /// Executes every query against `orchestrator` and returns the ranked neutral media names.
@@ -1733,6 +1806,109 @@ fn load_frozen(set: &Path) -> Result<FrozenSet, UvError> {
     serde_json::from_str(&raw).map_err(|error| invalid(format!("frozen.json inválido: {error}")))
 }
 
+/// Provenance of the search roles and index spaces that produced this evaluation run.
+///
+/// Role entries come from the manager's committed sessions, so a deterministic fallback or a
+/// compact placeholder can never be reported as a real ONNX model. `index.*` entries come from
+/// `vec_map`, which records the model id and dimension that actually indexed each space.
+pub(crate) fn collect_provenance(runtime: &SearchRuntime) -> BTreeMap<String, EvalRoleProvenance> {
+    let mut provenance = BTreeMap::new();
+    for info in runtime.provenance() {
+        let Some(key) = provenance_key_for_role(info.role) else {
+            continue;
+        };
+        let mode = if info.provider == ExecutionProviderKind::DeterministicOffline {
+            "deterministic"
+        } else if info.compact {
+            "compact"
+        } else {
+            "onnx"
+        };
+        let entry = EvalRoleProvenance {
+            model_id: info.model_id,
+            provider: info.provider.as_str().to_owned(),
+            dtype: info.dtype,
+            mode: mode.to_owned(),
+            compact: info.compact,
+            dim: None,
+        };
+        match provenance.entry(key.to_owned()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                // Real weights always win over a compact placeholder for the same role.
+                if slot.get().compact && !entry.compact {
+                    slot.insert(entry);
+                }
+            }
+        }
+    }
+    provenance.extend(collect_index_provenance(runtime.index()));
+    provenance
+}
+
+/// Reads the model/dim/dtype actually stored in `vec_map` for each index space.
+fn collect_index_provenance(index: &SqliteVecIndex) -> BTreeMap<String, EvalRoleProvenance> {
+    const SPACES: [&str; 4] = ["visual", "text", "audio", "face"];
+    let mut out = BTreeMap::new();
+    for space in SPACES {
+        let row = index.with_conn(|conn| {
+            let sql = format!(
+                "SELECT m.model_id, m.dim, LENGTH(v.embedding)
+                 FROM vec_map m
+                 JOIN vec_{space} v ON v.rowid = m.vec_rowid
+                 WHERE m.space = ?1 AND m.model_id <> ''
+                 GROUP BY m.model_id, m.dim, LENGTH(v.embedding)
+                 ORDER BY COUNT(*) DESC, m.model_id ASC
+                 LIMIT 1"
+            );
+            conn.query_row(&sql, [space], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()
+            .map_err(|error| UvError::Database(error.to_string()))
+        });
+        let Ok(Some((model_id, dim, bytes))) = row else {
+            continue;
+        };
+        let dim = u32::try_from(dim).ok();
+        out.insert(
+            format!("index.{space}"),
+            EvalRoleProvenance {
+                model_id,
+                provider: "index".to_owned(),
+                dtype: index_dtype(dim, bytes),
+                mode: "onnx".to_owned(),
+                compact: false,
+                dim,
+            },
+        );
+    }
+    out
+}
+
+/// Infers the stored vector dtype from the `vec_<space>.embedding` byte length.
+pub(crate) fn index_dtype(dim: Option<u32>, bytes: i64) -> String {
+    let Some(dim) = dim.map(i64::from) else {
+        return "unknown".to_owned();
+    };
+    if bytes == dim {
+        "i8"
+    } else if bytes == dim.saturating_mul(2) {
+        "f16"
+    } else if bytes == dim.saturating_mul(4) {
+        "f32"
+    } else {
+        "unknown"
+    }
+    .to_owned()
+}
+
 pub(crate) fn collect_model_ids(
     index: &SqliteVecIndex,
     mode: CliSearchMode,
@@ -1926,6 +2102,125 @@ Gerado por `uv-cli eval build` a partir de `{source}` com seed `{seed}`.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uv_core::{ModelId, ModelRole, RefKind, Space, VectorIndex, VectorItem};
+    use uv_ml::EmbeddingGemma2Embedder;
+
+    fn baseline_for_test(provenance: BTreeMap<String, EvalRoleProvenance>) -> EvalBaseline {
+        EvalBaseline {
+            version: EVAL_SET_VERSION,
+            set: "eval-set".to_owned(),
+            split: "dev".to_owned(),
+            frozen: true,
+            set_sha256: Some("deadbeef".to_owned()),
+            created_at_ms: 1,
+            library_db: "library.db".to_owned(),
+            mode: "fast".to_owned(),
+            model_ids: BTreeMap::from([(
+                "embed_text".to_owned(),
+                model_ids::EMBED_GEMMA2_TEXT.to_string(),
+            )]),
+            provenance,
+            summary: EvalSetSummary::default(),
+            per_query: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_baseline_without_provenance_deserializes_to_an_empty_map() {
+        let legacy = baseline_for_test(BTreeMap::new());
+        let json = serde_json::to_string(&legacy).expect("serialize legacy baseline");
+        assert!(
+            !json.contains("provenance"),
+            "an empty map must stay out of the JSON (v1 shape)"
+        );
+
+        let parsed: EvalBaseline = serde_json::from_str(&json).expect("deserialize v1 baseline");
+        assert_eq!(parsed, legacy);
+        assert!(parsed.provenance.is_empty());
+    }
+
+    #[test]
+    fn baseline_with_provenance_round_trips() {
+        let provenance = BTreeMap::from([(
+            "embed_vision".to_owned(),
+            EvalRoleProvenance {
+                model_id: "siglip2-base-224.vision@1.0@fp16".to_owned(),
+                provider: "cuda".to_owned(),
+                dtype: "fp16".to_owned(),
+                mode: "onnx".to_owned(),
+                compact: false,
+                dim: None,
+            },
+        )]);
+        let baseline = baseline_for_test(provenance.clone());
+        let json = serde_json::to_string(&baseline).expect("serialize baseline");
+        assert!(json.contains("\"embed_vision\""));
+        let parsed: EvalBaseline = serde_json::from_str(&json).expect("deserialize baseline");
+        assert_eq!(parsed, baseline);
+        assert_eq!(parsed.provenance, provenance);
+    }
+
+    #[test]
+    fn collect_provenance_reports_search_roles_and_index_spaces() {
+        let manager = Arc::new(OrtModelManager::new(ModelManagerConfig::default()));
+        let index = Arc::new(SqliteVecIndex::in_memory().expect("in-memory index"));
+        index
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO volumes (id, label, kind) VALUES ('root:test', 'test', 'fixed');
+                     INSERT INTO assets
+                       (id, volume_id, rel_path, file_name, kind, size_bytes, mtime_ns,
+                        created_at, updated_at)
+                     VALUES (1, 'root:test', 'a.jpg', 'a.jpg', 'photo', 1, 0, 0, 0);",
+                )
+                .map_err(|error| UvError::Database(error.to_string()))
+            })
+            .expect("seed asset");
+        index
+            .upsert(&[VectorItem {
+                space: Space::Visual,
+                model: ModelId("test.visual@1.0@i8"),
+                dim: 8,
+                data: vec![0_u8; 8],
+                ref_kind: RefKind::Photo,
+                ref_id: Some(1),
+                asset: 1,
+                scene: None,
+                frame: None,
+                ts_ms: None,
+            }])
+            .expect("store visual vector");
+
+        let embedder = Arc::new(EmbeddingGemma2Embedder::new(Arc::clone(&manager)));
+        let runtime =
+            SearchRuntime::from_parts(Arc::clone(&index), embedder, None, Arc::clone(&manager));
+        let _text = manager
+            .acquire_at(ModelRole::EmbedText, Instant::now())
+            .expect("deterministic text slot");
+        let _vision = manager
+            .acquire_at(ModelRole::EmbedVision, Instant::now())
+            .expect("deterministic vision slot");
+
+        let provenance = collect_provenance(&runtime);
+        let text = provenance.get("embed_text").expect("embed_text entry");
+        assert_eq!(text.provider, "deterministic-offline");
+        assert_eq!(text.mode, "deterministic");
+        assert_eq!(text.dtype, "deterministic");
+        assert!(!text.compact);
+        assert!(text.dim.is_none());
+
+        let visual = provenance.get("index.visual").expect("index.visual entry");
+        assert_eq!(visual.model_id, "test.visual@1.0@i8");
+        assert_eq!(visual.provider, "index");
+        assert_eq!(visual.dtype, "i8");
+        assert_eq!(visual.mode, "onnx");
+        assert!(!visual.compact);
+        assert_eq!(visual.dim, Some(8));
+        assert!(
+            !provenance.contains_key("index.text"),
+            "spaces without vectors must not be invented"
+        );
+    }
 
     #[test]
     fn graded_metrics_reward_higher_grades() {

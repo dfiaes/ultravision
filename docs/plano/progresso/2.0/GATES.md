@@ -8,7 +8,7 @@
 
 | Gate | Onda | Status | Data | Commit | Implementador | Revisor | Comando | Evidência |
 |---|---|---|---:|---|---|---|---|---|
-| G0 — Verdade | 0 | `EM ANDAMENTO` | 2026-11-18 | `b7fc0c8` + worktree | agente OpenCode | pendente | `eval run` real + `eval audit` OK (0 determinísticos); falta gate dourado UV2-08 e assinatura | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) `FEITO` · [UV2-01](evidence/UV2-01.md) `FEITO` · [UV2-02](evidence/UV2-02.md) `FEITO` · [UV2-04](evidence/UV2-04.md) `FEITO` |
+| G0 — Verdade | 0 | `EM ANDAMENTO` | 2026-11-18 | `6f0151d` + worktree | agente OpenCode | pendente | critérios técnicos OK; falta assinatura do revisor | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) |
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
 | G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --gate recall_at_10=0.75,ndcg_at_10=0.65` | — |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
@@ -51,13 +51,14 @@ cargo xtask plan-check
 
 **PASS somente se:**
 
-- [ ] `eval audit` retorna 0 artefatos determinísticos e 0 compactos.
-- [ ] O baseline registra `model_id`, `provider`, `dtype` e `mode` por espaço.
-- [ ] `fast` e `deep` usam o mesmo `SearchRuntime` do app.
-- [ ] O conjunto congelado tem hash e `label_count` válidos.
-- [ ] O gate dourado de 100 consultas roda no CI.
-- [ ] `plan-check` verde.
-- [ ] Evidência `evidence/G0.md` com saída colada e hash do baseline.
+- [x] `eval audit` retorna 0 artefatos determinísticos e 0 compactos.
+- [x] O baseline registra `model_id`, `provider`, `dtype` e `mode` por espaço.
+- [x] `fast` e `deep` usam o mesmo `SearchRuntime` do app.
+- [x] O conjunto congelado tem hash e `label_count` válidos.
+- [x] O gate dourado de 100 consultas roda no CI.
+- [x] `plan-check` verde.
+- [x] Evidência `evidence/G0.md` com saída colada e hash do baseline.
+- [ ] Assinatura do revisor em `GATES.md`.
 
 ## G1 — Fundação de qualidade
 
@@ -96,6 +97,7 @@ uv-cli eval frontier --set E:\avaliacao-uv --k 20,50,100 --report docs/benchmark
 - [ ] UV2-90: o score do cross-encoder define a ordem do top-k reranqueado (não há bônus aditivo).
 - [ ] UV2-91: orçamento de 512 tokens por item com corte por canal e trechos ordenados por relevância.
 - [ ] UV2-92: `rerank-frontier.md` anexado e default escolhido dentro das regras da §3.5.
+- [ ] UV2-93: `rerank_text` ≤150 tokens e ≥8× itens/s com perda dentro da regra de §3.5; ou descartada com medição/ADR anexado.
 - [ ] Nenhuma configuração default custa > 1 pp de nDCG@10 por < 2× de throughput.
 
 ## G3 — Throughput

@@ -1,5 +1,6 @@
 //! UltraVision CLI library exposing M0 gate checks, indexing, search, benchmarks, and evaluation.
 
+pub mod audit;
 pub mod calibrate;
 pub mod cli;
 pub mod commands;
@@ -11,16 +12,20 @@ pub mod library_ops;
 pub mod metrics;
 pub mod report;
 
+pub use audit::{
+    EvalAuditCoverage, EvalAuditCoverageRow, EvalAuditProvenanceModes, EvalAuditReport,
+    EvalAuditStage, EvalAuditStrict, EvalAuditVectors, render_eval_audit_table, run_eval_audit,
+};
 pub use calibrate::{
     CalibrationReport, CalibrationRun, render_calibration_table, run_eval_calibrate,
 };
 pub use cli::{
     BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
     CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
-    DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalBuildArgs, EvalCalibrateArgs, EvalCommand,
-    EvalFeedbackArgs, EvalFeedbackCommand, EvalFeedbackExportArgs, EvalFeedbackStatsArgs,
-    EvalFreezeArgs, EvalRunArgs, EvalSplit, ExportJsonArgs, ImportJsonArgs, IndexArgs, PeopleArgs,
-    SearchArgs, SetupArgs,
+    DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs, EvalCalibrateArgs,
+    EvalCommand, EvalFeedbackArgs, EvalFeedbackCommand, EvalFeedbackExportArgs,
+    EvalFeedbackStatsArgs, EvalFreezeArgs, EvalRunArgs, EvalSplit, ExportJsonArgs, ImportJsonArgs,
+    IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,
@@ -30,8 +35,8 @@ pub use commands::{
 };
 pub use eval_set::{
     EvalBaseline, EvalBuildOut, EvalFreezeOut, EvalLabel, EvalManifest, EvalManifestEntry,
-    EvalQuery, EvalQueryDraft, EvalSetQueryResult, EvalSetSummary, FrozenFile, FrozenSet,
-    run_eval_build, run_eval_freeze, run_eval_set, score_graded_ranking,
+    EvalQuery, EvalQueryDraft, EvalRoleProvenance, EvalSetQueryResult, EvalSetSummary, FrozenFile,
+    FrozenSet, run_eval_build, run_eval_freeze, run_eval_set, score_graded_ranking,
 };
 pub use feedback::{
     EvalFeedbackExportOut, EvalFeedbackStatsOut, run_eval_feedback_export, run_eval_feedback_stats,

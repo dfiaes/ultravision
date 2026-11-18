@@ -54,7 +54,9 @@ use uv_ml::{
 use uv_platform::{
     NotifyFileWatcher, WindowsShellIntegration, WindowsVolumeProvider, normalize_local_path,
 };
-use uv_search::{DeterministicQueryPlanner, SearchOrchestrator, normalize_ptbr, tokenize_ptbr};
+use uv_search::{
+    DeterministicQueryPlanner, SearchOrchestrator, SearchRuntime, normalize_ptbr, tokenize_ptbr,
+};
 
 mod db_store;
 mod move_organize;
@@ -2058,7 +2060,7 @@ struct ServiceActor {
     catalog: Option<LibraryCatalog>,
     /// Set only when `library.db` exists: from then on the DB is the catalog source of truth.
     catalog_db: Option<CatalogDbStore>,
-    search_orchestrator: Option<SearchOrchestrator>,
+    search_orchestrator: Option<SearchRuntime>,
     /// F5.9: read-only vector index used by "buscar similares" (DB mode).
     ///
     /// Kept alive for the whole library session so the F2.7 `fp16` matrix cache survives between
@@ -2427,6 +2429,9 @@ impl ServiceActor {
         self.duplicate_choices.clear();
         // F4.6: progress belongs to the library being left behind.
         self.finish_scan_progress();
+        // F2.6: the DB search runtime (and its SQLite connection) belongs to the library being
+        // left behind; the next `open_library` rebuilds it.
+        self.search_orchestrator = None;
         // F2.12: close the library's single writer before the next open creates a new one. The
         // catalog store and the DB pipeline hold the same actor, so it is shut down exactly once.
         self.close_db_writer();
@@ -2523,6 +2528,9 @@ impl ServiceActor {
                     // F2.8: the DB pipeline shares the model manager, so a rebuilt toolbox
                     // invalidates it (the next scan recreates it lazily).
                     self.db_ingest = None;
+                    // The search runtime pins the previous manager/embedder: rebuild it so
+                    // queries use the newly provisioned provider.
+                    self.rebuild_search_runtime();
                 }
                 self.last_dependencies = probe_dependencies_with(
                     self.active_library_dir.as_deref(),
@@ -2585,6 +2593,8 @@ impl ServiceActor {
                 self.reranker = BgeReranker::new(Arc::clone(&self.toolbox.manager));
                 // F2.8: rebuild the DB ingestion pipeline against the new model manager.
                 self.db_ingest = None;
+                // Keep search on the same manager/embedder as the new toolbox.
+                self.rebuild_search_runtime();
                 if watcher_changed {
                     self.refresh_active_watcher();
                 }
@@ -3673,6 +3683,52 @@ impl ServiceActor {
         Ok(())
     }
 
+    /// Rebuilds the DB search runtime against the active library and the current toolbox.
+    ///
+    /// The runtime pins the model manager/embedder it was built with, so every toolbox rebuild
+    /// (CUDA provisioning, settings change) must recreate it; otherwise the app keeps querying
+    /// with the previous provider. A library without `library.db` (JSON mode) has no DB runtime.
+    ///
+    /// Opening the index is fallible (locked or corrupt database). The failure is reported to the
+    /// user instead of silently leaving the DB search path disabled.
+    fn rebuild_search_runtime(&mut self) {
+        // Drop the previous runtime first: from here on it would hold stale models.
+        self.search_orchestrator = None;
+        let Some(db_path) = self
+            .catalog_db
+            .as_ref()
+            .map(|store| store.path().to_path_buf())
+        else {
+            return;
+        };
+        match SqliteVecIndex::open(&db_path) {
+            Ok(index) => {
+                let reranker: Arc<dyn uv_core::Reranker> =
+                    Arc::new(BgeReranker::new(Arc::clone(&self.toolbox.manager)));
+                self.search_orchestrator = Some(SearchRuntime::from_parts(
+                    Arc::new(index),
+                    Arc::clone(&self.toolbox.embedder),
+                    Some(reranker),
+                    Arc::clone(&self.toolbox.manager),
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    db = %db_path.display(),
+                    error = %error,
+                    "failed to open the DB search runtime; using the JSON pipeline"
+                );
+                self.emit(AppEvent::Error {
+                    message: format!(
+                        "Falha ao abrir a busca no banco ({}): {error}. A busca caiu para o modo \
+                         JSON legado; reabra a biblioteca para tentar de novo.",
+                        db_path.display()
+                    ),
+                });
+            }
+        }
+    }
+
     fn open_library(&mut self, path: &Path) -> Result<(), UvError> {
         self.reset_for_library_switch();
         let lib_dir = if path.is_file() {
@@ -3696,7 +3752,7 @@ impl ServiceActor {
         // D23: as soon as `library.db` exists it is the catalog source of truth; `library.json`
         // becomes an export/backup. Without a DB the legacy JSON path stays untouched.
         // F2.12: one writer actor per library, shared by the catalog store and the ingest pipeline.
-        let catalog_store = match db_candidate.clone() {
+        let catalog_store = match db_candidate {
             Some(db_path) => {
                 let db = DbWriterActor::spawn(&db_path, WriterConfig::default())?;
                 Some(CatalogDbStore::with_handle(db))
@@ -3739,17 +3795,14 @@ impl ServiceActor {
         }
         sanitize_legacy_catalog_artifacts(&mut catalog);
 
-        self.search_orchestrator = db_candidate.and_then(|db_path| {
-            SqliteVecIndex::open(&db_path).ok().map(|idx| {
-                SearchOrchestrator::new(Arc::new(idx), Arc::clone(&self.toolbox.embedder), None)
-            })
-        });
-
         self.active_library_dir = Some(lib_dir.clone());
         self.catalog = Some(catalog);
         // F5.12: keep/ignore decisions live in their own file, keyed by group signature.
         self.duplicate_choices = load_duplicate_choices(&lib_dir);
         self.catalog_db = catalog_store;
+        // F2.6: whenever `library.db` exists the DB runtime is the single search path. A failure
+        // to open the index is reported by `rebuild_search_runtime`, never silently swallowed.
+        self.rebuild_search_runtime();
         self.refresh_duplicate_map();
         // F5.9: one long-lived read-only index per DB library, so similar searches reuse the
         // resident `fp16` matrix instead of rebuilding it on every click.
@@ -5860,8 +5913,14 @@ impl ServiceActor {
         // F2.6: whenever `library.db` exists the DB `SearchOrchestrator` is the single search
         // path (FTS5 + vectors + RRF + telemetry). The legacy in-memory BM25/visual pipeline
         // below is only a fallback for JSON-only libraries without a database.
-        if let Some(orch) = &self.search_orchestrator {
-            return self.search_through_orchestrator(orch, &request, token, &cancel, started);
+        if let Some(runtime) = &self.search_orchestrator {
+            return self.search_through_orchestrator(
+                runtime.orchestrator(),
+                &request,
+                token,
+                &cancel,
+                started,
+            );
         }
 
         self.emit(AppEvent::SearchStarted { token });
@@ -6940,8 +6999,10 @@ impl ServiceActor {
         );
         let limit = limit.clamp(1, CUSTOM_TAG_LIMIT_MAX);
 
-        let (items, total, vector_count) = if let Some(orchestrator) = &self.search_orchestrator {
-            let score = orchestrator.score_custom_tag(&tag, threshold, limit)?;
+        let (items, total, vector_count) = if let Some(runtime) = &self.search_orchestrator {
+            let score = runtime
+                .orchestrator()
+                .score_custom_tag(&tag, threshold, limit)?;
             // Search runs inside `library.db`; the UI keys assets by the catalog id restored from
             // `uv.catalog.asset_ids`, so remap before building the Moments.
             let catalog_ids = self
@@ -11052,6 +11113,7 @@ mod model_runtime_inventory_tests {
             role: ModelRole::EmbedVision,
             provider,
             dtype: dtype.to_owned(),
+            compact: false,
             loaded_at_ms: 1,
             load_ms,
             vram_bytes: None,

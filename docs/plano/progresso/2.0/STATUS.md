@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-18
-> **HEAD:** `b7fc0c8` + worktree (mudanças não commitadas)
+> **HEAD:** `6f0151d` + worktree (mudanças não commitadas)
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -9,7 +9,7 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| **G0** — Verdade | `EM ANDAMENTO` | `GATES.md` | Não pode fechar antes de UV2-01/04/08/09 |
+| **G0** — Verdade | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | Critérios técnicos OK; falta assinatura do revisor |
 | UV2-00 — Runtime único | `FEITO` | [`evidence/UV2-00.md`](evidence/UV2-00.md) | Runtime + app + paridade app×eval em fixture determinística; ONNX real/Deep fica como risco residual |
 | UV2-02 — Corrigir eval/calibrate | `FEITO` | [`evidence/UV2-02.md`](evidence/UV2-02.md) | Mesmo manager na ingestão e na consulta; strict por padrão |
 | UV2-01 — Proveniência por papel | `FEITO` | [`evidence/UV2-01.md`](evidence/UV2-01.md) | model_id de sessão + provider/dtype/mode/compact + index.* |
@@ -18,7 +18,7 @@
 | UV2-05 — `eval explain` | `PENDENTE` | — | — |
 | UV2-06 — Conjunto v2 | `PENDENTE` | — | 500 consultas / pooling |
 | UV2-07 — Métricas v2 | `PENDENTE` | — | Recall@20, CI, por classe |
-| UV2-08 — Gate dourado | `PENDENTE` | — | 100 consultas no CI |
+| UV2-08 — Gate dourado | `FEITO` | [`evidence/UV2-08.md`](evidence/UV2-08.md) | 100 consultas, Recall@10 0,995; roda no `cargo xtask ci` |
 | UV2-09 — `xtask plan-check` | `FEITO` | [`evidence/UV2-09.md`](evidence/UV2-09.md) | Roda como passo 2/5 do `cargo xtask ci` |
 
 ## Fila de ranqueamento por evidência (WS-8, onda 2)
@@ -29,9 +29,9 @@
 |---|---|---|---|
 | UV2-90 — Rerank decisivo | `PENDENTE` | — | Depende de UV2-03 + UV2-22 + G1 `PASS`; remove o bônus `score * 0.25` |
 | UV2-91 — Evidência com orçamento e ordem | `PENDENTE` | — | Depende de UV2-90; `build_rerank_doc` + corte por canal |
-| UV2-92 — Fronteira qualidade × throughput | `PENDENTE` | — | Depende de UV2-07 + UV2-91; cria `eval frontier` e aplica a §3.5 |
-| UV2-93 — Representação compacta (condicional) | `PENDENTE` | — | Só entra se UV2-92 mostrar ganho; schema 9 (`rerank_text`) |
-| UV2-94 — Batching por comprimento | `PENDENTE` | — | Depende de UV2-93; paridade de score ε ≤ 1e-6 |
+| UV2-92 — Fronteira qualidade × throughput | `PENDENTE` | — | Depende de UV2-06 (500 consultas) + UV2-07 (`eval compare`) + UV2-91; cria `eval frontier` e aplica a §3.5 |
+| UV2-93 — Representação compacta (condicional) | `PENDENTE` | — | Só entra se UV2-92 mostrar ganho; schema 9 (`rerank_text`); decisão 1 pp vs 2 pp pendente |
+| UV2-94 — Batching por comprimento | `PENDENTE` | — | Depende de UV2-92 (não de UV2-93); paridade de score ε ≤ 1e-6 |
 
 ## O que foi provado nesta rodada
 
