@@ -3178,6 +3178,7 @@ impl UltraVisionGui {
                             EvalFeedbackVerdict::Graded => "com nota",
                         };
                         self.feedback_by_asset.insert(item.asset, item);
+                        self.feedback_draft_asset = None;
                         self.set_toast(format!("Feedback salvo para \"{name}\": {verdict}."));
                     }
                 }
@@ -3188,6 +3189,7 @@ impl UltraVisionGui {
                             .map(|asset| asset.file_name.clone())
                             .unwrap_or_else(|| format!("mídia {asset}"));
                         self.feedback_by_asset.remove(&asset);
+                        self.feedback_draft_asset = None;
                         self.set_toast(format!("Avaliação removida de \"{name}\"."));
                     }
                 }
@@ -3197,6 +3199,7 @@ impl UltraVisionGui {
                         for item in items {
                             self.feedback_by_asset.insert(item.asset, item);
                         }
+                        self.feedback_draft_asset = None;
                         self.set_toast(format!("Feedback em lote salvo ({count} mídias)."));
                     }
                 }
@@ -3206,6 +3209,7 @@ impl UltraVisionGui {
                         for asset in assets {
                             self.feedback_by_asset.remove(&asset);
                         }
+                        self.feedback_draft_asset = None;
                         self.set_toast(format!("Feedback em lote desfeito ({count} mídias)."));
                     }
                 }

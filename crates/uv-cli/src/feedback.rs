@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uv_core::{AssetId, UvError};
-use uv_db::EvalFeedbackRepo;
+use uv_db::{AssetDuplicateRepo, EvalFeedbackRepo};
 use uv_search::normalize_ptbr;
 
 use crate::cli::{EvalFeedbackExportArgs, EvalFeedbackStatsArgs};
@@ -141,6 +141,7 @@ pub fn run_eval_feedback_export(
 
     let (_db_path, conn) = open_library(&args.library)?;
     let feedback = EvalFeedbackRepo::list_all(&conn)?;
+    let canonical_map = AssetDuplicateRepo::canonical_map(&conn)?;
     let mut asset_rel: HashMap<AssetId, String> = HashMap::new();
     {
         let mut stmt = conn
@@ -196,7 +197,11 @@ pub fn run_eval_feedback_export(
             skipped_no_query += 1;
             continue;
         };
-        let Some(rel) = asset_rel.get(&row.asset_id) else {
+        let asset_id = canonical_map
+            .get(&row.asset_id)
+            .copied()
+            .unwrap_or(row.asset_id);
+        let Some(rel) = asset_rel.get(&asset_id) else {
             skipped_no_media += 1;
             continue;
         };
