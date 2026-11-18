@@ -140,13 +140,18 @@ Para exportar e calibrar:
 uv-cli eval feedback stats --library "$env:LOCALAPPDATA\UltraVision\libraries\default"
 
 # a cópia do conjunto precisa ter queries.jsonl e NÃO pode estar congelada
+Copy-Item "E:\avaliacao-uv" "E:\avaliacao-uv-copia" -Recurse
+Remove-Item "E:\avaliacao-uv-copia\frozen.json"
 uv-cli eval feedback export --library "$env:LOCALAPPDATA\UltraVision\libraries\default" --set "E:\avaliacao-uv-copia"
+# use --new-queries para adicionar consultas feitas no app que ainda não existem no conjunto
 uv-cli eval freeze --set "E:\avaliacao-uv-copia"
 uv-cli eval calibrate --set "E:\avaliacao-uv-copia" --split dev --out "E:\avaliacao-uv-copia\calibracao.json"
 ```
 
 O export grava `labels.jsonl` com `source: "human"`; rótulos humanos existentes vencem
-pré-rótulos de IA. Conjunto congelado é recusado: copie e exporte para a cópia.
+pré-rótulos de IA. Conjunto congelado é recusado: copie, remova `frozen.json` da cópia e exporte
+para ela. Consultas que não estão em `queries.jsonl` são contadas como “sem consulta” e ignoradas;
+`--new-queries` as adiciona ao conjunto (split dev por padrão).
 
 ## 5. Modelo de dados
 

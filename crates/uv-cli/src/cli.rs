@@ -340,6 +340,9 @@ pub struct EvalFeedbackExportArgs {
     /// Only export feedback for this split.
     #[arg(long, value_enum)]
     pub split: Option<EvalSplit>,
+    /// Add feedback queries that are not in `queries.jsonl` as new queries.
+    #[arg(long)]
+    pub new_queries: bool,
     /// Print the export report as JSON.
     #[arg(long)]
     pub json: bool,

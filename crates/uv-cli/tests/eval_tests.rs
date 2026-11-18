@@ -726,6 +726,7 @@ fn feedback_stats_and_export_merge_human_labels() {
         library: library.clone(),
         set: set.clone(),
         split: None,
+        new_queries: false,
         json: true,
     })
     .unwrap();
@@ -747,6 +748,7 @@ fn feedback_stats_and_export_merge_human_labels() {
         library: library.clone(),
         set: set.clone(),
         split: None,
+        new_queries: false,
         json: true,
     })
     .unwrap();
@@ -754,11 +756,53 @@ fn feedback_stats_and_export_merge_human_labels() {
     assert_eq!(again.new, 0);
     assert_eq!(read_jsonl(&set.join("labels.jsonl")).len(), labels.len());
 
+    let conn = uv_db::open_rw(&db_path).expect("open db");
+    EvalFeedbackRepo::upsert(
+        &conn,
+        &NewEvalFeedback {
+            query_norm: normalize_ptbr("consulta nova"),
+            query_text: "consulta nova".to_owned(),
+            asset_id,
+            grade: Some(1),
+            verdict: "relevant".to_owned(),
+            terms_json: None,
+            context: None,
+            search_mode: Some("fast".to_owned()),
+            model_ids_json: None,
+            now_ms: uv_db::now_unix_ms(),
+        },
+    )
+    .expect("new query feedback");
+    drop(conn);
+    let with_new = run_eval_feedback_export(&EvalFeedbackExportArgs {
+        library: library.clone(),
+        set: set.clone(),
+        split: None,
+        new_queries: true,
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(with_new.new_queries, 1);
+    let new_query = read_jsonl(&set.join("queries.jsonl"))
+        .into_iter()
+        .find(|query| query["query"] == "consulta nova")
+        .expect("new query written");
+    let new_query_id = new_query["id"].as_str().unwrap();
+    assert!(
+        read_jsonl(&set.join("labels.jsonl"))
+            .iter()
+            .any(|label| label["query_id"] == new_query_id
+                && label["media"].as_str() == Some(neutral.as_str())
+                && label["source"] == "human"),
+        "the new query must get a human label"
+    );
+
     fs::write(set.join("frozen.json"), "{}").unwrap();
     let err = run_eval_feedback_export(&EvalFeedbackExportArgs {
         library,
         set: set.clone(),
         split: None,
+        new_queries: false,
         json: true,
     })
     .unwrap_err();

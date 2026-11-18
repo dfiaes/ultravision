@@ -12,8 +12,8 @@ use uv_core::{AssetId, UvError};
 use uv_db::{AssetDuplicateRepo, EvalFeedbackRepo};
 use uv_search::normalize_ptbr;
 
-use crate::cli::{EvalFeedbackExportArgs, EvalFeedbackStatsArgs};
-use crate::eval_set::{EvalLabel, load_labels, load_manifest, load_queries};
+use crate::cli::{EvalFeedbackExportArgs, EvalFeedbackStatsArgs, EvalSplit};
+use crate::eval_set::{EvalLabel, EvalQuery, load_labels, load_manifest, load_queries};
 use crate::fixtures::resolve_library_paths;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +39,7 @@ pub struct EvalFeedbackExportOut {
     pub new: usize,
     pub updated: usize,
     pub unchanged: usize,
+    pub new_queries: usize,
     pub skipped_no_query: usize,
     pub skipped_no_media: usize,
 }
@@ -126,7 +127,7 @@ pub fn run_eval_feedback_export(
         ));
     }
     let manifest = load_manifest(set)?;
-    let queries = load_queries(&set.join("queries.jsonl"))?;
+    let mut queries = load_queries(&set.join("queries.jsonl"))?;
     if queries.is_empty() {
         return Err(invalid(
             "queries.jsonl está vazio: promova queries.draft.jsonl e revise as consultas antes do export",
@@ -161,12 +162,12 @@ pub fn run_eval_feedback_export(
     for entry in &manifest.entries {
         neutral_by_rel.insert(entry.rel_path.clone(), entry.neutral.clone());
     }
-    let mut queries_by_norm: HashMap<String, Vec<&crate::eval_set::EvalQuery>> = HashMap::new();
-    for query in &queries {
-        queries_by_norm
+    let mut query_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, query) in queries.iter().enumerate() {
+        query_indices
             .entry(normalize_ptbr(&query.query))
             .or_default()
-            .push(query);
+            .push(index);
     }
 
     let mut labels_by_key: HashMap<(String, String), EvalLabel> = HashMap::new();
@@ -180,23 +181,45 @@ pub fn run_eval_feedback_export(
     let mut new = 0usize;
     let mut updated = 0usize;
     let mut unchanged = 0usize;
+    let mut new_queries = 0usize;
     let mut skipped_no_query = 0usize;
     let mut skipped_no_media = 0usize;
     for row in &feedback {
-        let Some(candidates) = queries_by_norm.get(&row.query_norm) else {
-            skipped_no_query += 1;
-            continue;
+        let selected = query_indices
+            .get(&row.query_norm)
+            .and_then(|indices| match args.split {
+                Some(split) => indices
+                    .iter()
+                    .copied()
+                    .find(|&index| queries[index].split == split.as_str()),
+                None => indices.first().copied(),
+            });
+        let query_index = match selected {
+            Some(index) => index,
+            None if args.new_queries => {
+                let id = format!("fq-{:04}", queries.len() + 1);
+                let split = args.split.unwrap_or(EvalSplit::Dev).as_str().to_owned();
+                queries.push(EvalQuery {
+                    id,
+                    query: row.query_text.clone(),
+                    lang: "und".to_owned(),
+                    split,
+                    negative: false,
+                });
+                let index = queries.len() - 1;
+                query_indices
+                    .entry(row.query_norm.clone())
+                    .or_default()
+                    .push(index);
+                new_queries += 1;
+                index
+            }
+            None => {
+                skipped_no_query += 1;
+                continue;
+            }
         };
-        let query = match args.split {
-            Some(split) => candidates
-                .iter()
-                .find(|query| query.split == split.as_str()),
-            None => candidates.first(),
-        };
-        let Some(query) = query else {
-            skipped_no_query += 1;
-            continue;
-        };
+        let query = &queries[query_index];
         let asset_id = canonical_map
             .get(&row.asset_id)
             .copied()
@@ -236,7 +259,11 @@ pub fn run_eval_feedback_export(
             .cmp(&right.query_id)
             .then_with(|| left.media.cmp(&right.media))
     });
-    write_labels_atomic(&labels_path, &labels)?;
+    write_jsonl_atomic(&labels_path, &labels)?;
+    if new_queries > 0 {
+        queries.sort_by(|left, right| left.id.cmp(&right.id));
+        write_jsonl_atomic(&set.join("queries.jsonl"), &queries)?;
+    }
 
     Ok(EvalFeedbackExportOut {
         set: set.display().to_string(),
@@ -247,16 +274,17 @@ pub fn run_eval_feedback_export(
         new,
         updated,
         unchanged,
+        new_queries,
         skipped_no_query,
         skipped_no_media,
     })
 }
 
-fn write_labels_atomic(path: &Path, labels: &[EvalLabel]) -> Result<(), UvError> {
+fn write_jsonl_atomic<T: Serialize>(path: &Path, items: &[T]) -> Result<(), UvError> {
     let mut text = String::new();
-    for label in labels {
+    for item in items {
         text.push_str(
-            &serde_json::to_string(label)
+            &serde_json::to_string(item)
                 .map_err(|error| UvError::InvalidInput(error.to_string()))?,
         );
         text.push('\n');

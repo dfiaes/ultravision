@@ -573,12 +573,13 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                         print_json_pretty(&out)?;
                     } else {
                         println!(
-                            "eval feedback export: {} rótulo(s) em {} [novos={}, atualizados={}, inalterados={}; sem consulta={}, sem mídia={}]",
+                            "eval feedback export: {} rótulo(s) em {} [novos={}, atualizados={}, inalterados={}; consultas novas={}; sem consulta={}, sem mídia={}]",
                             out.written,
                             out.labels,
                             out.new,
                             out.updated,
                             out.unchanged,
+                            out.new_queries,
                             out.skipped_no_query,
                             out.skipped_no_media
                         );
