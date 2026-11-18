@@ -274,6 +274,81 @@ fn eval_build_is_deterministic_and_uses_neutral_names() {
 }
 
 #[test]
+fn eval_build_collapses_exact_duplicates_to_the_canonical() {
+    let tmp = TempDirGuard::new("build-duplicates");
+    let library = make_library(tmp.path());
+    let photos = tmp.path().join("photos");
+
+    // Copy one indexed photo under a new path and re-index: F6.12 marks the copy as an exact
+    // duplicate of the ready canonical, so the eval set must keep only the canonical.
+    let (db_path, _) = uv_cli::resolve_library_paths(&library);
+    let conn = uv_db::open_rw(&db_path).unwrap();
+    let (rel_path, status): (String, String) = conn
+        .query_row(
+            "SELECT rel_path, status FROM assets ORDER BY id LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        status, "ready",
+        "the canonical must be ready for the fast path"
+    );
+    drop(conn);
+    let duplicate_rel = "theme-000/duplicate.jpg";
+    let duplicate_abs = photos.join(duplicate_rel);
+    fs::create_dir_all(duplicate_abs.parent().unwrap()).unwrap();
+    fs::copy(photos.join(&rel_path), &duplicate_abs).unwrap();
+    run_index(&IndexArgs {
+        library: library.clone(),
+        root: photos.clone(),
+        limit: None,
+        profile: CliProfile::M0,
+        json: true,
+    })
+    .unwrap();
+
+    let conn = uv_db::open_rw(&db_path).unwrap();
+    let duplicates: i64 = conn
+        .query_row("SELECT COUNT(*) FROM asset_duplicates", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        duplicates, 1,
+        "the copied file must be linked as a duplicate"
+    );
+    drop(conn);
+
+    let out = run_eval_build(&EvalBuildArgs {
+        library,
+        root: Some(photos),
+        out: tmp.path().join("set-duplicates"),
+        count: 5,
+        queries: 3,
+        seed: 42,
+        force: false,
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(out.duplicates_collapsed, 1);
+    assert_eq!(out.media, 5);
+
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join("set-duplicates").join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let entries = manifest["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 5);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["rel_path"].as_str() != Some(duplicate_rel)),
+        "the duplicate copy must not be sampled"
+    );
+}
+
+#[test]
 fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
     let tmp = TempDirGuard::new("run");
     let library = make_library(tmp.path());

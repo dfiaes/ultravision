@@ -10,7 +10,10 @@ use uv_core::{
     AssetFilter, AssetId, AssetKind, CancelToken, Evidence, RgbaImage, SearchMode, SearchRequest,
     SearchToken, ThumbRequest, ThumbVariant, UvError,
 };
-use uv_db::{DbWriterActor, PersonFaceRepo, PersonSummary, WriterConfig, db_check, open_rw};
+use uv_db::{
+    AssetDuplicateRepo, DbWriterActor, PersonFaceRepo, PersonSummary, WriterConfig, db_check,
+    open_rw,
+};
 use uv_index::{DuplicateGroup, DuplicateOptions, SqliteVecIndex, find_duplicates};
 use uv_ingest::{
     FaceClusterOptions, IngestConfig, IngestOrchestrator, IngestProfile, IngestStats,
@@ -463,6 +466,12 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                         "eval build: {} mídias, {} consultas ({} negativas) em {} [seed={}]",
                         out.media, out.queries, out.negative_queries, out.set, out.seed
                     );
+                    if out.duplicates_collapsed > 0 {
+                        println!(
+                            "  {} duplicata(s) exata(s) substituída(s) pela canônica",
+                            out.duplicates_collapsed
+                        );
+                    }
                     println!(
                         "  revise {} e {} (F3.12) e rode `uv-cli eval freeze --set {}`",
                         out.draft_queries, out.labels, out.set
@@ -1463,6 +1472,38 @@ pub(crate) fn load_asset_rel_map(
     })
 }
 
+/// Evaluation-only rel map: exact duplicates resolve to the canonical's neutral file (F6.22.1).
+///
+/// The eval library is re-ingested from the neutral media, so it can discover exact duplicates
+/// even when the source library did not link them. Scoring must see one representative per group;
+/// otherwise a label for the canonical misses the duplicate's rel path (and vice versa).
+pub(crate) fn load_asset_rel_map_canonical(
+    index: &SqliteVecIndex,
+) -> Result<HashMap<AssetId, String>, UvError> {
+    index.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT id, rel_path FROM assets")
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, AssetId>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| UvError::Database(e.to_string()))?;
+        let mut rel_by_id = HashMap::new();
+        for row in rows {
+            let (id, rel) = row.map_err(|e| UvError::Database(e.to_string()))?;
+            rel_by_id.insert(id, rel);
+        }
+        let mut map = rel_by_id.clone();
+        for (duplicate, canonical) in AssetDuplicateRepo::canonical_map(conn)? {
+            if let Some(rel) = rel_by_id.get(&canonical) {
+                map.insert(duplicate, rel.clone());
+            }
+        }
+        Ok(map)
+    })
+}
+
 fn prepare_limited_root(
     root: &Path,
     limit: Option<usize>,
@@ -1773,4 +1814,70 @@ fn process_rss_mb() -> f64 {
         .parse::<f64>()
         .map(|kilobytes| kilobytes / 1024.0)
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_rel_map_resolves_duplicates_to_the_canonical() {
+        let dir = std::env::temp_dir().join(format!(
+            "uv-cli-rel-map-{}-{}",
+            std::process::id(),
+            uv_db::now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("library.db");
+        {
+            let conn = uv_db::open_rw(&db_path).expect("open db");
+            conn.execute(
+                "INSERT INTO volumes (id, label, kind, state) VALUES ('root:E:/x', 'x', 'fixed', 'online')",
+                [],
+            )
+            .expect("volume");
+            conn.execute(
+                "INSERT INTO assets
+                   (volume_id, rel_path, file_name, kind, size_bytes, mtime_ns, status,
+                    created_at, updated_at)
+                 VALUES ('root:E:/x', 'canonical.jpg', 'canonical.jpg', 'photo', 1, 1, 'ready', 1, 1),
+                        ('root:E:/x', 'copy.jpg', 'copy.jpg', 'photo', 1, 1, 'ready', 1, 1)",
+                [],
+            )
+            .expect("assets");
+            let canonical: i64 = conn
+                .query_row(
+                    "SELECT id FROM assets WHERE rel_path = 'canonical.jpg'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("canonical id");
+            let duplicate: i64 = conn
+                .query_row(
+                    "SELECT id FROM assets WHERE rel_path = 'copy.jpg'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("duplicate id");
+            conn.execute(
+                "INSERT INTO asset_duplicates (asset_id, canonical_id, created_at)
+                 VALUES (?1, ?2, 1)",
+                rusqlite::params![duplicate, canonical],
+            )
+            .expect("duplicate link");
+        }
+        let index = SqliteVecIndex::open(&db_path).expect("open index");
+        let map = load_asset_rel_map_canonical(&index).expect("rel map");
+        let mapped_to_canonical = map
+            .values()
+            .filter(|rel| rel.as_str() == "canonical.jpg")
+            .count();
+        assert_eq!(
+            mapped_to_canonical, 2,
+            "the canonical and its exact duplicate must share the canonical neutral file"
+        );
+        drop(index);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

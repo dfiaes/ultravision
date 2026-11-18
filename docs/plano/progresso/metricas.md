@@ -97,4 +97,6 @@ Comando: `uv-cli eval calibrate --set E:\avaliacao-uv --split <dev|test> --out .
 > calibração; só então promover `w.visual=0.6` se o ganho se mantiver.
 
 > **Decisão (2026-11-17):** F6.14 encerrado como medição real; defaults mantidos. F6.20/F6.22 são
-> melhorias futuras e não bloqueiam o instalador.
+> melhorias futuras e não bloqueiam o instalador. A próxima calibração usa bootstrap de IA +
+> feedback em uso; não repetir a revisão manual em massa. O F6.22.1 já remove cópias exatas do
+> `eval build`, então a próxima medição deve ser refeita.

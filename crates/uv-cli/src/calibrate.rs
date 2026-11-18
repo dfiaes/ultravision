@@ -20,7 +20,7 @@ use uv_ml::{BgeReranker, EmbeddingGemma2Embedder};
 use uv_search::SearchOrchestrator;
 
 use crate::cli::{CliSearchMode, EvalCalibrateArgs};
-use crate::commands::load_asset_rel_map;
+use crate::commands::load_asset_rel_map_canonical;
 use crate::eval_set::{
     EvalQuery, EvalSetQueryResult, EvalSetSummary, collect_model_ids, collect_ranked_queries,
     load_labels, load_manifest, load_queries, prepare_eval_library, score_ranked_queries,
@@ -159,7 +159,7 @@ pub fn run_eval_calibrate(args: &EvalCalibrateArgs) -> Result<CalibrationReport,
 
     let db_path = prepare_eval_library(set, &format!("calibrate-{split}"))?;
     let index = Arc::new(SqliteVecIndex::open(&db_path)?);
-    let rel_map = load_asset_rel_map(&index)?;
+    let rel_map = load_asset_rel_map_canonical(&index)?;
     let embedder = Arc::new(EmbeddingGemma2Embedder::default());
     let reranker = match args.mode {
         CliSearchMode::Deep => Some(Arc::new(BgeReranker::default()) as Arc<dyn Reranker>),

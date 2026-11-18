@@ -57,12 +57,17 @@ Ordem sugerida:
 
 1. **F6.22.1 (S):** `eval build`/`eval feedback export` passam a incluir a canônica quando uma
    cópia for sorteada e a normalizar o rótulo para o grupo canônico.
-2. **F6.22.2 (S):** resultado de busca carrega `canonical_id`/`duplicate_group`; a UI mostra
-   “ver cópias” e permite abrir a cópia escolhida.
+2. **F6.22.2 (S):** a UI resolve o grupo canônico via `UiSnapshot.duplicates` e mostra
+   “ver cópias” e permite abrir a cópia escolhida, sem duplicar resultados vetoriais.
 3. **F6.22.3 (M):** promoção automática quando a canônica estiver `Missing`/removida, com teste de
    concorrência e de reindexação.
 4. **F6.22.4 (M, opcional):** clonar frames/vetores para a cópia, apenas se a busca por cópia for
    um requisito real; nesse caso o dedup por grupo (E) é obrigatório.
+
+**Status (2026-11-17):** F6.22.1/F6.22.2 implementados — `eval build` colapsa a cópia para a
+canônica (`duplicates_collapsed`), `eval run`/`calibrate` resolvem o rel map para a canônica e a UI
+oferece “Ver cópias exatas” (menu de contexto/inspetor) + selo “N cópias”. F6.22.3/F6.22.4
+pendentes.
 
 Critérios de aceite:
 
@@ -111,6 +116,15 @@ O feedback do F6.20 deve produzir um dataset com:
 
 Com 757 rótulos atuais, o nível 0 é o único seguro. O nível 1 pode ser experimentado com
 validação cruzada, mas o ganho precisa ser grande para justificar.
+
+**Bootstrap com IA:** o dataset inicial pode usar pré-rótulos de IA para cobertura, sempre marcados
+`ai_prelabel`; eles nunca contam como humano. A primeira calibração com eles é provisória
+(`prelabels`). O dataset de treino só usa `source: human`; o feedback em uso (F6.20) é a fonte
+principal.
+
+**Aprendizado ativo:** a fila de revisão prioriza top 10 não rotulado, baixa confiança da IA e
+discordância com o feedback anterior; não revisar todos os pares. O objetivo é alguns minutos por
+sessão, não outra maratona de 757 perguntas.
 
 ### 2.4 Pipeline recomendado
 

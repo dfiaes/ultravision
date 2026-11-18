@@ -532,6 +532,28 @@ pub fn moment_jump_ts(moment: &Moment) -> Option<TsMs> {
     })
 }
 
+/// Exact-duplicate group of `asset`: the root canonical and every member, when there are copies.
+///
+/// The map is `duplicate -> canonical` (F6.12). A canonical with copies is found by looking for
+/// values equal to it; an unrelated asset returns `None`. Used by the "ver cópias" actions without
+/// duplicating the same content in the search results (F6.22.2).
+#[must_use]
+pub fn duplicate_group_members(
+    duplicates: &HashMap<AssetId, AssetId>,
+    asset: AssetId,
+) -> Option<(AssetId, Vec<AssetId>)> {
+    let canonical = duplicates.get(&asset).copied().unwrap_or(asset);
+    let mut members = vec![canonical];
+    for (duplicate, parent) in duplicates {
+        if *parent == canonical && *duplicate != canonical {
+            members.push(*duplicate);
+        }
+    }
+    members.sort_unstable();
+    members.dedup();
+    (members.len() > 1).then_some((canonical, members))
+}
+
 /// Best-effort image aspect ratio for cover cropping.
 ///
 /// Prefers the indexed `aspect_ratio`, falls back to width/height, and finally to 1.0 (square) so a
@@ -1007,6 +1029,7 @@ pub enum CardMenuAction {
     AddTag(TagId),
     RemoveTag(TagId),
     SearchSimilar,
+    ShowDuplicateGroup,
     RevealInExplorer,
     CopyPath,
     RemoveFromCatalog,
@@ -1040,6 +1063,7 @@ impl CardMenuAction {
             }),
             Self::Open
             | Self::SearchSimilar
+            | Self::ShowDuplicateGroup
             | Self::RevealInExplorer
             | Self::CopyPath
             | Self::RemoveFromCatalog => None,
@@ -3527,6 +3551,49 @@ impl UltraVisionGui {
         ))
     }
 
+    /// F6.22.2: opens the exact-duplicate group of `asset` in the Duplicatas view.
+    ///
+    /// Search results stay one per content (the canonical), so this is the explicit path to the
+    /// copies without flooding the top 10 with identical rows.
+    fn open_duplicate_group(&mut self, asset: AssetId) {
+        let Some((canonical, members)) = duplicate_group_members(&self.snapshot.duplicates, asset)
+        else {
+            self.notify(
+                NotificationSeverity::Info,
+                "Esta mídia não tem cópias exatas.",
+            );
+            return;
+        };
+        let group = self
+            .snapshot
+            .duplicate_groups
+            .iter()
+            .find(|group| group.is_exact && members.iter().all(|id| group.asset_ids.contains(id)))
+            .or_else(|| {
+                self.snapshot.duplicate_groups.iter().find(|group| {
+                    group.is_exact && group.asset_ids.iter().any(|id| members.contains(id))
+                })
+            })
+            .cloned();
+        if let Some(group) = group {
+            self.section = SidebarSection::Duplicates;
+            self.duplicate_compare = Some(group.signature.clone());
+            self.show_ignored_duplicates = true;
+            self.primary_selected = Some(canonical);
+            self.notify(
+                NotificationSeverity::Info,
+                format!("Mostrando {} cópias exatas.", members.len()),
+            );
+        } else {
+            self.selected_assets = members.iter().copied().collect();
+            self.primary_selected = Some(canonical);
+            self.notify(
+                NotificationSeverity::Info,
+                format!("{} cópias exatas selecionadas.", members.len()),
+            );
+        }
+    }
+
     /// DB-side filter pushed into the keyset page (F2.5).
     ///
     /// Only constraints the database evaluates exactly are pushed down: kinds, minimum rating,
@@ -5478,6 +5545,15 @@ impl UltraVisionGui {
                         )
                         .on_hover_text(hover);
                     }
+                    let duplicate_members =
+                        duplicate_group_members(&self.snapshot.duplicates, asset.id);
+                    if let Some((_, members)) = duplicate_members
+                        && ui
+                            .small_button(format!("Ver cópias exatas ({})", members.len()))
+                            .clicked()
+                    {
+                        self.open_duplicate_group(asset.id);
+                    }
                     if asset.preview_unavailable {
                         ui.label(
                             RichText::new("Sem preview: formato sem decodificador disponível")
@@ -6124,7 +6200,7 @@ impl UltraVisionGui {
         self.primary_selected = Some(asset.id);
     }
 
-    /// F6.13: small always-visible "Duplicata" badge with the canonical path on hover.
+    /// F6.13/F6.22.2: small always-visible badge for an exact duplicate or a canonical with copies.
     fn paint_duplicate_badge(
         &self,
         ui: &egui::Ui,
@@ -6132,7 +6208,22 @@ impl UltraVisionGui {
         asset: &CatalogAsset,
         theme: &ThemeTokens,
     ) {
-        let Some(hover) = self.duplicate_hover_text(asset) else {
+        let (label, hover) = if let Some(hover) = self.duplicate_hover_text(asset) {
+            ("Duplicata".to_owned(), hover)
+        } else if let Some((canonical, members)) =
+            duplicate_group_members(&self.snapshot.duplicates, asset.id)
+        {
+            if asset.id != canonical {
+                return;
+            }
+            (
+                format!("{} cópias", members.len()),
+                format!(
+                    "{} cópias exatas; abra o inspetor ou o menu de contexto para vê-las",
+                    members.len()
+                ),
+            )
+        } else {
             return;
         };
         let badge = egui::Rect::from_min_size(
@@ -6144,7 +6235,7 @@ impl UltraVisionGui {
         ui.painter().text(
             badge.center(),
             egui::Align2::CENTER_CENTER,
-            "👥 Duplicata",
+            label,
             egui::FontId::proportional(9.0),
             theme.colors.text,
         );
@@ -6708,6 +6799,14 @@ impl UltraVisionGui {
                     if ui.button("🔎 Buscar similares").clicked() {
                         action = Some(CardMenuAction::SearchSimilar);
                     }
+                    if let Some((_, members)) =
+                        duplicate_group_members(&self.snapshot.duplicates, asset.id)
+                        && ui
+                            .button(format!("Ver cópias exatas ({})", members.len()))
+                            .clicked()
+                    {
+                        action = Some(CardMenuAction::ShowDuplicateGroup);
+                    }
                     if ui.button("📁 Revelar no Explorer").clicked() {
                         action = Some(CardMenuAction::RevealInExplorer);
                     }
@@ -6751,6 +6850,7 @@ impl UltraVisionGui {
             CardMenuAction::AddTag(tag) => self.add_tag_many(vec![asset.id], tag),
             CardMenuAction::RemoveTag(tag) => self.remove_tag_many(vec![asset.id], tag),
             CardMenuAction::SearchSimilar => self.trigger_similar_search(asset),
+            CardMenuAction::ShowDuplicateGroup => self.open_duplicate_group(asset.id),
             CardMenuAction::RevealInExplorer => {
                 let _ = self.service.show_in_explorer(&asset.path);
                 self.notify(
@@ -11174,6 +11274,27 @@ mod tests {
         assert_eq!(format_file_size(1536), "1.5 KB");
         assert_eq!(format_file_size(1024 * 1024), "1.0 MB");
         assert_eq!(format_file_size(1024 * 1024 * 1024 * 3), "3.0 GB");
+    }
+
+    #[test]
+    fn duplicate_group_members_resolve_canonical_and_copies() {
+        let mut duplicates = HashMap::new();
+        duplicates.insert(2, 1);
+        duplicates.insert(3, 1);
+        duplicates.insert(9, 8);
+        assert_eq!(
+            duplicate_group_members(&duplicates, 1),
+            Some((1, vec![1, 2, 3]))
+        );
+        assert_eq!(
+            duplicate_group_members(&duplicates, 2),
+            Some((1, vec![1, 2, 3]))
+        );
+        assert_eq!(
+            duplicate_group_members(&duplicates, 8),
+            Some((8, vec![8, 9]))
+        );
+        assert_eq!(duplicate_group_members(&duplicates, 99), None);
     }
 
     #[test]

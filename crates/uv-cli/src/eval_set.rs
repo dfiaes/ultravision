@@ -29,7 +29,7 @@ use uv_ml::{BgeReranker, EmbeddingGemma2Embedder};
 use uv_search::SearchOrchestrator;
 
 use crate::cli::{CliSearchMode, EvalBuildArgs, EvalFreezeArgs, EvalRunArgs};
-use crate::commands::{ingest_directory_into_library, load_asset_rel_map};
+use crate::commands::{ingest_directory_into_library, load_asset_rel_map_canonical};
 use crate::fixtures::resolve_library_paths;
 use crate::import_json::load_catalog;
 use crate::metrics::LatencySummary;
@@ -137,6 +137,9 @@ pub struct EvalBuildOut {
     pub labels_draft: String,
     pub readme: String,
     pub skipped_missing: usize,
+    /// Exact duplicates replaced by their canonical before sampling (F6.22.1).
+    #[serde(default)]
+    pub duplicates_collapsed: usize,
     pub seed: u64,
 }
 
@@ -232,6 +235,8 @@ struct SourceAsset {
     duration_ms: Option<i64>,
     caption: Option<String>,
     tags: Vec<String>,
+    /// Root canonical when this row is an exact duplicate (F6.22.1).
+    canonical_id: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +258,12 @@ struct SplitQuota {
 /// Builds a neutral, deterministic evaluation set from a library.
 pub fn run_eval_build(args: &EvalBuildArgs) -> Result<EvalBuildOut, UvError> {
     let (source, skipped_missing) = load_library_source(&args.library, args.root.as_deref())?;
+    let (source, duplicates_collapsed) = collapse_exact_duplicates(source);
+    if duplicates_collapsed > 0 {
+        eprintln!(
+            "[uv-cli eval build] aviso: {duplicates_collapsed} duplicata(s) exata(s) substituída(s) pela canônica antes da amostragem"
+        );
+    }
     if source.is_empty() {
         return Err(invalid(format!(
             "nenhuma mídia pronta encontrada em {}",
@@ -389,6 +400,7 @@ pub fn run_eval_build(args: &EvalBuildArgs) -> Result<EvalBuildOut, UvError> {
         labels_draft: labels_draft_path.display().to_string(),
         readme: readme_path.display().to_string(),
         skipped_missing,
+        duplicates_collapsed,
         seed: args.seed,
     })
 }
@@ -487,7 +499,7 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
     let db_path = prepare_eval_library(set, split)?;
 
     let index = Arc::new(SqliteVecIndex::open(&db_path)?);
-    let rel_map = load_asset_rel_map(&index)?;
+    let rel_map = load_asset_rel_map_canonical(&index)?;
     let embedder = Arc::new(EmbeddingGemma2Embedder::default());
     let reranker = match args.mode {
         CliSearchMode::Deep => Some(Arc::new(BgeReranker::default()) as Arc<dyn Reranker>),
@@ -744,6 +756,31 @@ fn gain(grade: u8) -> f64 {
     (2_f64.powi(i32::from(grade)) - 1.0).max(0.0)
 }
 
+/// Replaces every exact duplicate with its canonical representative (F6.22.1).
+///
+/// The eval set measures content, not copies: if the canonical exists in the source, the duplicate
+/// is dropped before sampling so the frozen set has one neutral file per exact group. A duplicate
+/// whose canonical is missing stays, because dropping it would remove the only available media.
+fn collapse_exact_duplicates(assets: Vec<SourceAsset>) -> (Vec<SourceAsset>, usize) {
+    let ids: HashSet<i64> = assets.iter().map(|asset| asset.id).collect();
+    let mut seen = HashSet::new();
+    let mut kept = Vec::with_capacity(assets.len());
+    let mut collapsed = 0usize;
+    for asset in assets {
+        if let Some(canonical) = asset.canonical_id
+            && canonical != asset.id
+            && ids.contains(&canonical)
+        {
+            collapsed += 1;
+            continue;
+        }
+        if seen.insert(asset.id) {
+            kept.push(asset);
+        }
+    }
+    (kept, collapsed)
+}
+
 fn load_library_source(
     library: &Path,
     explicit_root: Option<&Path>,
@@ -851,6 +888,22 @@ fn load_db_source(
         }
     }
 
+    // F6.22.1: exact duplicates are represented by their canonical in the eval set.
+    let mut canonical_by_id: HashMap<i64, i64> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT asset_id, canonical_id FROM asset_duplicates")
+            .map_err(|error| UvError::Database(error.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|error| UvError::Database(error.to_string()))?;
+        for row in rows {
+            let (asset_id, canonical_id) =
+                row.map_err(|error| UvError::Database(error.to_string()))?;
+            canonical_by_id.insert(asset_id, canonical_id);
+        }
+    }
+
     let mut stmt = conn
         .prepare(
             "SELECT a.id, a.rel_path, a.kind, a.captured_at, a.width, a.height,
@@ -911,6 +964,7 @@ fn load_db_source(
             duration_ms,
             caption,
             tags: tags_by_asset.remove(&id).unwrap_or_default(),
+            canonical_id: canonical_by_id.get(&id).copied(),
         });
     }
     Ok((assets, skipped_missing))
@@ -978,6 +1032,7 @@ fn load_json_source(
             duration_ms: asset.duration_ms,
             caption: asset.ai_caption.clone(),
             tags,
+            canonical_id: None,
         });
     }
     Ok((assets, skipped_missing))
@@ -1903,6 +1958,7 @@ mod tests {
                 duration_ms: None,
                 caption: None,
                 tags: Vec::new(),
+                canonical_id: None,
             })
             .collect();
         let first = select_stratified(&assets, 4, 42);
@@ -1918,6 +1974,34 @@ mod tests {
         assert_eq!(paths(&first), paths(&second));
         assert_ne!(paths(&first), paths(&other));
         assert!(first.iter().any(|asset| asset.kind == "video"));
+    }
+
+    #[test]
+    fn exact_duplicates_collapse_to_the_canonical() {
+        let make = |id: i64, rel: &str, canonical_id: Option<i64>| SourceAsset {
+            id,
+            rel_path: rel.to_owned(),
+            abs_path: PathBuf::from(rel),
+            kind: "photo".to_owned(),
+            captured_at: None,
+            width: Some(10),
+            height: Some(10),
+            duration_ms: None,
+            caption: None,
+            tags: Vec::new(),
+            canonical_id,
+        };
+        let assets = vec![
+            make(1, "canonical.jpg", None),
+            make(2, "copy.jpg", Some(1)),
+            make(3, "orphan-copy.jpg", Some(99)),
+        ];
+        let (kept, collapsed) = collapse_exact_duplicates(assets);
+        assert_eq!(collapsed, 1);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|asset| asset.rel_path == "canonical.jpg"));
+        assert!(kept.iter().any(|asset| asset.rel_path == "orphan-copy.jpg"));
+        assert!(!kept.iter().any(|asset| asset.rel_path == "copy.jpg"));
     }
 
     #[test]

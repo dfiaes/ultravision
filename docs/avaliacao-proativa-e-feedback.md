@@ -39,6 +39,28 @@ Permitir que a avaliação aconteça **no fluxo normal de uso**:
 O feedback é local, auditável e reversível. Nenhum modelo é treinado online nem alterado sem uma
 rodada de avaliação.
 
+## 2.1 Estratégia: bootstrap com IA + feedback em uso
+
+A revisão manual em massa do conjunto congelado **não** é o formato principal. O conjunto inicial
+pode ser construído com pré-rótulos de IA (marcados `ai_prelabel`) e uma amostra pequena revisada
+por humano; a calibração real vem do feedback durante o uso.
+
+Fluxo:
+
+1. **Bootstrap:** `eval build` gera pré-rótulos; `eval freeze --accept-prelabels` e
+   `eval calibrate --allow-prelabels` produzem uma linha de base **provisória**, marcada
+   `prelabels`. Isso nunca é chamado de revisão humana.
+2. **Feedback em uso (F6.20):** o usuário marca relevante/irrelevante com um clique no inspetor ou
+   na grade; nota 0–3, termos e contexto são **opcionais**.
+3. **Fila ativa:** o app/CLI mostra apenas itens não rotulados do top 10, casos de baixa confiança
+   da IA e discordâncias entre IA e humano. Não pede para revisar centenas de pares.
+4. **Consolidação:** `eval feedback export` grava `labels.jsonl` com `source: human`; o conjunto é
+   refeito/congelado e a calibração roda de novo.
+5. **Promoção:** só muda default com ganho em dev e confirmação em test.
+
+O conjunto de 757 rótulos humanos de 2026-11-17 continua válido como linha de base; não é
+necessário repetir aquele formato de revisão em massa.
+
 ## 3. Não objetivos (v1)
 
 - Fine-tuning automático de SigLIP, Florence, tagger ou reranker a partir de cliques.
@@ -53,16 +75,16 @@ rodada de avaliação.
 
 Nova seção **“Avaliação / Feedback”**, abaixo de “Por que apareceu”:
 
-- botões `0`–`3` (mesma semântica da revisão) e atalhos `Alt+0..3` para não conflitar com a grade;
-- botão **“Irrelevante para esta busca”** (grava `grade = 0`, `verdict = irrelevant`);
-- botão **“Relevante”** (grava `grade >= 1` com o grau escolhido);
-- campo **“Termos que fariam sentido”** (chips, um por linha ou separados por vírgula);
-- campo **“Contexto”** (texto curto: o que a consulta queria e por que o resultado falhou);
+- ação principal: **Relevante** / **Irrelevante** com um clique (grava `grade >= 1` / `grade = 0`);
+- nota `0`–`3` **opcional** para quem quiser graduar, com atalhos `Alt+0..3`;
+- campo **“Termos que fariam sentido”** opcional (chips, um por linha ou separados por vírgula);
+- campo **“Contexto”** opcional (texto curto: o que a consulta queria e por que o resultado falhou);
 - indicador de proveniência: `humano`, consulta original, modo Fast/Deep e data;
 - **Desfazer** no toast/atalho `Ctrl+Z` para o último feedback.
 
 O feedback é por **(consulta normalizada, asset)**. Reavaliar o mesmo par atualiza o registro; o
-histórico fica em uma tabela de eventos, não é sobrescrito sem rastro.
+histórico fica em uma tabela de eventos, não é sobrescrito sem rastro. A nota, os termos e o
+contexto nunca são obrigatórios: o caminho de um clique deve bastar para o uso normal.
 
 ### 4.2 Lote
 
@@ -78,6 +100,18 @@ Na grade de resultados, com seleção múltipla:
 - selo discreto **“avaliado”** no card quando existe feedback humano para a consulta atual;
 - filtro opcional “não avaliados” para sessões de anotação;
 - o “por que apareceu” continua mostrando canal e score; o feedback não reescreve a explicação.
+
+### 4.4 Fila de revisão ativa
+
+A revisão não deve ser uma lista enorme de pares. A fila prioriza:
+
+1. resultados do **top 10** que ainda não têm rótulo humano;
+2. itens em que a IA ficou perto do limiar ou discordou do feedback anterior;
+3. consultas com **poucos** rótulos humanos;
+4. negativos difíceis (resultados que apareceram no top 10 e foram marcados irrelevantes).
+
+Itens fáceis com pré-rótulo de IA confiável não entram na fila até o usuário pedir “revisar tudo”.
+O objetivo é alguns minutos por sessão, não uma maratona de centenas de perguntas.
 
 ## 5. Modelo de dados
 

@@ -14,7 +14,7 @@
 | F3 — Qualidade de busca, tags e conteúdo | **concluída** | 13/13 |
 | F4 — Throughput de indexação | **concluída** (F4.9 aberta) | 11/12 |
 | F5 — UX e produto | **concluída** | 25/25 |
-| F6 — Backlog | backlog condicional (D11) | 6/22 implementados (F6.12–F6.17; F6.14 com medição real e defaults mantidos; F6.18/F6.19 pesquisados; F6.20–F6.22 planejados com gate de grill-me) |
+| F6 — Backlog | backlog condicional (D11) | 6/22 implementados + F6.22 fases 1-2 (F6.12–F6.17; F6.14 com medição real e defaults mantidos; F6.18/F6.19 pesquisados; F6.20/F6.21 planejados com gate de grill-me) |
 
 O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace) está verde.
 O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local` + hook de pré-push.
@@ -138,14 +138,18 @@ leases órfãos de um fechamento/crash, sem reiniciar o progresso (F5.25).
   52 consultas, 757 rótulos humanos). Dev: baseline Recall@10 0,0347 / MRR 0,0957 / nDCG@10 0,0353;
   `w.visual=0.6` 0,0372 / 0,0990 / 0,0374. Test confirmou `w.visual=0.6` (0,0300 / 0,0583 / 0,0249).
   Defaults **não** alterados: cobertura de rótulos e dominância de frames de vídeo ainda limitam a
-  medição. F6.20/F6.22 ficam como melhorias futuras, não bloqueiam o instalador.
+  medição. F6.20/F6.22 ficam como melhorias futuras, não bloqueiam o instalador. A próxima
+  calibração usa bootstrap de IA + feedback em uso (F6.20), não outra revisão manual em massa.
 - **F6.15/F6.16/F6.17 — implementados (validação visual pendente):** largura/scroll do inspetor,
   margem/colunas da grade e chips de evidência no card.
 - **F6.18/F6.19 — pesquisados; desenho registrado:** busca por região e refino adulto. F6.19 tem
   alternativas de detector (NudeNet opcional/AGPL vs Grounding DINO/Florence-2) e exige avaliação
   humana antes de default.
-- **F6.20/F6.21/F6.22 — planejados, com gate de grill-me:** feedback no inspetor, aprendizado
-  ativo/fine-tuning opcional e resolução de duplicata de vídeo na busca/avaliação. Ver
+- **F6.20/F6.21 — planejados; F6.22 fases 1-2 implementadas:** feedback no inspetor,
+  aprendizado ativo/fine-tuning opcional e resolução de duplicata de vídeo na busca/avaliação.
+  O F6.22 já colapsa duplicatas no `eval build`, resolve o rel map para a canônica e oferece
+  “Ver cópias exatas” na UI; fases 3-4 (promoção/clonagem) pendentes. O F6.20 adota feedback de
+  um clique + fila ativa; pré-rótulos de IA são bootstrap provisório, não revisão humana. Ver
   [`duplicatas-video-finetuning-adulto.md`](duplicatas-video-finetuning-adulto.md) e
   [`avaliacao-proativa-e-feedback.md`](avaliacao-proativa-e-feedback.md).
 

@@ -8,6 +8,10 @@
 > dev/test está em [`plano/progresso/metricas.md`](plano/progresso/metricas.md). Os números ainda
 > são limitados pela cobertura de rótulos e pela dominância de frames de vídeo; não promova
 > defaults antes de F6.20/F6.22.
+>
+> **Formato futuro:** este guia descreve o conjunto inicial (revisão em massa). A partir de F6.20,
+> a avaliação principal é o feedback em uso (um clique), com fila ativa; não é necessário repetir
+> a revisão de 757 pares. Pré-rótulos de IA são bootstrap provisório, não revisão humana.
 
 ## 0. Pré-requisitos
 
