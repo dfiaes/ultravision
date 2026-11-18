@@ -300,6 +300,49 @@ pub enum EvalCommand {
     Run(EvalRunArgs),
     /// Sweep RRF weights and diversity thresholds against a frozen, human-labeled set (F6.14).
     Calibrate(EvalCalibrateArgs),
+    /// Inspect or export the human feedback captured in the app (F6.20).
+    Feedback(EvalFeedbackArgs),
+}
+
+/// `uv-cli eval feedback ...` (F6.20).
+#[derive(Debug, Args)]
+pub struct EvalFeedbackArgs {
+    #[command(subcommand)]
+    pub action: EvalFeedbackCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EvalFeedbackCommand {
+    /// Count feedback by query and verdict.
+    Stats(EvalFeedbackStatsArgs),
+    /// Merge human feedback into a set's `labels.jsonl`.
+    Export(EvalFeedbackExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EvalFeedbackStatsArgs {
+    /// Library directory or `library.db` with the `eval_feedback` table.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Print the report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct EvalFeedbackExportArgs {
+    /// Library directory or `library.db` with the `eval_feedback` table.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Evaluation set directory produced by `eval build` (not frozen).
+    #[arg(long, value_name = "DIR")]
+    pub set: PathBuf,
+    /// Only export feedback for this split.
+    #[arg(long, value_enum)]
+    pub split: Option<EvalSplit>,
+    /// Print the export report as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

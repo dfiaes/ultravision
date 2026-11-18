@@ -14,7 +14,7 @@
 | F3 | Qualidade de busca, tags e conteúdo sem censura | concluída | 13 | 13 |
 | F4 | Throughput de indexação | concluída (F4.9 aberta) | 12 | 11 |
 | F5 | UX e produto | concluída | 25 | 25 |
-| F6 | Backlog | em andamento (6 implementados + F6.20/F6.22 fases 1-2; F6.14 medido com defaults mantidos; F6.18/F6.19 pesquisados; F6.21 planejado com gate de grill-me) | 22 | 6 |
+| F6 | Backlog | em andamento (6 implementados + F6.20 fases 1-4 + F6.22 fases 1-2; F6.14 medido com defaults mantidos; F6.18/F6.19 pesquisados; F6.21 planejado com gate de grill-me) | 22 | 6 |
 
 Atualizar a contagem sempre que uma tarefa mudar de estado. Uma fase só fecha quando o critério de saída do plano for medido e registrado em `metricas.md`.
 

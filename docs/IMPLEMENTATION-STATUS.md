@@ -14,7 +14,7 @@
 | F3 — Qualidade de busca, tags e conteúdo | **concluída** | 13/13 |
 | F4 — Throughput de indexação | **concluída** (F4.9 aberta) | 11/12 |
 | F5 — UX e produto | **concluída** | 25/25 |
-| F6 — Backlog | backlog condicional (D11) | 6/22 implementados + F6.20/F6.22 fases 1-2 (F6.12–F6.17; F6.14 com medição real e defaults mantidos; F6.18/F6.19 pesquisados; F6.21 planejado com gate de grill-me) |
+| F6 — Backlog | backlog condicional (D11) | 6/22 implementados + F6.20 fases 1-4 + F6.22 fases 1-2 (F6.12–F6.17; F6.14 com medição real e defaults mantidos; F6.18/F6.19 pesquisados; F6.21 planejado com gate de grill-me) |
 
 O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace) está verde.
 O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local` + hook de pré-push.
@@ -145,14 +145,16 @@ leases órfãos de um fechamento/crash, sem reiniciar o progresso (F5.25).
 - **F6.18/F6.19 — pesquisados; desenho registrado:** busca por região e refino adulto. F6.19 tem
   alternativas de detector (NudeNet opcional/AGPL vs Grounding DINO/Florence-2) e exige avaliação
   humana antes de default.
-- **F6.20 fases 1-2 / F6.22 fases 1-2 implementadas; F6.21 planejado:** feedback no inspetor,
+- **F6.20 fases 1-4 / F6.22 fases 1-2 implementadas; F6.21 planejado:** feedback no inspetor,
   aprendizado ativo/fine-tuning opcional e resolução de duplicata de vídeo na busca/avaliação.
-  O F6.20 já tem migração 0008 + `EvalFeedbackRepo`, comandos Set/Delete/Load e seção de um clique
-  no inspetor (nota/termos/contexto opcionais, desfazer e recarga por consulta); faltam lote,
-  selo/filtro e export/stats. O F6.22 já colapsa duplicatas no `eval build`, resolve o rel map para
-  a canônica e oferece “Ver cópias exatas” na UI; fases 3-4 (promoção/clonagem) pendentes. O F6.20
-  adota feedback de um clique + fila ativa; pré-rótulos de IA são bootstrap provisório, não revisão
-  humana. Ver [`duplicatas-video-finetuning-adulto.md`](duplicatas-video-finetuning-adulto.md) e
+  O F6.20 já tem migração 0008 + `EvalFeedbackRepo`, comandos Set/Delete/Load/Batch, seção de um
+  clique no inspetor (detalhes opcionais, desfazer e recarga por consulta), lote na grade, selo ✓,
+  filtro “Não avaliados” e `eval feedback stats/export` com merge em `labels.jsonl` (`source:
+  human`, frozen recusado); faltam fases 5-6 (expansão/re-rank opt-in e docs de privacidade). O
+  F6.22 já colapsa duplicatas no `eval build`, resolve o rel map para a canônica e oferece “Ver
+  cópias exatas” na UI; fases 3-4 (promoção/clonagem) pendentes. O F6.20 adota feedback de um
+  clique + fila ativa; pré-rótulos de IA são bootstrap provisório, não revisão humana. Ver
+  [`duplicatas-video-finetuning-adulto.md`](duplicatas-video-finetuning-adulto.md) e
   [`avaliacao-proativa-e-feedback.md`](avaliacao-proativa-e-feedback.md).
 
 ## Medições relevantes

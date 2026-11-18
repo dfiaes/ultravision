@@ -31,9 +31,10 @@ use crate::calibrate::{render_calibration_table, run_eval_calibrate};
 use crate::cli::{
     BenchAppArgs, BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs,
     Cli, CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
-    EvalCommand, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
+    EvalCommand, EvalFeedbackCommand, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
 use crate::eval_set::{run_eval_build, run_eval_freeze, run_eval_set};
+use crate::feedback::{run_eval_feedback_export, run_eval_feedback_stats};
 use crate::fixtures::{
     ensure_photos_fixture, ensure_queries_and_golden, load_labeled_queries, resolve_library_paths,
 };
@@ -546,6 +547,44 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     println!("\nJSON: {}\nTabela: {}", out.report_path, out.table_path);
                 }
             }
+            Some(EvalCommand::Feedback(feedback_args)) => match feedback_args.action {
+                EvalFeedbackCommand::Stats(stats_args) => {
+                    let out = run_eval_feedback_stats(&stats_args)?;
+                    if stats_args.json {
+                        print_json_pretty(&out)?;
+                    } else {
+                        println!(
+                            "eval feedback stats: {} julgamento(s), {} consulta(s), {} mídia(s) [relevantes={}, irrelevantes={}, com nota={}, termos={}, contexto={}] em {}",
+                            out.total,
+                            out.queries,
+                            out.assets,
+                            out.relevant,
+                            out.irrelevant,
+                            out.graded,
+                            out.with_terms,
+                            out.with_context,
+                            out.library_db
+                        );
+                    }
+                }
+                EvalFeedbackCommand::Export(export_args) => {
+                    let out = run_eval_feedback_export(&export_args)?;
+                    if export_args.json {
+                        print_json_pretty(&out)?;
+                    } else {
+                        println!(
+                            "eval feedback export: {} rótulo(s) em {} [novos={}, atualizados={}, inalterados={}; sem consulta={}, sem mídia={}]",
+                            out.written,
+                            out.labels,
+                            out.new,
+                            out.updated,
+                            out.unchanged,
+                            out.skipped_no_query,
+                            out.skipped_no_media
+                        );
+                    }
+                }
+            },
             None => {
                 let out = run_eval(&args)?;
                 if args.json {

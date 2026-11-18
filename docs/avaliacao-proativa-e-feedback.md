@@ -8,10 +8,11 @@
 > grill-me estão em [`duplicatas-video-finetuning-adulto.md`](duplicatas-video-finetuning-adulto.md).
 > Nenhuma implementação começa sem esse grill-me.
 >
-> **Status 2026-11-17:** fases 1–2 implementadas — migração 0008 (`eval_feedback`), repositório,
-> comandos Set/Delete/Load e seção no inspetor com Relevante/Irrelevante em um clique, nota/termos/
-> contexto opcionais e desfazer. Fases 3–6 (lote, selo/filtro, export/stats, expansão opt-in)
-> pendentes.
+> **Status 2026-11-18:** fases 1–4 implementadas — migração 0008 (`eval_feedback`), repositório,
+> comandos Set/Delete/Load/Batch, seção no inspetor com um clique, detalhes opcionais e desfazer,
+> lote na grade com selo ✓/filtro “Não avaliados” e `eval feedback stats/export` com merge em
+> `labels.jsonl` (`source: human`; frozen recusado). Fases 5–6 (expansão/re-rank opt-in e docs de
+> privacidade) pendentes.
 
 ## 1. Problema
 
@@ -117,6 +118,35 @@ A revisão não deve ser uma lista enorme de pares. A fila prioriza:
 
 Itens fáceis com pré-rótulo de IA confiável não entram na fila até o usuário pedir “revisar tudo”.
 O objetivo é alguns minutos por sessão, não uma maratona de centenas de perguntas.
+
+### 4.5 Como usar (passo a passo)
+
+O feedback é sempre **por mídia + consulta atual**, nunca global:
+
+1. Faça uma busca e selecione uma mídia na grade.
+2. No inspetor, seção **“Avaliação desta mídia”**, clique em **Relevante** ou **Irrelevante**.
+   O toast confirma o nome da mídia; o selo ✓ aparece antes do nome dela.
+3. Para detalhar, abra **“Detalhes opcionais”**, escolha a nota 0–3 e preencha termos/contexto.
+   O botão **“Salvar detalhes desta mídia”** só aparece quando há alteração.
+4. **Remover avaliação** apaga o julgamento daquela mídia; **Desfazer** restaura a ação anterior.
+5. Para várias mídias, selecione 2+ na grade e use **Relevante/Irrelevante** na barra de lote;
+   **Desfazer avaliação** reverte o lote.
+6. O filtro **“Não avaliados”** (barra superior) esconde o que já recebeu feedback nesta consulta.
+7. Nada muda no ranking automaticamente. O feedback fica local no `library.db`.
+
+Para exportar e calibrar:
+
+```powershell
+uv-cli eval feedback stats --library "$env:LOCALAPPDATA\UltraVision\libraries\default"
+
+# a cópia do conjunto precisa ter queries.jsonl e NÃO pode estar congelada
+uv-cli eval feedback export --library "$env:LOCALAPPDATA\UltraVision\libraries\default" --set "E:\avaliacao-uv-copia"
+uv-cli eval freeze --set "E:\avaliacao-uv-copia"
+uv-cli eval calibrate --set "E:\avaliacao-uv-copia" --split dev --out "E:\avaliacao-uv-copia\calibracao.json"
+```
+
+O export grava `labels.jsonl` com `source: "human"`; rótulos humanos existentes vencem
+pré-rótulos de IA. Conjunto congelado é recusado: copie e exporte para a cópia.
 
 ## 5. Modelo de dados
 

@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::params;
 use serde_json::{Value, json};
 use uv_cli::{
-    CliProfile, CliSearchMode, EvalBuildArgs, EvalCalibrateArgs, EvalFreezeArgs, EvalRunArgs,
-    EvalSplit, IndexArgs, ensure_photos_fixture, run_eval_build, run_eval_calibrate,
-    run_eval_freeze, run_eval_set, run_index,
+    CliProfile, CliSearchMode, EvalBuildArgs, EvalCalibrateArgs, EvalFeedbackExportArgs,
+    EvalFeedbackStatsArgs, EvalFreezeArgs, EvalRunArgs, EvalSplit, IndexArgs,
+    ensure_photos_fixture, run_eval_build, run_eval_calibrate, run_eval_feedback_export,
+    run_eval_feedback_stats, run_eval_freeze, run_eval_set, run_index,
 };
+use uv_db::{EvalFeedbackRepo, NewEvalFeedback};
+use uv_search::normalize_ptbr;
 
 struct TempDirGuard(PathBuf);
 
@@ -645,4 +648,119 @@ fn eval_calibrate_needs_frozen_human_labels_and_is_deterministic() {
     assert!(!prelabel_report.human_reviewed);
     assert!(prelabel_report.prelabel_count > 0);
     assert!(prelabel_report.runs.iter().all(|run| run.id == "baseline"));
+}
+
+#[test]
+fn feedback_stats_and_export_merge_human_labels() {
+    let tmp = TempDirGuard::new("feedback-export");
+    let library = make_library(tmp.path());
+    let set = build_set(tmp.path(), &library, "set-feedback");
+    write_reviewed_queries(&set);
+
+    let drafts = draft_queries(&set);
+    let draft = drafts
+        .iter()
+        .find(|draft| {
+            !draft["negative"].as_bool().unwrap()
+                && !draft["relevance"].as_object().unwrap().is_empty()
+        })
+        .expect("a positive draft with AI evidence");
+    let query_id = draft["id"].as_str().unwrap().to_owned();
+    let query_text = draft["query"].as_str().unwrap().to_owned();
+    let neutral = draft["relevance"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(set.join("manifest.json")).unwrap()).unwrap();
+    let rel_path = manifest["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["neutral"].as_str() == Some(neutral.as_str()))
+        .unwrap()["rel_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (db_path, _) = uv_cli::resolve_library_paths(&library);
+    let conn = uv_db::open_rw(&db_path).unwrap();
+    let asset_id: i64 = conn
+        .query_row(
+            "SELECT id FROM assets WHERE rel_path = ?1",
+            params![rel_path],
+            |row| row.get(0),
+        )
+        .unwrap();
+    EvalFeedbackRepo::upsert(
+        &conn,
+        &NewEvalFeedback {
+            query_norm: normalize_ptbr(&query_text),
+            query_text: query_text.clone(),
+            asset_id,
+            grade: Some(2),
+            verdict: "graded".to_owned(),
+            terms_json: None,
+            context: Some("teste".to_owned()),
+            search_mode: Some("fast".to_owned()),
+            model_ids_json: None,
+            now_ms: uv_db::now_unix_ms(),
+        },
+    )
+    .unwrap();
+    drop(conn);
+
+    let stats = run_eval_feedback_stats(&EvalFeedbackStatsArgs {
+        library: library.clone(),
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(stats.total, 1);
+    assert_eq!(stats.graded, 1);
+    assert_eq!(stats.with_context, 1);
+
+    let out = run_eval_feedback_export(&EvalFeedbackExportArgs {
+        library: library.clone(),
+        set: set.clone(),
+        split: None,
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(out.total_feedback, 1);
+    assert_eq!(out.new, 1);
+    assert!(out.written >= 1);
+    let labels = read_jsonl(&set.join("labels.jsonl"));
+    let label = labels
+        .iter()
+        .find(|label| {
+            label["query_id"].as_str() == Some(query_id.as_str())
+                && label["media"].as_str() == Some(neutral.as_str())
+        })
+        .expect("exported human label");
+    assert_eq!(label["grade"].as_u64(), Some(2));
+    assert_eq!(label["source"], "human");
+
+    let again = run_eval_feedback_export(&EvalFeedbackExportArgs {
+        library: library.clone(),
+        set: set.clone(),
+        split: None,
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(again.unchanged, 1);
+    assert_eq!(again.new, 0);
+    assert_eq!(read_jsonl(&set.join("labels.jsonl")).len(), labels.len());
+
+    fs::write(set.join("frozen.json"), "{}").unwrap();
+    let err = run_eval_feedback_export(&EvalFeedbackExportArgs {
+        library,
+        set: set.clone(),
+        split: None,
+        json: true,
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("congelado"), "{err}");
 }

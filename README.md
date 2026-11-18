@@ -15,7 +15,7 @@ Aplicativo desktop local-first, privado e rápido em Rust para catalogar, organi
 - **Fase 3 (qualidade de busca/tags): concluída** — 13/13, SigLIP calibrado, tagger aberto sem censura, legenda Florence-2 real, RRF por canal, vídeo/keyframes, score adulto, rostos e reindexação. Conjunto real de avaliação construído, revisado e congelado em 2026-11-17 (200 mídias, 52 consultas, 757 rótulos humanos).
 - **Fase 4 (throughput): concluída** — 11/12 (F4.9 aberta para recuperar a taxa de ingestão), pipeline por estágios com backpressure, passo rápido, um FFmpeg por vídeo, provider real por modelo, watcher incremental, progresso/ETA, retomada e orçamento de VRAM.
 - **Fase 5 (UX): concluída** — 25/25, tema, grade cover, teclado, menus/lote, notificações/desfazer, evidências, facetas, XMP, similares, visualizador, áudio real, pessoas/duplicatas/pastas, cabeçalho e onboarding.
-- **Fase 6:** backlog condicional (D11). F6.12–F6.17 implementados; F6.14 medido com defaults mantidos; F6.18/F6.19 pesquisados; F6.20/F6.22 fases 1-2 implementadas e F6.21 planejado. Gate local `cargo xtask ci`; CI remoto adiado para F6.11.
+- **Fase 6:** backlog condicional (D11). F6.12–F6.17 implementados; F6.14 medido com defaults mantidos; F6.18/F6.19 pesquisados; F6.20 fases 1-4 e F6.22 fases 1-2 implementadas e F6.21 planejado. Gate local `cargo xtask ci`; CI remoto adiado para F6.11.
 
 ## Arquitetura
 
@@ -32,7 +32,7 @@ O workspace usa `edition = "2024"` e separa domínio puro, persistência, mídia
 | `uv-search` | Normalizador PT-BR, parser determinístico sem censura, BM25/IDF, fusão multimodal e `Moment`/`Evidence`. |
 | `uv-platform` | Único crate com `#[cfg(windows)]`: volumes, watcher, instância única, processo/DLL e integração com o shell. |
 | `uv-app` | App `eframe`/`egui` + `AppService` assíncrono (`flume`), grade, inspetor, visualizador, player, pessoas, duplicatas e configurações. |
-| `uv-cli` | CLI headless: `setup`, `db check/backup/restore`, `index`, `search`, `duplicates`, `people`, `import-json`, `export-json`, `bench` e `eval build/freeze/run/calibrate`. |
+| `uv-cli` | CLI headless: `setup`, `db check/backup/restore`, `index`, `search`, `duplicates`, `people`, `import-json`, `export-json`, `bench` e `eval build/freeze/run/calibrate/feedback`. |
 | `xtask` | `ci`, `ci-local`, `models pin`, `fixtures` e checagens de arquitetura. |
 
 ## Integridade de dados e proveniência
