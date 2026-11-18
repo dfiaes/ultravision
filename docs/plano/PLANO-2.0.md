@@ -167,12 +167,16 @@ Regra de decisão para qualquer mudança de representação do item, `k` de cand
 
 | Regra | Valor |
 |---|---|
-| Perda máxima aceitável de nDCG@10 para dobrar o throughput | **1 pp** |
+| Perda máxima aceitável de nDCG@10 para dobrar o throughput | **1 pp** (default) |
+| Perda máxima em modo throughput opt-in (≥ 8×) | **2 pp**, com IC 95% e ADR; nunca default |
 | Ganho mínimo para justificar representação/candidatos mais caros | **1 pp** de nDCG@10 com IC 95% que não cruze zero |
-| Teto de tokens por item no rerank | 512 (padrão) · 150 se UV2-93 passar |
+| Teto de tokens por item no rerank | 512 (padrão) · 150 ou embedding única se UV2-93 passar |
 | Candidatos por consulta | top-100 fora do rerank · top-50 no rerank · reduzir se UV2-92 empatar |
+| Retrieval recall (candidate recall@100) | ≥ 0,90 antes de culpar o ranking; medir em UV2-07/UV2-92 |
 
 Toda comparação é **pareada** no mesmo conjunto congelado, com bootstrap; número sem IC não fecha gate e não muda default.
+
+O ranking só reranqueia o que a recuperação trouxe. Se o `candidate recall@100` estiver baixo, o investimento é em cobertura/query/ANN, não em cross-encoder. A decisão segue a lição do LinkedIn (QCon AI 2026): a representação ideal é a **menor que ainda entrega a qualidade aceitável**, gerada offline e apenas lida no caminho online; o ranker pequeno (classe 400–600M) decide a ordem.
 
 ---
 
@@ -275,7 +279,7 @@ Toda tarefa tem: entrega, dependências, comando de aceite e evidência.
 | UV2-04 | `eval audit` | cobertura por asset/estágio + determinísticos + compactos | comando retorna exit 0 e matriz completa | `evidence/UV2-04.md` |
 | UV2-05 | `eval explain` | top-20 com contribuição por canal | inspeção de 20 consultas registrada | `evidence/UV2-05.md` |
 | UV2-06 | Conjunto v2 | 500 consultas, 3–5k julgamentos, pooling, 0–3, CI | `frozen.json` com hash e `label_count` | `evidence/UV2-06.md` |
-| UV2-07 | Métricas v2 | Recall@20, nDCG@10, MRR, MAP, bootstrap, por classe | relatório compara com baseline e mostra CI | `evidence/UV2-07.md` |
+| UV2-07 | Métricas v2 | Recall@20, nDCG@10, MRR, MAP, `candidate recall@100` (retrieval), bootstrap, por classe | relatório compara com baseline e mostra CI | `evidence/UV2-07.md` |
 | UV2-08 | Gate dourado no CI | 100 consultas com top-10 esperado | CI falha em regressão > 2% | `evidence/UV2-08.md` |
 | UV2-09 | `xtask plan-check` | valida IDs/status/evidências/gates | `cargo xtask plan-check` verde | `evidence/UV2-09.md` |
 
@@ -499,8 +503,8 @@ cargo xtask plan-check
 |---|---|---|---|---|
 | UV2-90 | Rerank decisivo | o score do cross-encoder passa a **ordenar** os candidatos reranqueados; o bônus aditivo `score * 0.25` sai do caminho | `eval compare` deep × fast: nDCG@10 ≥ +3 pp e nenhuma classe piora > 1 pp; teste prova que o score BGE define a ordem; p95 Deep ≤ 250 ms | `evidence/UV2-90.md` |
 | UV2-91 | Evidência com orçamento e ordem por relevância | `build_rerank_doc` ordena trechos por sobreposição com a consulta e trunca **por canal** dentro de 512 tokens, em vez de cortar o fim do documento | fixture de vídeo com 32 keyframes: o trecho que casa com a consulta entra no orçamento; nDCG não cai; relatório de tokens por canal anexado | `evidence/UV2-91.md` |
-| UV2-92 | Fronteira qualidade × throughput | subcomando `eval frontier` + `docs/benchmarks/rerank-frontier.md`: {top-20, 50, 100} × {texto completo, compacto} × itens/s | tabela com nDCG@10 e IC 95% pareado por configuração; regras da §3.5 aplicadas; comando reproduzível | `evidence/UV2-92.md` |
-| UV2-93 | Representação compacta do item (condicional a UV2-92) | `rerank_text` ≤ 150 tokens por asset, gerado na ingestão, com hash de proveniência e coluna no schema 9 | ≥ 8× itens/s com perda ≤ 2 pp de nDCG@10; reindexação idempotente; descartada sem custo se UV2-92 não mostrar ganho | `evidence/UV2-93.md` |
+| UV2-92 | Fronteira qualidade × throughput | subcomando `eval frontier` + `docs/benchmarks/rerank-frontier.md`: {top-20, 50, 100} × {texto completo, resumo 150 tokens, embedding única} × itens/s | tabela com nDCG@10 e IC 95% pareado por configuração; regras da §3.5 aplicadas; comando reproduzível | `evidence/UV2-92.md` |
+| UV2-93 | Representação compacta do item (condicional a UV2-92) | resumo de 150 tokens **ou** embedding única por asset, escolhido em UV2-92, gerado na ingestão, com hash de proveniência e coluna no schema 9 | ≥ 8× itens/s em modo throughput opt-in com perda dentro da §3.5 (1 pp/2× default; até 2 pp/8× com IC e ADR); reindexação idempotente; descarte com evidência/ADR | `evidence/UV2-93.md` |
 | UV2-94 | Batching por comprimento | `score_batch_onnx` ordena por tokens antes do batch e restaura a ordem de saída | scores idênticos (ε ≤ 1e-6) ao batch atual; ≥ 1,5× itens/s; p95 do Deep não piora | `evidence/UV2-94.md` |
 
 **Gate G2 (continuação) — Ranqueamento por evidência**
@@ -614,6 +618,7 @@ Uma tarefa só é `feito` quando **todos** os itens abaixo forem verdadeiros:
 | D39 | Gates com duas chaves e evidência | impede fechamento narrativo |
 | D40 | O score do cross-encoder define a ordem entre candidatos reranqueados | pagar inferência de rerank para um bônus aditivo é custo sem retorno |
 | D41 | Representação do item e `k` de candidatos são parâmetros de fronteira (§3.5), não defaults | medir custo × qualidade antes de fixar qualquer valor |
+| D42 | Retrieval-first: `candidate recall@100` ≥ 0,90 antes de investir em rerank; ranker padrão na classe 400–600M; compressão offline (resumo/embedding) antes de capacity planning; sem ranker 7B default | lição LinkedIn/QCon AI 2026: a menor representação que preserva a qualidade e um ranker destilado vencem o modelo gigante; o gargalo atual do UV é cobertura/query, não o tamanho do ranker |
 
 ### 10.2 Riscos e mitigação
 

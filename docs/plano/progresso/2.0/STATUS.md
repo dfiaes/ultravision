@@ -30,8 +30,18 @@
 | UV2-90 — Rerank decisivo | `PENDENTE` | — | Depende de UV2-03 + UV2-22 + G1 `PASS`; remove o bônus `score * 0.25` |
 | UV2-91 — Evidência com orçamento e ordem | `PENDENTE` | — | Depende de UV2-90; `build_rerank_doc` + corte por canal |
 | UV2-92 — Fronteira qualidade × throughput | `PENDENTE` | — | Depende de UV2-06 (500 consultas) + UV2-07 (`eval compare`) + UV2-91; cria `eval frontier` e aplica a §3.5 |
-| UV2-93 — Representação compacta (condicional) | `PENDENTE` | — | Só entra se UV2-92 mostrar ganho; schema 9 (`rerank_text`); decisão 1 pp vs 2 pp pendente |
-| UV2-94 — Batching por comprimento | `PENDENTE` | — | Depende de UV2-92 (não de UV2-93); paridade de score ε ≤ 1e-6 |
+| UV2-93 — Representação compacta (condicional) | `PENDENTE` | — | Só entra se UV2-92 mostrar ganho; resumo 150 ou embedding única; schema 9; regra tiered: 1 pp/2× default, até 2 pp/8× opt-in com IC/ADR |
+| UV2-94 — Batching por comprimento | `PENDENTE` | — | Depende de UV2-92 (não de UV2-93); não bloqueia G2; paridade de score ε ≤ 1e-6 |
+
+## Decisão estratégica — retrieval-first (2026-11-18)
+
+Adotada a lição do LinkedIn/QCon AI 2026: o pipeline é **query understanding → retrieval (recall) → ranking (precisão)**. O ranker não compensa o que a recuperação não trouxe. Portanto:
+
+- **Não adicionar ranker 7B**; o BGE-reranker-v2-m3 (568M) é o ranker padrão. Um ranker 400–600M destilado só entra se ganhar no conjunto congelado.
+- **Cobertura e query primeiro:** `candidate recall@100` ≥ 0,90 e cobertura ≥95% antes de WS-8.
+- **Compressão offline:** resumo de 150 tokens **ou** embedding única, gerada na ingestão; medir a fronteira antes de mudar default.
+- **Regra tiered:** 1 pp de nDCG para 2× no default; até 2 pp para ≥8× apenas em modo throughput opt-in, com IC 95% e ADR.
+- **UV2-94 não é gate:** batching entra depois de G2 se o p95 Deep estiver no limite.
 
 ## O que foi provado nesta rodada
 
@@ -48,7 +58,8 @@
 
 ## O que NÃO foi provado
 
-- **Gate dourado**: 100 consultas com top-10 esperado não estão no CI (UV2-08).
+- **Perfil Full:** o G0 foi medido com `M0Default` (caption 0%, OCR/faces 0%). Falta rodar o mesmo conjunto com `Full` para separar “qualidade do produto” de “qualidade do perfil reduzido”.
+- **Candidate recall@100:** não medido; sem ele não se sabe se o gargalo é retrieval/cobertura ou ranking.
 - **Qualidade G1**: Recall@10 8,5% está longe de 0,55; a cobertura (caption 0%, tags 52%, OCR/ASR 5,5%, faces 0%) é o gargalo.
 - **Paridade com ONNX real/CUDA e Deep**: o teste app×eval é hermético/determinístico; falta um `real_*` com injeção do manager no `AppService`.
 - **`eval compare`/métricas v2**: ainda não existem (UV2-07).
@@ -56,10 +67,11 @@
 
 ## Próximos passos (ordem)
 
-1. Implementar UV2-08 (gate dourado de 100 consultas no CI) e fechar G0.
-2. Iniciar G1: UV2-14/15 (caption PT-BR + cobertura ≥95% de caption/tags/OCR/ASR/faces).
-3. UV2-16/17 (FTS PT-BR + query understanding) e UV2-20/21 (pesos por classe + LTR).
-4. Reexecutar `eval run` e comparar com o baseline G0 de 8,5%.
+1. Fechar G0 com a assinatura do revisor.
+2. Rodar `eval run --profile full` no mesmo conjunto e medir cobertura + `candidate recall@100`; diagnosticar os `skipped`.
+3. UV2-06/07: 200–500 consultas PT-BR naturais, `eval compare` e métricas de retrieval (não usar as 11 consultas atuais para decidir).
+4. UV2-14/15: caption PT-BR + cobertura ≥95%; reindexar com o rename UV2-13 na mesma passada.
+5. Fechar G1; só então iniciar WS-8 (UV2-90 → 91 → 92 → 93 → 94).
 
 ## Achados da auditoria que viraram requisito
 

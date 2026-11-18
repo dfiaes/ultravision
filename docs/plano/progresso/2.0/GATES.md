@@ -97,8 +97,11 @@ uv-cli eval frontier --set E:\avaliacao-uv --k 20,50,100 --report docs/benchmark
 - [ ] UV2-90: o score do cross-encoder define a ordem do top-k reranqueado (não há bônus aditivo).
 - [ ] UV2-91: orçamento de 512 tokens por item com corte por canal e trechos ordenados por relevância.
 - [ ] UV2-92: `rerank-frontier.md` anexado e default escolhido dentro das regras da §3.5.
-- [ ] UV2-93: `rerank_text` ≤150 tokens e ≥8× itens/s com perda dentro da regra de §3.5; ou descartada com medição/ADR anexado.
-- [ ] Nenhuma configuração default custa > 1 pp de nDCG@10 por < 2× de throughput.
+- [ ] UV2-93: resumo de 150 tokens ou embedding única com ≥8× itens/s em modo throughput opt-in e perda dentro da §3.5; ou descartado com medição/ADR anexado.
+- [ ] `candidate recall@100` ≥ 0,90 (o gargalo não é o ranking).
+- [ ] Nenhuma configuração default custa > 1 pp de nDCG@10 por < 2× de throughput; o modo throughput opt-in (≥8×) pode aceitar até 2 pp com IC 95% e ADR.
+
+> UV2-94 (batching por comprimento) é otimização de throughput, não critério de G2; entra depois do gate se o p95 Deep estiver no limite.
 
 ## G3 — Throughput
 
