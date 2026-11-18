@@ -3138,7 +3138,7 @@ impl UltraVisionGui {
                         self.search_state.last_channels = Some(channels);
                         self.apply_search_moments(items);
                         let query = self.search_state.query.trim().to_owned();
-                        if !query.is_empty() {
+                        if !query.is_empty() && self.snapshot.paging_active {
                             let _ = self.service.send(AppCommand::LoadEvalFeedback { query });
                         }
                     }
@@ -3682,6 +3682,10 @@ impl UltraVisionGui {
         terms: Vec<String>,
         context: Option<String>,
     ) {
+        if !self.snapshot.paging_active {
+            self.set_toast("Feedback exige uma biblioteca SQLite.".to_owned());
+            return;
+        }
         let query = self.search_state.query.trim().to_owned();
         if query.is_empty() {
             self.set_toast("Faça uma busca para avaliar um resultado.".to_owned());
@@ -3738,6 +3742,9 @@ impl UltraVisionGui {
 
     /// F6.20: one-click relevance with optional grade/terms/context.
     fn render_eval_feedback(&mut self, ui: &mut egui::Ui, asset: &CatalogAsset) {
+        if !self.snapshot.paging_active {
+            return;
+        }
         let query = self.search_state.query.trim().to_owned();
         if query.is_empty() {
             return;
