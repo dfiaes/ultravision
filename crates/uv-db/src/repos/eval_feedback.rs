@@ -117,6 +117,24 @@ impl EvalFeedbackRepo {
         Ok(rows)
     }
 
+    /// Every current judgment, used by `uv-cli eval feedback stats/export` (F6.20 phase 4).
+    pub fn list_all(conn: &Connection) -> Result<Vec<EvalFeedbackRecord>, UvError> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, query_norm, query_text, asset_id, grade, verdict, terms_json, context,
+                        search_mode, model_ids_json, source, created_at_ms, updated_at_ms
+                 FROM eval_feedback
+                 ORDER BY query_norm, asset_id",
+            )
+            .map_db()?;
+        let rows = stmt
+            .query_map([], row_to_record)
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?;
+        Ok(rows)
+    }
+
     /// Deletes one judgment. Returns `true` when a row existed.
     pub fn delete(conn: &Connection, query_norm: &str, asset_id: AssetId) -> Result<bool, UvError> {
         let removed = conn

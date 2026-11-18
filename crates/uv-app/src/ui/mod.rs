@@ -14,8 +14,8 @@ use eframe::egui::{
 use flume::{Receiver, Sender};
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CustomTag, DEFAULT_CUSTOM_TAG_THRESHOLD,
-    DuplicateGroupAction, EvalFeedbackVerdict, EvalFeedbackView, Evidence, LibraryId, Moment,
-    MovePlanSpec, PersonId, SearchMode, SearchRequest, SearchToken, TagId, TsMs,
+    DuplicateGroupAction, EvalFeedbackUpdate, EvalFeedbackVerdict, EvalFeedbackView, Evidence,
+    LibraryId, Moment, MovePlanSpec, PersonId, SearchMode, SearchRequest, SearchToken, TagId, TsMs,
 };
 use uv_search::normalize_ptbr;
 
@@ -973,6 +973,14 @@ struct FeedbackSave {
     verdict: EvalFeedbackVerdict,
     terms: Vec<String>,
     context: Option<String>,
+}
+
+/// F6.20 phase 3: previous states for a batch undo.
+#[derive(Clone, Debug)]
+struct FeedbackBatchUndo {
+    query: String,
+    query_norm: String,
+    previous: Vec<(AssetId, Option<EvalFeedbackView>)>,
 }
 
 /// F6.13: which assets the "Organizar..." panel plans.
@@ -2405,6 +2413,8 @@ pub struct UltraVisionGui {
     show_ignored_duplicates: bool,
     /// F6.13: show exact duplicates in the grid (they keep their "Duplicata" badge).
     show_duplicates: bool,
+    /// F6.20: show only results without human feedback for the current query.
+    show_unreviewed_only: bool,
     /// F6.13: "Organizar..." dry-run/execution panel.
     organize_open: bool,
     organize_destination: String,
@@ -2445,6 +2455,8 @@ pub struct UltraVisionGui {
     feedback_context: String,
     /// F6.20: last feedback action, reversible from the inspector.
     last_feedback_undo: Option<FeedbackUndo>,
+    /// F6.20 phase 3: last batch feedback action, reversible from the batch bar.
+    last_feedback_batch_undo: Option<FeedbackBatchUndo>,
     /// F5.14: welcome screen state while onboarding is not completed.
     onboarding: Option<OnboardingState>,
     /// F5.14: root chosen in onboarding, attached as soon as the library finishes opening.
@@ -2535,6 +2547,7 @@ impl UltraVisionGui {
             duplicate_compare: None,
             show_ignored_duplicates: false,
             show_duplicates: true,
+            show_unreviewed_only: false,
             organize_open: false,
             organize_destination: String::new(),
             organize_template: uv_core::MovePlanSpec::default_template(),
@@ -2565,6 +2578,7 @@ impl UltraVisionGui {
             feedback_terms: String::new(),
             feedback_context: String::new(),
             last_feedback_undo: None,
+            last_feedback_batch_undo: None,
             onboarding,
             pending_onboarding_root: None,
         }
@@ -3024,6 +3038,8 @@ impl UltraVisionGui {
                     self.feedback_terms.clear();
                     self.feedback_context.clear();
                     self.last_feedback_undo = None;
+                    self.last_feedback_batch_undo = None;
+                    self.show_unreviewed_only = false;
                     self.tag_draft.clear();
                     self.people_search_filter.clear();
                     self.settings_draft = None;
@@ -3152,14 +3168,45 @@ impl UltraVisionGui {
                 }
                 AppEvent::EvalFeedbackSaved { query, item } => {
                     if query == normalize_ptbr(self.search_state.query.trim()) {
+                        let name = self
+                            .find_asset(item.asset)
+                            .map(|asset| asset.file_name.clone())
+                            .unwrap_or_else(|| format!("mídia {}", item.asset));
+                        let verdict = match item.verdict {
+                            EvalFeedbackVerdict::Irrelevant => "irrelevante",
+                            EvalFeedbackVerdict::Relevant => "relevante",
+                            EvalFeedbackVerdict::Graded => "com nota",
+                        };
                         self.feedback_by_asset.insert(item.asset, item);
-                        self.set_toast("Feedback salvo.".to_owned());
+                        self.set_toast(format!("Feedback salvo para \"{name}\": {verdict}."));
                     }
                 }
                 AppEvent::EvalFeedbackDeleted { query, asset } => {
                     if query == normalize_ptbr(self.search_state.query.trim()) {
+                        let name = self
+                            .find_asset(asset)
+                            .map(|asset| asset.file_name.clone())
+                            .unwrap_or_else(|| format!("mídia {asset}"));
                         self.feedback_by_asset.remove(&asset);
-                        self.set_toast("Feedback removido.".to_owned());
+                        self.set_toast(format!("Avaliação removida de \"{name}\"."));
+                    }
+                }
+                AppEvent::EvalFeedbackBatchSaved { query, items } => {
+                    if query == normalize_ptbr(self.search_state.query.trim()) {
+                        let count = items.len();
+                        for item in items {
+                            self.feedback_by_asset.insert(item.asset, item);
+                        }
+                        self.set_toast(format!("Feedback em lote salvo ({count} mídias)."));
+                    }
+                }
+                AppEvent::EvalFeedbackBatchDeleted { query, assets } => {
+                    if query == normalize_ptbr(self.search_state.query.trim()) {
+                        let count = assets.len();
+                        for asset in assets {
+                            self.feedback_by_asset.remove(&asset);
+                        }
+                        self.set_toast(format!("Feedback em lote desfeito ({count} mídias)."));
                     }
                 }
                 AppEvent::AssetUpdated { .. } => {
@@ -3528,6 +3575,7 @@ impl UltraVisionGui {
             })
             .filter(|a| !self.adult_default_hides(a))
             .filter(|a| self.show_duplicates || !self.snapshot.duplicates.contains_key(&a.id))
+            .filter(|a| !self.show_unreviewed_only || !self.feedback_by_asset.contains_key(&a.id))
             .filter(|a| color_matches_filter(a.dominant_color.as_deref(), self.color_filter))
             .collect();
         if active_search && self.search_state.in_flight && self.search_state.ordered_ids.is_empty()
@@ -3740,6 +3788,91 @@ impl UltraVisionGui {
         }
     }
 
+    /// F6.20 phase 3: applies the same relevance verdict to several selected assets.
+    fn batch_eval_feedback(&mut self, assets: &[AssetId], verdict: EvalFeedbackVerdict) {
+        if !self.snapshot.paging_active {
+            self.set_toast("Feedback exige uma biblioteca SQLite.".to_owned());
+            return;
+        }
+        let query = self.search_state.query.trim().to_owned();
+        if query.is_empty() {
+            self.set_toast("Faça uma busca para avaliar os resultados.".to_owned());
+            return;
+        }
+        let assets: Vec<AssetId> = assets.iter().copied().take(500).collect();
+        if assets.is_empty() {
+            return;
+        }
+        let grade = match verdict {
+            EvalFeedbackVerdict::Irrelevant => Some(0),
+            _ => Some(1),
+        };
+        let previous: Vec<(AssetId, Option<EvalFeedbackView>)> = assets
+            .iter()
+            .map(|asset| (*asset, self.feedback_by_asset.get(asset).cloned()))
+            .collect();
+        let updates: Vec<EvalFeedbackUpdate> = assets
+            .iter()
+            .map(|asset| EvalFeedbackUpdate {
+                asset: *asset,
+                grade,
+                verdict,
+                terms: Vec::new(),
+                context: None,
+            })
+            .collect();
+        let query_norm = normalize_ptbr(&query);
+        let mode = self.search_mode;
+        match self.service.send(AppCommand::SetEvalFeedbackBatch {
+            query,
+            updates,
+            mode,
+        }) {
+            Ok(()) => {
+                self.last_feedback_batch_undo = Some(FeedbackBatchUndo {
+                    query_norm,
+                    query: self.search_state.query.trim().to_owned(),
+                    previous,
+                });
+            }
+            Err(err) => self.set_toast(format!("Falha ao salvar feedback em lote: {err}")),
+        }
+    }
+
+    /// F6.20 phase 3: restores the previous state of the last batch action.
+    fn undo_feedback_batch(&mut self) {
+        let Some(undo) = self.last_feedback_batch_undo.take() else {
+            return;
+        };
+        let mut restore = Vec::new();
+        let mut remove = Vec::new();
+        for (asset, previous) in undo.previous {
+            match previous {
+                Some(previous) => restore.push(EvalFeedbackUpdate {
+                    asset,
+                    grade: previous.grade,
+                    verdict: previous.verdict,
+                    terms: previous.terms,
+                    context: previous.context,
+                }),
+                None => remove.push(asset),
+            }
+        }
+        if !restore.is_empty() {
+            let _ = self.service.send(AppCommand::SetEvalFeedbackBatch {
+                query: undo.query.clone(),
+                updates: restore,
+                mode: self.search_mode,
+            });
+        }
+        if !remove.is_empty() {
+            let _ = self.service.send(AppCommand::DeleteEvalFeedbackBatch {
+                query: undo.query,
+                assets: remove,
+            });
+        }
+    }
+
     /// F6.20: one-click relevance with optional grade/terms/context.
     fn render_eval_feedback(&mut self, ui: &mut egui::Ui, asset: &CatalogAsset) {
         if !self.snapshot.paging_active {
@@ -3766,47 +3899,100 @@ impl UltraVisionGui {
         let query_norm = normalize_ptbr(&query);
         let mut save: Option<FeedbackSave> = None;
         let mut undo = false;
+        let mut remove = false;
 
         ui.add_space(6.0);
         ui.separator();
-        ui.label(RichText::new("Avaliação desta busca").strong().small());
+        ui.label(RichText::new("Avaliação desta mídia").strong().small());
         ui.label(
-            RichText::new(format!("Consulta: {query}"))
+            RichText::new(format!("Consulta: {query} · {}", asset.file_name))
                 .small()
                 .color(theme.colors.text_muted),
         );
-        if let Some(feedback) = &existing {
-            let label = match feedback.verdict {
-                EvalFeedbackVerdict::Irrelevant => "irrelevante",
-                EvalFeedbackVerdict::Relevant => "relevante",
-                EvalFeedbackVerdict::Graded => "com nota",
-            };
-            let grade = feedback
-                .grade
-                .map(|grade| format!(" (nota {grade})"))
-                .unwrap_or_default();
-            ui.label(
-                RichText::new(format!("Avaliado: {label}{grade}"))
-                    .small()
-                    .color(theme.colors.success),
-            );
+        ui.label(
+            RichText::new("Vale só para esta mídia nesta consulta.")
+                .small()
+                .color(theme.colors.text_muted),
+        );
+        match &existing {
+            Some(feedback) => {
+                let label = match feedback.verdict {
+                    EvalFeedbackVerdict::Irrelevant => "irrelevante",
+                    EvalFeedbackVerdict::Relevant => "relevante",
+                    EvalFeedbackVerdict::Graded => "com nota",
+                };
+                let grade = feedback
+                    .grade
+                    .map(|grade| format!(" (nota {grade})"))
+                    .unwrap_or_default();
+                ui.label(
+                    RichText::new(format!("Avaliada como {label}{grade}."))
+                        .small()
+                        .color(if feedback.verdict == EvalFeedbackVerdict::Irrelevant {
+                            theme.colors.warning
+                        } else {
+                            theme.colors.success
+                        }),
+                );
+            }
+            None => {
+                ui.label(
+                    RichText::new("Sem avaliação para esta mídia.")
+                        .small()
+                        .color(theme.colors.text_muted),
+                );
+            }
         }
+        let existing_terms = existing
+            .as_ref()
+            .map(|feedback| feedback.terms.clone())
+            .unwrap_or_default();
+        let existing_context = existing
+            .as_ref()
+            .and_then(|feedback| feedback.context.clone());
+        let existing_grade = existing.as_ref().and_then(|feedback| feedback.grade);
+        let draft_terms = parse_feedback_terms(&self.feedback_terms);
+        let draft_context = (!self.feedback_context.trim().is_empty())
+            .then(|| self.feedback_context.trim().to_owned());
+        let terms_for_click = if draft_terms.is_empty() {
+            existing_terms.clone()
+        } else {
+            draft_terms.clone()
+        };
+        let context_for_click = draft_context.clone().or_else(|| existing_context.clone());
         ui.horizontal(|ui| {
-            if ui.button("Relevante").clicked() {
+            let relevant_selected = existing
+                .as_ref()
+                .is_some_and(|feedback| feedback.verdict != EvalFeedbackVerdict::Irrelevant);
+            let irrelevant_selected = existing
+                .as_ref()
+                .is_some_and(|feedback| feedback.verdict == EvalFeedbackVerdict::Irrelevant);
+            if ui
+                .selectable_label(relevant_selected, "Relevante")
+                .on_hover_text("Salvar esta mídia como relevante para a busca atual")
+                .clicked()
+            {
                 save = Some(FeedbackSave {
                     grade: Some(1),
                     verdict: EvalFeedbackVerdict::Relevant,
-                    terms: Vec::new(),
-                    context: None,
+                    terms: terms_for_click.clone(),
+                    context: context_for_click.clone(),
                 });
             }
-            if ui.button("Irrelevante").clicked() {
+            if ui
+                .selectable_label(irrelevant_selected, "Irrelevante")
+                .on_hover_text("Salvar esta mídia como irrelevante para a busca atual")
+                .clicked()
+            {
                 save = Some(FeedbackSave {
                     grade: Some(0),
                     verdict: EvalFeedbackVerdict::Irrelevant,
-                    terms: Vec::new(),
-                    context: None,
+                    terms: terms_for_click.clone(),
+                    context: context_for_click.clone(),
                 });
+            }
+            if existing.is_some() && ui.small_button("Remover avaliação").clicked() {
+                remove = true;
             }
             if self
                 .last_feedback_undo
@@ -3817,45 +4003,70 @@ impl UltraVisionGui {
                 undo = true;
             }
         });
-        ui.collapsing("Detalhes opcionais", |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Nota:");
-                for grade in 0..=3 {
-                    if ui
-                        .selectable_label(self.feedback_grade == Some(grade), grade.to_string())
-                        .clicked()
-                    {
-                        self.feedback_grade = Some(grade);
+        egui::CollapsingHeader::new("Detalhes opcionais")
+            .id_salt(("feedback_details", asset.id))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Nota:");
+                    for grade in 0..=3 {
+                        if ui
+                            .selectable_label(self.feedback_grade == Some(grade), grade.to_string())
+                            .clicked()
+                        {
+                            self.feedback_grade = Some(grade);
+                        }
                     }
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.feedback_terms)
+                        .hint_text("Termos (opcional, separados por vírgula)"),
+                );
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.feedback_context)
+                        .hint_text("Contexto (opcional)")
+                        .desired_rows(2),
+                );
+                let terms_now = parse_feedback_terms(&self.feedback_terms);
+                let context_now = (!self.feedback_context.trim().is_empty())
+                    .then(|| self.feedback_context.trim().to_owned());
+                let dirty = self.feedback_grade != existing_grade
+                    || terms_now != existing_terms
+                    || context_now != existing_context;
+                if dirty {
+                    if ui.button("Salvar detalhes desta mídia").clicked() {
+                        let grade = self.feedback_grade;
+                        let verdict = match grade {
+                            Some(0) => EvalFeedbackVerdict::Irrelevant,
+                            Some(_) => EvalFeedbackVerdict::Graded,
+                            None => EvalFeedbackVerdict::Relevant,
+                        };
+                        save = Some(FeedbackSave {
+                            grade,
+                            verdict,
+                            terms: terms_now,
+                            context: context_now,
+                        });
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Sem alterações nos detalhes.")
+                            .small()
+                            .color(theme.colors.text_muted),
+                    );
                 }
             });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.feedback_terms)
-                    .hint_text("Termos (opcional, separados por vírgula)"),
-            );
-            ui.add(
-                egui::TextEdit::multiline(&mut self.feedback_context)
-                    .hint_text("Contexto (opcional)")
-                    .desired_rows(2),
-            );
-            if ui.button("Salvar detalhes").clicked() {
-                let terms = parse_feedback_terms(&self.feedback_terms);
-                let context = (!self.feedback_context.trim().is_empty())
-                    .then(|| self.feedback_context.trim().to_owned());
-                let grade = self.feedback_grade;
-                let verdict = match grade {
-                    Some(0) => EvalFeedbackVerdict::Irrelevant,
-                    Some(_) => EvalFeedbackVerdict::Graded,
-                    None => EvalFeedbackVerdict::Relevant,
-                };
-                save = Some(FeedbackSave {
-                    grade,
-                    verdict,
-                    terms,
-                    context,
-                });
-            }
-        });
+        if remove && let Some(previous) = existing.clone() {
+            self.last_feedback_undo = Some(FeedbackUndo {
+                query: query.clone(),
+                query_norm: query_norm.clone(),
+                asset: asset.id,
+                previous: Some(previous),
+            });
+            let _ = self.service.send(AppCommand::DeleteEvalFeedback {
+                query: query.clone(),
+                asset: asset.id,
+            });
+        }
         if undo {
             self.undo_eval_feedback();
         }
@@ -4722,6 +4933,14 @@ impl UltraVisionGui {
                                 .on_hover_text(
                                     "Mostrar cópias exatas. Desligue para filtrar as mídias marcadas como duplicata.",
                                 );
+                            if !self.search_state.query.trim().is_empty()
+                                && self.snapshot.paging_active
+                            {
+                                ui.toggle_value(&mut self.show_unreviewed_only, "Não avaliados")
+                                    .on_hover_text(
+                                        "Mostrar apenas resultados desta busca que ainda não receberam feedback humano.",
+                                    );
+                            }
                         }
                         if header.has(HeaderItem::Speech) {
                             ui.toggle_value(&mut self.has_speech_only, "🎤 Fala")
@@ -6947,6 +7166,37 @@ impl UltraVisionGui {
                         self.add_tag_by_name_many(ids.clone(), &name);
                         self.batch_tag_draft.clear();
                     }
+                    if !self.search_state.query.trim().is_empty() && self.snapshot.paging_active {
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Busca:")
+                                .small()
+                                .color(theme.colors.text_muted),
+                        );
+                        if ui
+                            .button("Relevante")
+                            .on_hover_text("Marcar todas as mídias selecionadas como relevantes para a busca atual")
+                            .clicked()
+                        {
+                            self.batch_eval_feedback(&ids, EvalFeedbackVerdict::Relevant);
+                        }
+                        if ui
+                            .button("Irrelevante")
+                            .on_hover_text("Marcar todas as mídias selecionadas como irrelevantes para a busca atual")
+                            .clicked()
+                        {
+                            self.batch_eval_feedback(&ids, EvalFeedbackVerdict::Irrelevant);
+                        }
+                        let query_norm = normalize_ptbr(self.search_state.query.trim());
+                        if self
+                            .last_feedback_batch_undo
+                            .as_ref()
+                            .is_some_and(|undo| undo.query_norm == query_norm)
+                            && ui.small_button("Desfazer avaliação").clicked()
+                        {
+                            self.undo_feedback_batch();
+                        }
+                    }
                     ui.separator();
                     if ui
                         .button("📄 Exportar XMP")
@@ -7943,9 +8193,16 @@ impl UltraVisionGui {
                                                     );
 
                                                 ui.add_space(2.0);
+                                                let evaluated =
+                                                    self.feedback_by_asset.contains_key(&asset.id);
+                                                let file_label = if evaluated {
+                                                    format!("✓ {}", asset.file_name)
+                                                } else {
+                                                    asset.file_name.clone()
+                                                };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(&asset.file_name).small(),
+                                                        RichText::new(file_label).small(),
                                                     )
                                                     .truncate(),
                                                 );
@@ -8217,9 +8474,16 @@ impl UltraVisionGui {
                                                     );
 
                                                 ui.add_space(2.0);
+                                                let evaluated =
+                                                    self.feedback_by_asset.contains_key(&asset.id);
+                                                let file_label = if evaluated {
+                                                    format!("✓ {}", asset.file_name)
+                                                } else {
+                                                    asset.file_name.clone()
+                                                };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(&asset.file_name).small(),
+                                                        RichText::new(file_label).small(),
                                                     )
                                                     .truncate(),
                                                 );

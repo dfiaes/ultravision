@@ -261,6 +261,17 @@ pub struct EvalFeedbackView {
     pub updated_at_ms: i64,
 }
 
+/// One human judgment for a batch update (F6.20 phase 3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvalFeedbackUpdate {
+    pub asset: AssetId,
+    pub grade: Option<u8>,
+    pub verdict: EvalFeedbackVerdict,
+    #[serde(default)]
+    pub terms: Vec<String>,
+    pub context: Option<String>,
+}
+
 /// Commands sent from the UI layer (`uv-app`) to the core `AppService`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AppCommand {
@@ -402,6 +413,17 @@ pub enum AppCommand {
     /// Loads the human judgments for one query so the inspector can show the current state.
     LoadEvalFeedback {
         query: String,
+    },
+    /// Saves the same judgment for several assets in one transaction (F6.20 phase 3).
+    SetEvalFeedbackBatch {
+        query: String,
+        updates: Vec<EvalFeedbackUpdate>,
+        mode: SearchMode,
+    },
+    /// Removes human judgments for several assets in one transaction (batch undo).
+    DeleteEvalFeedbackBatch {
+        query: String,
+        assets: Vec<AssetId>,
     },
     ToggleFavorite {
         asset: AssetId,
@@ -673,6 +695,16 @@ pub enum AppEvent {
     EvalFeedbackDeleted {
         query: String,
         asset: AssetId,
+    },
+    /// Several human judgments were saved in one batch (F6.20 phase 3).
+    EvalFeedbackBatchSaved {
+        query: String,
+        items: Vec<EvalFeedbackView>,
+    },
+    /// Several human judgments were removed in one batch (batch undo).
+    EvalFeedbackBatchDeleted {
+        query: String,
+        assets: Vec<AssetId>,
     },
     AssetUpdated {
         asset: AssetId,

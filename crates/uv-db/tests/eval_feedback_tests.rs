@@ -70,6 +70,52 @@ fn upsert_updates_in_place_and_preserves_created_at() {
 }
 
 #[test]
+fn feedback_is_scoped_by_query_and_asset() {
+    let (conn, asset) = setup();
+    conn.execute(
+        "INSERT INTO assets
+           (volume_id, rel_path, file_name, kind, size_bytes, mtime_ns, status,
+            created_at, updated_at)
+         VALUES ('root:E:/x', 'b.jpg', 'b.jpg', 'photo', 1, 1, 'ready', 1, 1)",
+        [],
+    )
+    .expect("second asset");
+    let second = conn.last_insert_rowid();
+
+    EvalFeedbackRepo::upsert(&conn, &feedback(asset, Some(0), "irrelevant", 100))
+        .expect("first asset");
+    let mut other = feedback(second, Some(2), "graded", 101);
+    other.query_norm = "piscina".to_owned();
+    other.query_text = "piscina".to_owned();
+    EvalFeedbackRepo::upsert(&conn, &other).expect("second asset");
+
+    assert_eq!(
+        EvalFeedbackRepo::list_for_query(&conn, "praia")
+            .expect("praia")
+            .len(),
+        1
+    );
+    assert_eq!(
+        EvalFeedbackRepo::list_for_query(&conn, "piscina")
+            .expect("piscina")
+            .len(),
+        1
+    );
+    assert!(
+        EvalFeedbackRepo::get(&conn, "praia", second)
+            .expect("get")
+            .is_none(),
+        "feedback for one asset must not leak to another asset"
+    );
+    assert!(
+        EvalFeedbackRepo::get(&conn, "piscina", asset)
+            .expect("get")
+            .is_none(),
+        "feedback for one query must not leak to another query"
+    );
+}
+
+#[test]
 fn delete_and_asset_cascade_remove_feedback() {
     let (conn, asset) = setup();
     EvalFeedbackRepo::upsert(&conn, &feedback(asset, Some(1), "relevant", 100)).expect("insert");

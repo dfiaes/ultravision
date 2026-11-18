@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 pub use uv_core::CustomTag;
 use uv_core::{
     AppCommand, AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats,
-    DuplicateGroupAction, EvalFeedbackVerdict, EvalFeedbackView, Evidence,
+    DuplicateGroupAction, EvalFeedbackUpdate, EvalFeedbackVerdict, EvalFeedbackView, Evidence,
     FACE_CLUSTER_MIN_QUALITY, FACE_CLUSTER_SUGGESTION_THRESHOLD, FaceDetector,
     FaceReclusterOptions, FaceReclusterReport, FileWatcher, KnnQuery, LibraryCounts, LibraryId,
     MediaProbe, ModelState, Moment, MovePlanSpec, Ocr, PersonId, PipelineEvent, ProgressSink,
@@ -3315,6 +3315,14 @@ impl ServiceActor {
                 self.delete_eval_feedback(&query, asset)
             }
             AppCommand::LoadEvalFeedback { query } => self.load_eval_feedback(&query),
+            AppCommand::SetEvalFeedbackBatch {
+                query,
+                updates,
+                mode,
+            } => self.set_eval_feedback_batch(&query, &updates, mode),
+            AppCommand::DeleteEvalFeedbackBatch { query, assets } => {
+                self.delete_eval_feedback_batch(&query, &assets)
+            }
             AppCommand::ToggleFavorite { asset } => self.toggle_favorite(asset),
             AppCommand::SetFavoriteMany { assets, favorite } => {
                 self.set_favorite_many(&assets, favorite)
@@ -6642,6 +6650,122 @@ impl ServiceActor {
         self.emit(AppEvent::EvalFeedbackSaved {
             query: query_norm_for_event,
             item: view,
+        });
+        Ok(())
+    }
+
+    /// F6.20 phase 3: saves one judgment for several assets in a single writer transaction.
+    fn set_eval_feedback_batch(
+        &mut self,
+        query: &str,
+        updates: &[EvalFeedbackUpdate],
+        mode: SearchMode,
+    ) -> Result<(), UvError> {
+        let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) else {
+            return Err(UvError::InvalidInput(
+                "feedback exige uma biblioteca com library.db".to_owned(),
+            ));
+        };
+        let query_text = query.trim().to_owned();
+        if query_text.is_empty() {
+            return Err(UvError::InvalidInput(
+                "o feedback precisa de uma consulta ativa".to_owned(),
+            ));
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let query_norm = normalize_ptbr(&query_text);
+        let query_norm_for_event = query_norm.clone();
+        let mode_label = match mode {
+            SearchMode::Fast => "fast",
+            SearchMode::Deep => "deep",
+        }
+        .to_owned();
+        let now = now_ms();
+        let mut rows = Vec::with_capacity(updates.len().min(500));
+        let mut views = Vec::with_capacity(updates.len().min(500));
+        for update in updates.iter().take(500) {
+            let grade = update.grade.map(|value| value.min(3));
+            let terms: Vec<String> = update
+                .terms
+                .iter()
+                .map(|term| term.trim())
+                .filter(|term| !term.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let terms_json = if terms.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&terms)
+                        .map_err(|error| UvError::InvalidInput(error.to_string()))?,
+                )
+            };
+            rows.push(NewEvalFeedback {
+                query_norm: query_norm.clone(),
+                query_text: query_text.clone(),
+                asset_id: update.asset,
+                grade,
+                verdict: update.verdict.as_str().to_owned(),
+                terms_json,
+                context: update.context.clone(),
+                search_mode: Some(mode_label.clone()),
+                model_ids_json: None,
+                now_ms: now,
+            });
+            views.push(EvalFeedbackView {
+                query: query_text.clone(),
+                query_norm: query_norm.clone(),
+                asset: update.asset,
+                grade,
+                verdict: update.verdict,
+                terms,
+                context: update.context.clone(),
+                search_mode: Some(mode_label.clone()),
+                updated_at_ms: now,
+            });
+        }
+        db.write_interactive(move |conn| {
+            for row in &rows {
+                EvalFeedbackRepo::upsert(conn, row)?;
+            }
+            Ok(())
+        })?;
+        self.emit(AppEvent::EvalFeedbackBatchSaved {
+            query: query_norm_for_event,
+            items: views,
+        });
+        Ok(())
+    }
+
+    /// F6.20 phase 3: removes several judgments in one writer transaction (batch undo).
+    fn delete_eval_feedback_batch(
+        &mut self,
+        query: &str,
+        assets: &[AssetId],
+    ) -> Result<(), UvError> {
+        let Some(db) = self.catalog_db.as_ref().map(|store| store.db().clone()) else {
+            return Err(UvError::InvalidInput(
+                "feedback exige uma biblioteca com library.db".to_owned(),
+            ));
+        };
+        let query_norm = normalize_ptbr(query);
+        let query_norm_for_event = query_norm.clone();
+        let assets: Vec<AssetId> = assets.iter().copied().take(500).collect();
+        if assets.is_empty() {
+            return Ok(());
+        }
+        let assets_for_write = assets.clone();
+        db.write_interactive(move |conn| {
+            for asset in &assets_for_write {
+                EvalFeedbackRepo::delete(conn, &query_norm, *asset)?;
+            }
+            Ok(())
+        })?;
+        self.emit(AppEvent::EvalFeedbackBatchDeleted {
+            query: query_norm_for_event,
+            assets,
         });
         Ok(())
     }

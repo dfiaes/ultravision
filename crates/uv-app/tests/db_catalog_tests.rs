@@ -15,9 +15,9 @@ use uv_app::service::{
     StageStatus, TranscriptSnippet, backfill_adult_scores,
 };
 use uv_core::{
-    AppCommand, AppEvent, AssetFilter, AssetKind, CancelToken, EvalFeedbackVerdict, LibraryId,
-    Moment, SearchMode, SearchRequest, SearchToken, TextRole, VolumeKind, VolumeState,
-    dequantize_i8, model_ids,
+    AppCommand, AppEvent, AssetFilter, AssetKind, CancelToken, EvalFeedbackUpdate,
+    EvalFeedbackVerdict, LibraryId, Moment, SearchMode, SearchRequest, SearchToken, TextRole,
+    VolumeKind, VolumeState, dequantize_i8, model_ids,
 };
 use uv_db::{
     AssetRepo, EvalFeedbackRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord,
@@ -2637,5 +2637,117 @@ fn app_service_persists_human_eval_feedback() {
         EvalFeedbackRepo::get(&conn, "praia", 1)
             .expect("read feedback")
             .is_none()
+    );
+}
+
+/// F6.20 phase 3: one batch command writes several judgments and a batch delete undoes them.
+#[test]
+fn app_service_batches_and_undoes_human_eval_feedback() {
+    let workspace = TempWorkspace::new("service_eval_feedback_batch");
+    let root = workspace.path.join("fotos");
+    let lib_dir = workspace.path.join("lib");
+    fs::create_dir_all(&root).expect("create root");
+    fs::create_dir_all(&lib_dir).expect("create library dir");
+    let catalog = catalog_with_assets(&root, 2);
+    let db_path = lib_dir.join("library.db");
+    {
+        let store = CatalogDbStore::new(&db_path).expect("spawn db writer");
+        store.save(&catalog).expect("seed library.db");
+    }
+
+    let service = AppService::spawn_with_config(AppServiceConfig {
+        headless: true,
+        compute_embeddings: false,
+    });
+    service
+        .send(AppCommand::OpenLibrary {
+            path: lib_dir.clone(),
+        })
+        .expect("send open library");
+    let _ = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::LibraryOpened { .. }))
+    });
+    service.drain_events();
+
+    service
+        .send(AppCommand::SetEvalFeedbackBatch {
+            query: "praia".to_owned(),
+            updates: vec![
+                EvalFeedbackUpdate {
+                    asset: 1,
+                    grade: Some(0),
+                    verdict: EvalFeedbackVerdict::Irrelevant,
+                    terms: Vec::new(),
+                    context: None,
+                },
+                EvalFeedbackUpdate {
+                    asset: 2,
+                    grade: Some(1),
+                    verdict: EvalFeedbackVerdict::Relevant,
+                    terms: vec!["biquini".to_owned()],
+                    context: Some("praia".to_owned()),
+                },
+            ],
+            mode: SearchMode::Fast,
+        })
+        .expect("send batch feedback");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::EvalFeedbackBatchSaved { .. }))
+    });
+    let saved = events
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::EvalFeedbackBatchSaved { items, .. } => Some(items),
+            _ => None,
+        })
+        .expect("batch saved event");
+    assert_eq!(saved.len(), 2);
+    {
+        let conn = uv_db::open_rw(&db_path).expect("open db");
+        let rows = EvalFeedbackRepo::list_for_query(&conn, "praia").expect("list");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.asset_id == 1)
+                .expect("asset 1")
+                .grade,
+            Some(0)
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.asset_id == 2)
+                .expect("asset 2")
+                .grade,
+            Some(1)
+        );
+    }
+
+    service.drain_events();
+    service
+        .send(AppCommand::DeleteEvalFeedbackBatch {
+            query: "praia".to_owned(),
+            assets: vec![1, 2],
+        })
+        .expect("send batch delete");
+    let events = collect_events_until(&service, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::EvalFeedbackBatchDeleted { .. }))
+    });
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::EvalFeedbackBatchDeleted { .. })),
+        "batch delete must emit EvalFeedbackBatchDeleted: {events:?}"
+    );
+    let conn = uv_db::open_rw(&db_path).expect("open db");
+    assert!(
+        EvalFeedbackRepo::list_for_query(&conn, "praia")
+            .expect("list")
+            .is_empty()
     );
 }
