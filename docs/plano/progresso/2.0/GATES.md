@@ -8,11 +8,11 @@
 
 | Gate | Onda | Status | Data | Commit | Implementador | Revisor | Comando | Evidência |
 |---|---|---|---:|---|---|---|---|---|
-| G0 — Verdade | 0 | `EM ANDAMENTO` | 2026-11-18 | `6f0151d` + worktree | agente OpenCode | pendente | critérios técnicos OK; falta assinatura do revisor | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) |
-| G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
-| G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --gate recall_at_10=0.75,ndcg_at_10=0.65` | — |
+| G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-18 | `79ce52f` + worktree | agente OpenCode | pendente | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B pendente; 8,5% é smoke | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) |
+| G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
+| G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | — |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
-| G4 — Distribuição | 2 | `BLOQUEADO` | — | — | — | — | assinatura + migração/restore + tamanhos | — |
+| G4 — Distribuição | 2 | `BLOQUEADO` | — | — | — | — | assinatura + UV2-105 licenças + migração/restore + tamanhos | — |
 | G5 — macOS | 3 | `BLOQUEADO` | — | — | — | — | notarização + benchmark M3 Max | — |
 | G6 — Liberar espaço | 3 | `BLOQUEADO` | — | — | — | — | `space apply --dry-run && space undo` | — |
 | G7 — Anti-drift | 4 | `BLOQUEADO` | — | — | — | — | `cargo xtask arch-check && cargo xtask plan-check` | — |
@@ -36,16 +36,19 @@ Um gate volta para `BLOQUEADO` se:
 - uma tarefa `feito` da onda não tem `evidence/<ID>.md`;
 - houve desvio de plano sem ADR.
 
-## G0 — Verdade
+## G0 — Verdade (G0-A + G0-B)
 
-**Objetivo:** provar que a medição usa o runtime real, sem fallback determinístico.
+**Objetivo:** provar que a medição usa o runtime real, sem fallback determinístico, e que a baseline tem métricas, qrels e splits capazes de reprovar o produto. O baseline de 8,5% (11 consultas, M0) é smoke test, não qualidade.
+
+### G0-A — Integridade do runtime
 
 ```powershell
 cargo xtask ci
 cargo xtask ci-local
-uv-cli eval audit --set E:\avaliacao-uv --require-real --fail-on-deterministic
-uv-cli eval run --set E:\avaliacao-uv --split test --mode fast --require-real
-uv-cli eval run --set E:\avaliacao-uv --split test --mode deep --require-real
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-deterministic
+uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --require-real
+uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode deep --require-real
+uv-cli eval explain --set E:\avaliacao-uv --split validation --limit 20
 cargo xtask plan-check
 ```
 
@@ -53,52 +56,85 @@ cargo xtask plan-check
 
 - [x] `eval audit` retorna 0 artefatos determinísticos e 0 compactos.
 - [x] O baseline registra `model_id`, `provider`, `dtype` e `mode` por espaço.
-- [x] `fast` e `deep` usam o mesmo `SearchRuntime` do app.
-- [x] O conjunto congelado tem hash e `label_count` válidos.
-- [x] O gate dourado de 100 consultas roda no CI.
-- [x] `plan-check` verde.
-- [x] Evidência `evidence/G0.md` com saída colada e hash do baseline.
-- [ ] Assinatura do revisor em `GATES.md`.
+- [ ] `fast` e `deep` usam o mesmo `SearchRuntime` do app com ONNX real/CUDA, não só fixture determinística.
+- [ ] Deep usa BGE real (`uv-cli eval run --mode deep --require-real`).
+- [ ] Perfil Full executa caption/OCR/faces/ASR e registra cobertura por estágio (não M0).
+- [ ] `eval explain` de 20 consultas anexado.
+- [x] O gate dourado de 100 consultas roda no CI como teste estrutural.
+- [ ] Evidência `evidence/G0.md` atualizada com Full/Deep e hashes.
+
+### G0-B — Metodologia e baseline
+
+```powershell
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real
+uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --require-real
+uv-cli eval compare --baseline baseline-g0a.json --candidate baseline-g0b.json --paired --bootstrap 10000
+cargo xtask plan-check
+```
+
+**PASS somente se:**
+
+- [ ] UV2-95: Recall@k convencional, recall normalizado, Success@10 e MRR@10/100 separados; baseline recalculado.
+- [ ] UV2-96: candidate recall medido por estágio (união, pré-fusão, rerank, pós-MMR, final).
+- [ ] UV2-97: qrels humanos com origem, revisão e adjudicação; `ai_prelabel` marcado como auxiliar; `unjudged` explícito.
+- [ ] UV2-98: dev/validation/test lacrado/lockbox, grupos de paráfrases e consultas naturais sem vazamento.
+- [ ] UV2-99: negativas classificadas e abstenção calibrada; FPR reportado com risk–coverage.
+- [ ] UV2-107: ablações por estágio com índice congelado anexadas.
+- [ ] Run manifest único por execução (set, split, perfil, modo, commit, modelos, config, geração).
+- [ ] Evidência `evidence/G0.md` com saída colada, hashes e links das tarefas acima.
+
+> O test lacrado **não** é aberto em G0. A meta de 0,75/0,65 só pode ser avaliada em G2, depois de G0-B e G1.
 
 ## G1 — Fundação de qualidade
 
 ```powershell
-uv-cli eval run --set E:\avaliacao-uv --split test --mode fast --gate recall_at_10=0.55,ndcg_at_10=0.45
-uv-cli eval compare --baseline baseline-g0.json --candidate baseline-g1.json
+uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --gate recall_at_10=0.55,ndcg_at_10=0.45
+uv-cli eval compare --baseline baseline-g0b.json --candidate baseline-g1.json --paired --bootstrap 10000
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real
 ```
 
 **PASS somente se:**
 
-- [ ] Cobertura de caption/tag/OCR/ASR ≥ 95% no conjunto.
-- [ ] Nenhuma classe de consulta piora > 2%.
-- [ ] Consultas negativas ≤ 8% de falsos positivos.
+- [ ] Cobertura ≥ 95% dos **elegíveis** por estágio (caption/tag/OCR/ASR/faces), com motivos de `skipped`.
+- [ ] `judged@10` ≥ 0,80; itens não julgados declarados.
+- [ ] `candidate recall@100` ≥ 0,80, medido por estágio.
+- [ ] Nenhuma classe de consulta piora > 2 pp com IC 95%.
+- [ ] Consultas negativas reportadas com abstenção calibrada e risk–coverage.
 - [ ] 0 artefatos determinísticos.
 - [ ] `eval explain` anexado para 10 consultas representativas.
+- [ ] Test lacrado não foi usado para calibrar; run manifest presente.
 
 ## G2 — Qualidade alvo e latência
 
+> O test lacrado é aberto **uma vez** neste gate. Toda calibração anterior usa validation.
+
 ```powershell
-uv-cli eval run --set E:\avaliacao-uv --split test --mode fast --gate recall_at_10=0.75,ndcg_at_10=0.65
-uv-cli eval run --set E:\avaliacao-uv --split test --mode deep --gate ndcg_at_10=0.68
+uv-cli eval run --set E:\avaliacao-uv --split test --profile full --mode fast --gate recall_at_10=0.75,ndcg_at_10=0.65
+uv-cli eval run --set E:\avaliacao-uv --split test --profile full --mode deep --gate ndcg_at_10=0.68
+uv-cli eval compare --baseline baseline-g1.json --candidate baseline-g2.json --paired --bootstrap 10000
 uv-cli ann check --space visual --recall 0.98
 uv-cli bench search --library <100k> --p95-ms 40
 uv-cli bench search --library <500k> --p95-ms 120
 uv-cli bench search --library <100k> --mode deep --p95-ms 250
-uv-cli eval frontier --set E:\avaliacao-uv --k 20,50,100 --report docs/benchmarks/rerank-frontier.md
+uv-cli bench search --library <100k> --filter date:2020..2025 --p95-ms 60
+uv-cli bench search --library <100k> --during-ingest --p95-ms 80
+uv-cli eval frontier --set E:\avaliacao-uv --split validation --k 20,50,100 --report docs/benchmarks/rerank-frontier.md
 ```
 
 **PASS somente se:**
 
-- [ ] Recall@10 ≥ 0,75 e nDCG@10 ≥ 0,65 no split de teste.
-- [ ] ANN recall@10 ≥ 0,98 contra busca exata.
-- [ ] p95 dentro dos orçamentos da §3.2.
-- [ ] Nenhuma regressão nas classes pessoa/OCR/fala/visual pura.
-- [ ] Benchmark JSON anexado com hardware/data.
+- [ ] Recall@10 convencional ≥ 0,75 e nDCG@10 ≥ 0,65 no test lacrado; MRR@10 e Success@10 reportados.
+- [ ] `judged@10` ≥ 0,85; nenhum item não julgado tratado como zero sem análise de sensibilidade.
+- [ ] `candidate recall@100` ≥ 0,90 por estágio; se baixo, o gargalo é retrieval, não ranking.
+- [ ] UV2-100/101/102/103/104 `feito`: fast path exato, sem cap de 100k, hidratação em lote, telemetria assíncrona, gerações de índice.
+- [ ] ANN recall@10 ≥ 0,98 contra busca exata, com filtros e fan-out de vídeo.
+- [ ] p95 dentro dos orçamentos da §3.2, com cache off/on separado e ingestão concorrente.
+- [ ] Nenhuma regressão nas classes pessoa/OCR/fala/visual pura > 1 pp com IC.
+- [ ] Benchmark JSON anexado com hardware/data e run manifest.
 - [ ] UV2-90: o score do cross-encoder define a ordem do top-k reranqueado (não há bônus aditivo).
 - [ ] UV2-91: orçamento de 512 tokens por item com corte por canal e trechos ordenados por relevância.
 - [ ] UV2-92: `rerank-frontier.md` anexado e default escolhido dentro das regras da §3.5.
 - [ ] UV2-93: resumo de 150 tokens ou embedding única com ≥8× itens/s em modo throughput opt-in e perda dentro da §3.5; ou descartado com medição/ADR anexado.
-- [ ] `candidate recall@100` ≥ 0,90 (o gargalo não é o ranking).
 - [ ] Nenhuma configuração default custa > 1 pp de nDCG@10 por < 2× de throughput; o modo throughput opt-in (≥8×) pode aceitar até 2 pp com IC 95% e ADR.
 
 > UV2-94 (batching por comprimento) é otimização de throughput, não critério de G2; entra depois do gate se o p95 Deep estiver no limite.
@@ -112,11 +148,12 @@ uv-cli bench ingest --root fixtures/videos-100 --min-fast 10 --min-full 2
 
 **PASS somente se:**
 
-- [ ] Fast lane ≥ 25 img/s; full ≥ 5 img/s na 3060.
+- [ ] Fast lane ≥ 25 img/s; full ≥ 5 img/s na 3060, com **mídia real** (não só sintética 192×144).
+- [ ] Fast e Full medidos separadamente; p95 até `AssetReady`.
 - [ ] Sem OOM com orçamento de 4,5 GB.
 - [ ] Provider real registrado por estágio.
 - [ ] Retomada após interrupção sem duplicar trabalho.
-- [ ] Métricas por estágio no JSON.
+- [ ] Métricas por estágio no JSON, com `skipped` explicado por elegibilidade/falha.
 
 ## G4 — Distribuição
 
@@ -130,9 +167,9 @@ uv-cli db restore --backup <auto>
 **PASS somente se:**
 
 - [ ] Assinatura `Valid` no app e no instalador.
-- [ ] Online ≤ 35 MB; core ≤ 700 MB; full ≤ 1,8 GB.
-- [ ] Migração 8→9 com backup, `integrity_check` ok e restore testado.
-- [ ] Licenças de modelo presentes no instalador.
+- [ ] Online ≤ 35 MB; core ≤ 700 MB; full ≤ 1,8 GB **demonstrado** (instalado vs comprimido declarado).
+- [ ] Migração 8→9 com backup, `integrity_check` ok e restore testado; geração de índice publicada atomicamente.
+- [ ] UV2-105: licenças reconciliadas (`buffalo_l`/ArcFace não são MIT); nome/hash/origem conferem; nenhum peso não comercial distribuído sem decisão explícita.
 - [ ] Auto-update 1.0.10 → 2.0.0 e rollback testados.
 
 ## G5 — macOS
@@ -183,7 +220,8 @@ cargo xtask plan-check
 
 - [ ] Nenhum arquivo novo acima de 2.000 linhas.
 - [ ] Toda tarefa `feito` tem `evidence/<ID>.md`.
-- [ ] Todos os gates G0–G6 têm commit, comando e revisor.
+- [ ] Todos os gates G0–G6 (incluindo G0-A/G0-B) têm commit, comando e revisor.
+- [ ] Toda execução de gate tem run manifest reproduzível.
 - [ ] Nenhum P0 aberto.
 - [ ] `PLANO-2.0.md`, `IMPLEMENTATION-STATUS.md` e `metricas.md` atualizados.
 

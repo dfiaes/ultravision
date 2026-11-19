@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-18
-> **HEAD:** `6f0151d` + worktree (mudanças não commitadas)
+> **HEAD:** `79ce52f` (último commit de código) + revisão do plano commitada + worktree (mudanças não commitadas da medição Full/candidate recall, não revisadas)
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -9,69 +9,89 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| **G0** — Verdade | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | Critérios técnicos OK; falta assinatura do revisor |
+| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B pendente; 8,5% é smoke test |
 | UV2-00 — Runtime único | `FEITO` | [`evidence/UV2-00.md`](evidence/UV2-00.md) | Runtime + app + paridade app×eval em fixture determinística; ONNX real/Deep fica como risco residual |
 | UV2-02 — Corrigir eval/calibrate | `FEITO` | [`evidence/UV2-02.md`](evidence/UV2-02.md) | Mesmo manager na ingestão e na consulta; strict por padrão |
 | UV2-01 — Proveniência por papel | `FEITO` | [`evidence/UV2-01.md`](evidence/UV2-01.md) | model_id de sessão + provider/dtype/mode/compact + index.* |
 | UV2-03 — Deep reranker | `PENDENTE` | — | Runtime cria BGE real em Deep; falta teste dedicado (não usar citação de UV2-02 como evidência própria) |
 | UV2-04 — `eval audit` | `FEITO` | [`evidence/UV2-04.md`](evidence/UV2-04.md) | Auditoria real: 0 determinísticos/compactos; cobertura baixa vira G1 |
-| UV2-05 — `eval explain` | `PENDENTE` | — | — |
-| UV2-06 — Conjunto v2 | `PENDENTE` | — | 500 consultas / pooling |
-| UV2-07 — Métricas v2 | `PENDENTE` | — | Recall@20, CI, por classe |
-| UV2-08 — Gate dourado | `FEITO` | [`evidence/UV2-08.md`](evidence/UV2-08.md) | 100 consultas, Recall@10 0,995; roda no `cargo xtask ci` |
-| UV2-09 — `xtask plan-check` | `FEITO` | [`evidence/UV2-09.md`](evidence/UV2-09.md) | Roda como passo 2/5 do `cargo xtask ci` |
+| UV2-05 — `eval explain` | `PENDENTE` | — | Anexar 20 consultas em G0-A |
+| UV2-06 — Conjunto v2 | `PENDENTE` | — | 500 consultas naturais, qrels humanos, pooling e adjudicação |
+| UV2-07 — Métricas v2 | `PENDENTE` | — | Depende de UV2-95/96; Recall convencional, Success, MRR@10/100 e candidate recall por estágio |
+| UV2-08 — Gate dourado | `FEITO` | [`evidence/UV2-08.md`](evidence/UV2-08.md) | 100 consultas, Recall@10 0,995; teste estrutural, não qualidade semântica |
+| UV2-09 — `xtask plan-check` | `FEITO` | [`evidence/UV2-09.md`](evidence/UV2-09.md) | Roda como passo 2/5 do `cargo xtask ci`; parser agora aceita IDs de 2–3 dígitos |
 
-## Fila de ranqueamento por evidência (WS-8, onda 2)
+## Fila P0 — medição defensável e caminho exato
 
-> Bloqueado por G1 e por UV2-22. Executar na ordem; cada linha vira um commit isolado.
+> Esta é a fila real de curto prazo. Nenhuma tarefa de ANN, LTR ou WS-8 começa antes dela.
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| UV2-90 — Rerank decisivo | `PENDENTE` | — | Depende de UV2-03 + UV2-22 + G1 `PASS`; remove o bônus `score * 0.25` |
+| UV2-95 — Métricas corretas | `PENDENTE` | — | Separar Recall@k convencional, recall normalizado, Success@10, MRR@10 e MRR@100 |
+| UV2-96 — Candidate recall por estágio | `PENDENTE` | — | União, pré-fusão, rerank, pós-MMR e final; índice congelado |
+| UV2-97 — Qrels auditáveis | `PENDENTE` | — | Origem, anotador, revisão, adjudicação; IA é auxiliar; `unjudged` explícito |
+| UV2-98 — Splits e lockbox | `PENDENTE` | — | dev/validation/test lacrado + biblioteca não vista; sem vazamento de paráfrases |
+| UV2-99 — Negativas e abstenção | `PENDENTE` | — | Risk–coverage e regra "nenhum resultado"; FPR só depois da abstenção |
+| UV2-100 — Fast path exato | `PENDENTE` | — | Filtro vazio deve usar a matriz residente |
+| UV2-101 — Cap de 100k e pós-filtro | `PENDENTE` | — | Remover perda silenciosa de resultados |
+| UV2-102 — Planner cache + telemetria | `PENDENTE` | — | Mapas por geração; telemetria fora do caminho crítico |
+| UV2-103 — Benchmarks reais + run manifest | `PENDENTE` | — | Mídia real, filtros, cold/warm, ingestão concorrente |
+| UV2-104 — Gerações de índice e reindex | `PENDENTE` | — | Base + delta, swap atômico, schema 9 owner, backup/restore |
+| UV2-105 — Licenças e orçamento | `PENDENTE` | — | `buffalo_l` não é MIT; reconciliar nome/hash/origem e tamanho full |
+| UV2-106 — Deep visual/temporal | `PENDENTE` | — | Condicional a UV2-107; não é pré-requisito de G2 |
+| UV2-107 — Ablações por estágio | `PENDENTE` | — | Lexical, visual, híbrido, sem personalização, agregação, Fast/Deep |
+| UV2-108 — `plan-check` v2 | `PENDENTE` | — | Dependências, dono, ADR e HEAD × evidência |
+
+## Fila de ranqueamento por evidência (WS-8, onda 2)
+
+> Bloqueado por G1, por UV2-22 (integração funcional) e por UV2-95..99. Executar na ordem; cada linha vira um commit isolado.
+
+| Item | Status | Evidência | Observação |
+|---|---|---|---|
+| UV2-90 — Rerank decisivo | `PENDENTE` | — | Remove o bônus `score * 0.25`; ganho medido com IC ou decisão documentada de não adotar |
 | UV2-91 — Evidência com orçamento e ordem | `PENDENTE` | — | Depende de UV2-90; `build_rerank_doc` + corte por canal |
-| UV2-92 — Fronteira qualidade × throughput | `PENDENTE` | — | Depende de UV2-06 (500 consultas) + UV2-07 (`eval compare`) + UV2-91; cria `eval frontier` e aplica a §3.5 |
-| UV2-93 — Representação compacta (condicional) | `PENDENTE` | — | Só entra se UV2-92 mostrar ganho; resumo 150 ou embedding única; schema 9; regra tiered: 1 pp/2× default, até 2 pp/8× opt-in com IC/ADR |
-| UV2-94 — Batching por comprimento | `PENDENTE` | — | Depende de UV2-92 (não de UV2-93); não bloqueia G2; paridade de score ε ≤ 1e-6 |
+| UV2-92 — Fronteira qualidade × throughput | `PENDENTE` | — | Depende de UV2-06 + UV2-07 + UV2-95..99 + UV2-91; cria `eval frontier` |
+| UV2-93 — Representação compacta (condicional) | `PENDENTE` | — | Só entra se UV2-92 mostrar ganho; resumo 150 ou embedding única; schema 9 via UV2-104 |
+| UV2-94 — Batching por comprimento | `PENDENTE` | — | Depende de UV2-92, não de UV2-93; não bloqueia G2; ε ≤ 1e-6 |
 
-## Decisão estratégica — retrieval-first (2026-11-18)
+## Decisão estratégica — medir antes de ranquear (2026-11-18)
 
-Adotada a lição do LinkedIn/QCon AI 2026: o pipeline é **query understanding → retrieval (recall) → ranking (precisão)**. O ranker não compensa o que a recuperação não trouxe. Portanto:
-
-- **Não adicionar ranker 7B**; o BGE-reranker-v2-m3 (568M) é o ranker padrão. Um ranker 400–600M destilado só entra se ganhar no conjunto congelado.
-- **Cobertura e query primeiro:** `candidate recall@100` ≥ 0,90 e cobertura ≥95% antes de WS-8.
-- **Compressão offline:** resumo de 150 tokens **ou** embedding única, gerada na ingestão; medir a fronteira antes de mudar default.
-- **Regra tiered:** 1 pp de nDCG para 2× no default; até 2 pp para ≥8× apenas em modo throughput opt-in, com IC 95% e ADR.
-- **UV2-94 não é gate:** batching entra depois de G2 se o p95 Deep estiver no limite.
+1. **A baseline precisa poder reprovar o produto.** O 8,5% tem runtime real, mas 11 consultas, perfil M0 e métricas com nomes errados. G0 só fecha com G0-A + G0-B.
+2. **Métricas convencionais e qrels humanos.** `Recall@10` truncado vira recall normalizado; MRR declara o k; item não julgado é `unjudged`.
+3. **Candidate recall por estágio.** Medir em `out.moments` confunde ranking com retrieval.
+4. **Caminho exato antes de ANN.** Filtro vazio, cap de 100k, pós-filtro, hidratação e telemetria são o gargalo imediato.
+5. **Retrieval-first.** O ranker não recupera o que a cobertura/retrieval não trouxe. Sem `candidate recall@100` ≥ 0,90, não culpar o ranking.
+6. **Regra tiered:** 1 pp de nDCG para 2× no default; até 2 pp para ≥8× apenas em modo throughput opt-in, com IC 95% e ADR.
+7. **Trilhas separadas:** instalador, macOS e espaço não bloqueiam a busca.
 
 ## O que foi provado nesta rodada
 
-- `cargo fmt --all -- --check` → exit 0.
-- `cargo check -p uv-search -p uv-cli -p uv-app` → exit 0.
-- `cargo test -p uv-search -p uv-cli --lib --tests` → 47 testes, 0 falhas.
-- `cargo test -p uv-app --lib` → 141 testes, 0 falhas.
-- `cargo test -p uv-app --test db_catalog_tests app_search_runs_through_the_db_orchestrator -- --test-threads=1` → 1 teste, 0 falhas.
-- `cargo clippy -p uv-search -p uv-cli -p uv-app --all-targets -- -D warnings` → exit 0.
-- `cargo xtask ci` → **All checks passed** (arquitetura, plan-check, fmt, clippy workspace, testes workspace).
+- `cargo xtask ci` → **All checks passed** no commit `7996305` (arquitetura, plan-check, fmt, clippy, testes).
 - `eval run --set E:\avaliacao-uv --split test --require-real` → baseline real: **Recall@10 0,0850**, MRR 0,1917, nDCG@10 0,0916; p50 80,79 ms, p95 130,32 ms.
-- `eval audit --set E:\avaliacao-uv --split test --require-real --fail-on-deterministic` → **OK**, `onnx=4 deterministic=0 compact=0`; cobertura: caption 0%, tags 52%, OCR 5,5%, transcript 5,5%, faces 0%, visual 100%.
+- `eval audit` → **OK**, `onnx=4 deterministic=0 compact=0`; cobertura: caption 0%, tags 52%, OCR 5,5%, transcript 5,5%, faces 0%, visual 100%.
+- Gate dourado de 100 consultas → **Recall@10 0,9950**, 0 regressões, ~1,4 s; teste estrutural.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
 ## O que NÃO foi provado
 
-- **Perfil Full:** o G0 foi medido com `M0Default` (caption 0%, OCR/faces 0%). Falta rodar o mesmo conjunto com `Full` para separar “qualidade do produto” de “qualidade do perfil reduzido”.
-- **Candidate recall@100:** não medido; sem ele não se sabe se o gargalo é retrieval/cobertura ou ranking.
-- **Qualidade G1**: Recall@10 8,5% está longe de 0,55; a cobertura (caption 0%, tags 52%, OCR/ASR 5,5%, faces 0%) é o gargalo.
-- **Paridade com ONNX real/CUDA e Deep**: o teste app×eval é hermético/determinístico; falta um `real_*` com injeção do manager no `AppService`.
-- **`eval compare`/métricas v2**: ainda não existem (UV2-07).
-- **Proveniência de sessão versus índice**: os vetores ainda usam namespace `embed.embeddinggemma2.*`; a renomeação/reindexação é UV2-13.
+- **Métricas corretas:** o `0,0850` usa denominador truncado e MRR@100; não é comparável à meta de 0,75.
+- **Qrels humanos:** o conjunto atual tem 11 consultas e não tem adjudicação/cobertura de julgamento.
+- **Splits/lockbox:** não existem dev/validation/test lacrado nem biblioteca não vista.
+- **Perfil Full e Deep real:** o baseline foi medido com M0; Deep real e paridade ONNX/CUDA seguem pendentes.
+- **Candidate recall por estágio:** não medido; não se sabe se o gargalo é retrieval ou ranking.
+- **Caminho exato:** filtro vazio desvia da matriz residente; cap de 100k e pós-filtro podem perder resultados.
+- **ANN/LTR:** não medidos; não são a prioridade até G0-B/G1.
+- **Licença:** `buffalo_l` está marcado como MIT no manifesto, mas os pesos são de pesquisa não comercial.
+- **Proveniência de sessão versus índice:** os vetores ainda usam namespace `embed.embeddinggemma2.*`; rename/reindex é UV2-13.
 
 ## Próximos passos (ordem)
 
-1. Fechar G0 com a assinatura do revisor.
-2. Rodar `eval run --profile full` no mesmo conjunto e medir cobertura + `candidate recall@100`; diagnosticar os `skipped`.
-3. UV2-06/07: 200–500 consultas PT-BR naturais, `eval compare` e métricas de retrieval (não usar as 11 consultas atuais para decidir).
-4. UV2-14/15: caption PT-BR + cobertura ≥95%; reindexar com o rename UV2-13 na mesma passada.
-5. Fechar G1; só então iniciar WS-8 (UV2-90 → 91 → 92 → 93 → 94).
+1. UV2-95/96/97/98/99: métricas corretas, candidate recall por estágio, qrels humanos, splits e abstenção.
+2. UV2-03/05 + Full/Deep reais + paridade ONNX/CUDA: fechar G0-A.
+3. UV2-100..104: fast path exato, filtros, hidratação, telemetria, benchmark real e gerações de índice.
+4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
+5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.
+6. Só então WS-8 (90 → 91 → 92 → 93 → 94) e ANN de produção.
 
 ## Achados da auditoria que viraram requisito
 
@@ -80,3 +100,4 @@ Adotada a lição do LinkedIn/QCon AI 2026: o pipeline é **query understanding 
 - O app precisa reconstruir o runtime quando o toolbox muda; implementado nesta rodada.
 - O app Deep não reranqueava no caminho DB; corrigido com `from_parts(..., Some(BgeReranker), manager)`.
 - `run_search`/`run_bench_search`/`run_eval` legado usam `require_real:false` por compatibilidade hermética; a política explícita fica para UV2-01/G0.
+- `plan-check` agora aceita IDs de 2–3 dígitos; dependências, dono e HEAD × evidência ficam para UV2-108.
