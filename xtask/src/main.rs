@@ -715,17 +715,11 @@ fn task_ids_in(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
     for (idx, _) in text.match_indices("UV2-") {
         let rest = &text[idx + "UV2-".len()..];
-        let mut chars = rest.chars();
-        let (Some(first), Some(second)) = (chars.next(), chars.next()) else {
-            continue;
-        };
-        if !first.is_ascii_digit() || !second.is_ascii_digit() {
+        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if digits.len() != 2 && digits.len() != 3 {
             continue;
         }
-        if matches!(chars.next(), Some(next) if next.is_ascii_digit()) {
-            continue;
-        }
-        ids.push(format!("UV2-{first}{second}"));
+        ids.push(format!("UV2-{digits}"));
     }
     ids
 }
@@ -1241,6 +1235,26 @@ mod plan_check_tests {
         assert_eq!(parse_plan_task_rows(VALID_PLAN).len(), 3);
         assert_eq!(parse_status_entries(VALID_STATUS).len(), 3);
         assert_eq!(parse_gate_entries(VALID_GATES).len(), 8);
+    }
+
+    #[test]
+    fn three_digit_task_ids_are_parsed() {
+        let plan = r#"
+| ID | Tarefa | Entrega | Aceite | Evidência |
+|---|---|---|---|---|
+| UV2-99 | Limite antigo | a | b | `evidence/UV2-99.md` |
+| UV2-100 | Fast path | a | b | `evidence/UV2-100.md` |
+| UV2-108 | plan-check v2 | a | b | `evidence/UV2-108.md` |
+"#;
+        let ids: Vec<String> = parse_plan_task_rows(plan)
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["UV2-99", "UV2-100", "UV2-108"]);
+        assert_eq!(
+            task_ids_in("UV2-100 e UV2-99 e UV2-1234 e UV2-1"),
+            vec!["UV2-100", "UV2-99"]
+        );
     }
 
     #[test]
