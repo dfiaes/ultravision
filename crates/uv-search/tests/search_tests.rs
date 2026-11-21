@@ -776,6 +776,7 @@ fn deep_mode_moment_grouping_and_search_logs() {
     let out = orchestrator
         .search(&req, SearchToken(99), &cancel, &mut |_| {})
         .unwrap();
+    orchestrator.flush_telemetry();
 
     assert!(out.search_event_id > 0);
     assert!(

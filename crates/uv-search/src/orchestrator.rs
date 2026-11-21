@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -11,8 +13,8 @@ use uv_core::{
     model_ids,
 };
 use uv_db::{
-    AssetRepo, PersonFaceRepo, PersonSummary, SearchRepo, SmartFolderRecord, SqliteResultExt,
-    TagAlbumRepo, now_unix_ms,
+    AssetRepo, NewSearchImpression, PersonFaceRepo, PersonSummary, SearchRepo, SmartFolderRecord,
+    SqliteResultExt, TagAlbumRepo, now_unix_ms,
 };
 use uv_index::{
     AssetMetadataHint, CandidateFeatures, ChannelBreakdown, ChannelHit, DiversityItem,
@@ -37,6 +39,34 @@ type VecRowTarget = (AssetId, Option<SceneId>, Option<TsMs>);
 type MomentWindowEntry = ((Option<SceneId>, Option<TsMs>), Vec<Evidence>);
 /// Best face per asset: `(confidence, scene, ts, person, name)`.
 type FaceCandidate = (f32, Option<SceneId>, Option<TsMs>, PersonId, String);
+
+/// Cheap catalog fingerprint used to invalidate the planner cache (UV2-102).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CatalogVersion {
+    assets: i64,
+    max_asset_updated_at: i64,
+    people: i64,
+    max_person_name: String,
+    places: i64,
+    max_place_name: String,
+    tags: i64,
+    max_tag_name: String,
+}
+
+struct CachedCatalog {
+    version: CatalogVersion,
+    maps: CatalogMaps,
+}
+
+/// Background telemetry jobs (UV2-102). The event row is still synchronous; the N impressions
+/// are written off the search path.
+enum TelemetryJob {
+    Impressions {
+        event_id: i64,
+        impressions: Vec<NewSearchImpression>,
+    },
+    Flush(Sender<()>),
+}
 
 /// Abstracts either [`EmbeddingGemma2Embedder`] (providing both `256d i8` and `768d f32` for
 /// Stage-2 re-ranking) or any generic [`uv_core::Embedder`] trait object.
@@ -135,6 +165,9 @@ pub struct SearchOrchestrator {
     rrf_config: RrfConfig,
     diversity_config: SearchDiversityConfig,
     moment_window_ms: TsMs,
+    catalog_cache: Mutex<Option<CachedCatalog>>,
+    catalog_cache_loads: AtomicUsize,
+    telemetry_tx: Sender<TelemetryJob>,
 }
 
 impl SearchOrchestrator {
@@ -143,6 +176,7 @@ impl SearchOrchestrator {
         embedder: Arc<EmbeddingGemma2Embedder>,
         reranker: Option<Arc<dyn Reranker>>,
     ) -> Self {
+        let telemetry_tx = spawn_telemetry_worker(Arc::clone(&index));
         Self {
             index,
             embedder: SearchEmbedder::Gemma2(embedder),
@@ -151,6 +185,9 @@ impl SearchOrchestrator {
             rrf_config: RrfConfig::default(),
             diversity_config: SearchDiversityConfig::default(),
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
+            catalog_cache: Mutex::new(None),
+            catalog_cache_loads: AtomicUsize::new(0),
+            telemetry_tx,
         }
     }
 
@@ -159,6 +196,7 @@ impl SearchOrchestrator {
         embedder: Arc<dyn Embedder>,
         reranker: Option<Arc<dyn Reranker>>,
     ) -> Self {
+        let telemetry_tx = spawn_telemetry_worker(Arc::clone(&index));
         Self {
             index,
             embedder: SearchEmbedder::Trait(embedder),
@@ -167,6 +205,9 @@ impl SearchOrchestrator {
             rrf_config: RrfConfig::default(),
             diversity_config: SearchDiversityConfig::default(),
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
+            catalog_cache: Mutex::new(None),
+            catalog_cache_loads: AtomicUsize::new(0),
+            telemetry_tx,
         }
     }
 
@@ -188,6 +229,44 @@ impl SearchOrchestrator {
 
     pub fn set_diversity_config(&mut self, config: SearchDiversityConfig) {
         self.diversity_config = config;
+    }
+
+    /// Number of times the planner catalog maps were actually reloaded (UV2-102 diagnostic).
+    pub fn catalog_cache_loads(&self) -> usize {
+        self.catalog_cache_loads.load(Ordering::Relaxed)
+    }
+
+    /// Blocks until every queued telemetry job has been written (tests and graceful shutdown).
+    pub fn flush_telemetry(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.telemetry_tx.send(TelemetryJob::Flush(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Returns the planner catalog maps, reusing them while the catalog fingerprint is unchanged.
+    fn catalog_maps(&self, now_ms: i64) -> Result<CatalogMaps, UvError> {
+        let version = self.index.with_conn(catalog_version)?;
+        let mut cache = self
+            .catalog_cache
+            .lock()
+            .map_err(|_| UvError::Other("catalog cache lock poisoned".to_owned()))?;
+        if let Some(cached) = cache.as_ref()
+            && cached.version == version
+        {
+            let mut maps = cached.maps.clone();
+            maps.0.now_unix_ms = now_ms;
+            return Ok(maps);
+        }
+        let maps = self
+            .index
+            .with_conn(|conn| load_catalog_maps(conn, now_ms))?;
+        self.catalog_cache_loads.fetch_add(1, Ordering::Relaxed);
+        *cache = Some(CachedCatalog {
+            version,
+            maps: maps.clone(),
+        });
+        Ok(maps)
     }
 
     /// Convenience synchronous wrapper returning ranked `Moment`s.
@@ -214,10 +293,8 @@ impl SearchOrchestrator {
         let limit = request.limit.max(1);
         let now_ms = now_unix_ms();
 
-        // 1. Load catalog names -> IDs for deterministic PT-BR planning.
-        let (planner_ctx, people_map, place_map, tag_map) = self
-            .index
-            .with_conn(|conn| load_catalog_maps(conn, now_ms))?;
+        // 1. Planner catalog maps (cached by catalog fingerprint, UV2-102).
+        let (planner_ctx, people_map, place_map, tag_map) = self.catalog_maps(now_ms)?;
         let planner = DeterministicQueryPlanner::with_catalog_maps(people_map, place_map, tag_map);
         let detailed_plan = planner.parse_detailed(&request.query, &planner_ctx);
         let merged_filter = merge_filters(&request.filters, &detailed_plan.plan.filters);
@@ -485,10 +562,26 @@ impl SearchOrchestrator {
 
         let took_ms = started.elapsed().as_millis() as u64;
 
-        // 7. Record local search telemetry (`search_events` & `search_impressions`)
+        // 7. Record local search telemetry. The event row stays synchronous (it returns the id);
+        // the N impressions are queued to the background worker (UV2-102).
         let filters_json = serde_json::to_string(&merged_filter).ok();
+        let impressions: Vec<NewSearchImpression> = moments
+            .iter()
+            .enumerate()
+            .map(|(rank, moment)| NewSearchImpression {
+                event_id: 0,
+                asset_id: moment.asset,
+                ts_ms: moment.start_ms,
+                rank: rank as i32,
+                score: Some(f64::from(moment.score)),
+                channel: Some(primary_channel_label(&moment.evidence).to_owned()),
+                clicked: false,
+                dwell_ms: None,
+                feedback: None,
+            })
+            .collect();
         let search_event_id = self.index.with_conn(|conn| {
-            let event_id = SearchRepo::log_search_event(
+            SearchRepo::log_search_event(
                 conn,
                 &uv_db::NewSearchEvent {
                     query: request.query.clone(),
@@ -499,26 +592,14 @@ impl SearchOrchestrator {
                     latency_ms: Some(took_ms as i64),
                     created_at: now_ms,
                 },
-            )?;
-
-            for (rank, moment) in moments.iter().enumerate() {
-                SearchRepo::log_impression(
-                    conn,
-                    &uv_db::NewSearchImpression {
-                        event_id,
-                        asset_id: moment.asset,
-                        ts_ms: moment.start_ms,
-                        rank: rank as i32,
-                        score: Some(f64::from(moment.score)),
-                        channel: Some(primary_channel_label(&moment.evidence).to_owned()),
-                        clicked: false,
-                        dwell_ms: None,
-                        feedback: None,
-                    },
-                )?;
-            }
-            Ok(event_id)
+            )
         })?;
+        if let Err(error) = self.telemetry_tx.send(TelemetryJob::Impressions {
+            event_id: search_event_id,
+            impressions,
+        }) {
+            eprintln!("[uv-search] telemetry queue closed: {error}");
+        }
 
         // 8. Emit SearchFinished
         on_event(AppEvent::SearchFinished {
@@ -848,6 +929,36 @@ struct AssetCtx {
     thumbnail: Option<String>,
     places: Vec<String>,
     scenes: HashMap<SceneId, (TsMs, TsMs)>,
+}
+
+fn catalog_version(conn: &Connection) -> Result<CatalogVersion, UvError> {
+    conn.query_row(
+        "
+        SELECT
+          (SELECT COUNT(*) FROM assets),
+          (SELECT COALESCE(MAX(updated_at), 0) FROM assets),
+          (SELECT COUNT(*) FROM people),
+          (SELECT COALESCE(MAX(name), '') FROM people),
+          (SELECT COUNT(*) FROM places),
+          (SELECT COALESCE(MAX(name), '') FROM places),
+          (SELECT COUNT(*) FROM tags),
+          (SELECT COALESCE(MAX(name), '') FROM tags)
+        ",
+        [],
+        |row| {
+            Ok(CatalogVersion {
+                assets: row.get(0)?,
+                max_asset_updated_at: row.get(1)?,
+                people: row.get(2)?,
+                max_person_name: row.get(3)?,
+                places: row.get(4)?,
+                max_place_name: row.get(5)?,
+                tags: row.get(6)?,
+                max_tag_name: row.get(7)?,
+            })
+        },
+    )
+    .map_db()
 }
 
 fn load_catalog_maps(conn: &Connection, now_ms: i64) -> Result<CatalogMaps, UvError> {
@@ -1620,6 +1731,48 @@ fn primary_channel_label(evidence: &[Evidence]) -> &'static str {
     "hybrid"
 }
 
+fn spawn_telemetry_worker(index: Arc<SqliteVecIndex>) -> Sender<TelemetryJob> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("uv-search-telemetry".to_owned())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                match job {
+                    TelemetryJob::Impressions {
+                        event_id,
+                        impressions,
+                    } => {
+                        let result = index.with_conn(|conn| {
+                            for mut impression in impressions {
+                                impression.event_id = event_id;
+                                SearchRepo::log_impression(conn, &impression)?;
+                            }
+                            Ok(())
+                        });
+                        if let Err(error) = result {
+                            eprintln!("[uv-search] telemetry write failed: {error}");
+                        }
+                    }
+                    TelemetryJob::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        })
+        .expect("spawn uv-search telemetry worker");
+    tx
+}
+
+impl Drop for SearchOrchestrator {
+    fn drop(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        if self.telemetry_tx.send(TelemetryJob::Flush(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+        // `telemetry_tx` is dropped after this body; the worker then leaves `recv()` and exits.
+    }
+}
+
 fn unique_asset_ids(ids: impl IntoIterator<Item = AssetId>) -> Vec<AssetId> {
     let mut seen = HashSet::new();
     let mut ordered = Vec::new();
@@ -1658,6 +1811,25 @@ mod tests {
         AssetStatus, CapturedSrc, NewAsset, NewOcrBlock, NewTranscriptSegment, VolumeRecord,
         VolumeRepo,
     };
+
+    #[test]
+    fn planner_cache_reuses_maps_until_the_catalog_changes() {
+        let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+        let orchestrator = SearchOrchestrator::new(
+            Arc::clone(&index),
+            Arc::new(EmbeddingGemma2Embedder::default()),
+            None,
+        );
+        let _ = orchestrator.catalog_maps(1_000).unwrap();
+        let _ = orchestrator.catalog_maps(2_000).unwrap();
+        assert_eq!(orchestrator.catalog_cache_loads(), 1);
+
+        index
+            .with_conn(|conn| Ok(seed_test_asset(conn, "novo.jpg", Some("cache"))))
+            .unwrap();
+        let _ = orchestrator.catalog_maps(3_000).unwrap();
+        assert_eq!(orchestrator.catalog_cache_loads(), 2);
+    }
 
     #[test]
     fn empty_filter_keeps_the_matrix_fast_path() {
