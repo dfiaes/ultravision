@@ -566,7 +566,7 @@ impl SearchOrchestrator {
             vector: q_bytes,
             dim: q_dim,
             k,
-            filter: Some(filter),
+            filter: filter_for_knn(filter),
         };
         let neighbors = self.index.knn_with_full_query(&knn_query, full_query_f32)?;
         if neighbors.is_empty() {
@@ -973,6 +973,15 @@ fn has_any_filter(f: &AssetFilter) -> bool {
         || f.dominant_color.is_some()
         || f.aspect_ratio.is_some()
         || f.adult.is_some()
+}
+
+/// UV2-100: an empty filter must not be pushed to kNN, otherwise the matrix fast path is skipped.
+fn filter_for_knn(filter: &AssetFilter) -> Option<&AssetFilter> {
+    if has_any_filter(filter) {
+        Some(filter)
+    } else {
+        None
+    }
 }
 
 fn load_filtered_asset_set(
@@ -1636,6 +1645,16 @@ mod tests {
         AssetStatus, CapturedSrc, NewAsset, NewOcrBlock, NewTranscriptSegment, VolumeRecord,
         VolumeRepo,
     };
+
+    #[test]
+    fn empty_filter_keeps_the_matrix_fast_path() {
+        assert!(filter_for_knn(&AssetFilter::default()).is_none());
+        let filtered = AssetFilter {
+            favorite_only: true,
+            ..AssetFilter::default()
+        };
+        assert!(filter_for_knn(&filtered).is_some());
+    }
 
     fn seed_test_asset(conn: &Connection, file_name: &str, note: Option<&str>) -> AssetId {
         let volume_id = "vol-test";
