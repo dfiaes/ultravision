@@ -96,6 +96,8 @@ Depois da unificação do runtime, a medição real de 2026-11-18 encontrou `Rec
 
 Depois de UV2-95 (2026-11-21), o mesmo conjunto e perfil M0 passou a reportar **Recall@10 convencional 0,0584**, normalizado 0,0793, **Success@10 0,5000**, MRR@10 0,1950, MRR@100 0,2126, nDCG@10 0,0814, **judged@10 0,0700** e candidate recall@100 0,5049. O número caiu porque o denominador correto inclui todos os relevantes julgados; a cobertura de julgamento de 7% mostra que o conjunto ainda não sustenta uma conclusão de qualidade.
 
+Depois de UV2-96, o trace por estágio mostrou que a união dos canais contém **0,7688** dos relevantes em 20 consultas de dev, mas o resultado final retém **0,5052**; 14 das 20 consultas perdem ≥ 20 pp entre a união e o final. O gargalo imediato está em fusão/agregação/diversidade, não apenas no retrieval.
+
 ### 2.2 Os sete pontos levantados
 
 | # | Ponto | Veredito | Onde entra |
@@ -143,7 +145,7 @@ Depois de UV2-95 (2026-11-21), o mesmo conjunto e perfil M0 passou a reportar **
 | MRR@10 | 0,1950 | ≥ 0,40 | ≥ 0,55 | declarar o k no nome |
 | MRR@100 | 0,2126 | reportar | reportar | MRR@100 explícito |
 | Success@10 | 0,5000 | ≥ 0,75 | ≥ 0,90 | pelo menos um relevante no top-10 |
-| candidate recall@100 | 0,5049 | ≥ 0,80 | ≥ 0,90 | lista final; por estágio em UV2-96 |
+| candidate recall@100 | 0,5049 | ≥ 0,80 | ≥ 0,90 | final 0,5049; união 0,7688 em dev (UV2-96) |
 | judged@10 | 0,0700 | ≥ 0,80 | ≥ 0,85 | cobertura de julgamento é o gargalo atual |
 | Consultas de pessoa | — | ≥ 0,80 | ≥ 0,90 | identidade + cena |
 | Consultas de OCR/texto | — | ≥ 0,80 | ≥ 0,90 | incluindo texto pequeno/rotacionado |

@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-18
-> **HEAD:** `fb88b90` (último commit de código) + revisão do plano commitada + worktree (evidência/ledger em revisão)
+> **HEAD:** `23b0c63` (último commit de código) + revisão do plano commitada + worktree (evidência/ledger em revisão)
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -9,7 +9,7 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95 feito; faltam 96–99) |
+| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; faltam 97–99) |
 | UV2-00 — Runtime único | `FEITO` | [`evidence/UV2-00.md`](evidence/UV2-00.md) | Runtime + app + paridade app×eval em fixture determinística; ONNX real/Deep fica como risco residual |
 | UV2-02 — Corrigir eval/calibrate | `FEITO` | [`evidence/UV2-02.md`](evidence/UV2-02.md) | Mesmo manager na ingestão e na consulta; strict por padrão |
 | UV2-01 — Proveniência por papel | `FEITO` | [`evidence/UV2-01.md`](evidence/UV2-01.md) | model_id de sessão + provider/dtype/mode/compact + index.* |
@@ -28,7 +28,7 @@
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
 | UV2-95 — Métricas corretas | `FEITO` | [`evidence/UV2-95.md`](evidence/UV2-95.md) | Recall@10 convencional 0,0584; normalizado 0,0793; Success@10 0,50; MRR@10/100; judged@10 0,07 |
-| UV2-96 — Candidate recall por estágio | `PENDENTE` | — | União, pré-fusão, rerank, pós-MMR e final; índice congelado |
+| UV2-96 — Candidate recall por estágio | `FEITO` | [`evidence/UV2-96.md`](evidence/UV2-96.md) | `SearchTrace` + `eval explain`; dev: união 0,7688 → final 0,5052; 14/20 perdem ≥20 pp |
 | UV2-97 — Qrels auditáveis | `PENDENTE` | — | Origem, anotador, revisão, adjudicação; IA é auxiliar; `unjudged` explícito |
 | UV2-98 — Splits e lockbox | `PENDENTE` | — | dev/validation/test lacrado + biblioteca não vista; sem vazamento de paráfrases |
 | UV2-99 — Negativas e abstenção | `PENDENTE` | — | Risk–coverage e regra "nenhum resultado"; FPR só depois da abstenção |
@@ -56,21 +56,22 @@
 
 ## Decisão estratégica — medir antes de ranquear (2026-11-18)
 
-1. **A baseline precisa poder reprovar o produto.** O 8,5% tem runtime real, mas 11 consultas, perfil M0 e métricas com nomes errados. G0 só fecha com G0-A + G0-B.
+1. **A baseline precisa poder reprovar o produto.** O 8,5% foi medido com 11 consultas/M0; UV2-95 recalculou para **5,84% convencional** e UV2-96 mostrou que a perda acontece depois do retrieval. G0 só fecha com G0-A + G0-B.
 2. **Métricas convencionais e qrels humanos.** `Recall@10` truncado vira recall normalizado; MRR declara o k; item não julgado é `unjudged`.
-3. **Candidate recall por estágio.** Medir em `out.moments` confunde ranking com retrieval.
-4. **Caminho exato antes de ANN.** Filtro vazio, cap de 100k, pós-filtro, hidratação e telemetria são o gargalo imediato.
-5. **Retrieval-first.** O ranker não recupera o que a cobertura/retrieval não trouxe. Sem `candidate recall@100` ≥ 0,90, não culpar o ranking.
+3. **Candidate recall por estágio.** Em 20 consultas de dev: união **0,7688**, fused 0,6987, final **0,5052**; 14/20 perdem ≥20 pp. O gargalo imediato é agregação/diversidade, não ANN.
+4. **Caminho exato antes de ANN.** Filtro vazio, cap de 100k, pós-filtro, hidratação e telemetria são o próximo gargalo de performance.
+5. **Retrieval-first, mas não retrieval-only.** A união contém 77% dos relevantes; se o resultado final retém 51%, o ranking/agregação também precisa ser corrigido.
 6. **Regra tiered:** 1 pp de nDCG para 2× no default; até 2 pp para ≥8× apenas em modo throughput opt-in, com IC 95% e ADR.
 7. **Trilhas separadas:** instalador, macOS e espaço não bloqueiam a busca.
 
 ## O que foi provado nesta rodada
 
-- `cargo xtask ci` → **All checks passed** no commit `7996305` (arquitetura, plan-check, fmt, clippy, testes).
-- `eval run --set E:\avaliacao-uv --split test --require-real` → baseline real: **Recall@10 0,0850**, MRR 0,1917, nDCG@10 0,0916; p50 80,79 ms, p95 130,32 ms.
+- `cargo xtask ci` → **All checks passed** no worktree da UV2-96 (commit `23b0c63`).
+- `eval run --set E:\avaliacao-uv --split test --require-real` (2026-11-18, histórico) → Recall@10 0,0850, MRR 0,1917, nDCG@10 0,0916; p50 80,79 ms, p95 130,32 ms.
 - `eval audit` → **OK**, `onnx=4 deterministic=0 compact=0`; cobertura: caption 0%, tags 52%, OCR 5,5%, transcript 5,5%, faces 0%, visual 100%.
 - Gate dourado de 100 consultas → **Recall@10 0,9950**, 0 regressões, ~1,4 s; teste estrutural.
 - UV2-95 → baseline recalculado com métricas explícitas: **Recall@10 convencional 0,0584**, normalizado 0,0793, **Success@10 0,5000**, MRR@10 0,1950, MRR@100 0,2126, nDCG@10 0,0814, **judged@10 0,0700**, candidate recall@100 0,5049.
+- UV2-96 → stage recall em 20 consultas de dev: união **0,7688**, fused 0,6987, aggregated 0,6987, final **0,5052**; 14/20 perdem ≥20 pp entre união e final. O gargalo imediato é agregação/diversidade, não ANN.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
 ## O que NÃO foi provado
@@ -79,7 +80,7 @@
 - **Qrels humanos:** o conjunto atual tem 11 consultas e não tem adjudicação/cobertura de julgamento.
 - **Splits/lockbox:** não existem dev/validation/test lacrado nem biblioteca não vista.
 - **Perfil Full e Deep real:** o baseline foi medido com M0; Deep real e paridade ONNX/CUDA seguem pendentes.
-- **Candidate recall por estágio:** não medido; não se sabe se o gargalo é retrieval ou ranking.
+- **Qualidade do candidate recall:** medido por estágio (união 0,7688 → final 0,5052), mas em 20 consultas/M0; falta o conjunto v2 e qrels completos.
 - **Caminho exato:** filtro vazio desvia da matriz residente; cap de 100k e pós-filtro podem perder resultados.
 - **ANN/LTR:** não medidos; não são a prioridade até G0-B/G1.
 - **Licença:** `buffalo_l` está marcado como MIT no manifesto, mas os pesos são de pesquisa não comercial.
@@ -87,7 +88,7 @@
 
 ## Próximos passos (ordem)
 
-1. UV2-96/97/98/99: candidate recall por estágio, qrels humanos, splits e abstenção. UV2-95 está feito.
+1. UV2-97/98/99: qrels humanos, splits e abstenção. UV2-95/96 estão feitos.
 2. UV2-03/05 + Full/Deep reais + paridade ONNX/CUDA: fechar G0-A.
 3. UV2-100..104: fast path exato, filtros, hidratação, telemetria, benchmark real e gerações de índice.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
