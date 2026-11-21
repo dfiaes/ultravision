@@ -8,7 +8,7 @@
 
 | Gate | Onda | Status | Data | Commit | Implementador | Revisor | Comando | Evidência |
 |---|---|---|---:|---|---|---|---|---|
-| G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-18 | `79ce52f` + worktree | agente OpenCode | pendente | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B pendente; 8,5% é smoke | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) |
+| G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-21 | `fb88b90` + worktree | agente OpenCode | pendente | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95 feito; faltam 96–99) | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) · [UV2-95](evidence/UV2-95.md) |
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
 | G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | — |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
@@ -74,7 +74,7 @@ cargo xtask plan-check
 
 **PASS somente se:**
 
-- [ ] UV2-95: Recall@k convencional, recall normalizado, Success@10 e MRR@10/100 separados; baseline recalculado.
+- [x] UV2-95: Recall@k convencional, recall normalizado, Success@10 e MRR@10/100 separados; baseline recalculado (`evidence/UV2-95.md`).
 - [ ] UV2-96: candidate recall medido por estágio (união, pré-fusão, rerank, pós-MMR, final).
 - [ ] UV2-97: qrels humanos com origem, revisão e adjudicação; `ai_prelabel` marcado como auxiliar; `unjudged` explícito.
 - [ ] UV2-98: dev/validation/test lacrado/lockbox, grupos de paráfrases e consultas naturais sem vazamento.

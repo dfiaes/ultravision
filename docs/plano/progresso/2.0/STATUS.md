@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-18
-> **HEAD:** `79ce52f` (último commit de código) + revisão do plano commitada + worktree (mudanças não commitadas da medição Full/candidate recall, não revisadas)
+> **HEAD:** `fb88b90` (último commit de código) + revisão do plano commitada + worktree (evidência/ledger em revisão)
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -9,7 +9,7 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B pendente; 8,5% é smoke test |
+| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95 feito; faltam 96–99) |
 | UV2-00 — Runtime único | `FEITO` | [`evidence/UV2-00.md`](evidence/UV2-00.md) | Runtime + app + paridade app×eval em fixture determinística; ONNX real/Deep fica como risco residual |
 | UV2-02 — Corrigir eval/calibrate | `FEITO` | [`evidence/UV2-02.md`](evidence/UV2-02.md) | Mesmo manager na ingestão e na consulta; strict por padrão |
 | UV2-01 — Proveniência por papel | `FEITO` | [`evidence/UV2-01.md`](evidence/UV2-01.md) | model_id de sessão + provider/dtype/mode/compact + index.* |
@@ -27,7 +27,7 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| UV2-95 — Métricas corretas | `PENDENTE` | — | Separar Recall@k convencional, recall normalizado, Success@10, MRR@10 e MRR@100 |
+| UV2-95 — Métricas corretas | `FEITO` | [`evidence/UV2-95.md`](evidence/UV2-95.md) | Recall@10 convencional 0,0584; normalizado 0,0793; Success@10 0,50; MRR@10/100; judged@10 0,07 |
 | UV2-96 — Candidate recall por estágio | `PENDENTE` | — | União, pré-fusão, rerank, pós-MMR e final; índice congelado |
 | UV2-97 — Qrels auditáveis | `PENDENTE` | — | Origem, anotador, revisão, adjudicação; IA é auxiliar; `unjudged` explícito |
 | UV2-98 — Splits e lockbox | `PENDENTE` | — | dev/validation/test lacrado + biblioteca não vista; sem vazamento de paráfrases |
@@ -70,11 +70,12 @@
 - `eval run --set E:\avaliacao-uv --split test --require-real` → baseline real: **Recall@10 0,0850**, MRR 0,1917, nDCG@10 0,0916; p50 80,79 ms, p95 130,32 ms.
 - `eval audit` → **OK**, `onnx=4 deterministic=0 compact=0`; cobertura: caption 0%, tags 52%, OCR 5,5%, transcript 5,5%, faces 0%, visual 100%.
 - Gate dourado de 100 consultas → **Recall@10 0,9950**, 0 regressões, ~1,4 s; teste estrutural.
+- UV2-95 → baseline recalculado com métricas explícitas: **Recall@10 convencional 0,0584**, normalizado 0,0793, **Success@10 0,5000**, MRR@10 0,1950, MRR@100 0,2126, nDCG@10 0,0814, **judged@10 0,0700**, candidate recall@100 0,5049.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
 ## O que NÃO foi provado
 
-- **Métricas corretas:** o `0,0850` usa denominador truncado e MRR@100; não é comparável à meta de 0,75.
+- **Cobertura de julgamento:** `judged@10 = 0,0700`; o Recall@10 convencional de 0,0584 ainda usa 11 consultas, perfil M0 e qrels esparsos.
 - **Qrels humanos:** o conjunto atual tem 11 consultas e não tem adjudicação/cobertura de julgamento.
 - **Splits/lockbox:** não existem dev/validation/test lacrado nem biblioteca não vista.
 - **Perfil Full e Deep real:** o baseline foi medido com M0; Deep real e paridade ONNX/CUDA seguem pendentes.
@@ -86,7 +87,7 @@
 
 ## Próximos passos (ordem)
 
-1. UV2-95/96/97/98/99: métricas corretas, candidate recall por estágio, qrels humanos, splits e abstenção.
+1. UV2-96/97/98/99: candidate recall por estágio, qrels humanos, splits e abstenção. UV2-95 está feito.
 2. UV2-03/05 + Full/Deep reais + paridade ONNX/CUDA: fechar G0-A.
 3. UV2-100..104: fast path exato, filtros, hidratação, telemetria, benchmark real e gerações de índice.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.

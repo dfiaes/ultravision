@@ -14,7 +14,7 @@
 
 O UltraVision não é um produto de engenharia com busca medíocre. É um produto **cuja busca ainda não foi medida de forma capaz de reprová-la**.
 
-O plano original corrigiu uma medição quebrada: o número de 3,47%/1,00% comparava imagens no espaço do SigLIP 2 com consultas no embedder determinístico. A medição seguinte, com runtime real, chegou a **Recall@10 0,0850** — mas com apenas **11 consultas de teste** (10 positivas, 1 negativa) e perfil **M0**. Esse número é um *smoke test* de execução real: não representa o produto completo, não sustenta intervalo de confiança e não é comparável à meta de 0,75. O gate dourado de 99,5% é sintético e protege o pipeline contra regressões; também não mede qualidade semântica.
+O plano original corrigiu uma medição quebrada: o número de 3,47%/1,00% comparava imagens no espaço do SigLIP 2 com consultas no embedder determinístico. A medição seguinte, com runtime real, chegou a **Recall@10 0,0850** (0,0584 na definição convencional após UV2-95) — mas com apenas **11 consultas de teste** (10 positivas, 1 negativa) e perfil **M0**. Esse número é um *smoke test* de execução real: não representa o produto completo, não sustenta intervalo de confiança e não é comparável à meta de 0,75. O gate dourado de 99,5% é sintético e protege o pipeline contra regressões; também não mede qualidade semântica.
 
 A 2.0.0 revisada parte de cinco verdades:
 
@@ -94,6 +94,8 @@ Depois da unificação do runtime, a medição real de 2026-11-18 encontrou `Rec
 
 **Conclusão:** 8,5% é um *smoke test* de que o caminho real executa. A prioridade número um não é melhorar o ranking, é construir uma avaliação capaz de dizer se 8,5%, 35% ou 60% é o número verdadeiro — e por quê.
 
+Depois de UV2-95 (2026-11-21), o mesmo conjunto e perfil M0 passou a reportar **Recall@10 convencional 0,0584**, normalizado 0,0793, **Success@10 0,5000**, MRR@10 0,1950, MRR@100 0,2126, nDCG@10 0,0814, **judged@10 0,0700** e candidate recall@100 0,5049. O número caiu porque o denominador correto inclui todos os relevantes julgados; a cobertura de julgamento de 7% mostra que o conjunto ainda não sustenta uma conclusão de qualidade.
+
 ### 2.2 Os sete pontos levantados
 
 | # | Ponto | Veredito | Onde entra |
@@ -133,16 +135,16 @@ Depois da unificação do runtime, a medição real de 2026-11-18 encontrou `Rec
 
 ### 3.1 Qualidade (após G0-B)
 
-| Métrica | Hoje (não comparável) | Meta G1 | Meta G2 | Observação |
+| Métrica | Hoje (11 consultas, M0) | Meta G1 | Meta G2 | Observação |
 |---|---:|---:|---:|---|
-| Recall@10 convencional | 0,0850 (11 consultas, M0) | ≥ 0,55 | **≥ 0,75** | denominador = todos os relevantes julgados; recalcular em UV2-95 |
-| Recall normalizado pelo ideal@10 | 0,0850 | reportar | reportar | métrica antiga; nunca comparar com a meta de 0,75 |
-| nDCG@10 | 0,0916 | ≥ 0,45 | **≥ 0,65** | relevância 0–3 |
-| MRR@10 | não medido | ≥ 0,40 | ≥ 0,55 | declarar o k no nome |
-| MRR@100 | 0,1917 (atual) | reportar | reportar | hoje o código varre até 100 |
-| Success@10 | não medido | ≥ 0,75 | ≥ 0,90 | pelo menos um relevante no top-10 |
-| candidate recall@100 | não medido | ≥ 0,80 | ≥ 0,90 | por estágio, antes de fusão/rerank/MMR |
-| judged@10 | não medido | ≥ 0,80 | ≥ 0,85 | itens não julgados declarados |
+| Recall@10 convencional | 0,0584 | ≥ 0,55 | **≥ 0,75** | denominador = todos os relevantes julgados; UV2-95 feito |
+| Recall normalizado pelo ideal@10 | 0,0793 | reportar | reportar | métrica antiga; nunca comparar com a meta de 0,75 |
+| nDCG@10 | 0,0814 | ≥ 0,45 | **≥ 0,65** | relevância 0–3 |
+| MRR@10 | 0,1950 | ≥ 0,40 | ≥ 0,55 | declarar o k no nome |
+| MRR@100 | 0,2126 | reportar | reportar | MRR@100 explícito |
+| Success@10 | 0,5000 | ≥ 0,75 | ≥ 0,90 | pelo menos um relevante no top-10 |
+| candidate recall@100 | 0,5049 | ≥ 0,80 | ≥ 0,90 | lista final; por estágio em UV2-96 |
+| judged@10 | 0,0700 | ≥ 0,80 | ≥ 0,85 | cobertura de julgamento é o gargalo atual |
 | Consultas de pessoa | — | ≥ 0,80 | ≥ 0,90 | identidade + cena |
 | Consultas de OCR/texto | — | ≥ 0,80 | ≥ 0,90 | incluindo texto pequeno/rotacionado |
 | Consultas de fala | — | ≥ 0,75 | ≥ 0,85 | com timestamp |
