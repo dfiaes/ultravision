@@ -991,7 +991,9 @@ fn load_filtered_asset_set(
     if !has_any_filter(filter) {
         return Ok(None);
     }
-    let records = AssetRepo::list_filtered(conn, filter, 100_000, 0)?;
+    // UV2-101: no silent 100k cap. The full filtered set is the correctness boundary; memory is
+    // one AssetId per matching asset (a few MB at 500k).
+    let records = AssetRepo::list_filtered(conn, filter, i64::MAX as usize, 0)?;
     Ok(Some(records.into_iter().map(|r| r.id).collect()))
 }
 
@@ -1050,6 +1052,13 @@ fn run_fts_channels(
     }
 
     let mut hits = Vec::new();
+    // UV2-101: when an asset filter is active, fetch all lexical matches and filter before
+    // truncating. Applying `LIMIT` first can drop every allowed asset that sits below the top-N.
+    let fetch_limit = if allowed.is_some() {
+        i64::MAX as usize
+    } else {
+        limit
+    };
 
     // Asset fields -> `FtsLexical` (tags, note, people, place and the explicit file-name bonus).
     if let Some(fts_query) = scoped_fts_query(ASSET_LEXICAL_COLUMNS, query) {
@@ -1066,7 +1075,7 @@ fn run_fts_channels(
             )
             .map_db()?;
         let rows = stmt
-            .query_map(params![fts_query, limit as i64], |r| {
+            .query_map(params![fts_query, fetch_limit as i64], |r| {
                 Ok((
                     r.get::<_, AssetId>(0)?,
                     r.get::<_, f64>(1)?,
@@ -1076,12 +1085,13 @@ fn run_fts_channels(
             .map_db()?
             .collect::<Result<Vec<_>, _>>()
             .map_db()?;
-        let rare = rows.len() <= 5;
-        for (rank, (asset_id, bm25_rank, file_name)) in rows
+        let filtered: Vec<_> = rows
             .into_iter()
             .filter(|(asset_id, _, _)| allowed.is_none_or(|set| set.contains(asset_id)))
-            .enumerate()
-        {
+            .take(limit)
+            .collect();
+        let rare = filtered.len() <= 5;
+        for (rank, (asset_id, bm25_rank, file_name)) in filtered.into_iter().enumerate() {
             hits.push(ChannelHit {
                 channel: RrfChannel::FtsLexical,
                 asset_id,
@@ -1113,7 +1123,7 @@ fn run_fts_channels(
             )
             .map_db()?;
         let rows = stmt
-            .query_map(params![fts_query, limit as i64], |r| {
+            .query_map(params![fts_query, fetch_limit as i64], |r| {
                 Ok((
                     r.get::<_, AssetId>(0)?,
                     r.get::<_, f64>(1)?,
@@ -1123,12 +1133,13 @@ fn run_fts_channels(
             .map_db()?
             .collect::<Result<Vec<_>, _>>()
             .map_db()?;
-        let rare = rows.len() <= 5;
-        for (rank, (asset_id, bm25_rank, caption)) in rows
+        let filtered: Vec<_> = rows
             .into_iter()
             .filter(|(asset_id, _, _)| allowed.is_none_or(|set| set.contains(asset_id)))
-            .enumerate()
-        {
+            .take(limit)
+            .collect();
+        let rare = filtered.len() <= 5;
+        for (rank, (asset_id, bm25_rank, caption)) in filtered.into_iter().enumerate() {
             if caption.trim().is_empty() {
                 continue;
             }
@@ -1149,13 +1160,14 @@ fn run_fts_channels(
     }
 
     // Spoken ASR text -> `Speech`.
-    let speech_hits = SearchRepo::search_transcript_fts(conn, query, limit)?;
-    let rare_speech = speech_hits.len() <= 5;
-    for (rank, h) in speech_hits
+    let speech_hits = SearchRepo::search_transcript_fts(conn, query, fetch_limit)?;
+    let speech_hits: Vec<_> = speech_hits
         .into_iter()
         .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
-        .enumerate()
-    {
+        .take(limit)
+        .collect();
+    let rare_speech = speech_hits.len() <= 5;
+    for (rank, h) in speech_hits.into_iter().enumerate() {
         hits.push(ChannelHit {
             channel: RrfChannel::Speech,
             asset_id: h.asset_id,
@@ -1174,13 +1186,14 @@ fn run_fts_channels(
     }
 
     // Recognized frame text -> `Ocr`.
-    let ocr_hits = SearchRepo::search_ocr_fts(conn, query, limit)?;
-    let rare_ocr = ocr_hits.len() <= 5;
-    for (rank, h) in ocr_hits
+    let ocr_hits = SearchRepo::search_ocr_fts(conn, query, fetch_limit)?;
+    let ocr_hits: Vec<_> = ocr_hits
         .into_iter()
         .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
-        .enumerate()
-    {
+        .take(limit)
+        .collect();
+    let rare_ocr = ocr_hits.len() <= 5;
+    for (rank, h) in ocr_hits.into_iter().enumerate() {
         hits.push(ChannelHit {
             channel: RrfChannel::Ocr,
             asset_id: h.asset_id,
@@ -1905,6 +1918,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 3, 4, 2]
         );
+    }
+
+    /// UV2-101: the asset filter must be applied before the lexical `LIMIT`.
+    #[test]
+    fn fts_filter_is_applied_before_the_limit() {
+        let index = SqliteVecIndex::in_memory().unwrap();
+        index
+            .with_conn(|conn| {
+                let mut ids = Vec::new();
+                for name in ["a.jpg", "b.jpg", "c.jpg"] {
+                    ids.push(seed_test_asset(conn, name, Some("termo comum")));
+                }
+                let allowed: HashSet<AssetId> = [*ids.last().unwrap()].into_iter().collect();
+                let hits = run_fts_channels(conn, "termo", 1, Some(&allowed))?;
+                assert_eq!(hits.len(), 1, "the allowed asset must survive the limit");
+                assert_eq!(hits[0].asset_id, *ids.last().unwrap());
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// F6.14: when every result is a near-duplicate, the pass fills instead of dropping them.
