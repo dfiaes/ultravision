@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-18
-> **HEAD:** `22410dd` (último commit de código) + revisão do plano commitada + worktree (evidência/ledger em revisão)
+> **HEAD:** `7108e73` (último commit de código) + revisão do plano commitada + worktree (evidência/ledger em revisão)
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -32,7 +32,7 @@
 | UV2-97 — Qrels auditáveis | `PARCIAL` | [`evidence/UV2-97.md`](evidence/UV2-97.md) | 757 humanos, 0 IA; faltam adjudicação, guideline e amostra de dupla anotação |
 | UV2-98 — Splits e lockbox | `PARCIAL` | [`evidence/UV2-98.md`](evidence/UV2-98.md) | `validation` + `group_id` + detecção de vazamento; conjunto real tem 0 validation e sem lockbox |
 | UV2-99 — Negativas e abstenção | `PARCIAL` | [`evidence/UV2-99.md`](evidence/UV2-99.md) | `negative_kind`, FPR e risk–coverage; 1 negativa não classificada e sem limiar de produção |
-| UV2-100 — Fast path exato | `PENDENTE` | — | Filtro vazio deve usar a matriz residente |
+| UV2-100 — Fast path exato | `FEITO` | [`evidence/UV2-100.md`](evidence/UV2-100.md) | Filtro vazio usa matriz; A/B 200 assets sem regressão; escala em UV2-103 |
 | UV2-101 — Cap de 100k e pós-filtro | `PENDENTE` | — | Remover perda silenciosa de resultados |
 | UV2-102 — Planner cache + telemetria | `PENDENTE` | — | Mapas por geração; telemetria fora do caminho crítico |
 | UV2-103 — Benchmarks reais + run manifest | `PENDENTE` | — | Mídia real, filtros, cold/warm, ingestão concorrente |
@@ -75,6 +75,7 @@
 - UV2-97 → `eval audit` classifica 757 rótulos: **human=757, ai_prelabel=0, other=0, reviewed=757, adjudicated=0, guideline=0**; qrels só de IA são rejeitados com `--fail-on-ai-labels`.
 - UV2-98 → `validation` reconhecido, `group_id` obrigatório na validação de grupo e vazamento de texto/grupo entre splits rejeitado; conjunto real ainda tem 0 consultas de validation.
 - UV2-99 → `negative_kind`, `neg_fpr=1,0` com 1 negativa e curva risk–coverage; nenhum limiar de abstenção em produção.
+- UV2-100 → filtro vazio não vai ao kNN; A/B em 200 assets: warm p50 67,03 → 68,36 ms, p95 80,51 → 81,66 ms (sem regressão; ganho de escala é UV2-103).
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
 ## O que NÃO foi provado
@@ -94,7 +95,7 @@
 
 1. UV2-97/98/99 (dados): adjudicação/guideline/dupla anotação, consultas de validation/lockbox e negativas classificadas com limiar de abstenção. UV2-95/96 estão feitos.
 2. UV2-03/05 + Full/Deep reais + paridade ONNX/CUDA: fechar G0-A.
-3. UV2-100..104: fast path exato, filtros, hidratação, telemetria, benchmark real e gerações de índice.
+3. UV2-101..104: filtros, hidratação/telemetria, benchmark real e gerações de índice. UV2-100 está feito.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
 5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.
 6. Só então WS-8 (90 → 91 → 92 → 93 → 94) e ANN de produção.
