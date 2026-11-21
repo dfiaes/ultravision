@@ -74,6 +74,9 @@ pub struct EvalQueryDraft {
     pub split: String,
     #[serde(default)]
     pub negative: bool,
+    /// Paraphrase/near-duplicate group; all queries in a group must share one split (UV2-98).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group_id: String,
     /// `ai_prelabel` (real caption/tag evidence) or `negative_slot`.
     #[serde(default)]
     pub source: String,
@@ -95,6 +98,9 @@ pub struct EvalQuery {
     pub split: String,
     #[serde(default)]
     pub negative: bool,
+    /// Paraphrase/near-duplicate group; all queries in a group must share one split (UV2-98).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group_id: String,
 }
 
 /// One line of `labels.jsonl`: graded relevance (0..=3) of a media for a query.
@@ -1795,6 +1801,7 @@ fn suggest_queries(
             lang: detect_lang(&candidate.text).to_owned(),
             split: split.to_owned(),
             negative: false,
+            group_id: candidate.norm.clone(),
             source: "ai_prelabel".to_owned(),
             relevance,
             suggested_from,
@@ -1812,6 +1819,7 @@ fn suggest_queries(
             lang: lang.to_owned(),
             split: split.to_owned(),
             negative: true,
+            group_id: String::new(),
             source: "negative_slot".to_owned(),
             relevance: BTreeMap::new(),
             suggested_from: Vec::new(),
@@ -2027,6 +2035,51 @@ fn is_en_stopword(token: &str) -> bool {
     )
 }
 
+fn normalize_query_key(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|character| {
+            if character.is_alphanumeric() {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// UV2-98: a query (or paraphrase group) may not appear in more than one split.
+fn check_split_isolation(queries: &[EvalQuery]) -> Result<(), UvError> {
+    let mut by_text: HashMap<String, (&str, &str)> = HashMap::new();
+    let mut by_group: HashMap<&str, (&str, &str)> = HashMap::new();
+    for query in queries {
+        let key = normalize_query_key(&query.query);
+        if let Some((previous_split, previous_id)) =
+            by_text.insert(key, (query.split.as_str(), query.id.as_str()))
+            && previous_split != query.split
+        {
+            return Err(invalid(format!(
+                "vazamento de split: consulta {} repete o texto de {} em outro split",
+                query.id, previous_id
+            )));
+        }
+        if !query.group_id.is_empty()
+            && let Some((previous_split, previous_id)) =
+                by_group.insert(&query.group_id, (query.split.as_str(), query.id.as_str()))
+            && previous_split != query.split
+        {
+            return Err(invalid(format!(
+                "vazamento de grupo: consulta {} e {} compartilham group_id {:?} em splits diferentes",
+                query.id, previous_id, query.group_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_set(
     manifest: &EvalManifest,
     queries: &[EvalQuery],
@@ -2053,13 +2106,14 @@ pub(crate) fn validate_set(
         return Err(invalid("queries.jsonl tem ids duplicados"));
     }
     for query in queries {
-        if query.split != "dev" && query.split != "test" {
+        if query.split != "dev" && query.split != "validation" && query.split != "test" {
             return Err(invalid(format!(
-                "consulta {} tem split inválido ({:?}): use dev ou test",
+                "consulta {} tem split inválido ({:?}): use dev, validation ou test",
                 query.id, query.split
             )));
         }
     }
+    check_split_isolation(queries)?;
 
     let mut grades: HashMap<&str, Vec<u8>> = HashMap::new();
     let mut seen_labels: HashSet<(&str, &str)> = HashSet::new();
@@ -2144,6 +2198,7 @@ fn promote_prelabels(set: &Path) -> Result<(), UvError> {
                 lang: draft.lang.clone(),
                 split: draft.split.clone(),
                 negative: draft.negative,
+                group_id: draft.group_id.clone(),
             })
             .collect();
         write_jsonl(&queries_path, &queries)?;
@@ -2766,6 +2821,36 @@ mod tests {
     }
 
     #[test]
+    fn split_isolation_rejects_duplicate_queries_and_groups() {
+        let query = |id: &str, text: &str, split: &str, group: &str| EvalQuery {
+            id: id.to_owned(),
+            query: text.to_owned(),
+            lang: "pt-BR".to_owned(),
+            split: split.to_owned(),
+            negative: false,
+            group_id: group.to_owned(),
+        };
+
+        let same_text = vec![
+            query("q1", "praia azul", "dev", ""),
+            query("q2", "Praia  Azul!", "test", ""),
+        ];
+        assert!(check_split_isolation(&same_text).is_err());
+
+        let same_group = vec![
+            query("q1", "cachorro", "dev", "g-praia"),
+            query("q2", "cão na praia", "validation", "g-praia"),
+        ];
+        assert!(check_split_isolation(&same_group).is_err());
+
+        let same_split = vec![
+            query("q1", "praia azul", "dev", "g-praia"),
+            query("q2", "mar azul", "dev", "g-praia"),
+        ];
+        assert!(check_split_isolation(&same_split).is_ok());
+    }
+
+    #[test]
     fn stage_recall_tracks_each_retrieval_boundary() {
         let query = EvalQuery {
             id: "q-stage".to_owned(),
@@ -2773,6 +2858,7 @@ mod tests {
             lang: "pt-BR".to_owned(),
             split: "test".to_owned(),
             negative: false,
+            group_id: String::new(),
         };
         let labels = vec![
             EvalLabel {

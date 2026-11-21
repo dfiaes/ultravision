@@ -478,6 +478,7 @@ pub struct EvalExplainArgs {
 pub enum EvalSplit {
     #[default]
     Dev,
+    Validation,
     Test,
 }
 
@@ -485,6 +486,7 @@ impl EvalSplit {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dev => "dev",
+            Self::Validation => "validation",
             Self::Test => "test",
         }
     }

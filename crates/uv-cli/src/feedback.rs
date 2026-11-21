@@ -205,6 +205,7 @@ pub fn run_eval_feedback_export(
                     lang: "und".to_owned(),
                     split,
                     negative: false,
+                    group_id: String::new(),
                 });
                 let index = queries.len() - 1;
                 query_indices
