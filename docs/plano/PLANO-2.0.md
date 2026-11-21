@@ -416,7 +416,7 @@ Toda tarefa tem: entrega, dependências, comando de aceite e evidência.
 
 ```powershell
 cargo xtask ci
-uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-deterministic
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-deterministic --fail-on-ai-labels
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --require-real
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode deep --require-real
 uv-cli eval explain --set E:\avaliacao-uv --split validation --limit 20
@@ -427,7 +427,7 @@ uv-cli eval explain --set E:\avaliacao-uv --split validation --limit 20
 **G0-B — Metodologia e baseline**
 
 ```powershell
-uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-ai-labels
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --require-real
 uv-cli eval compare --baseline baseline-g0a.json --candidate baseline-g0b.json --paired --bootstrap 10000
 ```
@@ -467,7 +467,7 @@ uv-cli eval compare --baseline baseline-g0a.json --candidate baseline-g0b.json -
 ```powershell
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --gate recall_at_10=0.55,ndcg_at_10=0.45
 uv-cli eval compare --baseline baseline-g0b.json --candidate baseline-g1.json --paired --bootstrap 10000
-uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-ai-labels
 ```
 
 `PASS` se: metas G1 da §3.1; cobertura ≥ 95% dos elegíveis por estágio; `judged@10` ≥ 0,80; `candidate recall@100` ≥ 0,80; 0 determinísticos; nenhuma classe piora > 2 pp com IC; consultas negativas reportadas com abstenção (UV2-99); `eval explain` de 10 consultas anexado. O test lacrado não é usado para calibrar.
@@ -959,7 +959,7 @@ cargo xtask ci-local
 cargo xtask arch-check
 cargo xtask plan-check
 
-uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-deterministic
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-deterministic --fail-on-ai-labels
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --require-real
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode deep --require-real
 uv-cli eval metrics --set E:\avaliacao-uv --split validation --recall-at 10,100 --mrr-at 10,100

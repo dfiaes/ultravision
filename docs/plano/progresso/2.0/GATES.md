@@ -8,7 +8,7 @@
 
 | Gate | Onda | Status | Data | Commit | Implementador | Revisor | Comando | Evidência |
 |---|---|---|---:|---|---|---|---|---|
-| G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-21 | `23b0c63` + worktree | agente OpenCode | pendente | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; faltam 97–99) | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) · [UV2-95](evidence/UV2-95.md) · [UV2-96](evidence/UV2-96.md) |
+| G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-21 | `1a3be13` + worktree | agente OpenCode | pendente | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; UV2-97 mecanismo, dados pendentes; faltam 98/99) | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) · [UV2-95](evidence/UV2-95.md) · [UV2-96](evidence/UV2-96.md) · [UV2-97](evidence/UV2-97.md) |
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
 | G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | — |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
@@ -45,7 +45,7 @@ Um gate volta para `BLOQUEADO` se:
 ```powershell
 cargo xtask ci
 cargo xtask ci-local
-uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-deterministic
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-ai-labels --fail-on-deterministic --fail-on-ai-labels
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --require-real
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode deep --require-real
 uv-cli eval explain --set E:\avaliacao-uv --split validation --limit 20
@@ -66,7 +66,7 @@ cargo xtask plan-check
 ### G0-B — Metodologia e baseline
 
 ```powershell
-uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-ai-labels
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --require-real
 uv-cli eval compare --baseline baseline-g0a.json --candidate baseline-g0b.json --paired --bootstrap 10000
 cargo xtask plan-check
@@ -76,7 +76,7 @@ cargo xtask plan-check
 
 - [x] UV2-95: Recall@k convencional, recall normalizado, Success@10 e MRR@10/100 separados; baseline recalculado (`evidence/UV2-95.md`).
 - [x] UV2-96: candidate recall medido por estágio (união, pré-fusão, rerank, pós-MMR, final) (`evidence/UV2-96.md`).
-- [ ] UV2-97: qrels humanos com origem, revisão e adjudicação; `ai_prelabel` marcado como auxiliar; `unjudged` explícito.
+- [ ] UV2-97: mecanismo de origem/revisão/adjudicação e rejeição de IA pronto (`evidence/UV2-97.md`); falta preencher adjudicação, guideline e dupla anotação no conjunto real.
 - [ ] UV2-98: dev/validation/test lacrado/lockbox, grupos de paráfrases e consultas naturais sem vazamento.
 - [ ] UV2-99: negativas classificadas e abstenção calibrada; FPR reportado com risk–coverage.
 - [ ] UV2-107: ablações por estágio com índice congelado anexadas.
@@ -90,7 +90,7 @@ cargo xtask plan-check
 ```powershell
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --gate recall_at_10=0.55,ndcg_at_10=0.45
 uv-cli eval compare --baseline baseline-g0b.json --candidate baseline-g1.json --paired --bootstrap 10000
-uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real
+uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-ai-labels
 ```
 
 **PASS somente se:**
