@@ -309,6 +309,20 @@ fn visual_search_cachorro_na_praia_under_150ms() {
     );
     assert_eq!(out.moments[0].asset, dog_asset);
     assert!(
+        out.trace.channel_union.contains(&dog_asset),
+        "channel union must include the dog asset"
+    );
+    assert!(!out.trace.fused.is_empty(), "RRF stage must not be empty");
+    assert!(
+        out.trace.post_rerank.contains(&dog_asset),
+        "post-rerank stage must include the dog asset"
+    );
+    assert!(
+        out.trace.aggregated.contains(&dog_asset),
+        "aggregated stage must include the dog asset"
+    );
+    assert_eq!(out.trace.final_results.first(), Some(&dog_asset));
+    assert!(
         out.took_ms < 150,
         "warm search should complete in <150ms, took {}ms",
         out.took_ms
@@ -764,6 +778,20 @@ fn deep_mode_moment_grouping_and_search_logs() {
         .unwrap();
 
     assert!(out.search_event_id > 0);
+    assert!(
+        out.trace.channel_union.contains(&video_id),
+        "channel union must include the video"
+    );
+    assert!(!out.trace.fused.is_empty(), "RRF stage must not be empty");
+    assert!(
+        !out.trace.rerank_input.is_empty(),
+        "deep trace must record the cross-encoder input"
+    );
+    assert!(
+        out.trace.post_rerank.contains(&video_id),
+        "post-rerank stage must include the video"
+    );
+    assert_eq!(out.trace.final_results.first(), Some(&video_id));
     assert_eq!(
         out.moments.len(),
         2,

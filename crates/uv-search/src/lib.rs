@@ -7,7 +7,7 @@ pub mod runtime;
 
 pub use normalizer::{fold_diacritics_char, normalize_ptbr, tokenize_ptbr};
 pub use orchestrator::{
-    CustomTagHit, CustomTagScore, SearchEmbedder, SearchOrchestrator, SearchOutput,
+    CustomTagHit, CustomTagScore, SearchEmbedder, SearchOrchestrator, SearchOutput, SearchTrace,
     parse_smart_folder_query,
 };
 pub use parser::{DetailedQueryPlan, DeterministicQueryPlanner, days_from_civil};

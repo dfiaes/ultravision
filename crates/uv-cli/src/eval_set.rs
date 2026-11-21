@@ -26,9 +26,11 @@ use uv_core::{
 use uv_index::SqliteVecIndex;
 use uv_ingest::IngestProfile;
 use uv_ml::{ExecutionProviderKind, ModelLoadPolicy, ModelManagerConfig, OrtModelManager};
-use uv_search::{SearchOrchestrator, SearchRuntime, provenance_key_for_role};
+use uv_search::{SearchOrchestrator, SearchRuntime, SearchTrace, provenance_key_for_role};
 
-use crate::cli::{CliSearchMode, EvalBuildArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs};
+use crate::cli::{
+    CliSearchMode, EvalBuildArgs, EvalExplainArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs,
+};
 use crate::commands::{ingest_directory_into_library_with_manager, load_asset_rel_map_canonical};
 use crate::fixtures::resolve_library_paths;
 use crate::import_json::load_catalog;
@@ -184,6 +186,10 @@ pub struct EvalSetSummary {
     /// Fraction of the top-10 results that have a qrel label (including grade 0).
     #[serde(default)]
     pub judged_at_10: f64,
+    /// Candidate recall at 100 for each retrieval stage (`channel_union`, `fused`, `rerank_input`,
+    /// `post_rerank`, `aggregated`, `final`).
+    #[serde(default)]
+    pub stage_recall_at_100: BTreeMap<String, f64>,
     /// Retrieval coverage over the final ranked list (interim until UV2-96).
     ///
     /// Older baselines have no such field; `0.0` is never mistaken for a perfect score.
@@ -212,6 +218,9 @@ pub struct EvalSetQueryResult {
     pub ndcg_at_10: f64,
     #[serde(default)]
     pub judged_at_10: f64,
+    /// Candidate recall at 100 for each retrieval stage.
+    #[serde(default)]
+    pub stage_recall_at_100: BTreeMap<String, f64>,
     /// Retrieval coverage of this query's top-100 candidates (`0.0` for negatives).
     #[serde(default)]
     pub candidate_recall_at_100: f64,
@@ -263,11 +272,46 @@ pub struct EvalBaseline {
     pub per_query: Vec<EvalSetQueryResult>,
 }
 
+/// Canonical stage names for candidate recall instrumentation (UV2-96).
+const STAGE_NAMES: [&str; 6] = [
+    "channel_union",
+    "fused",
+    "rerank_input",
+    "post_rerank",
+    "aggregated",
+    "final",
+];
+
+/// Stage-aware trace mapped to neutral media names for evaluation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EvalTrace {
+    pub channel_union: Vec<String>,
+    pub fused: Vec<String>,
+    pub rerank_input: Vec<String>,
+    pub post_rerank: Vec<String>,
+    pub aggregated: Vec<String>,
+    pub final_results: Vec<String>,
+}
+
+impl EvalTrace {
+    fn stage_lists(&self) -> [(&'static str, &[String]); 6] {
+        [
+            ("channel_union", &self.channel_union),
+            ("fused", &self.fused),
+            ("rerank_input", &self.rerank_input),
+            ("post_rerank", &self.post_rerank),
+            ("aggregated", &self.aggregated),
+            ("final", &self.final_results),
+        ]
+    }
+}
+
 /// One query executed against a prepared evaluation library, with its ranked neutral media names.
 #[derive(Clone, Debug)]
 pub(crate) struct EvalRankedQuery {
     pub query: EvalQuery,
     pub ranked: Vec<String>,
+    pub trace: EvalTrace,
     pub took_ms: f64,
 }
 
@@ -612,6 +656,103 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
     Ok(baseline)
 }
 
+/// One query explained by `eval explain` (UV2-96).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvalExplainQueryOut {
+    pub id: String,
+    pub query: String,
+    pub negative: bool,
+    pub relevant: usize,
+    pub judged: usize,
+    pub judged_at_10: f64,
+    pub candidate_recall_at_100: f64,
+    pub stage_recall_at_100: BTreeMap<String, f64>,
+    pub final_top10: Vec<String>,
+}
+
+/// Output of `eval explain`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvalExplainOut {
+    pub set: String,
+    pub split: String,
+    pub mode: String,
+    pub profile: String,
+    pub queries: Vec<EvalExplainQueryOut>,
+}
+
+/// Runs a sample of queries and reports candidate recall at each retrieval stage.
+pub fn run_eval_explain(args: &EvalExplainArgs) -> Result<EvalExplainOut, UvError> {
+    let set = &args.set;
+    let manifest = load_manifest(set)?;
+    let queries = load_queries(&set.join("queries.jsonl"))?;
+    let labels = load_labels(&set.join("labels.jsonl"))?;
+    if labels.is_empty() {
+        return Err(invalid(
+            "labels.jsonl está vazio: eval explain não inventa métricas; rotule as consultas (0–3)",
+        ));
+    }
+    validate_set(&manifest, &queries, &labels)?;
+
+    let split = args.split.as_str();
+    let split_queries: Vec<&EvalQuery> = queries
+        .iter()
+        .filter(|query| query.split == split)
+        .collect();
+    if split_queries.is_empty() {
+        return Err(invalid(format!("nenhuma consulta no split '{split}'")));
+    }
+
+    let require_real = args.require_real || !args.allow_deterministic;
+    let prepared = prepare_eval_library(
+        set,
+        &format!("explain-{split}"),
+        require_real,
+        ingest_profile_for_eval(args.profile),
+    )?;
+    let mode = match args.mode {
+        CliSearchMode::Fast => SearchMode::Fast,
+        CliSearchMode::Deep => SearchMode::Deep,
+    };
+    let runtime = prepared.open_runtime(mode, require_real)?;
+    let rel_map = load_asset_rel_map_canonical(runtime.index())?;
+    let cancel = CancelToken::new();
+    let ranked_queries = collect_ranked_queries(
+        runtime.orchestrator(),
+        &split_queries,
+        &rel_map,
+        mode,
+        &cancel,
+    )?;
+    let (_, per_query) = score_ranked_queries(&ranked_queries, &labels);
+
+    let queries = per_query
+        .into_iter()
+        .take(args.limit.max(1))
+        .map(|result| EvalExplainQueryOut {
+            id: result.id,
+            query: result.query,
+            negative: result.negative,
+            relevant: result.relevant,
+            judged: result.judged,
+            judged_at_10: result.judged_at_10,
+            candidate_recall_at_100: result.candidate_recall_at_100,
+            stage_recall_at_100: result.stage_recall_at_100,
+            final_top10: result.returned_top10,
+        })
+        .collect();
+
+    Ok(EvalExplainOut {
+        set: set.display().to_string(),
+        split: split.to_owned(),
+        mode: match args.mode {
+            CliSearchMode::Fast => "fast".to_owned(),
+            CliSearchMode::Deep => "deep".to_owned(),
+        },
+        profile: args.profile.as_str().to_owned(),
+        queries,
+    })
+}
+
 /// Throwaway eval library plus the strict manager shared by ingestion and querying.
 ///
 /// UV2-02: indexing the set with one manager and searching with another was the root cause of
@@ -733,10 +874,46 @@ pub(crate) fn collect_ranked_queries(
         ranked_queries.push(EvalRankedQuery {
             query: (*query).clone(),
             ranked,
+            trace: map_trace(out.trace, rel_map),
             took_ms,
         });
     }
     Ok(ranked_queries)
+}
+
+fn map_trace(trace: SearchTrace, rel_map: &HashMap<AssetId, String>) -> EvalTrace {
+    fn map_ids(ids: Vec<AssetId>, rel_map: &HashMap<AssetId, String>) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut mapped = Vec::new();
+        for id in ids {
+            if let Some(path) = rel_map.get(&id)
+                && seen.insert(path.clone())
+            {
+                mapped.push(path.clone());
+            }
+        }
+        mapped
+    }
+
+    EvalTrace {
+        channel_union: map_ids(trace.channel_union, rel_map),
+        fused: map_ids(trace.fused, rel_map),
+        rerank_input: map_ids(trace.rerank_input, rel_map),
+        post_rerank: map_ids(trace.post_rerank, rel_map),
+        aggregated: map_ids(trace.aggregated, rel_map),
+        final_results: map_ids(trace.final_results, rel_map),
+    }
+}
+
+fn stage_recall_for_query(
+    trace: &EvalTrace,
+    grades: &HashMap<String, u8>,
+) -> BTreeMap<String, f64> {
+    trace
+        .stage_lists()
+        .into_iter()
+        .map(|(stage, ranked)| (stage.to_owned(), candidate_recall_at_k(ranked, grades, 100)))
+        .collect()
 }
 
 /// Scores ranked queries with the explicit metrics used by `eval run` (UV2-95).
@@ -762,6 +939,10 @@ pub(crate) fn score_ranked_queries(
     let mut sum_ndcg = 0.0;
     let mut sum_judged_at_10 = 0.0;
     let mut sum_candidate_recall = 0.0;
+    let mut sum_stage_recall: BTreeMap<String, f64> = STAGE_NAMES
+        .iter()
+        .map(|stage| ((*stage).to_owned(), 0.0))
+        .collect();
     let mut positive_queries = 0usize;
     let mut negative_queries = 0usize;
     let mut negative_with_hits = 0usize;
@@ -796,6 +977,10 @@ pub(crate) fn score_ranked_queries(
                 mrr_at_100: 0.0,
                 ndcg_at_10: 0.0,
                 judged_at_10: 0.0,
+                stage_recall_at_100: STAGE_NAMES
+                    .iter()
+                    .map(|stage| ((*stage).to_owned(), 0.0))
+                    .collect(),
                 candidate_recall_at_100: 0.0,
                 took_ms: ranked_query.took_ms,
                 judged,
@@ -807,6 +992,7 @@ pub(crate) fn score_ranked_queries(
 
         let relevant = grades.values().filter(|grade| **grade >= 1).count();
         let metrics = score_graded_ranking(&ranked_query.ranked, &grades);
+        let stage_recall_at_100 = stage_recall_for_query(&ranked_query.trace, &grades);
         let candidate_recall_at_100 = candidate_recall_at_k(&ranked_query.ranked, &grades, 100);
         positive_queries += 1;
         sum_recall += metrics.recall_at_10;
@@ -817,6 +1003,9 @@ pub(crate) fn score_ranked_queries(
         sum_ndcg += metrics.ndcg_at_10;
         sum_judged_at_10 += metrics.judged_at_10;
         sum_candidate_recall += candidate_recall_at_100;
+        for (stage, value) in &stage_recall_at_100 {
+            *sum_stage_recall.entry(stage.clone()).or_insert(0.0) += value;
+        }
         per_query.push(EvalSetQueryResult {
             id: query.id.clone(),
             query: query.query.clone(),
@@ -830,6 +1019,7 @@ pub(crate) fn score_ranked_queries(
             mrr_at_100: metrics.mrr_at_100,
             ndcg_at_10: metrics.ndcg_at_10,
             judged_at_10: metrics.judged_at_10,
+            stage_recall_at_100,
             candidate_recall_at_100,
             took_ms: ranked_query.took_ms,
             judged,
@@ -852,6 +1042,10 @@ pub(crate) fn score_ranked_queries(
         mrr_at_100: sum_mrr_at_100 / denominator,
         ndcg_at_10: sum_ndcg / denominator,
         judged_at_10: sum_judged_at_10 / denominator,
+        stage_recall_at_100: sum_stage_recall
+            .into_iter()
+            .map(|(stage, value)| (stage, value / denominator))
+            .collect(),
         candidate_recall_at_100: sum_candidate_recall / denominator,
         judged_media,
         latency: LatencySummary::from_samples(&latencies),
@@ -2466,6 +2660,55 @@ mod tests {
         let metrics = score_graded_ranking(&ranked, &grades);
         assert!((metrics.judged_at_10 - 2.0 / 3.0).abs() < 1e-9);
         assert_eq!(metrics.judged_top10, 2);
+    }
+
+    #[test]
+    fn stage_recall_tracks_each_retrieval_boundary() {
+        let query = EvalQuery {
+            id: "q-stage".to_owned(),
+            query: "praia".to_owned(),
+            lang: "pt-BR".to_owned(),
+            split: "test".to_owned(),
+            negative: false,
+        };
+        let labels = vec![
+            EvalLabel {
+                query_id: query.id.clone(),
+                media: "a.jpg".to_owned(),
+                grade: 3,
+                source: "human".to_owned(),
+            },
+            EvalLabel {
+                query_id: query.id.clone(),
+                media: "b.jpg".to_owned(),
+                grade: 1,
+                source: "human".to_owned(),
+            },
+        ];
+        let ranked = EvalRankedQuery {
+            query,
+            ranked: vec!["a.jpg".to_owned(), "x.jpg".to_owned()],
+            trace: EvalTrace {
+                channel_union: vec!["a.jpg".to_owned(), "b.jpg".to_owned(), "x.jpg".to_owned()],
+                fused: vec!["a.jpg".to_owned(), "x.jpg".to_owned()],
+                rerank_input: vec!["a.jpg".to_owned()],
+                post_rerank: vec!["a.jpg".to_owned(), "x.jpg".to_owned()],
+                aggregated: vec!["a.jpg".to_owned(), "b.jpg".to_owned(), "x.jpg".to_owned()],
+                final_results: vec!["a.jpg".to_owned(), "x.jpg".to_owned()],
+            },
+            took_ms: 1.0,
+        };
+
+        let (summary, per_query) = score_ranked_queries(&[ranked], &labels);
+        let stages = &per_query[0].stage_recall_at_100;
+        assert!((stages["channel_union"] - 1.0).abs() < 1e-9);
+        assert!((stages["fused"] - 0.5).abs() < 1e-9);
+        assert!((stages["rerank_input"] - 0.5).abs() < 1e-9);
+        assert!((stages["post_rerank"] - 0.5).abs() < 1e-9);
+        assert!((stages["aggregated"] - 1.0).abs() < 1e-9);
+        assert!((stages["final"] - 0.5).abs() < 1e-9);
+        assert!((summary.stage_recall_at_100["final"] - 0.5).abs() < 1e-9);
+        assert!((summary.candidate_recall_at_100 - 0.5).abs() < 1e-9);
     }
 
     #[test]

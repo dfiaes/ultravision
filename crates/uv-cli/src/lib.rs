@@ -23,7 +23,7 @@ pub use cli::{
     BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
     CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
     DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs, EvalCalibrateArgs,
-    EvalCommand, EvalFeedbackArgs, EvalFeedbackCommand, EvalFeedbackExportArgs,
+    EvalCommand, EvalExplainArgs, EvalFeedbackArgs, EvalFeedbackCommand, EvalFeedbackExportArgs,
     EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs, EvalSplit, ExportJsonArgs,
     ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
@@ -34,10 +34,10 @@ pub use commands::{
     run_people, run_search, run_setup,
 };
 pub use eval_set::{
-    EvalBaseline, EvalBuildOut, EvalFreezeOut, EvalLabel, EvalManifest, EvalManifestEntry,
-    EvalQuery, EvalQueryDraft, EvalRoleProvenance, EvalSetQueryResult, EvalSetSummary, FrozenFile,
-    FrozenSet, GradedRankingMetrics, run_eval_build, run_eval_freeze, run_eval_set,
-    score_graded_ranking,
+    EvalBaseline, EvalBuildOut, EvalExplainOut, EvalExplainQueryOut, EvalFreezeOut, EvalLabel,
+    EvalManifest, EvalManifestEntry, EvalQuery, EvalQueryDraft, EvalRoleProvenance,
+    EvalSetQueryResult, EvalSetSummary, FrozenFile, FrozenSet, GradedRankingMetrics,
+    run_eval_build, run_eval_explain, run_eval_freeze, run_eval_set, score_graded_ranking,
 };
 pub use feedback::{
     EvalFeedbackExportOut, EvalFeedbackStatsOut, run_eval_feedback_export, run_eval_feedback_stats,

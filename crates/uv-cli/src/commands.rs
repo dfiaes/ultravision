@@ -34,7 +34,7 @@ use crate::cli::{
     Cli, CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
     EvalCommand, EvalFeedbackCommand, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
-use crate::eval_set::{run_eval_build, run_eval_freeze, run_eval_set};
+use crate::eval_set::{run_eval_build, run_eval_explain, run_eval_freeze, run_eval_set};
 use crate::feedback::{run_eval_feedback_export, run_eval_feedback_stats};
 use crate::fixtures::{
     ensure_photos_fixture, ensure_queries_and_golden, load_labeled_queries, resolve_library_paths,
@@ -529,6 +529,39 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                         out.summary.latency.p95_ms,
                         out.frozen
                     );
+                    println!(
+                        "  stage recall@100: union={:.3} fused={:.3} rerank_input={:.3} post_rerank={:.3} aggregated={:.3} final={:.3}",
+                        out.summary
+                            .stage_recall_at_100
+                            .get("channel_union")
+                            .copied()
+                            .unwrap_or(0.0),
+                        out.summary
+                            .stage_recall_at_100
+                            .get("fused")
+                            .copied()
+                            .unwrap_or(0.0),
+                        out.summary
+                            .stage_recall_at_100
+                            .get("rerank_input")
+                            .copied()
+                            .unwrap_or(0.0),
+                        out.summary
+                            .stage_recall_at_100
+                            .get("post_rerank")
+                            .copied()
+                            .unwrap_or(0.0),
+                        out.summary
+                            .stage_recall_at_100
+                            .get("aggregated")
+                            .copied()
+                            .unwrap_or(0.0),
+                        out.summary
+                            .stage_recall_at_100
+                            .get("final")
+                            .copied()
+                            .unwrap_or(0.0)
+                    );
                     for result in &out.per_query {
                         println!(
                             "  {:<5} {:<4} R@10={:.3} Rnorm@10={:.3} S@10={:.0} MRR@10={:.3} MRR@100={:.3} nDCG@10={:.3} j@10={:.3} cand@100={:.3} rel={} julgadas={} {:.2}ms  {:?}",
@@ -547,6 +580,66 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                             result.took_ms,
                             result.query
                         );
+                    }
+                }
+            }
+            Some(EvalCommand::Explain(explain_args)) => {
+                let out = run_eval_explain(&explain_args)?;
+                if explain_args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    println!(
+                        "eval explain [{}] perfil={} modo={} ({} consultas)",
+                        out.split,
+                        out.profile,
+                        out.mode,
+                        out.queries.len()
+                    );
+                    for query in &out.queries {
+                        println!(
+                            "  {} {:?} neg={} rel={} judged={} j@10={:.3} cand@100={:.3}",
+                            query.id,
+                            query.query,
+                            query.negative,
+                            query.relevant,
+                            query.judged,
+                            query.judged_at_10,
+                            query.candidate_recall_at_100
+                        );
+                        println!(
+                            "    stage_recall@100: union={:.3} fused={:.3} rerank_input={:.3} post_rerank={:.3} aggregated={:.3} final={:.3}",
+                            query
+                                .stage_recall_at_100
+                                .get("channel_union")
+                                .copied()
+                                .unwrap_or(0.0),
+                            query
+                                .stage_recall_at_100
+                                .get("fused")
+                                .copied()
+                                .unwrap_or(0.0),
+                            query
+                                .stage_recall_at_100
+                                .get("rerank_input")
+                                .copied()
+                                .unwrap_or(0.0),
+                            query
+                                .stage_recall_at_100
+                                .get("post_rerank")
+                                .copied()
+                                .unwrap_or(0.0),
+                            query
+                                .stage_recall_at_100
+                                .get("aggregated")
+                                .copied()
+                                .unwrap_or(0.0),
+                            query
+                                .stage_recall_at_100
+                                .get("final")
+                                .copied()
+                                .unwrap_or(0.0)
+                        );
+                        println!("    final_top10: {:?}", query.final_top10);
                     }
                 }
             }

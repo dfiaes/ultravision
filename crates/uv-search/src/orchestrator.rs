@@ -70,6 +70,27 @@ impl SearchEmbedder {
     }
 }
 
+/// Stage-aware retrieval trace for one search.
+///
+/// Every list is deduplicated by asset, preserving rank order. The trace never changes ranking; it
+/// records what the retrieval/rerank/aggregation stages actually produced so evaluation can measure
+/// candidate recall at each boundary (UV2-96).
+#[derive(Clone, Debug, Default)]
+pub struct SearchTrace {
+    /// Union of every channel hit, before RRF.
+    pub channel_union: Vec<AssetId>,
+    /// RRF-fused candidates, before the cross-encoder.
+    pub fused: Vec<AssetId>,
+    /// Candidates actually sent to the cross-encoder (textual evidence only).
+    pub rerank_input: Vec<AssetId>,
+    /// Candidates ordered by their post-rerank score, before personalization/aggregation.
+    pub post_rerank: Vec<AssetId>,
+    /// Assets after moment aggregation, before the final diversity pass.
+    pub aggregated: Vec<AssetId>,
+    /// Final result assets after diversity.
+    pub final_results: Vec<AssetId>,
+}
+
 /// Output summary of a completed search run.
 #[derive(Clone, Debug)]
 pub struct SearchOutput {
@@ -78,6 +99,7 @@ pub struct SearchOutput {
     pub took_ms: u64,
     pub channels: ChannelStats,
     pub search_event_id: i64,
+    pub trace: SearchTrace,
 }
 
 /// One asset above the custom-tag threshold, with the visual evidence behind its score (F3.4).
@@ -316,6 +338,8 @@ impl SearchOrchestrator {
 
         cancel.check()?;
 
+        let trace_channel_union = unique_asset_ids(channel_hits.iter().map(|hit| hit.asset_id));
+
         // 3. RRF Fusion (k = 60) + Metadata priors
         let candidate_ids: Vec<AssetId> = {
             let set: HashSet<AssetId> = channel_hits.iter().map(|h| h.asset_id).collect();
@@ -345,6 +369,9 @@ impl SearchOrchestrator {
             rrf_cfg.temporal_intersection_boost = 0.04;
         }
         let mut fused = fuse_rrf(&channel_hits, &meta_hints, &rrf_cfg);
+        let trace_fused = unique_asset_ids(fused.iter().map(|cand| cand.asset_id));
+        let mut trace_rerank_input = Vec::new();
+        let mut trace_post_rerank = trace_fused.clone();
 
         // Emit SearchPartial immediately before Deep cross-encoder reranking. The cap over-fetches
         // when diversity is enabled so the pass can replace near-duplicates with distinct results
@@ -391,6 +418,7 @@ impl SearchOrchestrator {
                 .filter(|(_, cand)| cand.breakdown.has_textual_evidence())
                 .take(50)
                 .collect();
+            trace_rerank_input = unique_asset_ids(textual.iter().map(|(_, cand)| cand.asset_id));
             if !textual.is_empty() {
                 let docs: Vec<String> = textual
                     .iter()
@@ -404,6 +432,7 @@ impl SearchOrchestrator {
                         rerank_bonuses.insert(cand.asset_id, score * 0.25);
                     }
                 }
+                trace_post_rerank = post_rerank_order(&fused, &rerank_bonuses);
             }
         }
 
@@ -436,19 +465,23 @@ impl SearchOrchestrator {
 
         // 6. Group into Moments (5s windows for video) + attach Evidence & thumbnails, then apply
         // the F6.14 diversity pass on the final order.
+        let aggregated_moments = build_moments(
+            &reordered_fused,
+            &channel_hits,
+            &asset_ctx,
+            request.group_into_moments,
+            self.moment_window_ms,
+            moment_cap,
+        );
+        let trace_aggregated =
+            unique_asset_ids(aggregated_moments.iter().map(|moment| moment.asset));
         let moments = apply_diversity(
-            build_moments(
-                &reordered_fused,
-                &channel_hits,
-                &asset_ctx,
-                request.group_into_moments,
-                self.moment_window_ms,
-                moment_cap,
-            ),
+            aggregated_moments,
             &asset_ctx,
             &self.diversity_config,
             limit,
         );
+        let trace_final = unique_asset_ids(moments.iter().map(|moment| moment.asset));
 
         let took_ms = started.elapsed().as_millis() as u64;
 
@@ -501,6 +534,14 @@ impl SearchOrchestrator {
             took_ms,
             channels: stats,
             search_event_id,
+            trace: SearchTrace {
+                channel_union: trace_channel_union,
+                fused: trace_fused,
+                rerank_input: trace_rerank_input,
+                post_rerank: trace_post_rerank,
+                aggregated: trace_aggregated,
+                final_results: trace_final,
+            },
         })
     }
 
@@ -1555,6 +1596,37 @@ fn primary_channel_label(evidence: &[Evidence]) -> &'static str {
         }
     }
     "hybrid"
+}
+
+fn unique_asset_ids(ids: impl IntoIterator<Item = AssetId>) -> Vec<AssetId> {
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
+    for id in ids {
+        if seen.insert(id) {
+            ordered.push(id);
+        }
+    }
+    ordered
+}
+
+fn post_rerank_order(
+    fused: &[FusedCandidate],
+    rerank_bonuses: &HashMap<AssetId, f32>,
+) -> Vec<AssetId> {
+    let mut scored: Vec<(usize, f32)> = fused
+        .iter()
+        .enumerate()
+        .map(|(index, cand)| {
+            let bonus = rerank_bonuses.get(&cand.asset_id).copied().unwrap_or(0.0);
+            (index, cand.rrf_score + bonus)
+        })
+        .collect();
+    scored.sort_by(|(left_index, left), (right_index, right)| {
+        right
+            .total_cmp(left)
+            .then_with(|| left_index.cmp(right_index))
+    });
+    unique_asset_ids(scored.into_iter().map(|(index, _)| fused[index].asset_id))
 }
 
 #[cfg(test)]

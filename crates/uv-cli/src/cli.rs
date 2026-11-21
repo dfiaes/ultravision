@@ -320,6 +320,8 @@ pub enum EvalCommand {
     Freeze(EvalFreezeArgs),
     /// Run a frozen split through the search orchestrator and write a baseline.
     Run(EvalRunArgs),
+    /// Explain the retrieval stages and candidate recall of a sample of queries (UV2-96).
+    Explain(EvalExplainArgs),
     /// Sweep RRF weights and diversity thresholds against a frozen, human-labeled set (F6.14).
     Calibrate(EvalCalibrateArgs),
     /// Audit coverage, models and provenance of a recorded baseline (UV2-04, G0).
@@ -440,6 +442,34 @@ pub struct EvalRunArgs {
     #[arg(long, conflicts_with = "require_real")]
     pub allow_deterministic: bool,
     /// Print the baseline as JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `uv-cli eval explain` (UV2-96).
+#[derive(Debug, Args)]
+pub struct EvalExplainArgs {
+    /// Frozen evaluation set directory.
+    #[arg(long, value_name = "DIR")]
+    pub set: PathBuf,
+    /// Split to explain.
+    #[arg(long, value_enum, default_value_t = EvalSplit::Dev)]
+    pub split: EvalSplit,
+    #[arg(long, value_enum, default_value_t = CliSearchMode::Fast)]
+    pub mode: CliSearchMode,
+    /// Ingest profile used to rebuild the eval library.
+    #[arg(long, value_enum, default_value_t = EvalProfile::Full)]
+    pub profile: EvalProfile,
+    /// Maximum number of queries to explain.
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+    /// Require real ONNX weights for query embeddings.
+    #[arg(long, conflicts_with = "allow_deterministic")]
+    pub require_real: bool,
+    /// Explicitly allow the deterministic offline fallback when weights are missing.
+    #[arg(long, conflicts_with = "require_real")]
+    pub allow_deterministic: bool,
+    /// Print the explanation as JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -702,6 +732,23 @@ mod tests {
         ])
         .expect_err("--require-real and --allow-deterministic must conflict");
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn eval_explain_defaults_to_full_profile_and_twenty_queries() {
+        let explain = match parse(&["eval", "explain", "--set", "set"])
+            .expect("parse eval explain")
+            .command
+        {
+            Command::Eval {
+                action: Some(EvalCommand::Explain(args)),
+                ..
+            } => args,
+            other => panic!("expected `eval explain`, got {other:?}"),
+        };
+        assert_eq!(explain.profile, EvalProfile::Full);
+        assert_eq!(explain.limit, 20);
+        assert_eq!(explain.split, EvalSplit::Dev);
     }
 
     #[test]

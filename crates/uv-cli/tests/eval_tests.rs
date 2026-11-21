@@ -422,6 +422,19 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
     assert!(baseline.summary.positive_queries >= 1);
     assert_eq!(baseline.summary.negative_queries, 1);
     assert_eq!(baseline.summary.metrics_version, 2);
+    for stage in [
+        "channel_union",
+        "fused",
+        "rerank_input",
+        "post_rerank",
+        "aggregated",
+        "final",
+    ] {
+        assert!(
+            baseline.summary.stage_recall_at_100.contains_key(stage),
+            "missing stage {stage}"
+        );
+    }
     for metric in [
         baseline.summary.recall_at_10,
         baseline.summary.recall_normalized_at_10,
@@ -462,6 +475,11 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
     assert_eq!(recorded["set_sha256"], frozen.set_sha256);
     assert!(recorded["summary"]["queries_evaluated"].as_u64().unwrap() >= 1);
     assert_eq!(recorded["summary"]["metrics_version"], 2);
+    assert!(
+        recorded["summary"]["stage_recall_at_100"]["final"]
+            .as_f64()
+            .is_some()
+    );
     for field in [
         "recall_at_10",
         "recall_normalized_at_10",
