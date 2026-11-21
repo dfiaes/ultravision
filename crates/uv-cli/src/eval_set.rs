@@ -98,6 +98,9 @@ pub struct EvalQuery {
     pub split: String,
     #[serde(default)]
     pub negative: bool,
+    /// `absence`, `negation`, `hard_negative` or empty (unclassified) for negative queries.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub negative_kind: String,
     /// Paraphrase/near-duplicate group; all queries in a group must share one split (UV2-98).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group_id: String,
@@ -244,6 +247,20 @@ pub struct EvalFreezeOut {
     pub already_frozen: bool,
 }
 
+/// One point of the risk–coverage curve for abstention (UV2-99).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EvalRiskCoveragePoint {
+    /// Minimum top score required to answer.
+    pub threshold: f64,
+    /// Fraction of all queries that are answered at this threshold.
+    pub coverage: f64,
+    /// False-positive rate among answered negative queries.
+    pub negative_fpr: f64,
+    /// Success@10 among answered positive queries.
+    pub positive_success: f64,
+    pub answered: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalSetSummary {
     /// `2` marks the explicit metric definitions introduced by UV2-95. Older baselines default to 0.
@@ -272,6 +289,15 @@ pub struct EvalSetSummary {
     /// Fraction of the top-10 results that have a qrel label (including grade 0).
     #[serde(default)]
     pub judged_at_10: f64,
+    /// Fraction of negative queries that returned any top-10 result (before abstention).
+    #[serde(default)]
+    pub negative_false_positive_rate: f64,
+    /// Count of negative queries by `negative_kind`.
+    #[serde(default)]
+    pub negative_kinds: BTreeMap<String, usize>,
+    /// Risk–coverage curve over the observed top scores (UV2-99).
+    #[serde(default)]
+    pub risk_coverage: Vec<EvalRiskCoveragePoint>,
     /// Candidate recall at 100 for each retrieval stage (`channel_union`, `fused`, `rerank_input`,
     /// `post_rerank`, `aggregated`, `final`).
     #[serde(default)]
@@ -292,6 +318,11 @@ pub struct EvalSetQueryResult {
     pub lang: String,
     pub split: String,
     pub negative: bool,
+    #[serde(default)]
+    pub negative_kind: String,
+    /// Score of the first returned moment (0 when no result).
+    #[serde(default)]
+    pub top_score: f64,
     pub recall_at_10: f64,
     #[serde(default)]
     pub recall_normalized_at_10: f64,
@@ -401,6 +432,7 @@ pub(crate) struct EvalRankedQuery {
     pub query: EvalQuery,
     pub ranked: Vec<String>,
     pub trace: EvalTrace,
+    pub top_score: f64,
     pub took_ms: f64,
 }
 
@@ -982,6 +1014,11 @@ pub(crate) fn collect_ranked_queries(
             query: (*query).clone(),
             ranked,
             trace: map_trace(out.trace, rel_map),
+            top_score: out
+                .moments
+                .first()
+                .map(|moment| f64::from(moment.score))
+                .unwrap_or(0.0),
             took_ms,
         });
     }
@@ -1023,6 +1060,57 @@ fn stage_recall_for_query(
         .collect()
 }
 
+fn risk_coverage_curve(inputs: &[(bool, f64, f64)]) -> Vec<EvalRiskCoveragePoint> {
+    if inputs.is_empty() {
+        return Vec::new();
+    }
+    let mut thresholds: Vec<f64> = inputs
+        .iter()
+        .map(|(_, score, _)| *score)
+        .filter(|score| *score > 0.0)
+        .collect();
+    thresholds.sort_by(f64::total_cmp);
+    thresholds.dedup_by(|left, right| (*left - *right).abs() < 1e-12);
+    if !thresholds.first().is_some_and(|value| *value <= 0.0) {
+        thresholds.insert(0, 0.0);
+    }
+
+    thresholds
+        .into_iter()
+        .map(|threshold| {
+            let answered: Vec<&(bool, f64, f64)> = inputs
+                .iter()
+                .filter(|(_, score, _)| *score > 0.0 && *score >= threshold)
+                .collect();
+            let negatives: Vec<&&(bool, f64, f64)> = answered
+                .iter()
+                .filter(|(negative, _, _)| *negative)
+                .collect();
+            let positives: Vec<&&(bool, f64, f64)> = answered
+                .iter()
+                .filter(|(negative, _, _)| !*negative)
+                .collect();
+            let negative_fpr = if negatives.is_empty() {
+                0.0
+            } else {
+                negatives.iter().map(|(_, _, hit)| *hit).sum::<f64>() / negatives.len() as f64
+            };
+            let positive_success = if positives.is_empty() {
+                0.0
+            } else {
+                positives.iter().map(|(_, _, hit)| *hit).sum::<f64>() / positives.len() as f64
+            };
+            EvalRiskCoveragePoint {
+                threshold,
+                coverage: answered.len() as f64 / inputs.len() as f64,
+                negative_fpr,
+                positive_success,
+                answered: answered.len(),
+            }
+        })
+        .collect()
+}
+
 /// Scores ranked queries with the explicit metrics used by `eval run` (UV2-95).
 pub(crate) fn score_ranked_queries(
     ranked_queries: &[EvalRankedQuery],
@@ -1050,6 +1138,8 @@ pub(crate) fn score_ranked_queries(
         .iter()
         .map(|stage| ((*stage).to_owned(), 0.0))
         .collect();
+    let mut negative_kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut risk_inputs: Vec<(bool, f64, f64)> = Vec::new();
     let mut positive_queries = 0usize;
     let mut negative_queries = 0usize;
     let mut negative_with_hits = 0usize;
@@ -1068,15 +1158,25 @@ pub(crate) fn score_ranked_queries(
         if query.negative {
             negative_queries += 1;
             let top10 = &ranked_query.ranked[..ranked_query.ranked.len().min(10)];
-            if !top10.is_empty() {
+            let hit = !top10.is_empty();
+            if hit {
                 negative_with_hits += 1;
             }
+            let kind = if query.negative_kind.is_empty() {
+                "unclassified"
+            } else {
+                query.negative_kind.as_str()
+            };
+            *negative_kinds.entry(kind.to_owned()).or_default() += 1;
+            risk_inputs.push((true, ranked_query.top_score, if hit { 1.0 } else { 0.0 }));
             per_query.push(EvalSetQueryResult {
                 id: query.id.clone(),
                 query: query.query.clone(),
                 lang: query.lang.clone(),
                 split: query.split.clone(),
                 negative: true,
+                negative_kind: query.negative_kind.clone(),
+                top_score: ranked_query.top_score,
                 recall_at_10: 0.0,
                 recall_normalized_at_10: 0.0,
                 success_at_10: 0.0,
@@ -1113,12 +1213,15 @@ pub(crate) fn score_ranked_queries(
         for (stage, value) in &stage_recall_at_100 {
             *sum_stage_recall.entry(stage.clone()).or_insert(0.0) += value;
         }
+        risk_inputs.push((false, ranked_query.top_score, metrics.success_at_10));
         per_query.push(EvalSetQueryResult {
             id: query.id.clone(),
             query: query.query.clone(),
             lang: query.lang.clone(),
             split: query.split.clone(),
             negative: false,
+            negative_kind: query.negative_kind.clone(),
+            top_score: ranked_query.top_score,
             recall_at_10: metrics.recall_at_10,
             recall_normalized_at_10: metrics.recall_normalized_at_10,
             success_at_10: metrics.success_at_10,
@@ -1149,6 +1252,13 @@ pub(crate) fn score_ranked_queries(
         mrr_at_100: sum_mrr_at_100 / denominator,
         ndcg_at_10: sum_ndcg / denominator,
         judged_at_10: sum_judged_at_10 / denominator,
+        negative_false_positive_rate: if negative_queries > 0 {
+            negative_with_hits as f64 / negative_queries as f64
+        } else {
+            0.0
+        },
+        negative_kinds,
+        risk_coverage: risk_coverage_curve(&risk_inputs),
         stage_recall_at_100: sum_stage_recall
             .into_iter()
             .map(|(stage, value)| (stage, value / denominator))
@@ -2112,6 +2222,17 @@ pub(crate) fn validate_set(
                 query.id, query.split
             )));
         }
+        if !query.negative_kind.is_empty()
+            && !matches!(
+                query.negative_kind.as_str(),
+                "absence" | "negation" | "hard_negative"
+            )
+        {
+            return Err(invalid(format!(
+                "consulta {} tem negative_kind inválido ({:?}): use absence, negation ou hard_negative",
+                query.id, query.negative_kind
+            )));
+        }
     }
     check_split_isolation(queries)?;
 
@@ -2198,6 +2319,7 @@ fn promote_prelabels(set: &Path) -> Result<(), UvError> {
                 lang: draft.lang.clone(),
                 split: draft.split.clone(),
                 negative: draft.negative,
+                negative_kind: String::new(),
                 group_id: draft.group_id.clone(),
             })
             .collect();
@@ -2828,6 +2950,7 @@ mod tests {
             lang: "pt-BR".to_owned(),
             split: split.to_owned(),
             negative: false,
+            negative_kind: String::new(),
             group_id: group.to_owned(),
         };
 
@@ -2851,6 +2974,33 @@ mod tests {
     }
 
     #[test]
+    fn risk_coverage_curve_trades_coverage_for_negative_fpr() {
+        let inputs = vec![
+            (false, 0.90, 1.0),
+            (false, 0.20, 0.0),
+            (true, 0.80, 1.0),
+            (true, 0.10, 0.0),
+        ];
+        let curve = risk_coverage_curve(&inputs);
+        assert_eq!(curve.first().map(|point| point.threshold), Some(0.0));
+        assert!((curve[0].coverage - 1.0).abs() < 1e-9);
+        assert!((curve[0].negative_fpr - 0.5).abs() < 1e-9);
+        let point = curve
+            .iter()
+            .find(|point| (point.threshold - 0.80).abs() < 1e-9)
+            .expect("threshold 0.8");
+        assert!((point.coverage - 0.5).abs() < 1e-9);
+        assert!((point.negative_fpr - 1.0).abs() < 1e-9);
+        assert!((point.positive_success - 1.0).abs() < 1e-9);
+        let strict = curve
+            .iter()
+            .find(|point| (point.threshold - 0.90).abs() < 1e-9)
+            .expect("threshold 0.9");
+        assert!((strict.coverage - 0.25).abs() < 1e-9);
+        assert_eq!(strict.negative_fpr, 0.0);
+    }
+
+    #[test]
     fn stage_recall_tracks_each_retrieval_boundary() {
         let query = EvalQuery {
             id: "q-stage".to_owned(),
@@ -2858,6 +3008,7 @@ mod tests {
             lang: "pt-BR".to_owned(),
             split: "test".to_owned(),
             negative: false,
+            negative_kind: String::new(),
             group_id: String::new(),
         };
         let labels = vec![
@@ -2887,6 +3038,7 @@ mod tests {
                 aggregated: vec!["a.jpg".to_owned(), "b.jpg".to_owned(), "x.jpg".to_owned()],
                 final_results: vec!["a.jpg".to_owned(), "x.jpg".to_owned()],
             },
+            top_score: 1.0,
             took_ms: 1.0,
         };
 

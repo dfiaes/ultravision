@@ -476,6 +476,16 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
     assert!(recorded["summary"]["queries_evaluated"].as_u64().unwrap() >= 1);
     assert_eq!(recorded["summary"]["metrics_version"], 2);
     assert!(
+        recorded["summary"]["risk_coverage"]
+            .as_array()
+            .is_some_and(|points| !points.is_empty())
+    );
+    assert!(
+        recorded["summary"]["negative_false_positive_rate"]
+            .as_f64()
+            .is_some()
+    );
+    assert!(
         recorded["summary"]["stage_recall_at_100"]["final"]
             .as_f64()
             .is_some()

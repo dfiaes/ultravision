@@ -511,7 +511,7 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     print_json_pretty(&out)?;
                 } else {
                     println!(
-                        "eval run [{}] perfil={} ({} consultas: {} positivas, {} negativas) Recall@10={:.4} norm@10={:.4} Success@10={:.4} MRR@10={:.4} MRR@100={:.4} nDCG@10={:.4} judged@10={:.4} cand@100={:.4} (p50={:.2}ms p95={:.2}ms) frozen={}",
+                        "eval run [{}] perfil={} ({} consultas: {} positivas, {} negativas) Recall@10={:.4} norm@10={:.4} Success@10={:.4} MRR@10={:.4} MRR@100={:.4} nDCG@10={:.4} judged@10={:.4} neg_fpr={:.3} cand@100={:.4} (p50={:.2}ms p95={:.2}ms) frozen={}",
                         out.split,
                         out.profile,
                         out.summary.queries_evaluated,
@@ -524,6 +524,7 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                         out.summary.mrr_at_100,
                         out.summary.ndcg_at_10,
                         out.summary.judged_at_10,
+                        out.summary.negative_false_positive_rate,
                         out.summary.candidate_recall_at_100,
                         out.summary.latency.p50_ms,
                         out.summary.latency.p95_ms,
