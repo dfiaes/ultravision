@@ -220,6 +220,7 @@ fn write_baseline_with_profile(
         library_db: library_db.display().to_string(),
         mode: "fast".to_owned(),
         profile: profile.to_owned(),
+        label_audit: Default::default(),
         model_ids: BTreeMap::new(),
         provenance,
         summary: EvalSetSummary {
@@ -246,6 +247,7 @@ fn audit_args(
         require_real,
         allow_deterministic,
         fail_on_deterministic: true,
+        fail_on_ai_labels: true,
         json: true,
     }
 }
@@ -523,6 +525,57 @@ fn audit_accepts_an_old_baseline_without_the_profile_field() {
             .iter()
             .any(|warning| warning.contains("métricas v2")),
         "old baselines must be flagged as legacy metrics: {:?}",
+        report.strict.warnings
+    );
+}
+
+/// UV2-97: AI-only qrels must not close a gate. The explicit escape hatch is opt-in.
+#[test]
+fn audit_rejects_ai_only_qrels_unless_explicitly_allowed() {
+    let tmp = TempDirGuard::new("ai-labels");
+    let (set, db, provenance) = fixture(tmp.path(), "set");
+    write_baseline(&set, &db, "test", provenance);
+    fs::write(
+        set.join("labels.jsonl"),
+        "{\"query_id\":\"q001\",\"media\":\"m0001.jpg\",\"grade\":1,\"source\":\"ai_prelabel\"}\n",
+    )
+    .unwrap();
+
+    let mut args = audit_args(&set, None, true, false);
+    args.fail_on_ai_labels = true;
+    let error = run_eval_audit(&args).unwrap_err().to_string();
+    assert!(error.contains("qrels sem revisão humana"), "{error}");
+
+    args.fail_on_ai_labels = false;
+    let report = run_eval_audit(&args).unwrap();
+    assert_eq!(report.labels.source, "prelabels");
+    assert!(!report.labels.human_reviewed);
+    assert_eq!(report.labels.ai_prelabel, 1);
+}
+
+/// UV2-97: human labels are accepted and the audit reports their coverage.
+#[test]
+fn audit_accepts_human_reviewed_qrels() {
+    let tmp = TempDirGuard::new("human-labels");
+    let (set, db, provenance) = fixture(tmp.path(), "set");
+    write_baseline(&set, &db, "test", provenance);
+    fs::write(
+        set.join("labels.jsonl"),
+        "{\"query_id\":\"q001\",\"media\":\"m0001.jpg\",\"grade\":1,\"source\":\"human\",\"reviewed_by\":\"reviewer\"}\n",
+    )
+    .unwrap();
+
+    let report = run_eval_audit(&audit_args(&set, None, true, false)).unwrap();
+    assert_eq!(report.labels.source, "human");
+    assert!(report.labels.human_reviewed);
+    assert_eq!(report.labels.reviewed, 1);
+    assert!(
+        report
+            .strict
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("adjudicação")),
+        "missing adjudication must be reported: {:?}",
         report.strict.warnings
     );
 }

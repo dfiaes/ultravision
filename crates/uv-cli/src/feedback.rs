@@ -242,6 +242,7 @@ pub fn run_eval_feedback_export(
             media: neutral.clone(),
             grade,
             source: "human".to_owned(),
+            ..EvalLabel::default()
         };
         match original.get(&key) {
             None => new += 1,

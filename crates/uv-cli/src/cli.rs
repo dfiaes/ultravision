@@ -579,6 +579,18 @@ pub struct EvalAuditArgs {
         action = clap::ArgAction::Set
     )]
     pub fail_on_deterministic: bool,
+    /// Fail when qrels contain AI prelabels or unknown sources (default: on).
+    ///
+    /// Accepts `--fail-on-ai-labels` (on, the default) or `--fail-on-ai-labels false`.
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub fail_on_ai_labels: bool,
     /// Print the audit report as JSON.
     #[arg(long)]
     pub json: bool,

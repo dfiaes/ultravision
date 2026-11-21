@@ -98,13 +98,89 @@ pub struct EvalQuery {
 }
 
 /// One line of `labels.jsonl`: graded relevance (0..=3) of a media for a query.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalLabel {
     pub query_id: String,
     pub media: String,
     pub grade: u8,
     #[serde(default)]
     pub source: String,
+    /// Who produced the label (`human`, `ai_prelabel`, ...).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub annotator: String,
+    /// Human who reviewed the label; empty means unreviewed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reviewed_by: String,
+    /// Human who adjudicated a disagreement; empty when there was none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub adjudicated_by: String,
+    /// Guideline/version used for the judgment.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub guideline: String,
+}
+
+/// Audit of the qrels used by a split (UV2-97).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalLabelAudit {
+    pub total: usize,
+    pub human: usize,
+    pub ai_prelabel: usize,
+    pub other: usize,
+    /// Labels with a human reviewer (or source `human`).
+    pub reviewed: usize,
+    pub adjudicated: usize,
+    /// Labels that declare the guideline used.
+    pub with_guideline: usize,
+    /// `human`, `prelabels`, `mixed` or `empty`.
+    pub source: String,
+    /// True only when every label is human-reviewed.
+    pub human_reviewed: bool,
+}
+
+/// Classifies the qrels without inventing provenance.
+pub fn audit_labels(labels: &[EvalLabel]) -> EvalLabelAudit {
+    let total = labels.len();
+    let human = labels
+        .iter()
+        .filter(|label| label.source == "human")
+        .count();
+    let ai_prelabel = labels
+        .iter()
+        .filter(|label| label.source == "ai_prelabel")
+        .count();
+    let other = total.saturating_sub(human + ai_prelabel);
+    let reviewed = labels
+        .iter()
+        .filter(|label| label.source == "human" || !label.reviewed_by.is_empty())
+        .count();
+    let adjudicated = labels
+        .iter()
+        .filter(|label| !label.adjudicated_by.is_empty())
+        .count();
+    let with_guideline = labels
+        .iter()
+        .filter(|label| !label.guideline.is_empty())
+        .count();
+    let source = if total == 0 {
+        "empty"
+    } else if ai_prelabel == 0 && other == 0 {
+        "human"
+    } else if human == 0 && other == 0 {
+        "prelabels"
+    } else {
+        "mixed"
+    };
+    EvalLabelAudit {
+        total,
+        human,
+        ai_prelabel,
+        other,
+        reviewed,
+        adjudicated,
+        with_guideline,
+        source: source.to_owned(),
+        human_reviewed: total > 0 && ai_prelabel == 0 && other == 0,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +200,9 @@ pub struct FrozenSet {
     pub media_count: usize,
     pub query_count: usize,
     pub label_count: usize,
+    /// Qrels provenance frozen with the set (UV2-97); empty in old frozen files.
+    #[serde(default)]
+    pub label_audit: EvalLabelAudit,
     pub files: Vec<FrozenFile>,
 }
 
@@ -153,6 +232,7 @@ pub struct EvalFreezeOut {
     pub media_count: usize,
     pub query_count: usize,
     pub label_count: usize,
+    pub label_audit: EvalLabelAudit,
     pub dev_queries: usize,
     pub test_queries: usize,
     pub already_frozen: bool,
@@ -263,6 +343,9 @@ pub struct EvalBaseline {
     /// Ingest profile used to rebuild the eval library: `full`, `m0` or `unknown` (old baselines).
     #[serde(default = "default_eval_profile")]
     pub profile: String,
+    /// Qrels provenance used by this baseline (UV2-97).
+    #[serde(default)]
+    pub label_audit: EvalLabelAudit,
     /// Compatibility map kept from v1; [`EvalBaseline::provenance`] carries the real evidence.
     pub model_ids: BTreeMap<String, String>,
     /// Model/provider/dtype/mode actually committed for every search role and index space.
@@ -484,6 +567,7 @@ pub fn run_eval_build(args: &EvalBuildArgs) -> Result<EvalBuildOut, UvError> {
                 media: media.clone(),
                 grade: *grade,
                 source: "ai_prelabel".to_owned(),
+                ..EvalLabel::default()
             })
         })
         .collect();
@@ -525,6 +609,13 @@ pub fn run_eval_freeze(args: &EvalFreezeArgs) -> Result<EvalFreezeOut, UvError> 
     let queries = load_queries(&set.join("queries.jsonl"))?;
     let labels = load_labels(&set.join("labels.jsonl"))?;
     validate_set(&manifest, &queries, &labels)?;
+    let label_audit = audit_labels(&labels);
+    if !label_audit.human_reviewed {
+        eprintln!(
+            "[uv-cli eval freeze] aviso: qrels sem revisão humana completa ({}); o freeze registra a origem, mas não serve para gate G1/G2",
+            label_audit.source
+        );
+    }
     if !labels.iter().any(|label| label.grade == 0) {
         eprintln!(
             "[uv-cli eval freeze] aviso: nenhuma relevância 0 em labels.jsonl; marque mídias não relevantes para não inflar o Recall"
@@ -560,6 +651,7 @@ pub fn run_eval_freeze(args: &EvalFreezeArgs) -> Result<EvalFreezeOut, UvError> 
         media_count: manifest.entries.len(),
         query_count: queries.len(),
         label_count: labels.len(),
+        label_audit: label_audit.clone(),
         files,
     };
     write_json_pretty(&frozen_path, &frozen)?;
@@ -571,6 +663,7 @@ pub fn run_eval_freeze(args: &EvalFreezeArgs) -> Result<EvalFreezeOut, UvError> 
         media_count: frozen.media_count,
         query_count: frozen.query_count,
         label_count: frozen.label_count,
+        label_audit,
         dev_queries: queries.iter().filter(|query| query.split == "dev").count(),
         test_queries: queries.iter().filter(|query| query.split == "test").count(),
         already_frozen,
@@ -583,6 +676,13 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
     let manifest = load_manifest(set)?;
     let queries = load_queries(&set.join("queries.jsonl"))?;
     let labels = load_labels(&set.join("labels.jsonl"))?;
+    let label_audit = audit_labels(&labels);
+    if !label_audit.human_reviewed {
+        eprintln!(
+            "[uv-cli eval run] aviso: qrels sem revisão humana completa ({}); baseline não serve para gate G1/G2",
+            label_audit.source
+        );
+    }
     if labels.is_empty() {
         return Err(invalid(
             "labels.jsonl está vazio: eval run não inventa métricas; rotule as consultas (0–3) e rode eval freeze",
@@ -647,6 +747,7 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
             CliSearchMode::Deep => "deep".to_owned(),
         },
         profile: args.profile.as_str().to_owned(),
+        label_audit: label_audit.clone(),
         model_ids: collect_model_ids(runtime.index(), args.mode),
         provenance,
         summary,
@@ -2057,6 +2158,7 @@ fn promote_prelabels(set: &Path) -> Result<(), UvError> {
                     media: media.clone(),
                     grade: *grade,
                     source: "ai_prelabel".to_owned(),
+                    ..EvalLabel::default()
                 })
             })
             .collect();
@@ -2481,6 +2583,7 @@ mod tests {
             library_db: "library.db".to_owned(),
             mode: "fast".to_owned(),
             profile: "full".to_owned(),
+            label_audit: EvalLabelAudit::default(),
             model_ids: BTreeMap::from([(
                 "embed_text".to_owned(),
                 model_ids::EMBED_GEMMA2_TEXT.to_string(),
@@ -2677,12 +2780,14 @@ mod tests {
                 media: "a.jpg".to_owned(),
                 grade: 3,
                 source: "human".to_owned(),
+                ..EvalLabel::default()
             },
             EvalLabel {
                 query_id: query.id.clone(),
                 media: "b.jpg".to_owned(),
                 grade: 1,
                 source: "human".to_owned(),
+                ..EvalLabel::default()
             },
         ];
         let ranked = EvalRankedQuery {

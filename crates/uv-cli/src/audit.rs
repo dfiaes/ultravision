@@ -21,7 +21,9 @@ use uv_core::UvError;
 use uv_db::open_ro;
 
 use crate::cli::EvalAuditArgs;
-use crate::eval_set::{EvalBaseline, EvalRoleProvenance, index_dtype};
+use crate::eval_set::{
+    EvalBaseline, EvalLabelAudit, EvalRoleProvenance, audit_labels, index_dtype, load_labels,
+};
 use crate::fixtures::resolve_library_paths;
 
 /// Vector spaces reported by the audit.
@@ -62,6 +64,9 @@ pub struct EvalAuditReport {
     pub vectors: Vec<EvalAuditVectors>,
     pub provenance: BTreeMap<String, EvalRoleProvenance>,
     pub provenance_modes: EvalAuditProvenanceModes,
+    /// Qrels provenance and review coverage (UV2-97).
+    #[serde(default)]
+    pub labels: EvalLabelAudit,
     pub strict: EvalAuditStrict,
 }
 
@@ -169,8 +174,14 @@ pub fn run_eval_audit(args: &EvalAuditArgs) -> Result<EvalAuditReport, UvError> 
     let coverage = query_coverage(&conn, assets_total)?;
     let vectors = query_vectors(&conn)?;
     let provenance_modes = count_provenance_modes(&baseline);
+    let labels_path = set.join("labels.jsonl");
+    let label_audit = if labels_path.is_file() {
+        audit_labels(&load_labels(&labels_path)?)
+    } else {
+        EvalLabelAudit::default()
+    };
     let (require_real, fail_on_deterministic, problems, warnings) =
-        evaluate_strictness(args, &baseline);
+        evaluate_strictness(args, &baseline, &label_audit);
 
     let report = EvalAuditReport {
         set: set.display().to_string(),
@@ -184,6 +195,7 @@ pub fn run_eval_audit(args: &EvalAuditArgs) -> Result<EvalAuditReport, UvError> 
         vectors,
         provenance: baseline.provenance,
         provenance_modes,
+        labels: label_audit,
         strict: EvalAuditStrict {
             require_real,
             fail_on_deterministic,
@@ -209,6 +221,7 @@ fn invalid(message: impl Into<String>) -> UvError {
 fn evaluate_strictness(
     args: &EvalAuditArgs,
     baseline: &EvalBaseline,
+    label_audit: &EvalLabelAudit,
 ) -> (bool, bool, Vec<String>, Vec<String>) {
     let require_real = args.require_real || !args.allow_deterministic;
     let fail_on_deterministic = args.fail_on_deterministic && !args.allow_deterministic;
@@ -253,6 +266,33 @@ fn evaluate_strictness(
     // Baselines written before UV2-95 have ambiguous metrics (truncated recall, MRR@100 as "MRR").
     if baseline.summary.metrics_version < 2 {
         warnings.push(LEGACY_METRICS_WARNING.to_owned());
+    }
+
+    // UV2-97: a gate baseline needs human-reviewed qrels; AI prelabels are auxiliary.
+    if args.fail_on_ai_labels && label_audit.total > 0 && !label_audit.human_reviewed {
+        problems.push(format!(
+            "qrels sem revisão humana completa (source={}, human={}, ai_prelabel={}, other={}); revise no app e rode eval freeze",
+            label_audit.source, label_audit.human, label_audit.ai_prelabel, label_audit.other
+        ));
+    }
+    if label_audit.total > 0 && label_audit.reviewed < label_audit.total {
+        warnings.push(format!(
+            "{} de {} rótulos sem `reviewed_by`; registre a revisão humana no labels.jsonl",
+            label_audit.total - label_audit.reviewed,
+            label_audit.total
+        ));
+    }
+    if label_audit.total > 0 && label_audit.adjudicated == 0 {
+        warnings.push(
+            "nenhuma adjudicação registrada em labels.jsonl; divergências precisam de `adjudicated_by`"
+                .to_owned(),
+        );
+    }
+    if label_audit.total > 0 && label_audit.with_guideline == 0 {
+        warnings.push(
+            "nenhum rótulo declara `guideline`; registre a versão das diretrizes de julgamento"
+                .to_owned(),
+        );
     }
 
     if fail_on_deterministic {
@@ -497,6 +537,25 @@ pub fn render_eval_audit_table(report: &EvalAuditReport) -> String {
             signal, row.assets, row.percent
         );
     }
+
+    let _ = writeln!(out, "\nrótulos");
+    let labels = &report.labels;
+    let _ = writeln!(
+        out,
+        "  total={} human={} ai_prelabel={} other={} reviewed={} adjudicated={} guideline={}",
+        labels.total,
+        labels.human,
+        labels.ai_prelabel,
+        labels.other,
+        labels.reviewed,
+        labels.adjudicated,
+        labels.with_guideline
+    );
+    let _ = writeln!(
+        out,
+        "  source={} human_reviewed={}",
+        labels.source, labels.human_reviewed
+    );
 
     let _ = writeln!(out, "\nvetores");
     let _ = writeln!(

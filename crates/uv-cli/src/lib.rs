@@ -35,8 +35,8 @@ pub use commands::{
 };
 pub use eval_set::{
     EvalBaseline, EvalBuildOut, EvalExplainOut, EvalExplainQueryOut, EvalFreezeOut, EvalLabel,
-    EvalManifest, EvalManifestEntry, EvalQuery, EvalQueryDraft, EvalRoleProvenance,
-    EvalSetQueryResult, EvalSetSummary, FrozenFile, FrozenSet, GradedRankingMetrics,
+    EvalLabelAudit, EvalManifest, EvalManifestEntry, EvalQuery, EvalQueryDraft, EvalRoleProvenance,
+    EvalSetQueryResult, EvalSetSummary, FrozenFile, FrozenSet, GradedRankingMetrics, audit_labels,
     run_eval_build, run_eval_explain, run_eval_freeze, run_eval_set, score_graded_ranking,
 };
 pub use feedback::{
