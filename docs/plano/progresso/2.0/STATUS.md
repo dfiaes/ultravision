@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-18
-> **HEAD:** `27a2596` (último commit de código) + revisão do plano commitada + worktree (evidência/ledger em revisão)
+> **HEAD:** `22410dd` (último commit de código) + revisão do plano commitada + worktree (evidência/ledger em revisão)
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -9,7 +9,7 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; UV2-97/98 mecanismos, dados pendentes; falta UV2-99) |
+| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; UV2-97/98/99 mecanismos, dados pendentes) |
 | UV2-00 — Runtime único | `FEITO` | [`evidence/UV2-00.md`](evidence/UV2-00.md) | Runtime + app + paridade app×eval em fixture determinística; ONNX real/Deep fica como risco residual |
 | UV2-02 — Corrigir eval/calibrate | `FEITO` | [`evidence/UV2-02.md`](evidence/UV2-02.md) | Mesmo manager na ingestão e na consulta; strict por padrão |
 | UV2-01 — Proveniência por papel | `FEITO` | [`evidence/UV2-01.md`](evidence/UV2-01.md) | model_id de sessão + provider/dtype/mode/compact + index.* |
@@ -31,7 +31,7 @@
 | UV2-96 — Candidate recall por estágio | `FEITO` | [`evidence/UV2-96.md`](evidence/UV2-96.md) | `SearchTrace` + `eval explain`; dev: união 0,7688 → final 0,5052; 14/20 perdem ≥20 pp |
 | UV2-97 — Qrels auditáveis | `PARCIAL` | [`evidence/UV2-97.md`](evidence/UV2-97.md) | 757 humanos, 0 IA; faltam adjudicação, guideline e amostra de dupla anotação |
 | UV2-98 — Splits e lockbox | `PARCIAL` | [`evidence/UV2-98.md`](evidence/UV2-98.md) | `validation` + `group_id` + detecção de vazamento; conjunto real tem 0 validation e sem lockbox |
-| UV2-99 — Negativas e abstenção | `PENDENTE` | — | Risk–coverage e regra "nenhum resultado"; FPR só depois da abstenção |
+| UV2-99 — Negativas e abstenção | `PARCIAL` | [`evidence/UV2-99.md`](evidence/UV2-99.md) | `negative_kind`, FPR e risk–coverage; 1 negativa não classificada e sem limiar de produção |
 | UV2-100 — Fast path exato | `PENDENTE` | — | Filtro vazio deve usar a matriz residente |
 | UV2-101 — Cap de 100k e pós-filtro | `PENDENTE` | — | Remover perda silenciosa de resultados |
 | UV2-102 — Planner cache + telemetria | `PENDENTE` | — | Mapas por geração; telemetria fora do caminho crítico |
@@ -74,12 +74,14 @@
 - UV2-96 → stage recall em 20 consultas de dev: união **0,7688**, fused 0,6987, aggregated 0,6987, final **0,5052**; 14/20 perdem ≥20 pp entre união e final. O gargalo imediato é agregação/diversidade, não ANN.
 - UV2-97 → `eval audit` classifica 757 rótulos: **human=757, ai_prelabel=0, other=0, reviewed=757, adjudicated=0, guideline=0**; qrels só de IA são rejeitados com `--fail-on-ai-labels`.
 - UV2-98 → `validation` reconhecido, `group_id` obrigatório na validação de grupo e vazamento de texto/grupo entre splits rejeitado; conjunto real ainda tem 0 consultas de validation.
+- UV2-99 → `negative_kind`, `neg_fpr=1,0` com 1 negativa e curva risk–coverage; nenhum limiar de abstenção em produção.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
 ## O que NÃO foi provado
 
 - **Cobertura de julgamento:** `judged@10 = 0,0700`; o Recall@10 convencional de 0,0584 ainda usa 11 consultas, perfil M0 e qrels esparsos.
 - **Qrels humanos:** 757 rótulos humanos em 52 consultas, mas `adjudicated=0`, `guideline=0` e sem amostra de dupla anotação; `judged@10` continua 0,07.
+- **Negativas/abstenção:** 1 negativa no test e 1 no dev, ambas `unclassified`; `neg_fpr=1,0` e nenhum limiar de abstenção calibrado.
 - **Splits/lockbox:** `validation` e detecção de vazamento existem, mas o conjunto real tem 0 consultas de validation e não há biblioteca lockbox.
 - **Perfil Full e Deep real:** o baseline foi medido com M0; Deep real e paridade ONNX/CUDA seguem pendentes.
 - **Qualidade do candidate recall:** medido por estágio (união 0,7688 → final 0,5052), mas em 20 consultas/M0; falta o conjunto v2 e qrels completos.
@@ -90,7 +92,7 @@
 
 ## Próximos passos (ordem)
 
-1. UV2-97/98 (dados): adjudicação/guideline/dupla anotação e consultas de validation/lockbox; depois UV2-99 (abstenção). UV2-95/96 estão feitos.
+1. UV2-97/98/99 (dados): adjudicação/guideline/dupla anotação, consultas de validation/lockbox e negativas classificadas com limiar de abstenção. UV2-95/96 estão feitos.
 2. UV2-03/05 + Full/Deep reais + paridade ONNX/CUDA: fechar G0-A.
 3. UV2-100..104: fast path exato, filtros, hidratação, telemetria, benchmark real e gerações de índice.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.

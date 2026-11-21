@@ -8,7 +8,7 @@
 
 | Gate | Onda | Status | Data | Commit | Implementador | Revisor | Comando | Evidência |
 |---|---|---|---:|---|---|---|---|---|
-| G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-21 | `27a2596` + worktree | agente OpenCode | pendente | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; UV2-97/98 mecanismos, dados pendentes; falta UV2-99) | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) · [UV2-95](evidence/UV2-95.md) · [UV2-96](evidence/UV2-96.md) · [UV2-97](evidence/UV2-97.md) · [UV2-98](evidence/UV2-98.md) |
+| G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-21 | `22410dd` + worktree | agente OpenCode | pendente | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; UV2-97/98/99 mecanismos, dados pendentes) | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) · [UV2-95](evidence/UV2-95.md) · [UV2-96](evidence/UV2-96.md) · [UV2-97](evidence/UV2-97.md) · [UV2-98](evidence/UV2-98.md) · [UV2-99](evidence/UV2-99.md) |
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
 | G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | — |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
@@ -78,7 +78,7 @@ cargo xtask plan-check
 - [x] UV2-96: candidate recall medido por estágio (união, pré-fusão, rerank, pós-MMR, final) (`evidence/UV2-96.md`).
 - [ ] UV2-97: mecanismo de origem/revisão/adjudicação e rejeição de IA pronto (`evidence/UV2-97.md`); falta preencher adjudicação, guideline e dupla anotação no conjunto real.
 - [ ] UV2-98: `validation` e detecção de vazamento de texto/grupo prontas (`evidence/UV2-98.md`); faltam consultas de validation, lockbox e paráfrases agrupadas no conjunto real.
-- [ ] UV2-99: negativas classificadas e abstenção calibrada; FPR reportado com risk–coverage.
+- [ ] UV2-99: `negative_kind`, FPR e curva risk–coverage prontos (`evidence/UV2-99.md`); faltam negativas classificadas, amostra maior e limiar de abstenção calibrado.
 - [ ] UV2-107: ablações por estágio com índice congelado anexadas.
 - [ ] Run manifest único por execução (set, split, perfil, modo, commit, modelos, config, geração).
 - [ ] Evidência `evidence/G0.md` com saída colada, hashes e links das tarefas acima.
