@@ -145,6 +145,28 @@ pub enum CliProfile {
     Full,
 }
 
+/// Ingest profile used to rebuild the throwaway library of `eval run`/`eval calibrate`.
+///
+/// The product ships with [`Self::Full`], so evaluation defaults to it; [`Self::M0`] stays as an
+/// explicit smoke profile for the reduced G0 baseline (no caption/OCR/faces on photos).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum EvalProfile {
+    /// M0 smoke: photo caption/OCR/faces and text embeddings are skipped.
+    M0,
+    /// Production profile: every available stage, including caption, OCR, faces and tags.
+    #[default]
+    Full,
+}
+
+impl EvalProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::M0 => "m0",
+            Self::Full => "full",
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct IndexArgs {
     #[arg(long)]
@@ -406,6 +428,9 @@ pub struct EvalRunArgs {
     pub split: EvalSplit,
     #[arg(long, value_enum, default_value_t = CliSearchMode::Fast)]
     pub mode: CliSearchMode,
+    /// Ingest profile used to rebuild the eval library (default: `full`, the production profile).
+    #[arg(long, value_enum, default_value_t = EvalProfile::Full)]
+    pub profile: EvalProfile,
     /// Require real ONNX weights for query embeddings (default; named for the G0 command).
     #[arg(long, conflicts_with = "allow_deterministic")]
     pub require_real: bool,
@@ -449,6 +474,9 @@ pub struct EvalCalibrateArgs {
     pub split: EvalSplit,
     #[arg(long, value_enum, default_value_t = CliSearchMode::Fast)]
     pub mode: CliSearchMode,
+    /// Ingest profile used to rebuild the eval library (default: `full`, the production profile).
+    #[arg(long, value_enum, default_value_t = EvalProfile::Full)]
+    pub profile: EvalProfile,
     /// Channel weights to try, one channel at a time (CSV).
     #[arg(
         long,
@@ -674,5 +702,46 @@ mod tests {
         ])
         .expect_err("--require-real and --allow-deterministic must conflict");
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn eval_run_and_calibrate_default_to_the_full_profile() {
+        let run = match parse(&["eval", "run", "--set", "set"])
+            .expect("parse eval run")
+            .command
+        {
+            Command::Eval {
+                action: Some(EvalCommand::Run(args)),
+                ..
+            } => args,
+            other => panic!("expected `eval run`, got {other:?}"),
+        };
+        assert_eq!(run.profile, EvalProfile::Full);
+        assert_eq!(run.profile.as_str(), "full");
+
+        let calibrate = match parse(&["eval", "calibrate", "--set", "set", "--out", "out.json"])
+            .expect("parse eval calibrate")
+            .command
+        {
+            Command::Eval {
+                action: Some(EvalCommand::Calibrate(args)),
+                ..
+            } => args,
+            other => panic!("expected `eval calibrate`, got {other:?}"),
+        };
+        assert_eq!(calibrate.profile, EvalProfile::Full);
+
+        let m0 = match parse(&["eval", "run", "--set", "set", "--profile", "m0"])
+            .expect("parse eval run --profile m0")
+            .command
+        {
+            Command::Eval {
+                action: Some(EvalCommand::Run(args)),
+                ..
+            } => args,
+            other => panic!("expected `eval run`, got {other:?}"),
+        };
+        assert_eq!(m0.profile, EvalProfile::M0);
+        assert_eq!(m0.profile.as_str(), "m0");
     }
 }

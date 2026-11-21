@@ -200,6 +200,16 @@ fn write_baseline(
     split: &str,
     provenance: BTreeMap<String, EvalRoleProvenance>,
 ) -> PathBuf {
+    write_baseline_with_profile(set, library_db, split, provenance, "full")
+}
+
+fn write_baseline_with_profile(
+    set: &Path,
+    library_db: &Path,
+    split: &str,
+    provenance: BTreeMap<String, EvalRoleProvenance>,
+    profile: &str,
+) -> PathBuf {
     let baseline = EvalBaseline {
         version: 1,
         set: set.display().to_string(),
@@ -209,6 +219,7 @@ fn write_baseline(
         created_at_ms: NOW,
         library_db: library_db.display().to_string(),
         mode: "fast".to_owned(),
+        profile: profile.to_owned(),
         model_ids: BTreeMap::new(),
         provenance,
         summary: EvalSetSummary::default(),
@@ -451,6 +462,49 @@ fn audit_text_index_present_suppresses_the_warning() {
 
     let report = run_eval_audit(&audit_args(&set, None, false, true)).unwrap();
     assert!(report.strict.warnings.is_empty());
+}
+
+/// A baseline measured with the reduced M0 profile must warn (never fail): its caption/OCR/faces
+/// coverage does not describe production.
+#[test]
+fn audit_warns_when_the_baseline_was_measured_with_m0() {
+    let tmp = TempDirGuard::new("m0-profile");
+    let (set, db, provenance) = fixture(tmp.path(), "set");
+    write_baseline_with_profile(&set, &db, "test", provenance, "m0");
+
+    let report = run_eval_audit(&audit_args(&set, None, true, false)).unwrap();
+    assert!(report.strict.ok);
+    assert!(report.strict.problems.is_empty());
+    let warning = report
+        .strict
+        .warnings
+        .iter()
+        .find(|warning| warning.contains("perfil") || warning.contains("M0"))
+        .expect("M0 profile warning");
+    assert!(warning.contains("baseline medido com M0"), "{warning}");
+    assert!(warning.contains("--profile full"), "{warning}");
+
+    let table = render_eval_audit_table(&report);
+    assert!(table.contains("baseline medido com M0"), "{table}");
+}
+
+/// Baselines written before `--profile` carry `unknown` and must not produce the M0 warning.
+#[test]
+fn audit_accepts_an_old_baseline_without_the_profile_field() {
+    let tmp = TempDirGuard::new("legacy-profile");
+    let (set, _db, _) = fixture(tmp.path(), "set");
+    let path = set.join("baseline-test.json");
+    let mut baseline: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    baseline.as_object_mut().unwrap().remove("profile");
+    fs::write(&path, serde_json::to_string_pretty(&baseline).unwrap()).unwrap();
+
+    let report = run_eval_audit(&audit_args(&set, None, true, false)).unwrap();
+    assert!(
+        report.strict.warnings.is_empty(),
+        "old baselines must not be mistaken for M0: {:?}",
+        report.strict.warnings
+    );
 }
 
 #[test]

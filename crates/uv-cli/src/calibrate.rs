@@ -20,8 +20,9 @@ use crate::cli::{CliSearchMode, EvalCalibrateArgs};
 use crate::commands::load_asset_rel_map_canonical;
 use crate::eval_set::{
     EvalQuery, EvalRoleProvenance, EvalSetQueryResult, EvalSetSummary, collect_model_ids,
-    collect_provenance, collect_ranked_queries, load_labels, load_manifest, load_queries,
-    prepare_eval_library, score_ranked_queries, validate_set, verify_frozen_if_present,
+    collect_provenance, collect_ranked_queries, ingest_profile_for_eval, load_labels,
+    load_manifest, load_queries, prepare_eval_library, score_ranked_queries, validate_set,
+    verify_frozen_if_present,
 };
 use crate::report::write_json_pretty;
 
@@ -54,6 +55,9 @@ pub struct CalibrationReport {
     pub set: String,
     pub split: String,
     pub mode: String,
+    /// Ingest profile used to rebuild the eval library (`full`/`m0`; empty in old reports).
+    #[serde(default)]
+    pub profile: String,
     pub frozen: bool,
     pub set_sha256: Option<String>,
     /// `human` when no label is an AI prelabel; `prelabels` when `--allow-prelabels` was used.
@@ -159,7 +163,12 @@ pub fn run_eval_calibrate(args: &EvalCalibrateArgs) -> Result<CalibrationReport,
 
     // Strict by default (G0); `--allow-deterministic` is the only explicit escape hatch.
     let require_real = args.require_real || !args.allow_deterministic;
-    let prepared = prepare_eval_library(set, &format!("calibrate-{split}"), require_real)?;
+    let prepared = prepare_eval_library(
+        set,
+        &format!("calibrate-{split}"),
+        require_real,
+        ingest_profile_for_eval(args.profile),
+    )?;
     let mode = match args.mode {
         CliSearchMode::Fast => SearchMode::Fast,
         CliSearchMode::Deep => SearchMode::Deep,
@@ -258,6 +267,7 @@ pub fn run_eval_calibrate(args: &EvalCalibrateArgs) -> Result<CalibrationReport,
             CliSearchMode::Fast => "fast".to_owned(),
             CliSearchMode::Deep => "deep".to_owned(),
         },
+        profile: args.profile.as_str().to_owned(),
         frozen,
         set_sha256,
         label_source: label_source.to_owned(),
@@ -288,8 +298,8 @@ pub fn render_calibration_table(report: &CalibrationReport) -> String {
     out.push_str("# Calibração F6.14 — RRF e diversidade\n\n");
     out.push_str(&format!("- conjunto: `{}`\n", report.set));
     out.push_str(&format!(
-        "- split: `{}` · modo: `{}` · congelado: `{}`\n",
-        report.split, report.mode, report.frozen
+        "- split: `{}` · modo: `{}` · perfil: `{}` · congelado: `{}`\n",
+        report.split, report.mode, report.profile, report.frozen
     ));
     out.push_str(&format!(
         "- rótulos: `{}` ({} consultas: {} positivas, {} negativas)\n",
@@ -308,9 +318,9 @@ pub fn render_calibration_table(report: &CalibrationReport) -> String {
         );
     }
     out.push_str(
-        "| config | visual | text | fts | caption | ocr | speech | face | pHash<= | MMR λ | Recall@10 | MRR | nDCG@10 | p50 ms |\n",
+        "| config | visual | text | fts | caption | ocr | speech | face | pHash<= | MMR λ | Recall@10 | MRR | nDCG@10 | cand@100 | p50 ms |\n",
     );
-    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
     for run in &report.runs {
         let marker = if run.id == report.baseline_id {
             " (baseline)"
@@ -320,7 +330,7 @@ pub fn render_calibration_table(report: &CalibrationReport) -> String {
             ""
         };
         out.push_str(&format!(
-            "| `{}{}` | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {:.2} | {:.4} | {:.4} | {:.4} | {:.2} |\n",
+            "| `{}{}` | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {:.2} | {:.4} | {:.4} | {:.4} | {:.4} | {:.2} |\n",
             run.id,
             marker,
             run.rrf.visual_weight,
@@ -339,6 +349,7 @@ pub fn render_calibration_table(report: &CalibrationReport) -> String {
             run.summary.recall_at_10,
             run.summary.mrr,
             run.summary.ndcg_at_10,
+            run.summary.candidate_recall_at_100,
             run.summary.latency.p50_ms,
         ));
     }

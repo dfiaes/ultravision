@@ -511,26 +511,29 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     print_json_pretty(&out)?;
                 } else {
                     println!(
-                        "eval run [{}] ({} consultas: {} positivas, {} negativas) Recall@10={:.4} MRR={:.4} nDCG@10={:.4} (p50={:.2}ms p95={:.2}ms) frozen={}",
+                        "eval run [{}] perfil={} ({} consultas: {} positivas, {} negativas) Recall@10={:.4} MRR={:.4} nDCG@10={:.4} cand@100={:.4} (p50={:.2}ms p95={:.2}ms) frozen={}",
                         out.split,
+                        out.profile,
                         out.summary.queries_evaluated,
                         out.summary.positive_queries,
                         out.summary.negative_queries,
                         out.summary.recall_at_10,
                         out.summary.mrr,
                         out.summary.ndcg_at_10,
+                        out.summary.candidate_recall_at_100,
                         out.summary.latency.p50_ms,
                         out.summary.latency.p95_ms,
                         out.frozen
                     );
                     for result in &out.per_query {
                         println!(
-                            "  {:<5} {:<4} R@10={:.3} MRR={:.3} nDCG@10={:.3} rel={} julgadas={} {:.2}ms  {:?}",
+                            "  {:<5} {:<4} R@10={:.3} MRR={:.3} nDCG@10={:.3} cand@100={:.3} rel={} julgadas={} {:.2}ms  {:?}",
                             result.id,
                             if result.negative { "neg" } else { "pos" },
                             result.recall_at_10,
                             result.mrr,
                             result.ndcg_at_10,
+                            result.candidate_recall_at_100,
                             result.relevant,
                             result.judged,
                             result.took_ms,

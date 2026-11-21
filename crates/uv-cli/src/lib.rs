@@ -24,8 +24,8 @@ pub use cli::{
     CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
     DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs, EvalCalibrateArgs,
     EvalCommand, EvalFeedbackArgs, EvalFeedbackCommand, EvalFeedbackExportArgs,
-    EvalFeedbackStatsArgs, EvalFreezeArgs, EvalRunArgs, EvalSplit, ExportJsonArgs, ImportJsonArgs,
-    IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
+    EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs, EvalSplit, ExportJsonArgs,
+    ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,

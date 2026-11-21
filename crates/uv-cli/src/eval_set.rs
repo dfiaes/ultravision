@@ -28,7 +28,7 @@ use uv_ingest::IngestProfile;
 use uv_ml::{ExecutionProviderKind, ModelLoadPolicy, ModelManagerConfig, OrtModelManager};
 use uv_search::{SearchOrchestrator, SearchRuntime, provenance_key_for_role};
 
-use crate::cli::{CliSearchMode, EvalBuildArgs, EvalFreezeArgs, EvalRunArgs};
+use crate::cli::{CliSearchMode, EvalBuildArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs};
 use crate::commands::{ingest_directory_into_library_with_manager, load_asset_rel_map_canonical};
 use crate::fixtures::resolve_library_paths;
 use crate::import_json::load_catalog;
@@ -166,6 +166,11 @@ pub struct EvalSetSummary {
     pub recall_at_10: f64,
     pub mrr: f64,
     pub ndcg_at_10: f64,
+    /// Retrieval coverage: fraction of relevant media found in the top-100 candidates.
+    ///
+    /// Older baselines have no such field; `0.0` is never mistaken for a perfect score.
+    #[serde(default)]
+    pub candidate_recall_at_100: f64,
     pub judged_media: usize,
     pub latency: LatencySummary,
 }
@@ -180,6 +185,9 @@ pub struct EvalSetQueryResult {
     pub recall_at_10: f64,
     pub mrr: f64,
     pub ndcg_at_10: f64,
+    /// Retrieval coverage of this query's top-100 candidates (`0.0` for negatives).
+    #[serde(default)]
+    pub candidate_recall_at_100: f64,
     pub took_ms: f64,
     pub judged: usize,
     pub relevant: usize,
@@ -216,6 +224,9 @@ pub struct EvalBaseline {
     pub created_at_ms: i64,
     pub library_db: String,
     pub mode: String,
+    /// Ingest profile used to rebuild the eval library: `full`, `m0` or `unknown` (old baselines).
+    #[serde(default = "default_eval_profile")]
+    pub profile: String,
     /// Compatibility map kept from v1; [`EvalBaseline::provenance`] carries the real evidence.
     pub model_ids: BTreeMap<String, String>,
     /// Model/provider/dtype/mode actually committed for every search role and index space.
@@ -239,6 +250,11 @@ fn default_lang() -> String {
 
 fn default_split() -> String {
     "dev".to_owned()
+}
+
+/// Profile recorded by baselines written before `--profile` existed.
+fn default_eval_profile() -> String {
+    "unknown".to_owned()
 }
 
 fn invalid(msg: impl Into<String>) -> UvError {
@@ -521,7 +537,12 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
     // Strict by default (G0); `--allow-deterministic` is the only explicit escape hatch.
     let require_real = args.require_real || !args.allow_deterministic;
     // Throwaway library, rebuilt on every run so the baseline never reuses stale vectors.
-    let prepared = prepare_eval_library(set, split, require_real)?;
+    let prepared = prepare_eval_library(
+        set,
+        split,
+        require_real,
+        ingest_profile_for_eval(args.profile),
+    )?;
     let mode = match args.mode {
         CliSearchMode::Fast => SearchMode::Fast,
         CliSearchMode::Deep => SearchMode::Deep,
@@ -554,6 +575,7 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
             CliSearchMode::Fast => "fast".to_owned(),
             CliSearchMode::Deep => "deep".to_owned(),
         },
+        profile: args.profile.as_str().to_owned(),
         model_ids: collect_model_ids(runtime.index(), args.mode),
         provenance,
         summary,
@@ -594,10 +616,14 @@ impl PreparedEvalLibrary {
 /// The library is ingested with `StrictManifest` when `require_real` is set: if the SigLIP 2
 /// text/vision weights are missing, ingestion fails here instead of producing vectors in the
 /// deterministic space. The same manager is reused by the query runtime.
+///
+/// `profile` is the pipeline profile under test: `IngestProfile::Full` matches production, while
+/// `IngestProfile::M0Default` is the reduced smoke profile.
 pub(crate) fn prepare_eval_library(
     set: &Path,
     run_tag: &str,
     require_real: bool,
+    profile: IngestProfile,
 ) -> Result<PreparedEvalLibrary, UvError> {
     let media_dir = set.join("media");
     if !media_dir.is_dir() {
@@ -626,10 +652,18 @@ pub(crate) fn prepare_eval_library(
         &db_path,
         &cache_dir,
         &media_dir,
-        IngestProfile::M0Default,
+        profile,
         Arc::clone(&manager),
     )?;
     Ok(PreparedEvalLibrary { db_path, manager })
+}
+
+/// Maps the CLI eval profile to the ingest pipeline profile.
+pub(crate) fn ingest_profile_for_eval(profile: EvalProfile) -> IngestProfile {
+    match profile {
+        EvalProfile::M0 => IngestProfile::M0Default,
+        EvalProfile::Full => IngestProfile::Full,
+    }
 }
 
 /// Executes every query against `orchestrator` and returns the ranked neutral media names.
@@ -650,7 +684,8 @@ pub(crate) fn collect_ranked_queries(
                 query: query.query.clone(),
                 mode,
                 filters: AssetFilter::default(),
-                limit: 20,
+                // Top-100 candidates measure retrieval; recall/nDCG still truncate to top-10.
+                limit: 100,
                 group_into_moments: true,
             },
             SearchToken((position + 1) as u64),
@@ -695,6 +730,7 @@ pub(crate) fn score_ranked_queries(
     let mut sum_recall = 0.0;
     let mut sum_mrr = 0.0;
     let mut sum_ndcg = 0.0;
+    let mut sum_candidate_recall = 0.0;
     let mut positive_queries = 0usize;
     let mut negative_queries = 0usize;
     let mut negative_with_hits = 0usize;
@@ -725,6 +761,7 @@ pub(crate) fn score_ranked_queries(
                 recall_at_10: 0.0,
                 mrr: 0.0,
                 ndcg_at_10: 0.0,
+                candidate_recall_at_100: 0.0,
                 took_ms: ranked_query.took_ms,
                 judged,
                 relevant: 0,
@@ -735,10 +772,12 @@ pub(crate) fn score_ranked_queries(
 
         let relevant = grades.values().filter(|grade| **grade >= 1).count();
         let (recall_at_10, mrr, ndcg_at_10) = score_graded_ranking(&ranked_query.ranked, &grades);
+        let candidate_recall_at_100 = candidate_recall_at_k(&ranked_query.ranked, &grades, 100);
         positive_queries += 1;
         sum_recall += recall_at_10;
         sum_mrr += mrr;
         sum_ndcg += ndcg_at_10;
+        sum_candidate_recall += candidate_recall_at_100;
         per_query.push(EvalSetQueryResult {
             id: query.id.clone(),
             query: query.query.clone(),
@@ -748,6 +787,7 @@ pub(crate) fn score_ranked_queries(
             recall_at_10,
             mrr,
             ndcg_at_10,
+            candidate_recall_at_100,
             took_ms: ranked_query.took_ms,
             judged,
             relevant,
@@ -764,6 +804,7 @@ pub(crate) fn score_ranked_queries(
         recall_at_10: sum_recall / denominator,
         mrr: sum_mrr / denominator,
         ndcg_at_10: sum_ndcg / denominator,
+        candidate_recall_at_100: sum_candidate_recall / denominator,
         judged_media,
         latency: LatencySummary::from_samples(&latencies),
     };
@@ -823,6 +864,39 @@ pub fn score_graded_ranking(ranked: &[String], grades: &HashMap<String, u8>) -> 
     let ndcg_at_10 = if idcg > 0.0 { dcg / idcg } else { 0.0 };
 
     (recall_at_10, mrr, ndcg_at_10)
+}
+
+/// Retrieval coverage at `k` over the **final ranked list**.
+///
+/// This is an interim metric: the list comes from `out.moments`, after fusion, rerank and MMR.
+/// UV2-96 replaces it with stage-aware candidate recall (union, pre-fusion, rerank, post-MMR).
+/// Queries without relevant media (negatives) return `0.0` and are excluded from the summary mean.
+pub fn candidate_recall_at_k(ranked: &[String], grades: &HashMap<String, u8>, k: usize) -> f64 {
+    let relevant: HashSet<&str> = grades
+        .iter()
+        .filter(|(_, grade)| **grade >= 1)
+        .map(|(media, _)| media.as_str())
+        .collect();
+    if relevant.is_empty() || k == 0 {
+        return 0.0;
+    }
+
+    let mut seen = HashSet::new();
+    let mut candidates = 0usize;
+    let mut hits = 0usize;
+    for media in ranked {
+        if candidates >= k {
+            break;
+        }
+        if !seen.insert(media.as_str()) {
+            continue;
+        }
+        candidates += 1;
+        if relevant.contains(media.as_str()) {
+            hits += 1;
+        }
+    }
+    hits as f64 / relevant.len().min(k) as f64
 }
 
 fn gain(grade: u8) -> f64 {
@@ -2115,6 +2189,7 @@ mod tests {
             created_at_ms: 1,
             library_db: "library.db".to_owned(),
             mode: "fast".to_owned(),
+            profile: "full".to_owned(),
             model_ids: BTreeMap::from([(
                 "embed_text".to_owned(),
                 model_ids::EMBED_GEMMA2_TEXT.to_string(),
@@ -2237,6 +2312,94 @@ mod tests {
         assert!((mrr - 0.5).abs() < 1e-9);
         assert!(ndcg > 0.0 && ndcg <= 1.0);
         assert!(score_graded_ranking(&[], &grades).0 == 0.0);
+    }
+
+    #[test]
+    fn candidate_recall_at_k_measures_retrieval_coverage() {
+        let grades: HashMap<String, u8> = [
+            ("a.jpg".to_owned(), 3),
+            ("b.jpg".to_owned(), 1),
+            ("c.jpg".to_owned(), 0),
+        ]
+        .into_iter()
+        .collect();
+
+        // Two relevant media, both inside the top 100: the ranker saw every answer.
+        let both = vec!["a.jpg".to_owned(), "b.jpg".to_owned()];
+        assert!((candidate_recall_at_k(&both, &grades, 100) - 1.0).abs() < 1e-9);
+
+        // Only one of the two relevant media was retrieved.
+        let one = vec!["a.jpg".to_owned(), "x.jpg".to_owned()];
+        assert!((candidate_recall_at_k(&one, &grades, 100) - 0.5).abs() < 1e-9);
+
+        // A negative query has no relevant media and contributes nothing.
+        let no_relevant: HashMap<String, u8> = [("c.jpg".to_owned(), 0)].into_iter().collect();
+        assert_eq!(candidate_recall_at_k(&one, &no_relevant, 100), 0.0);
+
+        // `k` bounds the denominator too: at k=1 one of two relevant media can be found.
+        assert!((candidate_recall_at_k(&one, &grades, 1) - 1.0).abs() < 1e-9);
+        assert_eq!(
+            candidate_recall_at_k(&["x.jpg".to_owned()], &grades, 1),
+            0.0
+        );
+
+        // Duplicates must not consume candidate slots nor count twice.
+        let duplicated = vec!["a.jpg".to_owned(), "a.jpg".to_owned(), "b.jpg".to_owned()];
+        assert!((candidate_recall_at_k(&duplicated, &grades, 2) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn legacy_baseline_without_profile_or_candidate_recall_deserializes_with_defaults() {
+        let legacy = serde_json::json!({
+            "version": 1,
+            "set": "eval-set",
+            "split": "dev",
+            "frozen": false,
+            "set_sha256": null,
+            "created_at_ms": 1,
+            "library_db": "library.db",
+            "mode": "fast",
+            "model_ids": {},
+            "summary": {
+                "queries_evaluated": 1,
+                "positive_queries": 1,
+                "negative_queries": 0,
+                "negative_with_hits": 0,
+                "recall_at_10": 0.5,
+                "mrr": 0.5,
+                "ndcg_at_10": 0.5,
+                "judged_media": 2,
+                "latency": {
+                    "count": 1,
+                    "min_ms": 1.0,
+                    "p50_ms": 1.0,
+                    "p95_ms": 1.0,
+                    "p99_ms": 1.0,
+                    "max_ms": 1.0,
+                    "mean_ms": 1.0
+                }
+            },
+            "per_query": [{
+                "id": "q001",
+                "query": "praia",
+                "lang": "pt-BR",
+                "split": "dev",
+                "negative": false,
+                "recall_at_10": 0.5,
+                "mrr": 0.5,
+                "ndcg_at_10": 0.5,
+                "took_ms": 1.0,
+                "judged": 2,
+                "relevant": 2,
+                "returned_top10": ["m0001.jpg"]
+            }]
+        });
+
+        let parsed: EvalBaseline =
+            serde_json::from_value(legacy).expect("legacy baseline without the new fields");
+        assert_eq!(parsed.profile, "unknown");
+        assert_eq!(parsed.summary.candidate_recall_at_100, 0.0);
+        assert_eq!(parsed.per_query[0].candidate_recall_at_100, 0.0);
     }
 
     #[test]

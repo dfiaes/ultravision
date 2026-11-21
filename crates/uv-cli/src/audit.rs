@@ -41,6 +41,10 @@ const REQUIRED_INDEX_SPACES: [&str; 1] = ["index.visual"];
 const MISSING_TEXT_INDEX_WARNING: &str =
     "index.text ausente: perfil M0 não roda embed_text; cobertura textual é G1/UV2-15";
 
+/// Warning shown when the baseline was measured with the reduced M0 ingest profile.
+const M0_PROFILE_WARNING: &str =
+    "baseline medido com M0; caption/OCR/faces podem estar ausentes; rode eval run --profile full";
+
 /// Full report of `uv-cli eval audit`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvalAuditReport {
@@ -236,6 +240,11 @@ fn evaluate_strictness(
     // report them without failing G0.
     if !baseline.provenance.contains_key("index.text") {
         warnings.push(MISSING_TEXT_INDEX_WARNING.to_owned());
+    }
+
+    // A baseline measured with M0 does not describe production: warn, never fail.
+    if baseline.profile == "m0" {
+        warnings.push(M0_PROFILE_WARNING.to_owned());
     }
 
     if fail_on_deterministic {

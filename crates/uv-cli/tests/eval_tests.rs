@@ -7,7 +7,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use uv_cli::{
     CliProfile, CliSearchMode, EvalBuildArgs, EvalCalibrateArgs, EvalFeedbackExportArgs,
-    EvalFeedbackStatsArgs, EvalFreezeArgs, EvalRunArgs, EvalSplit, IndexArgs,
+    EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs, EvalSplit, IndexArgs,
     ensure_photos_fixture, run_eval_build, run_eval_calibrate, run_eval_feedback_export,
     run_eval_feedback_stats, run_eval_freeze, run_eval_set, run_index,
 };
@@ -363,6 +363,7 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
         set: set.clone(),
         split: EvalSplit::Dev,
         mode: CliSearchMode::Fast,
+        profile: EvalProfile::M0,
         require_real: false,
         allow_deterministic: true,
         json: true,
@@ -406,12 +407,14 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
         set: set.clone(),
         split: EvalSplit::Dev,
         mode: CliSearchMode::Fast,
+        profile: EvalProfile::M0,
         require_real: false,
         allow_deterministic: true,
         json: true,
     })
     .unwrap();
     assert!(baseline.frozen);
+    assert_eq!(baseline.profile, "m0");
     assert_eq!(
         baseline.set_sha256.as_deref(),
         Some(frozen.set_sha256.as_str())
@@ -422,6 +425,7 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
         baseline.summary.recall_at_10,
         baseline.summary.mrr,
         baseline.summary.ndcg_at_10,
+        baseline.summary.candidate_recall_at_100,
     ] {
         assert!(metric.is_finite() && (0.0..=1.0).contains(&metric));
     }
@@ -449,8 +453,14 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
     let recorded: Value =
         serde_json::from_str(&fs::read_to_string(&baseline_path).unwrap()).unwrap();
     assert_eq!(recorded["split"], "dev");
+    assert_eq!(recorded["profile"], "m0");
     assert_eq!(recorded["set_sha256"], frozen.set_sha256);
     assert!(recorded["summary"]["queries_evaluated"].as_u64().unwrap() >= 1);
+    assert!(
+        recorded["summary"]["candidate_recall_at_100"]
+            .as_f64()
+            .is_some()
+    );
 
     // Any change after the freeze is detected, and refreeze needs --force.
     let media = set.join("media").join("m0001.jpg");
@@ -462,6 +472,7 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
         set: set.clone(),
         split: EvalSplit::Dev,
         mode: CliSearchMode::Fast,
+        profile: EvalProfile::M0,
         require_real: false,
         allow_deterministic: true,
         json: true,
@@ -545,6 +556,7 @@ fn calibrate_args(set: &Path, out: PathBuf) -> EvalCalibrateArgs {
         out,
         split: EvalSplit::Dev,
         mode: CliSearchMode::Fast,
+        profile: EvalProfile::M0,
         // Keep the integration test small; the full default grid is exercised by unit tests.
         weight_values: vec![1.0],
         diversity_phash: vec![0],
@@ -587,6 +599,7 @@ fn eval_calibrate_needs_frozen_human_labels_and_is_deterministic() {
     let report =
         run_eval_calibrate(&calibrate_args(&set, tmp.path().join("calibration.json"))).unwrap();
     assert!(report.frozen);
+    assert_eq!(report.profile, "m0");
     assert_eq!(report.label_source, "human");
     assert!(report.human_reviewed);
     assert_eq!(report.prelabel_count, 0);
@@ -620,6 +633,7 @@ fn eval_calibrate_needs_frozen_human_labels_and_is_deterministic() {
     let recorded: Value =
         serde_json::from_str(&fs::read_to_string(&report.report_path).unwrap()).unwrap();
     assert_eq!(recorded["label_source"], "human");
+    assert_eq!(recorded["profile"], "m0");
     assert_eq!(recorded["human_reviewed"], true);
     assert_eq!(
         recorded["runs"].as_array().unwrap().len(),
