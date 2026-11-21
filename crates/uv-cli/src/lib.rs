@@ -36,7 +36,8 @@ pub use commands::{
 pub use eval_set::{
     EvalBaseline, EvalBuildOut, EvalFreezeOut, EvalLabel, EvalManifest, EvalManifestEntry,
     EvalQuery, EvalQueryDraft, EvalRoleProvenance, EvalSetQueryResult, EvalSetSummary, FrozenFile,
-    FrozenSet, run_eval_build, run_eval_freeze, run_eval_set, score_graded_ranking,
+    FrozenSet, GradedRankingMetrics, run_eval_build, run_eval_freeze, run_eval_set,
+    score_graded_ranking,
 };
 pub use feedback::{
     EvalFeedbackExportOut, EvalFeedbackStatsOut, run_eval_feedback_export, run_eval_feedback_stats,
@@ -53,7 +54,9 @@ pub use library_ops::{
     DbBackupOut, DbResetOut, DbRestoreOut, ExportJsonOut, run_db_backup, run_db_reset,
     run_db_restore, run_export_json,
 };
-pub use metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
+pub use metrics::{
+    EvalSummary, LatencySummary, QueryEvalResult, RankingMetrics, score_query_ranking,
+};
 pub use report::{
     BuildEnvInfo, M0BenchmarkSuiteReport, render_eval_markdown, render_suite_markdown,
     write_json_pretty,

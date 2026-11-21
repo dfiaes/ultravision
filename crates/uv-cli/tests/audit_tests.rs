@@ -222,7 +222,10 @@ fn write_baseline_with_profile(
         profile: profile.to_owned(),
         model_ids: BTreeMap::new(),
         provenance,
-        summary: EvalSetSummary::default(),
+        summary: EvalSetSummary {
+            metrics_version: 2,
+            ..EvalSetSummary::default()
+        },
         per_query: Vec::new(),
     };
     let path = set.join(format!("baseline-{split}.json"));
@@ -497,12 +500,29 @@ fn audit_accepts_an_old_baseline_without_the_profile_field() {
     let mut baseline: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     baseline.as_object_mut().unwrap().remove("profile");
+    baseline["summary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("metrics_version");
     fs::write(&path, serde_json::to_string_pretty(&baseline).unwrap()).unwrap();
 
     let report = run_eval_audit(&audit_args(&set, None, true, false)).unwrap();
     assert!(
-        report.strict.warnings.is_empty(),
+        !report
+            .strict
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("M0")),
         "old baselines must not be mistaken for M0: {:?}",
+        report.strict.warnings
+    );
+    assert!(
+        report
+            .strict
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("métricas v2")),
+        "old baselines must be flagged as legacy metrics: {:?}",
         report.strict.warnings
     );
 }

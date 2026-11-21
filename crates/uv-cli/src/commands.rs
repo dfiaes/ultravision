@@ -511,15 +511,19 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     print_json_pretty(&out)?;
                 } else {
                     println!(
-                        "eval run [{}] perfil={} ({} consultas: {} positivas, {} negativas) Recall@10={:.4} MRR={:.4} nDCG@10={:.4} cand@100={:.4} (p50={:.2}ms p95={:.2}ms) frozen={}",
+                        "eval run [{}] perfil={} ({} consultas: {} positivas, {} negativas) Recall@10={:.4} norm@10={:.4} Success@10={:.4} MRR@10={:.4} MRR@100={:.4} nDCG@10={:.4} judged@10={:.4} cand@100={:.4} (p50={:.2}ms p95={:.2}ms) frozen={}",
                         out.split,
                         out.profile,
                         out.summary.queries_evaluated,
                         out.summary.positive_queries,
                         out.summary.negative_queries,
                         out.summary.recall_at_10,
-                        out.summary.mrr,
+                        out.summary.recall_normalized_at_10,
+                        out.summary.success_at_10,
+                        out.summary.mrr_at_10,
+                        out.summary.mrr_at_100,
                         out.summary.ndcg_at_10,
+                        out.summary.judged_at_10,
                         out.summary.candidate_recall_at_100,
                         out.summary.latency.p50_ms,
                         out.summary.latency.p95_ms,
@@ -527,12 +531,16 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     );
                     for result in &out.per_query {
                         println!(
-                            "  {:<5} {:<4} R@10={:.3} MRR={:.3} nDCG@10={:.3} cand@100={:.3} rel={} julgadas={} {:.2}ms  {:?}",
+                            "  {:<5} {:<4} R@10={:.3} Rnorm@10={:.3} S@10={:.0} MRR@10={:.3} MRR@100={:.3} nDCG@10={:.3} j@10={:.3} cand@100={:.3} rel={} julgadas={} {:.2}ms  {:?}",
                             result.id,
                             if result.negative { "neg" } else { "pos" },
                             result.recall_at_10,
-                            result.mrr,
+                            result.recall_normalized_at_10,
+                            result.success_at_10,
+                            result.mrr_at_10,
+                            result.mrr_at_100,
                             result.ndcg_at_10,
+                            result.judged_at_10,
                             result.candidate_recall_at_100,
                             result.relevant,
                             result.judged,
@@ -608,10 +616,13 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     );
                 } else {
                     println!(
-                        "eval ({} queries): Recall@10={:.4} MRR={:.4} nDCG@10={:.4} (p50={:.2}ms p95={:.2}ms)",
+                        "eval ({} queries): Recall@10={:.4} norm@10={:.4} Success@10={:.4} MRR@10={:.4} MRR@100={:.4} nDCG@10={:.4} (p50={:.2}ms p95={:.2}ms)",
                         out.summary.queries_evaluated,
                         out.summary.recall_at_10,
-                        out.summary.mrr,
+                        out.summary.recall_normalized_at_10,
+                        out.summary.success_at_10,
+                        out.summary.mrr_at_10,
+                        out.summary.mrr_at_100,
                         out.summary.ndcg_at_10,
                         out.summary.latency.p50_ms,
                         out.summary.latency.p95_ms
@@ -1284,7 +1295,10 @@ pub fn run_eval(args: &EvalArgs) -> Result<EvalOut, UvError> {
 
     let mut per_query = Vec::with_capacity(queries.len());
     let mut sum_recall = 0.0;
-    let mut sum_mrr = 0.0;
+    let mut sum_recall_normalized = 0.0;
+    let mut sum_success = 0.0;
+    let mut sum_mrr_at_10 = 0.0;
+    let mut sum_mrr_at_100 = 0.0;
     let mut sum_ndcg = 0.0;
     let mut lat_samples = Vec::with_capacity(queries.len());
 
@@ -1311,18 +1325,24 @@ pub fn run_eval(args: &EvalArgs) -> Result<EvalOut, UvError> {
             .filter_map(|m| rel_map.get(&m.asset).cloned())
             .collect();
         let rel_set: HashSet<String> = q.relevant_rel_paths.iter().cloned().collect();
-        let (r10, mrr, ndcg) = score_query_ranking(&ranked_paths, &rel_set);
+        let metrics = score_query_ranking(&ranked_paths, &rel_set);
 
-        sum_recall += r10;
-        sum_mrr += mrr;
-        sum_ndcg += ndcg;
+        sum_recall += metrics.recall_at_10;
+        sum_recall_normalized += metrics.recall_normalized_at_10;
+        sum_success += metrics.success_at_10;
+        sum_mrr_at_10 += metrics.mrr_at_10;
+        sum_mrr_at_100 += metrics.mrr_at_100;
+        sum_ndcg += metrics.ndcg_at_10;
 
         per_query.push(QueryEvalResult {
             id: q.id.clone(),
             query: q.query.clone(),
-            recall_at_10: r10,
-            mrr,
-            ndcg_at_10: ndcg,
+            recall_at_10: metrics.recall_at_10,
+            recall_normalized_at_10: metrics.recall_normalized_at_10,
+            success_at_10: metrics.success_at_10,
+            mrr_at_10: metrics.mrr_at_10,
+            mrr_at_100: metrics.mrr_at_100,
+            ndcg_at_10: metrics.ndcg_at_10,
             took_ms,
             returned_top10: ranked_paths.into_iter().take(10).collect(),
             expected_count: rel_set.len(),
@@ -1331,7 +1351,10 @@ pub fn run_eval(args: &EvalArgs) -> Result<EvalOut, UvError> {
 
     let n = queries.len() as f64;
     let recall_at_10 = sum_recall / n;
-    let mrr = sum_mrr / n;
+    let recall_normalized_at_10 = sum_recall_normalized / n;
+    let success_at_10 = sum_success / n;
+    let mrr_at_10 = sum_mrr_at_10 / n;
+    let mrr_at_100 = sum_mrr_at_100 / n;
     let ndcg_at_10 = sum_ndcg / n;
 
     let out = EvalOut {
@@ -1343,12 +1366,16 @@ pub fn run_eval(args: &EvalArgs) -> Result<EvalOut, UvError> {
             CliSearchMode::Deep => "deep".to_owned(),
         },
         summary: EvalSummary {
+            metrics_version: 2,
             queries_evaluated: queries.len(),
             recall_at_10,
-            mrr,
+            recall_normalized_at_10,
+            success_at_10,
+            mrr_at_10,
+            mrr_at_100,
             ndcg_at_10,
             pass_recall_ge_0_75: recall_at_10 >= 0.75,
-            pass_mrr_gt_0_65: mrr > 0.65,
+            pass_mrr_gt_0_65: mrr_at_10 > 0.65,
             pass_ndcg_gt_0_70: ndcg_at_10 > 0.70,
             latency: LatencySummary::from_samples(&lat_samples),
         },

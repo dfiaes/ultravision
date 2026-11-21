@@ -158,15 +158,33 @@ pub struct EvalFreezeOut {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalSetSummary {
+    /// `2` marks the explicit metric definitions introduced by UV2-95. Older baselines default to 0.
+    #[serde(default)]
+    pub metrics_version: u32,
     pub queries_evaluated: usize,
     pub positive_queries: usize,
     pub negative_queries: usize,
     /// Negative queries that returned at least one moment in the top 10.
     pub negative_with_hits: usize,
+    /// Conventional Recall@10: relevant hits in the top-10 / all judged relevant media.
     pub recall_at_10: f64,
-    pub mrr: f64,
+    /// Old metric: relevant hits in the top-10 / `min(total_relevant, 10)`.
+    #[serde(default)]
+    pub recall_normalized_at_10: f64,
+    /// 1.0 when at least one relevant media appears in the top-10, else 0.0.
+    #[serde(default)]
+    pub success_at_10: f64,
+    /// Reciprocal rank of the first relevant media within the top-10.
+    #[serde(default)]
+    pub mrr_at_10: f64,
+    /// Reciprocal rank of the first relevant media within the top-100.
+    #[serde(default)]
+    pub mrr_at_100: f64,
     pub ndcg_at_10: f64,
-    /// Retrieval coverage: fraction of relevant media found in the top-100 candidates.
+    /// Fraction of the top-10 results that have a qrel label (including grade 0).
+    #[serde(default)]
+    pub judged_at_10: f64,
+    /// Retrieval coverage over the final ranked list (interim until UV2-96).
     ///
     /// Older baselines have no such field; `0.0` is never mistaken for a perfect score.
     #[serde(default)]
@@ -183,8 +201,17 @@ pub struct EvalSetQueryResult {
     pub split: String,
     pub negative: bool,
     pub recall_at_10: f64,
-    pub mrr: f64,
+    #[serde(default)]
+    pub recall_normalized_at_10: f64,
+    #[serde(default)]
+    pub success_at_10: f64,
+    #[serde(default)]
+    pub mrr_at_10: f64,
+    #[serde(default)]
+    pub mrr_at_100: f64,
     pub ndcg_at_10: f64,
+    #[serde(default)]
+    pub judged_at_10: f64,
     /// Retrieval coverage of this query's top-100 candidates (`0.0` for negatives).
     #[serde(default)]
     pub candidate_recall_at_100: f64,
@@ -712,7 +739,7 @@ pub(crate) fn collect_ranked_queries(
     Ok(ranked_queries)
 }
 
-/// Scores ranked queries with the same graded metrics used by `eval run`.
+/// Scores ranked queries with the explicit metrics used by `eval run` (UV2-95).
 pub(crate) fn score_ranked_queries(
     ranked_queries: &[EvalRankedQuery],
     labels: &[EvalLabel],
@@ -728,8 +755,12 @@ pub(crate) fn score_ranked_queries(
     let mut per_query = Vec::with_capacity(ranked_queries.len());
     let mut latencies = Vec::with_capacity(ranked_queries.len());
     let mut sum_recall = 0.0;
-    let mut sum_mrr = 0.0;
+    let mut sum_recall_normalized = 0.0;
+    let mut sum_success = 0.0;
+    let mut sum_mrr_at_10 = 0.0;
+    let mut sum_mrr_at_100 = 0.0;
     let mut sum_ndcg = 0.0;
+    let mut sum_judged_at_10 = 0.0;
     let mut sum_candidate_recall = 0.0;
     let mut positive_queries = 0usize;
     let mut negative_queries = 0usize;
@@ -759,8 +790,12 @@ pub(crate) fn score_ranked_queries(
                 split: query.split.clone(),
                 negative: true,
                 recall_at_10: 0.0,
-                mrr: 0.0,
+                recall_normalized_at_10: 0.0,
+                success_at_10: 0.0,
+                mrr_at_10: 0.0,
+                mrr_at_100: 0.0,
                 ndcg_at_10: 0.0,
+                judged_at_10: 0.0,
                 candidate_recall_at_100: 0.0,
                 took_ms: ranked_query.took_ms,
                 judged,
@@ -771,12 +806,16 @@ pub(crate) fn score_ranked_queries(
         }
 
         let relevant = grades.values().filter(|grade| **grade >= 1).count();
-        let (recall_at_10, mrr, ndcg_at_10) = score_graded_ranking(&ranked_query.ranked, &grades);
+        let metrics = score_graded_ranking(&ranked_query.ranked, &grades);
         let candidate_recall_at_100 = candidate_recall_at_k(&ranked_query.ranked, &grades, 100);
         positive_queries += 1;
-        sum_recall += recall_at_10;
-        sum_mrr += mrr;
-        sum_ndcg += ndcg_at_10;
+        sum_recall += metrics.recall_at_10;
+        sum_recall_normalized += metrics.recall_normalized_at_10;
+        sum_success += metrics.success_at_10;
+        sum_mrr_at_10 += metrics.mrr_at_10;
+        sum_mrr_at_100 += metrics.mrr_at_100;
+        sum_ndcg += metrics.ndcg_at_10;
+        sum_judged_at_10 += metrics.judged_at_10;
         sum_candidate_recall += candidate_recall_at_100;
         per_query.push(EvalSetQueryResult {
             id: query.id.clone(),
@@ -784,9 +823,13 @@ pub(crate) fn score_ranked_queries(
             lang: query.lang.clone(),
             split: query.split.clone(),
             negative: false,
-            recall_at_10,
-            mrr,
-            ndcg_at_10,
+            recall_at_10: metrics.recall_at_10,
+            recall_normalized_at_10: metrics.recall_normalized_at_10,
+            success_at_10: metrics.success_at_10,
+            mrr_at_10: metrics.mrr_at_10,
+            mrr_at_100: metrics.mrr_at_100,
+            ndcg_at_10: metrics.ndcg_at_10,
+            judged_at_10: metrics.judged_at_10,
             candidate_recall_at_100,
             took_ms: ranked_query.took_ms,
             judged,
@@ -797,13 +840,18 @@ pub(crate) fn score_ranked_queries(
 
     let denominator = positive_queries.max(1) as f64;
     let summary = EvalSetSummary {
+        metrics_version: 2,
         queries_evaluated: ranked_queries.len(),
         positive_queries,
         negative_queries,
         negative_with_hits,
         recall_at_10: sum_recall / denominator,
-        mrr: sum_mrr / denominator,
+        recall_normalized_at_10: sum_recall_normalized / denominator,
+        success_at_10: sum_success / denominator,
+        mrr_at_10: sum_mrr_at_10 / denominator,
+        mrr_at_100: sum_mrr_at_100 / denominator,
         ndcg_at_10: sum_ndcg / denominator,
+        judged_at_10: sum_judged_at_10 / denominator,
         candidate_recall_at_100: sum_candidate_recall / denominator,
         judged_media,
         latency: LatencySummary::from_samples(&latencies),
@@ -811,15 +859,37 @@ pub(crate) fn score_ranked_queries(
     (summary, per_query)
 }
 
-/// Graded relevance metrics: Recall@10, MRR and nDCG@10 (`grade` 0..=3).
-pub fn score_graded_ranking(ranked: &[String], grades: &HashMap<String, u8>) -> (f64, f64, f64) {
+/// Explicit graded ranking metrics for one query.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GradedRankingMetrics {
+    pub recall_at_10: f64,
+    pub recall_normalized_at_10: f64,
+    pub success_at_10: f64,
+    pub mrr_at_10: f64,
+    pub mrr_at_100: f64,
+    pub ndcg_at_10: f64,
+    pub judged_at_10: f64,
+    pub hits_at_10: usize,
+    pub relevant_total: usize,
+    pub judged_top10: usize,
+}
+
+/// Graded relevance metrics with explicit denominators and rank cutoffs (UV2-95).
+///
+/// `recall_at_10` is the conventional metric: `hits@10 / total judged relevant`.
+/// `recall_normalized_at_10` preserves the old `hits@10 / min(total_relevant, 10)` metric under a
+/// name that cannot be confused with it. `judged_at_10` counts grade-0 labels as judged.
+pub fn score_graded_ranking(
+    ranked: &[String],
+    grades: &HashMap<String, u8>,
+) -> GradedRankingMetrics {
     let relevant: HashSet<&str> = grades
         .iter()
         .filter(|(_, grade)| **grade >= 1)
         .map(|(media, _)| media.as_str())
         .collect();
     if relevant.is_empty() {
-        return (0.0, 0.0, 0.0);
+        return GradedRankingMetrics::default();
     }
 
     let mut deduped: Vec<&str> = Vec::new();
@@ -830,20 +900,26 @@ pub fn score_graded_ranking(ranked: &[String], grades: &HashMap<String, u8>) -> 
         }
     }
 
-    let mut mrr = 0.0;
-    for (index, media) in deduped.iter().enumerate() {
-        if relevant.contains(media) {
-            mrr = 1.0 / ((index + 1) as f64);
-            break;
-        }
-    }
-
-    let top10 = &deduped[..deduped.len().min(10)];
-    let hits = top10
+    let top10_len = deduped.len().min(10);
+    let top10 = &deduped[..top10_len];
+    let hits_at_10 = top10
         .iter()
         .filter(|media| relevant.contains(**media))
         .count();
-    let recall_at_10 = hits as f64 / relevant.len().min(10) as f64;
+    let recall_at_10 = hits_at_10 as f64 / relevant.len() as f64;
+    let recall_normalized_at_10 = hits_at_10 as f64 / relevant.len().min(10) as f64;
+    let success_at_10 = if hits_at_10 > 0 { 1.0 } else { 0.0 };
+    let mrr_at_10 = reciprocal_rank(&deduped, &relevant, 10);
+    let mrr_at_100 = reciprocal_rank(&deduped, &relevant, 100);
+    let judged_top10 = top10
+        .iter()
+        .filter(|media| grades.contains_key(**media))
+        .count();
+    let judged_at_10 = if top10_len > 0 {
+        judged_top10 as f64 / top10_len as f64
+    } else {
+        0.0
+    };
 
     let mut dcg = 0.0;
     for (index, media) in top10.iter().enumerate() {
@@ -863,14 +939,35 @@ pub fn score_graded_ranking(ranked: &[String], grades: &HashMap<String, u8>) -> 
     }
     let ndcg_at_10 = if idcg > 0.0 { dcg / idcg } else { 0.0 };
 
-    (recall_at_10, mrr, ndcg_at_10)
+    GradedRankingMetrics {
+        recall_at_10,
+        recall_normalized_at_10,
+        success_at_10,
+        mrr_at_10,
+        mrr_at_100,
+        ndcg_at_10,
+        judged_at_10,
+        hits_at_10,
+        relevant_total: relevant.len(),
+        judged_top10,
+    }
 }
 
-/// Retrieval coverage at `k` over the **final ranked list**.
+fn reciprocal_rank(ranked: &[&str], relevant: &HashSet<&str>, k: usize) -> f64 {
+    for (index, media) in ranked.iter().take(k).enumerate() {
+        if relevant.contains(media) {
+            return 1.0 / ((index + 1) as f64);
+        }
+    }
+    0.0
+}
+
+/// Conventional candidate recall at `k` over the **final ranked list**.
 ///
-/// This is an interim metric: the list comes from `out.moments`, after fusion, rerank and MMR.
-/// UV2-96 replaces it with stage-aware candidate recall (union, pre-fusion, rerank, post-MMR).
-/// Queries without relevant media (negatives) return `0.0` and are excluded from the summary mean.
+/// Denominator is the total number of judged relevant media, not `min(total, k)`. This is an
+/// interim metric: the list comes from `out.moments`, after fusion, rerank and MMR. UV2-96 replaces
+/// it with stage-aware candidate recall (union, pre-fusion, rerank, post-MMR). Queries without
+/// relevant media (negatives) return `0.0` and are excluded from the summary mean.
 pub fn candidate_recall_at_k(ranked: &[String], grades: &HashMap<String, u8>, k: usize) -> f64 {
     let relevant: HashSet<&str> = grades
         .iter()
@@ -896,7 +993,7 @@ pub fn candidate_recall_at_k(ranked: &[String], grades: &HashMap<String, u8>, k:
             hits += 1;
         }
     }
-    hits as f64 / relevant.len().min(k) as f64
+    hits as f64 / relevant.len() as f64
 }
 
 fn gain(grade: u8) -> f64 {
@@ -2307,11 +2404,68 @@ mod tests {
         .into_iter()
         .collect();
         let ranked = vec!["c.jpg".to_owned(), "a.jpg".to_owned(), "b.jpg".to_owned()];
-        let (recall, mrr, ndcg) = score_graded_ranking(&ranked, &grades);
-        assert!((recall - 1.0).abs() < 1e-9);
-        assert!((mrr - 0.5).abs() < 1e-9);
-        assert!(ndcg > 0.0 && ndcg <= 1.0);
-        assert!(score_graded_ranking(&[], &grades).0 == 0.0);
+        let metrics = score_graded_ranking(&ranked, &grades);
+        assert!((metrics.recall_at_10 - 1.0).abs() < 1e-9);
+        assert!((metrics.recall_normalized_at_10 - 1.0).abs() < 1e-9);
+        assert!((metrics.mrr_at_10 - 0.5).abs() < 1e-9);
+        assert!((metrics.mrr_at_100 - 0.5).abs() < 1e-9);
+        assert!((metrics.success_at_10 - 1.0).abs() < 1e-9);
+        assert!((metrics.judged_at_10 - 1.0).abs() < 1e-9);
+        assert!(metrics.ndcg_at_10 > 0.0 && metrics.ndcg_at_10 <= 1.0);
+        let empty = score_graded_ranking(&[], &grades);
+        assert_eq!(empty.recall_at_10, 0.0);
+        assert_eq!(empty.mrr_at_10, 0.0);
+        assert_eq!(empty.relevant_total, 2);
+    }
+
+    #[test]
+    fn conventional_recall_uses_all_judged_relevant_media() {
+        let mut grades: HashMap<String, u8> = (0..12)
+            .map(|index| (format!("rel-{index}.jpg"), 1))
+            .collect();
+        grades.insert("also-relevant.jpg".to_owned(), 2);
+        // Only two relevant items fit in the top-10.
+        let ranked: Vec<String> = (0..8)
+            .map(|index| format!("x-{index}.jpg"))
+            .chain((0..2).map(|index| format!("rel-{index}.jpg")))
+            .collect();
+        let metrics = score_graded_ranking(&ranked, &grades);
+        assert!((metrics.recall_at_10 - 2.0 / 13.0).abs() < 1e-9);
+        assert!((metrics.recall_normalized_at_10 - 2.0 / 10.0).abs() < 1e-9);
+        assert!((metrics.success_at_10 - 1.0).abs() < 1e-9);
+        assert_eq!(metrics.hits_at_10, 2);
+        assert_eq!(metrics.relevant_total, 13);
+    }
+
+    #[test]
+    fn mrr_at_10_and_mrr_at_100_are_distinct() {
+        let grades: HashMap<String, u8> = [("tail.jpg".to_owned(), 1)].into_iter().collect();
+        let ranked: Vec<String> = (0..11)
+            .map(|index| format!("x-{index}.jpg"))
+            .chain(std::iter::once("tail.jpg".to_owned()))
+            .collect();
+        let metrics = score_graded_ranking(&ranked, &grades);
+        assert_eq!(metrics.mrr_at_10, 0.0);
+        assert!((metrics.mrr_at_100 - 1.0 / 12.0).abs() < 1e-9);
+        assert_eq!(metrics.success_at_10, 0.0);
+    }
+
+    #[test]
+    fn judged_at_10_counts_grade_zero_labels_as_judged() {
+        let grades: HashMap<String, u8> = [
+            ("relevant.jpg".to_owned(), 2),
+            ("judged-zero.jpg".to_owned(), 0),
+        ]
+        .into_iter()
+        .collect();
+        let ranked = vec![
+            "relevant.jpg".to_owned(),
+            "judged-zero.jpg".to_owned(),
+            "unjudged.jpg".to_owned(),
+        ];
+        let metrics = score_graded_ranking(&ranked, &grades);
+        assert!((metrics.judged_at_10 - 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(metrics.judged_top10, 2);
     }
 
     #[test]
@@ -2336,8 +2490,8 @@ mod tests {
         let no_relevant: HashMap<String, u8> = [("c.jpg".to_owned(), 0)].into_iter().collect();
         assert_eq!(candidate_recall_at_k(&one, &no_relevant, 100), 0.0);
 
-        // `k` bounds the denominator too: at k=1 one of two relevant media can be found.
-        assert!((candidate_recall_at_k(&one, &grades, 1) - 1.0).abs() < 1e-9);
+        // `k` bounds the candidate list, not the denominator: one of two is 0.5 at k=1.
+        assert!((candidate_recall_at_k(&one, &grades, 1) - 0.5).abs() < 1e-9);
         assert_eq!(
             candidate_recall_at_k(&["x.jpg".to_owned()], &grades, 1),
             0.0
@@ -2398,8 +2552,11 @@ mod tests {
         let parsed: EvalBaseline =
             serde_json::from_value(legacy).expect("legacy baseline without the new fields");
         assert_eq!(parsed.profile, "unknown");
+        assert_eq!(parsed.summary.metrics_version, 0);
         assert_eq!(parsed.summary.candidate_recall_at_100, 0.0);
+        assert_eq!(parsed.summary.mrr_at_100, 0.0);
         assert_eq!(parsed.per_query[0].candidate_recall_at_100, 0.0);
+        assert_eq!(parsed.per_query[0].mrr_at_100, 0.0);
     }
 
     #[test]

@@ -45,6 +45,9 @@ const MISSING_TEXT_INDEX_WARNING: &str =
 const M0_PROFILE_WARNING: &str =
     "baseline medido com M0; caption/OCR/faces podem estar ausentes; rode eval run --profile full";
 
+/// Warning shown when the baseline predates the explicit metric definitions (UV2-95).
+const LEGACY_METRICS_WARNING: &str = "baseline sem métricas v2 (Recall@10 convencional, MRR@10/100, judged@10); recalcule com eval run";
+
 /// Full report of `uv-cli eval audit`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvalAuditReport {
@@ -245,6 +248,11 @@ fn evaluate_strictness(
     // A baseline measured with M0 does not describe production: warn, never fail.
     if baseline.profile == "m0" {
         warnings.push(M0_PROFILE_WARNING.to_owned());
+    }
+
+    // Baselines written before UV2-95 have ambiguous metrics (truncated recall, MRR@100 as "MRR").
+    if baseline.summary.metrics_version < 2 {
+        warnings.push(LEGACY_METRICS_WARNING.to_owned());
     }
 
     if fail_on_deterministic {

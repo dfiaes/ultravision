@@ -337,7 +337,7 @@ struct QueryRun {
 #[derive(Clone, Copy, Debug, Default)]
 struct Metrics {
     recall_at_10: f64,
-    mrr: f64,
+    mrr_at_10: f64,
     ndcg_at_10: f64,
 }
 
@@ -787,15 +787,15 @@ fn compute_metrics(queries: &[QuerySpec], runs: &[QueryRun]) -> Metrics {
     let mut sum_ndcg = 0.0;
     for (query, run) in queries.iter().zip(runs) {
         assert_eq!(query.id, run.id);
-        let (recall, mrr, ndcg) = score_graded_ranking(&run.top10, &query.grades);
-        sum_recall += recall;
-        sum_mrr += mrr;
-        sum_ndcg += ndcg;
+        let metrics = score_graded_ranking(&run.top10, &query.grades);
+        sum_recall += metrics.recall_at_10;
+        sum_mrr += metrics.mrr_at_10;
+        sum_ndcg += metrics.ndcg_at_10;
     }
     let count = queries.len().max(1) as f64;
     Metrics {
         recall_at_10: sum_recall / count,
-        mrr: sum_mrr / count,
+        mrr_at_10: sum_mrr / count,
         ndcg_at_10: sum_ndcg / count,
     }
 }
@@ -956,13 +956,16 @@ fn golden_gate_passes_on_the_current_search_pipeline() {
         / snapshot.queries.len().max(1) as f64;
 
     for (query, run) in queries.iter().zip(&runs) {
-        let (recall, mrr, ndcg) = score_graded_ranking(&run.top10, &query.grades);
-        if recall < 1.0 || mrr < 1.0 {
+        let metrics = score_graded_ranking(&run.top10, &query.grades);
+        if metrics.recall_at_10 < 1.0 || metrics.mrr_at_10 < 1.0 {
             println!(
-                "partial query {} {:?}: recall@10={recall:.3} mrr={mrr:.3} ndcg@10={ndcg:.3} \
+                "partial query {} {:?}: recall@10={:.3} mrr@10={:.3} ndcg@10={:.3} \
                  relevant={} top10={:?}",
                 query.id,
                 query.text,
+                metrics.recall_at_10,
+                metrics.mrr_at_10,
+                metrics.ndcg_at_10,
                 query.grades.len(),
                 run.top10
             );
@@ -970,11 +973,11 @@ fn golden_gate_passes_on_the_current_search_pipeline() {
     }
 
     println!(
-        "UV2-08 golden gate: queries={} recall@10={:.4} mrr={:.4} ndcg@10={:.4} \
+        "UV2-08 golden gate: queries={} recall@10={:.4} mrr@10={:.4} ndcg@10={:.4} \
          exact_top10={} mean_top10_overlap={:.4} regressions={} elapsed={:.2}s",
         queries.len(),
         metrics.recall_at_10,
-        metrics.mrr,
+        metrics.mrr_at_10,
         metrics.ndcg_at_10,
         exact_top10,
         mean_top10_overlap,
@@ -1049,7 +1052,7 @@ fn recall_below_90_percent_fails_the_gate() {
         query_count: QUERY_COUNT,
         metrics: Metrics {
             recall_at_10: 0.89,
-            mrr: 0.95,
+            mrr_at_10: 0.95,
             ndcg_at_10: 0.95,
         },
         regressions: Vec::new(),
@@ -1064,7 +1067,7 @@ fn recall_below_90_percent_fails_the_gate() {
         query_count: QUERY_COUNT,
         metrics: Metrics {
             recall_at_10: 0.90,
-            mrr: 0.95,
+            mrr_at_10: 0.95,
             ndcg_at_10: 0.95,
         },
         regressions: Vec::new(),
@@ -1081,7 +1084,7 @@ fn more_than_two_percent_of_regressions_fails_the_gate() {
         query_count: QUERY_COUNT,
         metrics: Metrics {
             recall_at_10: 1.0,
-            mrr: 1.0,
+            mrr_at_10: 1.0,
             ndcg_at_10: 1.0,
         },
         regressions: (1..=2)
@@ -1100,7 +1103,7 @@ fn more_than_two_percent_of_regressions_fails_the_gate() {
         query_count: QUERY_COUNT,
         metrics: Metrics {
             recall_at_10: 1.0,
-            mrr: 1.0,
+            mrr_at_10: 1.0,
             ndcg_at_10: 1.0,
         },
         regressions: (1..=3)
@@ -1125,7 +1128,7 @@ fn more_than_two_percent_of_regressions_fails_the_gate() {
         query_count: 50,
         metrics: Metrics {
             recall_at_10: 1.0,
-            mrr: 1.0,
+            mrr_at_10: 1.0,
             ndcg_at_10: 1.0,
         },
         regressions: (1..=2)

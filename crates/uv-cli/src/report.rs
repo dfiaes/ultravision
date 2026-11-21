@@ -80,7 +80,10 @@ pub fn render_eval_markdown(eval: &EvalOut) -> String {
         | Metric | Measured | Target | Status |\n\
         |---|---:|---:|---|\n\
         | Recall@10 | {r10:.4} | >= 0.75 | {r10_ok} |\n\
-        | MRR | {mrr:.4} | > 0.65 | {mrr_ok} |\n\
+        | Recall normalizado@10 | {rnorm:.4} | reportar | - |\n\
+        | Success@10 | {success:.4} | reportar | - |\n\
+        | MRR@10 | {mrr10:.4} | > 0.65 | {mrr_ok} |\n\
+        | MRR@100 | {mrr100:.4} | reportar | - |\n\
         | nDCG@10 | {ndcg:.4} | > 0.70 | {ndcg_ok} |\n\n\
         ## Eval Latency\n\n\
         - `p50`: {p50:.2} ms\n\
@@ -100,12 +103,15 @@ pub fn render_eval_markdown(eval: &EvalOut) -> String {
         } else {
             "FAIL"
         },
-        mrr = eval.summary.mrr,
+        rnorm = eval.summary.recall_normalized_at_10,
+        success = eval.summary.success_at_10,
+        mrr10 = eval.summary.mrr_at_10,
         mrr_ok = if eval.summary.pass_mrr_gt_0_65 {
             "PASS"
         } else {
             "FAIL"
         },
+        mrr100 = eval.summary.mrr_at_100,
         ndcg = eval.summary.ndcg_at_10,
         ndcg_ok = if eval.summary.pass_ndcg_gt_0_70 {
             "PASS"
@@ -133,7 +139,7 @@ pub fn render_suite_markdown(suite: &M0BenchmarkSuiteReport) -> String {
         | **D4** (`bench search`) | Warm search latency (p50 / p95 / p99) | {w_p50:.2} ms / {w_p95:.2} ms / {w_p99:.2} ms | p50 <= 60 ms, p95 < 150 ms | {d4_ok} |\n\
         | **D4** (`bench search`) | Cold search latency (open + 1st pass) | first={c_first:.2} ms, pass p50={c_p50:.2} ms | reported | MEASURED |\n\
         | **M-02** (`bench thumbs`) | {th_n} thumbnails throughput | {th_rate:.0} thumbs/min ({th_ms:.0} ms) | >= 5000/min | {th_ok} |\n\
-        | **Eval** (`eval`) | Recall@10 / MRR / nDCG@10 ({ev_n} queries) | {r10:.4} / {mrr:.4} / {ndcg:.4} | >=0.75 / >0.65 / >0.70 | {ev_ok} |\n\n\
+        | **Eval** (`eval`) | Recall@10 / MRR@10 / nDCG@10 ({ev_n} queries) | {r10:.4} / {mrr:.4} / {ndcg:.4} | >=0.75 / >0.65 / >0.70 | {ev_ok} |\n\n\
         ## Detailed Results\n\n\
         ### D3: Ingestion (`uv-cli bench ingest`)\n\
         - Root: `{ing_root}`\n\
@@ -146,7 +152,7 @@ pub fn render_suite_markdown(suite: &M0BenchmarkSuiteReport) -> String {
         - Warm (`count={w_samples}`): `min={w_min:.2} ms`, `p50={w_p50:.2} ms`, `p95={w_p95:.2} ms`, `p99={w_p99:.2} ms`, `max={w_max:.2} ms`\n\n\
         ### Evaluation (`uv-cli eval`)\n\
         - Queries evaluated: `{ev_n}`\n\
-        - `Recall@10 = {r10:.4}`, `MRR = {mrr:.4}`, `nDCG@10 = {ndcg:.4}`\n",
+        - `Recall@10 = {r10:.4}`, `MRR@10 = {mrr:.4}`, `nDCG@10 = {ndcg:.4}`\n",
         os = suite.env.os,
         arch = suite.env.arch,
         profile = suite.env.build_profile,
@@ -188,7 +194,7 @@ pub fn render_suite_markdown(suite: &M0BenchmarkSuiteReport) -> String {
         },
         ev_n = suite.eval.summary.queries_evaluated,
         r10 = suite.eval.summary.recall_at_10,
-        mrr = suite.eval.summary.mrr,
+        mrr = suite.eval.summary.mrr_at_10,
         ndcg = suite.eval.summary.ndcg_at_10,
         ev_ok = if suite.eval.summary.pass_recall_ge_0_75
             && suite.eval.summary.pass_mrr_gt_0_65

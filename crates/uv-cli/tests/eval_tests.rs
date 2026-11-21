@@ -421,10 +421,15 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
     );
     assert!(baseline.summary.positive_queries >= 1);
     assert_eq!(baseline.summary.negative_queries, 1);
+    assert_eq!(baseline.summary.metrics_version, 2);
     for metric in [
         baseline.summary.recall_at_10,
-        baseline.summary.mrr,
+        baseline.summary.recall_normalized_at_10,
+        baseline.summary.success_at_10,
+        baseline.summary.mrr_at_10,
+        baseline.summary.mrr_at_100,
         baseline.summary.ndcg_at_10,
+        baseline.summary.judged_at_10,
         baseline.summary.candidate_recall_at_100,
     ] {
         assert!(metric.is_finite() && (0.0..=1.0).contains(&metric));
@@ -456,11 +461,22 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
     assert_eq!(recorded["profile"], "m0");
     assert_eq!(recorded["set_sha256"], frozen.set_sha256);
     assert!(recorded["summary"]["queries_evaluated"].as_u64().unwrap() >= 1);
-    assert!(
-        recorded["summary"]["candidate_recall_at_100"]
-            .as_f64()
-            .is_some()
-    );
+    assert_eq!(recorded["summary"]["metrics_version"], 2);
+    for field in [
+        "recall_at_10",
+        "recall_normalized_at_10",
+        "success_at_10",
+        "mrr_at_10",
+        "mrr_at_100",
+        "ndcg_at_10",
+        "judged_at_10",
+        "candidate_recall_at_100",
+    ] {
+        assert!(
+            recorded["summary"][field].as_f64().is_some(),
+            "missing metric {field}"
+        );
+    }
 
     // Any change after the freeze is detected, and refreeze needs --force.
     let media = set.join("media").join("m0001.jpg");

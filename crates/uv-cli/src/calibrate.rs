@@ -210,7 +210,7 @@ pub fn run_eval_calibrate(args: &EvalCalibrateArgs) -> Result<CalibrationReport,
                 .summary
                 .ndcg_at_10
                 .total_cmp(&left.summary.ndcg_at_10)
-                .then_with(|| right.summary.mrr.total_cmp(&left.summary.mrr))
+                .then_with(|| right.summary.mrr_at_10.total_cmp(&left.summary.mrr_at_10))
                 .then_with(|| {
                     right
                         .summary
@@ -318,9 +318,11 @@ pub fn render_calibration_table(report: &CalibrationReport) -> String {
         );
     }
     out.push_str(
-        "| config | visual | text | fts | caption | ocr | speech | face | pHash<= | MMR λ | Recall@10 | MRR | nDCG@10 | cand@100 | p50 ms |\n",
+        "| config | visual | text | fts | caption | ocr | speech | face | pHash<= | MMR λ | Recall@10 | Rnorm@10 | MRR@10 | nDCG@10 | cand@100 | p50 ms |\n",
     );
-    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str(
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+    );
     for run in &report.runs {
         let marker = if run.id == report.baseline_id {
             " (baseline)"
@@ -330,7 +332,7 @@ pub fn render_calibration_table(report: &CalibrationReport) -> String {
             ""
         };
         out.push_str(&format!(
-            "| `{}{}` | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {:.2} | {:.4} | {:.4} | {:.4} | {:.4} | {:.2} |\n",
+            "| `{}{}` | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {:.2} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.2} |\n",
             run.id,
             marker,
             run.rrf.visual_weight,
@@ -347,7 +349,8 @@ pub fn render_calibration_table(report: &CalibrationReport) -> String {
             },
             run.diversity.mmr_lambda,
             run.summary.recall_at_10,
-            run.summary.mrr,
+            run.summary.recall_normalized_at_10,
+            run.summary.mrr_at_10,
             run.summary.ndcg_at_10,
             run.summary.candidate_recall_at_100,
             run.summary.latency.p50_ms,
@@ -358,8 +361,8 @@ pub fn render_calibration_table(report: &CalibrationReport) -> String {
         && let Some(best) = report.runs.iter().find(|run| &run.id == best_id)
     {
         out.push_str(&format!(
-            "Melhor candidato: `{}` (nDCG@10={:.4}, MRR={:.4}, Recall@10={:.4}).\n",
-            best.id, best.summary.ndcg_at_10, best.summary.mrr, best.summary.recall_at_10
+            "Melhor candidato: `{}` (nDCG@10={:.4}, MRR@10={:.4}, Recall@10={:.4}).\n",
+            best.id, best.summary.ndcg_at_10, best.summary.mrr_at_10, best.summary.recall_at_10
         ));
     }
     out.push_str(

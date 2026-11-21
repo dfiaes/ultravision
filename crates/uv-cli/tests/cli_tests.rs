@@ -180,7 +180,8 @@ fn cli_subcommands_end_to_end() {
         ev.summary.recall_at_10,
         ev.per_query
     );
-    assert!(ev.summary.mrr >= 0.99);
+    assert!(ev.summary.mrr_at_10 >= 0.99);
+    assert!(ev.summary.mrr_at_100 >= 0.99);
     assert!(ev.summary.ndcg_at_10 >= 0.99);
     assert!(eval_out_path.is_file());
     assert!(eval_out_path.with_extension("md").is_file());
