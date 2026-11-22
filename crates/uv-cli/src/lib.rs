@@ -20,8 +20,8 @@ pub use calibrate::{
     CalibrationReport, CalibrationRun, render_calibration_table, run_eval_calibrate,
 };
 pub use cli::{
-    BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
-    CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
+    BenchCommand, BenchFilter, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs,
+    Cli, CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
     DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs, EvalCalibrateArgs,
     EvalCommand, EvalExplainArgs, EvalFeedbackArgs, EvalFeedbackCommand, EvalFeedbackExportArgs,
     EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs, EvalSplit, ExportJsonArgs,

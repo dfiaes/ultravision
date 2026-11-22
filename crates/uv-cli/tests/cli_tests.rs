@@ -9,12 +9,13 @@ use uv_app::service::{
     StageStatus, TranscriptSnippet,
 };
 use uv_cli::{
-    BenchIngestArgs, BenchSearchArgs, BenchThumbsArgs, CliSearchMode, DbBackupArgs, DbCheckArgs,
-    DbResetArgs, DbRestoreArgs, DuplicatesArgs, EvalArgs, ExportJsonArgs, ImportJsonArgs,
-    IndexArgs, LabeledQuery, PeopleArgs, SearchArgs, SetupArgs, default_100_labeled_queries,
-    ensure_photos_fixture, expected_rel_path, run_bench_ingest, run_bench_search, run_bench_thumbs,
-    run_db_backup, run_db_check, run_db_reset, run_db_restore, run_duplicates, run_eval,
-    run_export_json, run_import_json, run_index, run_people, run_search, run_setup,
+    BenchFilter, BenchIngestArgs, BenchSearchArgs, BenchThumbsArgs, CliSearchMode, DbBackupArgs,
+    DbCheckArgs, DbResetArgs, DbRestoreArgs, DuplicatesArgs, EvalArgs, ExportJsonArgs,
+    ImportJsonArgs, IndexArgs, LabeledQuery, PeopleArgs, SearchArgs, SetupArgs,
+    default_100_labeled_queries, ensure_photos_fixture, expected_rel_path, run_bench_ingest,
+    run_bench_search, run_bench_thumbs, run_db_backup, run_db_check, run_db_reset, run_db_restore,
+    run_duplicates, run_eval, run_export_json, run_import_json, run_index, run_people, run_search,
+    run_setup,
 };
 use uv_core::{AssetKind, LibraryId};
 
@@ -155,6 +156,7 @@ fn cli_subcommands_end_to_end() {
         warmup: 2,
         library: Some(lib_dir.clone()),
         mode: CliSearchMode::Fast,
+        filter: BenchFilter::None,
         out: Some(bench_search_out.clone()),
         json: true,
     })

@@ -269,6 +269,26 @@ pub struct BenchIngestArgs {
     pub json: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum BenchFilter {
+    #[default]
+    None,
+    Photo,
+    Video,
+    Favorite,
+}
+
+impl BenchFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Photo => "photo",
+            Self::Video => "video",
+            Self::Favorite => "favorite",
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct BenchSearchArgs {
     #[arg(long, default_value = "fixtures/queries.jsonl")]
@@ -281,6 +301,9 @@ pub struct BenchSearchArgs {
     pub library: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = CliSearchMode::Fast)]
     pub mode: CliSearchMode,
+    /// Asset filter applied to every query (`none`, `photo`, `video`, `favorite`).
+    #[arg(long, value_enum, default_value_t = BenchFilter::None)]
+    pub filter: BenchFilter,
     #[arg(long)]
     pub out: Option<PathBuf>,
     #[arg(long)]

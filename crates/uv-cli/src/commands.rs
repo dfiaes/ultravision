@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uv_core::{
     AssetFilter, AssetId, AssetKind, CancelToken, Evidence, RgbaImage, SearchMode, SearchRequest,
     SearchToken, ThumbRequest, ThumbVariant, UvError,
 };
 use uv_db::{
-    AssetDuplicateRepo, DbWriterActor, PersonFaceRepo, PersonSummary, WriterConfig, db_check,
-    open_rw,
+    AssetDuplicateRepo, DbWriterActor, PersonFaceRepo, PersonSummary, SqliteResultExt,
+    WriterConfig, db_check, open_rw,
 };
 use uv_index::{DuplicateGroup, DuplicateOptions, SqliteVecIndex, find_duplicates};
 use uv_ingest::{
@@ -30,9 +31,10 @@ use uv_search::{SearchRuntime, SearchRuntimeOptions};
 use crate::audit::{render_eval_audit_table, run_eval_audit};
 use crate::calibrate::{render_calibration_table, run_eval_calibrate};
 use crate::cli::{
-    BenchAppArgs, BenchCommand, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs,
-    Cli, CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs,
-    EvalCommand, EvalFeedbackCommand, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
+    BenchAppArgs, BenchCommand, BenchFilter, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs,
+    BenchThumbsArgs, Cli, CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand,
+    DuplicatesArgs, EvalArgs, EvalCommand, EvalFeedbackCommand, IndexArgs, PeopleArgs, SearchArgs,
+    SetupArgs,
 };
 use crate::eval_set::{run_eval_build, run_eval_explain, run_eval_freeze, run_eval_set};
 use crate::feedback::{run_eval_feedback_export, run_eval_feedback_stats};
@@ -118,6 +120,15 @@ pub struct BenchIngestOut {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BenchSearchManifest {
+    pub queries_sha256: String,
+    pub db_bytes: u64,
+    pub db_modified_unix_ms: i64,
+    pub filter: String,
+    pub index_rows: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BenchSearchOut {
     pub env: BuildEnvInfo,
     pub queries_path: String,
@@ -131,6 +142,7 @@ pub struct BenchSearchOut {
     pub warm: LatencySummary,
     pub pass_p50_le_60ms: bool,
     pub pass_p95_lt_150ms: bool,
+    pub manifest: BenchSearchManifest,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1180,6 +1192,21 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         CliSearchMode::Fast => SearchMode::Fast,
         CliSearchMode::Deep => SearchMode::Deep,
     };
+    let bench_filter = match args.filter {
+        BenchFilter::None => AssetFilter::default(),
+        BenchFilter::Photo => AssetFilter {
+            kinds: Some(vec![AssetKind::Photo]),
+            ..AssetFilter::default()
+        },
+        BenchFilter::Video => AssetFilter {
+            kinds: Some(vec![AssetKind::Video]),
+            ..AssetFilter::default()
+        },
+        BenchFilter::Favorite => AssetFilter {
+            favorite_only: true,
+            ..AssetFilter::default()
+        },
+    };
     let cancel = CancelToken::new();
 
     // Cold single first query including fresh `SqliteVecIndex::open` + first embedding/query run.
@@ -1201,7 +1228,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
             &SearchRequest {
                 query: first_q.query.clone(),
                 mode,
-                filters: AssetFilter::default(),
+                filters: bench_filter.clone(),
                 limit: 10,
                 group_into_moments: true,
             },
@@ -1230,7 +1257,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
             &SearchRequest {
                 query: q.query.clone(),
                 mode,
-                filters: AssetFilter::default(),
+                filters: bench_filter.clone(),
                 limit: 10,
                 group_into_moments: true,
             },
@@ -1254,7 +1281,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
                 &SearchRequest {
                     query: q.query.clone(),
                     mode,
-                    filters: AssetFilter::default(),
+                    filters: bench_filter.clone(),
                     limit: 10,
                     group_into_moments: true,
                 },
@@ -1270,6 +1297,34 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
 
     let cold_pass = LatencySummary::from_samples(&cold_samples);
     let warm = LatencySummary::from_samples(&warm_samples);
+    let queries_sha256 = {
+        let bytes = fs::read(queries_path)?;
+        format!("{:x}", Sha256::digest(bytes))
+    };
+    let db_meta = fs::metadata(&db_path)?;
+    let db_modified_unix_ms = db_meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0);
+    let index_rows = {
+        let conn = uv_db::open_ro(&db_path)?;
+        let mut stmt = conn
+            .prepare("SELECT space, COUNT(*) FROM vec_map GROUP BY space")
+            .map_db()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_db()?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (space, count) = row.map_db()?;
+            map.insert(space, count.max(0) as usize);
+        }
+        map
+    };
     let out = BenchSearchOut {
         env: BuildEnvInfo::capture(),
         queries_path: queries_path.to_string_lossy().into_owned(),
@@ -1286,6 +1341,13 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         pass_p50_le_60ms: warm.p50_ms <= 60.0,
         pass_p95_lt_150ms: warm.p95_ms < 150.0,
         warm,
+        manifest: BenchSearchManifest {
+            queries_sha256,
+            db_bytes: db_meta.len(),
+            db_modified_unix_ms,
+            filter: args.filter.as_str().to_owned(),
+            index_rows,
+        },
     };
 
     if let Some(out_path) = &args.out {
@@ -1511,6 +1573,7 @@ pub fn run_bench_suite(args: &BenchSuiteArgs) -> Result<M0BenchmarkSuiteReport, 
         warmup: args.warmup,
         library: Some(suite_lib.clone()),
         mode: CliSearchMode::Fast,
+        filter: BenchFilter::None,
         out: None,
         json: false,
     })?;
