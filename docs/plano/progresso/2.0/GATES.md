@@ -15,7 +15,7 @@
 | G4 — Distribuição | 2 | `BLOQUEADO` | — | — | — | — | assinatura + UV2-105 licenças (feito) + migração/restore + tamanhos (2,2 GB instalado/1,8 GB comprimido, ADR-005) | [UV2-105](evidence/UV2-105.md) |
 | G5 — macOS | 3 | `BLOQUEADO` | — | — | — | — | notarização + benchmark M3 Max | — |
 | G6 — Liberar espaço | 3 | `BLOQUEADO` | — | — | — | — | `space apply --dry-run && space undo` | — |
-| G7 — Anti-drift | 4 | `BLOQUEADO` | — | — | — | — | `cargo xtask arch-check && cargo xtask plan-check` | — |
+| G7 — Anti-drift | 4 | `BLOQUEADO` | — | — | — | — | `cargo xtask arch-check && cargo xtask plan-check` | [UV2-108](evidence/UV2-108.md) |
 
 ## Como fechar um gate
 

@@ -40,7 +40,7 @@
 | UV2-105 — Licenças e orçamento | `FEITO` | [`evidence/UV2-105.md`](evidence/UV2-105.md) | Pesos de rosto como `LicenseRef-InsightFace-NonCommercial`, teste impede regressão; full instalado medido 2.151,98 MB, meta revista para ≤ 2,2 GB (ADR-005) com 1,8 GB como comprimido; redistribuição ainda bloqueada |
 | UV2-106 — Deep visual/temporal | `PENDENTE` | — | Condicional a UV2-107; não é pré-requisito de G2 |
 | UV2-107 — Ablações por estágio | `PENDENTE` | — | Lexical, visual, híbrido, sem personalização, agregação, Fast/Deep |
-| UV2-108 — `plan-check` v2 | `PENDENTE` | — | Dependências, dono, ADR e HEAD × evidência |
+| UV2-108 — `plan-check` v2 | `FEITO` | [`evidence/UV2-108.md`](evidence/UV2-108.md) | Dependências (órfã/ciclo/FEITO×pendente), commit×HEAD, dono, artefatos únicos e ADR em evidência; 21 testes, `plan-check` verde |
 
 ## Fila de ranqueamento por evidência (WS-8, onda 2)
 
