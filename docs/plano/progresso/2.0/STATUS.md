@@ -83,6 +83,7 @@
 - UV2-03 → `eval run --split dev --mode deep --require-real --profile full` exit 0 (41 consultas): **Recall@10 0,4143**, norm 0,5389, **Success@10 1,0**, MRR@10 0,7042, nDCG@10 0,5301, **judged@10 0,5075**, cand@100 0,8719; `rerank` = BGE q8 CUDA/fp32/onnx, não compacto; `eval audit` Full → **onnx=6 deterministic=0 compact=0**; stage recall união 0,822 → fused 0,924 → **rerank_input 0,796** → aggregated 0,942 → final 0,872.
 - UV2-03 → mesmo comando em M0/Deep (artefato separado): Recall@10 0,0718, judged@10 0,11, cand@100 0,5666; `onnx=5 deterministic=0 compact=0`. A diferença Full×M0 mostra que caption/OCR/faces são o que sustenta o retrieval, não o reranker.
 - UV2-03 → evidência fechada com teste dedicado, baselines Deep Full/M0 e `eval audit` sem artefatos determinísticos; `cargo xtask ci-local` → **All hermetic checks passed**.
+- `cargo xtask ci` → **All checks passed** no HEAD `e79937f` (inclui testes `real_*` de GPU; schema 9/UV2-104 e suítes de app/CLI verdes).
 - UV2-03 → proveniência do Deep agora é tomada antes e depois do laço de consultas (`merge_provenance`), senão a evicção ociosa removia `embed_vision` de execuções longas e o audit falhava.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
