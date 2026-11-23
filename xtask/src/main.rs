@@ -1,13 +1,12 @@
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+mod models_pin;
 mod plan_check;
 
 #[derive(Parser)]
@@ -64,43 +63,6 @@ enum ModelsCommand {
 enum FixturesCommand {
     /// Initialize or validate test fixtures directory and manifest for M0 gates (D3-D6).
     Fetch,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ModelManifest {
-    schema: u32,
-    models: Vec<ModelEntry>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ModelEntry {
-    id: String,
-    role: String,
-    name: String,
-    version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dim: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    search_dim: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dtype: Option<String>,
-    license: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prefixes: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    languages: Option<Vec<String>>,
-    files: Vec<ModelFile>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ModelFile {
-    path: String,
-    bytes: u64,
-    sha256: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -448,63 +410,35 @@ fn run_models_pin(root: &Path, allow_missing: bool) -> Result<()> {
     let manifest_path = models_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-    let mut manifest: ModelManifest =
+
+    // Round-trip through an order-preserving JSON tree: `models pin` only owns
+    // `bytes`, `sha256` and `blake3`, so every other field (`variants`,
+    // `calibration`, `url`, ...) must survive verbatim.
+    let mut manifest: models_pin::LosslessJson =
         serde_json::from_str(&raw).context("failed to parse models/manifest.json")?;
 
-    let mut pinned = 0usize;
-    let mut missing = Vec::new();
+    let report = models_pin::pin_manifest_value(&mut manifest, &models_dir, allow_missing)?;
 
-    for model in &mut manifest.models {
-        for file in &mut model.files {
-            let full_path = models_dir.join(&file.path);
-            if full_path.is_file() {
-                let (bytes, sha256) = hash_file_sha256(&full_path)?;
-                file.bytes = bytes;
-                file.sha256 = sha256;
-                pinned += 1;
-                println!("[models pin] {} -> {} bytes", file.path, bytes);
-            } else {
-                missing.push(format!("{} ({})", model.id, file.path));
-            }
-        }
+    let mut formatted = serde_json::to_string_pretty(&manifest)?;
+    // Keep the manifest's original end-of-file convention.
+    if raw.ends_with('\n') {
+        formatted.push('\n');
     }
+    fs::write(&manifest_path, formatted)?;
 
-    let formatted = serde_json::to_string_pretty(&manifest)?;
-    fs::write(&manifest_path, format!("{formatted}\n"))?;
-
+    for (path, bytes) in &report.updated {
+        println!("[models pin] {path} -> {bytes} bytes");
+    }
     println!(
-        "[models pin] Pinned {pinned} file(s). Missing: {}",
-        missing.len()
+        "[models pin] Pinned {} file(s). Missing: {}",
+        report.updated.len(),
+        report.missing.len()
     );
-    if !missing.is_empty() {
-        for m in &missing {
-            println!("  - missing: {m}");
-        }
-        if !allow_missing {
-            bail!(
-                "{} model file(s) missing; re-run with --allow-missing or place weights under models/",
-                missing.len()
-            );
-        }
+    for missing in &report.missing {
+        println!("  - missing: {missing}");
     }
 
     Ok(())
-}
-
-fn hash_file_sha256(path: &Path) -> Result<(u64, String)> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    Ok((total, hex::encode(hasher.finalize())))
 }
 
 fn run_fixtures_fetch(root: &Path) -> Result<()> {
