@@ -2563,3 +2563,95 @@ fn batch_image_embedding_returns_one_vector_per_image() {
     assert_eq!(batch[0].search_i8.dim, batch[1].search_i8.dim);
     assert!(!batch[0].search_i8.data.is_empty());
 }
+
+/// G0-A: the same int8 weights must produce numerically equivalent results on CPU and CUDA.
+///
+/// This is the formal ONNX×CUDA parity check required by G0: text embeddings and BGE rerank
+/// scores are compared across execution providers. Requires the reference GPU; `ci-local` skips
+/// it by the `real_` prefix.
+#[test]
+fn real_provider_parity_cpu_vs_cuda_text_and_rerank() {
+    // Initialize ORT with the CUDA flavor first: the ORT environment is process-global and its
+    // dylib flavor is fixed at first use. The CPU execution provider stays available inside it.
+    let (cuda_manager, _cuda_dir) =
+        real_workspace_models_manager_with(ExecutionProviderPreference::Cuda);
+    let cuda_embedder = EmbeddingGemma2Embedder::new(Arc::clone(&cuda_manager));
+
+    let query = "notebook dell para trabalho e programacao de software";
+    let cuda_vec = cuda_embedder
+        .embed_text_768(query)
+        .expect("cuda text embedding");
+    let _cuda_guard = cuda_manager
+        .acquire(ModelRole::EmbedText)
+        .expect("cuda embed_text role");
+    let cuda_provider = cuda_manager
+        .sessions_for(ModelRole::EmbedText)
+        .first()
+        .map(|session| session.provider())
+        .expect("cuda embed_text session");
+    assert_eq!(
+        cuda_provider,
+        ExecutionProviderKind::Cuda,
+        "CUDA provider unavailable; G0-A parity requires the reference GPU"
+    );
+    drop(_cuda_guard);
+
+    let (cpu_manager, _cpu_dir) =
+        real_workspace_models_manager_with(ExecutionProviderPreference::Cpu);
+    let cpu_embedder = EmbeddingGemma2Embedder::new(Arc::clone(&cpu_manager));
+    let cpu_vec = cpu_embedder
+        .embed_text_768(query)
+        .expect("cpu text embedding");
+    assert_eq!(cpu_vec.len(), cuda_vec.len());
+    let cos = cosine_similarity_f32(&cpu_vec, &cuda_vec).expect("cosine between providers");
+    assert!(
+        cos > 0.999,
+        "text embeddings diverge between CPU and CUDA: cos={cos}"
+    );
+    eprintln!("[provider parity] text_768 cosine CPU×CUDA = {cos:.6}");
+
+    let _cpu_guard = cpu_manager
+        .acquire(ModelRole::EmbedText)
+        .expect("cpu embed_text role");
+    let cpu_provider = cpu_manager
+        .sessions_for(ModelRole::EmbedText)
+        .first()
+        .map(|session| session.provider())
+        .expect("cpu embed_text session");
+    assert_eq!(
+        cpu_provider,
+        ExecutionProviderKind::Cpu,
+        "CPU manager did not commit the CPU provider"
+    );
+    drop(_cpu_guard);
+
+    // Cross-encoder parity: same order; int8 accumulation on different EPs is not bit-exact, so
+    // the sigmoid scores are allowed to differ by up to 5 pp.
+    let docs = [
+        "Notebook Dell Inspiron Intel Core i7 16GB RAM SSD para desenvolvimento",
+        "Receita facil de bolo de cenoura com calda de chocolate caseiro",
+        "Noticias sobre lancamento de foguete espacial rumo a Marte",
+    ];
+    let cpu_reranker = BgeReranker::new(Arc::clone(&cpu_manager));
+    let cuda_reranker = BgeReranker::new(Arc::clone(&cuda_manager));
+    let cpu_scores = cpu_reranker.rerank(query, &docs, 3).expect("cpu rerank");
+    let cuda_scores = cuda_reranker.rerank(query, &docs, 3).expect("cuda rerank");
+    assert_eq!(cpu_scores.len(), cuda_scores.len());
+    for ((cpu_idx, cpu_score), (cuda_idx, cuda_score)) in cpu_scores.iter().zip(cuda_scores.iter())
+    {
+        assert_eq!(
+            cpu_idx, cuda_idx,
+            "rerank order diverges between CPU and CUDA: cpu={cpu_scores:?} cuda={cuda_scores:?}"
+        );
+        assert!(
+            (cpu_score - cuda_score).abs() < 5.0e-2,
+            "rerank score diverges for doc {cpu_idx}: cpu={cpu_score} cuda={cuda_score}"
+        );
+    }
+    let max_diff = cpu_scores
+        .iter()
+        .zip(&cuda_scores)
+        .map(|((_, cpu), (_, cuda))| (cpu - cuda).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!("[provider parity] rerank max |Δsigmoid| = {max_diff:.6}");
+}
