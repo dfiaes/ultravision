@@ -14,9 +14,10 @@ pub use error::{OptionalExt, SqliteResultExt, db_err, now_unix_ms, with_savepoin
 pub use repos::{
     AlbumRecord, AssetDuplicateRepo, AssetFtsHit, AssetPage, AssetRecord, AssetRepo, AssetStatus,
     CapturedSrc, DerivativeKind, DerivativeRecord, DerivativeRepo, EvalFeedbackRecord,
-    EvalFeedbackRepo, FaceRecord, FrameReason, FrameRecord, FrameRepo, JobRecord, JobRepo,
-    JobState, MergeFaceState, ModelRecord, ModelRepo, NewAsset, NewDerivative, NewEvalFeedback,
-    NewFace, NewFrame, NewJob, NewOcrBlock, NewPersonMerge, NewPlace, NewScene, NewSearchEvent,
+    EvalFeedbackRepo, FaceRecord, FrameReason, FrameRecord, FrameRepo, GenerationState,
+    IndexGeneration, IndexGenerationRepo, JobRecord, JobRepo, JobState, LEGACY_GENERATION_ID,
+    MergeFaceState, ModelRecord, ModelRepo, NewAsset, NewDerivative, NewEvalFeedback, NewFace,
+    NewFrame, NewJob, NewOcrBlock, NewPersonMerge, NewPlace, NewScene, NewSearchEvent,
     NewSearchImpression, NewTranscriptSegment, NewTranscriptWord, NewVectorEntry, OcrBlockRecord,
     OcrFtsHit, PersonFaceRepo, PersonMergeRecord, PersonMergeRepo, PersonRecord, PersonSummary,
     SceneRecord, SceneRepo, SearchRepo, SmartFolderRecord, StageStatusRecord, StageStatusRepo,

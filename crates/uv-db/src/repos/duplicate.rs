@@ -6,9 +6,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use uv_core::{AssetId, UvError};
 
+use crate::repos::index_generation::IndexGenerationRepo;
 use crate::{AssetRepo, error::SqliteResultExt, now_unix_ms};
 
 pub struct AssetDuplicateRepo;
@@ -190,17 +191,25 @@ impl AssetDuplicateRepo {
         canonical_id: AssetId,
         now_ms: i64,
     ) -> Result<(), UvError> {
-        let source: Option<(i64, String, i64)> = conn
-            .query_row(
-                "SELECT vec_rowid, model_id, dim FROM vec_map
-                 WHERE space = 'visual' AND asset_id = ?1 AND ref_kind = 'photo'
-                 ORDER BY vec_rowid LIMIT 1",
-                params![canonical_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
+        let generation = IndexGenerationRepo::published_generation_if_supported(conn)?;
+        let mut args: Vec<Value> = vec![Value::Integer(canonical_id)];
+        let mut sql = String::from(
+            "SELECT vec_rowid, model_id, dim, generation FROM vec_map
+             WHERE space = 'visual' AND asset_id = ?1 AND ref_kind = 'photo'",
+        );
+        if let Some(generation) = generation {
+            args.push(Value::Integer(generation));
+            sql.push_str(&format!(" AND generation = ?{}", args.len()));
+        }
+        sql.push_str(" ORDER BY vec_rowid LIMIT 1");
+
+        let source: Option<(i64, String, i64, i64)> = conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .optional()
             .map_db()?;
-        let Some((source_rowid, model_id, dim)) = source else {
+        let Some((source_rowid, model_id, dim, generation)) = source else {
             return Ok(());
         };
         conn.execute(
@@ -220,9 +229,9 @@ impl AssetDuplicateRepo {
         conn.execute(
             "INSERT INTO vec_map
                (space, vec_rowid, ref_kind, ref_id, asset_id, scene_id, frame_id, ts_ms,
-                model_id, dim, created_at)
-             VALUES ('visual', ?1, 'photo', ?2, ?2, NULL, NULL, NULL, ?3, ?4, ?5)",
-            params![new_rowid, asset_id, model_id, dim, now_ms],
+                model_id, dim, created_at, generation)
+             VALUES ('visual', ?1, 'photo', ?2, ?2, NULL, NULL, NULL, ?3, ?4, ?5, ?6)",
+            params![new_rowid, asset_id, model_id, dim, now_ms, generation],
         )
         .map_db()?;
         Ok(())

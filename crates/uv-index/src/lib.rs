@@ -3,6 +3,7 @@
 pub mod diversity;
 pub mod duplicates;
 pub mod f16;
+pub mod generations;
 pub mod matrix;
 pub mod personalizer;
 pub mod rrf;
@@ -18,6 +19,7 @@ pub use duplicates::{
 };
 
 pub use f16::{decode_f16_bytes, encode_f16_slice, f16_to_f32, f32_to_f16};
+pub use generations::GenerationBuild;
 pub use matrix::{DEFAULT_MATRIX_BUDGET_BYTES, MatrixCacheStats, MatrixEntryStats, VectorMatrix};
 pub use personalizer::{CandidateFeatures, FeedbackKind, LinearPersonalizer, PersonalizerWeights};
 pub use rrf::{

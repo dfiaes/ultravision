@@ -305,24 +305,32 @@ fn load_dup_asset_rows(conn: &Connection) -> Result<Vec<DupAssetRow>, UvError> {
 
 fn load_asset_visual_vectors(conn: &Connection) -> Result<HashMap<AssetId, Vec<f32>>, UvError> {
     let mut out = HashMap::new();
+    let generation = uv_db::IndexGenerationRepo::published_generation_if_supported(conn)?;
+    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    let mut sql = String::from(
+        "
+        SELECT
+          vm.asset_id,
+          COALESCE(fb.embedding_f16, vv.embedding),
+          CASE WHEN fb.embedding_f16 IS NOT NULL THEN 768 ELSE vm.dim END AS eff_dim
+        FROM vec_map vm
+        JOIN vec_visual vv ON vv.rowid = vm.vec_rowid
+        LEFT JOIN vec_full_blobs fb ON fb.space = 'visual' AND fb.vec_rowid = vm.vec_rowid
+        WHERE vm.space = 'visual'
+        ",
+    );
+    if let Some(generation) = generation {
+        args.push(rusqlite::types::Value::Integer(generation));
+        sql.push_str(&format!(" AND vm.generation = ?{}", args.len()));
+    }
+    sql.push_str(" ORDER BY CASE vm.ref_kind WHEN 'photo' THEN 0 ELSE 1 END, vm.vec_rowid ASC");
+
     let mut stmt = conn
-        .prepare(
-            "
-            SELECT
-              vm.asset_id,
-              COALESCE(fb.embedding_f16, vv.embedding),
-              CASE WHEN fb.embedding_f16 IS NOT NULL THEN 768 ELSE vm.dim END AS eff_dim
-            FROM vec_map vm
-            JOIN vec_visual vv ON vv.rowid = vm.vec_rowid
-            LEFT JOIN vec_full_blobs fb ON fb.space = 'visual' AND fb.vec_rowid = vm.vec_rowid
-            WHERE vm.space = 'visual'
-            ORDER BY CASE vm.ref_kind WHEN 'photo' THEN 0 ELSE 1 END, vm.vec_rowid ASC
-            ",
-        )
+        .prepare(&sql)
         .map_err(|e| UvError::Database(e.to_string()))?;
 
     let rows = stmt
-        .query_map([], |r| {
+        .query_map(rusqlite::params_from_iter(args), |r| {
             Ok((
                 r.get::<_, AssetId>(0)?,
                 r.get::<_, Vec<u8>>(1)?,

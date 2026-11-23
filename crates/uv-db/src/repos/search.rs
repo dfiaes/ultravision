@@ -1,6 +1,7 @@
 use crate::error::{OptionalExt, SqliteResultExt, with_savepoint};
 use crate::repos::asset::vec_table_name;
-use rusqlite::{Connection, params};
+use crate::repos::index_generation::IndexGenerationRepo;
+use rusqlite::{Connection, params, types::Value};
 use uv_core::{
     AssetId, FrameId, OcrBlockId, RefKind, SceneId, SearchMode, SegmentId, Space, TsMs, UvError,
 };
@@ -556,7 +557,28 @@ impl SearchRepo {
     }
 
     /// Inserts a vector into `vec_<space>`, `vec_map`, and optionally `vec_full_blobs` in one savepoint.
+    ///
+    /// When the database carries schema 9 (`vec_map.generation`), the row is tagged with the
+    /// currently published generation, so incremental ingest stays visible to search. A
+    /// pre-schema-9 database keeps the legacy `INSERT` without the column.
     pub fn insert_vector(conn: &Connection, entry: &NewVectorEntry) -> Result<i64, UvError> {
+        let generation = if IndexGenerationRepo::generation_schema_present(conn)? {
+            Some(IndexGenerationRepo::current_write_generation(conn)?)
+        } else {
+            None
+        };
+        Self::insert_vector_in_generation(conn, entry, generation)
+    }
+
+    /// Inserts a vector explicitly tagged with `generation` (`None` = legacy schema).
+    ///
+    /// Builder code passes the `building` generation it is filling; regular callers go through
+    /// [`SearchRepo::insert_vector`]. The caller is responsible for the generation lifecycle.
+    pub fn insert_vector_in_generation(
+        conn: &Connection,
+        entry: &NewVectorEntry,
+        generation: Option<i64>,
+    ) -> Result<i64, UvError> {
         with_savepoint(conn, "vec_insert", || {
             let table = vec_table_name(entry.space);
             let insert_sql = format!("INSERT INTO {table} (embedding) VALUES (?1)");
@@ -564,27 +586,52 @@ impl SearchRepo {
                 .map_db()?;
             let vec_rowid = conn.last_insert_rowid();
 
-            conn.execute(
-                "
-                INSERT INTO vec_map (
-                  space, vec_rowid, ref_kind, ref_id, asset_id, scene_id, frame_id, ts_ms, model_id, dim, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                ",
-                params![
-                    entry.space.as_str(),
-                    vec_rowid,
-                    entry.ref_kind.as_str(),
-                    entry.ref_id,
-                    entry.asset_id,
-                    entry.scene_id,
-                    entry.frame_id,
-                    entry.ts_ms,
-                    entry.model_id,
-                    entry.dim,
-                    entry.created_at,
-                ],
-            )
-            .map_db()?;
+            if let Some(generation) = generation {
+                conn.execute(
+                    "
+                    INSERT INTO vec_map (
+                      space, vec_rowid, ref_kind, ref_id, asset_id, scene_id, frame_id, ts_ms, model_id, dim, created_at, generation
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    ",
+                    params![
+                        entry.space.as_str(),
+                        vec_rowid,
+                        entry.ref_kind.as_str(),
+                        entry.ref_id,
+                        entry.asset_id,
+                        entry.scene_id,
+                        entry.frame_id,
+                        entry.ts_ms,
+                        entry.model_id,
+                        entry.dim,
+                        entry.created_at,
+                        generation,
+                    ],
+                )
+                .map_db()?;
+            } else {
+                conn.execute(
+                    "
+                    INSERT INTO vec_map (
+                      space, vec_rowid, ref_kind, ref_id, asset_id, scene_id, frame_id, ts_ms, model_id, dim, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ",
+                    params![
+                        entry.space.as_str(),
+                        vec_rowid,
+                        entry.ref_kind.as_str(),
+                        entry.ref_id,
+                        entry.asset_id,
+                        entry.scene_id,
+                        entry.frame_id,
+                        entry.ts_ms,
+                        entry.model_id,
+                        entry.dim,
+                        entry.created_at,
+                    ],
+                )
+                .map_db()?;
+            }
 
             if let Some(full_f16) = &entry.full_blob_f16 {
                 if entry.space == Space::Face {
@@ -613,13 +660,21 @@ impl SearchRepo {
     }
 
     /// Loads vectors for a single `(space, model_id)` pair (never mixing models).
+    ///
+    /// Only the published index generation is returned; retired/building generations stay out of
+    /// catalog export and duplicate detection. A pre-schema-9 database returns every row.
     pub fn load_vectors(
         conn: &Connection,
         space: Space,
         model_id: &str,
     ) -> Result<Vec<StoredVectorRow>, UvError> {
         let table = vec_table_name(space);
-        let sql = format!(
+        let generation = IndexGenerationRepo::published_generation_if_supported(conn)?;
+        let mut args: Vec<Value> = vec![
+            Value::Text(space.as_str().to_owned()),
+            Value::Text(model_id.to_owned()),
+        ];
+        let mut sql = format!(
             "
             SELECT m.vec_rowid, m.asset_id, m.scene_id, m.frame_id, m.ts_ms, m.ref_kind, m.ref_id, m.model_id, m.dim, v.embedding
             FROM vec_map m
@@ -627,9 +682,13 @@ impl SearchRepo {
             WHERE m.space = ?1 AND m.model_id = ?2
             "
         );
+        if let Some(generation) = generation {
+            args.push(Value::Integer(generation));
+            sql.push_str(&format!(" AND m.generation = ?{}", args.len()));
+        }
         let mut stmt = conn.prepare(&sql).map_db()?;
         let rows = stmt
-            .query_map(params![space.as_str(), model_id], |r| {
+            .query_map(rusqlite::params_from_iter(args), |r| {
                 let rk_s: String = r.get(5)?;
                 Ok(StoredVectorRow {
                     vec_rowid: r.get(0)?,

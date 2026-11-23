@@ -408,7 +408,7 @@ fn catalog_round_trips_through_library_db() {
             .expect("read locked_person");
         assert_eq!(locked, 1);
         let report = uv_db::db_check(&conn).expect("db_check");
-        assert_eq!(report.schema_version, 8);
+        assert_eq!(report.schema_version, 9);
     }
 
     // Stage provenance and artifacts.

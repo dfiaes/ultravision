@@ -64,7 +64,7 @@ fn cli_subcommands_end_to_end() {
     .unwrap();
     assert!(db_out.integrity_ok);
     assert!(db_out.foreign_keys_ok);
-    assert_eq!(db_out.schema_version, 8);
+    assert_eq!(db_out.schema_version, 9);
     assert_eq!(db_out.journal_mode.to_lowercase(), "wal");
 
     // 3. Index with --limit 10 (only first 10 files = theme 0 "cachorro na praia")
@@ -722,7 +722,7 @@ fn import_json_preserves_user_data_and_quarantines_legacy_ai() {
     let check = uv_db::db_check(&conn).unwrap();
     assert!(check.integrity_ok);
     assert!(check.foreign_keys_ok);
-    assert_eq!(check.schema_version, 8);
+    assert_eq!(check.schema_version, 9);
 
     // 4. Second import is idempotent (no duplicated rows) and reports the skipped faces.
     let second = run_import_json(&ImportJsonArgs {
@@ -1190,7 +1190,7 @@ fn export_json_round_trip_and_db_backup_restore() {
     assert!(backup.bytes > 0);
     assert!(backup.integrity_ok);
     assert!(backup.foreign_keys_ok);
-    assert_eq!(backup.schema_version, 8);
+    assert_eq!(backup.schema_version, 9);
 
     let backup_check = run_db_check(&DbCheckArgs {
         library: backup_path.clone(),
