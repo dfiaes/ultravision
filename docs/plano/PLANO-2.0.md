@@ -181,7 +181,7 @@ Depois de UV2-96, o trace por estágio mostrou que a união dos canais contém *
 |---|---:|---:|
 | Online | 21 MB (não assinado) | 25–35 MB, **assinado** |
 | Offline core (texto+visão+faces) | 1,5 GB | ≤ 700 MB |
-| Offline full (com ASR, caption, rerank) | 2,6 GB | ≤ 1,8 GB |
+| Offline full (com ASR, caption, rerank) | 2,6 GB | ≤ 2,2 GB instalado / ≤ 1,8 GB comprimido (ADR-005) |
 | SmartScreen | aviso | sem aviso após reputação |
 | macOS | inexistente | `.app` notarizado, paridade funcional |
 | Schema | 8 | 9 (migração + backup + restore testado) |

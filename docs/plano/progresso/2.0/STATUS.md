@@ -37,7 +37,7 @@
 | UV2-102 — Planner cache + telemetria | `FEITO` | [`evidence/UV2-102.md`](evidence/UV2-102.md) | Cache por fingerprint; impressões assíncronas; evento ainda síncrono para manter o ID |
 | UV2-103 — Benchmarks reais + run manifest | `PARCIAL` | [`evidence/UV2-103.md`](evidence/UV2-103.md) | Filtros e manifest prontos; 200 assets medidos; faltam 100k/500k, HEIC/12–48 MP e ingestão concorrente |
 | UV2-104 — Gerações de índice e reindex | `PENDENTE` | — | Base + delta, swap atômico, schema 9 owner, backup/restore |
-| UV2-105 — Licenças e orçamento | `PENDENTE` | — | `buffalo_l` não é MIT; reconciliar nome/hash/origem e tamanho full |
+| UV2-105 — Licenças e orçamento | `FEITO` | [`evidence/UV2-105.md`](evidence/UV2-105.md) | Pesos de rosto como `LicenseRef-InsightFace-NonCommercial`, teste impede regressão; full instalado medido 2.151,98 MB, meta revista para ≤ 2,2 GB (ADR-005) com 1,8 GB como comprimido; redistribuição ainda bloqueada |
 | UV2-106 — Deep visual/temporal | `PENDENTE` | — | Condicional a UV2-107; não é pré-requisito de G2 |
 | UV2-107 — Ablações por estágio | `PENDENTE` | — | Lexical, visual, híbrido, sem personalização, agregação, Fast/Deep |
 | UV2-108 — `plan-check` v2 | `PENDENTE` | — | Dependências, dono, ADR e HEAD × evidência |

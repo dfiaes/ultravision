@@ -12,7 +12,7 @@
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
 | G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | — |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
-| G4 — Distribuição | 2 | `BLOQUEADO` | — | — | — | — | assinatura + UV2-105 licenças + migração/restore + tamanhos | — |
+| G4 — Distribuição | 2 | `BLOQUEADO` | — | — | — | — | assinatura + UV2-105 licenças (feito) + migração/restore + tamanhos (2,2 GB instalado/1,8 GB comprimido, ADR-005) | [UV2-105](evidence/UV2-105.md) |
 | G5 — macOS | 3 | `BLOQUEADO` | — | — | — | — | notarização + benchmark M3 Max | — |
 | G6 — Liberar espaço | 3 | `BLOQUEADO` | — | — | — | — | `space apply --dry-run && space undo` | — |
 | G7 — Anti-drift | 4 | `BLOQUEADO` | — | — | — | — | `cargo xtask arch-check && cargo xtask plan-check` | — |
@@ -167,7 +167,7 @@ uv-cli db restore --backup <auto>
 **PASS somente se:**
 
 - [ ] Assinatura `Valid` no app e no instalador.
-- [ ] Online ≤ 35 MB; core ≤ 700 MB; full ≤ 1,8 GB **demonstrado** (instalado vs comprimido declarado).
+- [ ] Online ≤ 35 MB; core ≤ 700 MB; full ≤ 2,2 GB instalado / ≤ 1,8 GB comprimido **demonstrado** (ADR-005; instalado vs comprimido declarado).
 - [ ] Migração 8→9 com backup, `integrity_check` ok e restore testado; geração de índice publicada atomicamente.
 - [ ] UV2-105: licenças reconciliadas (`buffalo_l`/ArcFace não são MIT); nome/hash/origem conferem; nenhum peso não comercial distribuído sem decisão explícita.
 - [ ] Auto-update 1.0.10 → 2.0.0 e rollback testados.
