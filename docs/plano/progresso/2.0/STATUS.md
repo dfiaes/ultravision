@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
-> **Atualizado:** 2026-11-18
-> **HEAD:** `4d14d88` (último commit de código) + revisão do plano commitada + worktree (evidência/ledger em revisão)
+> **Atualizado:** 2026-11-23
+> **HEAD:** `656eca0` (UV2-03) + docs
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -9,11 +9,11 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-03/05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; UV2-97/98/99 mecanismos, dados pendentes) |
+| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-05, Full real, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; UV2-97/98/99 mecanismos, dados pendentes) |
 | UV2-00 — Runtime único | `FEITO` | [`evidence/UV2-00.md`](evidence/UV2-00.md) | Runtime + app + paridade app×eval em fixture determinística; ONNX real/Deep fica como risco residual |
 | UV2-02 — Corrigir eval/calibrate | `FEITO` | [`evidence/UV2-02.md`](evidence/UV2-02.md) | Mesmo manager na ingestão e na consulta; strict por padrão |
 | UV2-01 — Proveniência por papel | `FEITO` | [`evidence/UV2-01.md`](evidence/UV2-01.md) | model_id de sessão + provider/dtype/mode/compact + index.* |
-| UV2-03 — Deep reranker | `PENDENTE` | — | Runtime cria BGE real em Deep; falta teste dedicado (não usar citação de UV2-02 como evidência própria) |
+| UV2-03 — Deep reranker | `FEITO` | [`evidence/UV2-03.md`](evidence/UV2-03.md) | Teste dedicado + `eval run --mode deep --require-real` (dev/M0) com `rerank` BGE q8 ONNX/CUDA, não compacto; Full real segue em G0-A |
 | UV2-04 — `eval audit` | `FEITO` | [`evidence/UV2-04.md`](evidence/UV2-04.md) | Auditoria real: 0 determinísticos/compactos; cobertura baixa vira G1 |
 | UV2-05 — `eval explain` | `PENDENTE` | — | Anexar 20 consultas em G0-A |
 | UV2-06 — Conjunto v2 | `PENDENTE` | — | 500 consultas naturais, qrels humanos, pooling e adjudicação |
@@ -79,6 +79,9 @@
 - UV2-101 → conjunto filtrado sem cap de 100k; FTS/caption/speech/OCR filtram antes de truncar; teste de regressão cobre asset permitido abaixo do top-N.
 - UV2-102 → planner cache por fingerprint e impressões em background; evento de busca continua síncrono. Bench 200 assets sem ganho mensurável (warm p50 68,63 / p95 84,43 ms).
 - UV2-103 → `bench search` com filtros e run manifest; 200 assets: warm p95 87,26 ms (`none`), 80,58 (`photo`), 105,48 (`video`), 72,57 (`favorite`). Escala real ainda pendente.
+- UV2-03 → teste dedicado em `uv-search`: Fast não cross-scoreia e Deep registra o BGE q8; o teste `real_deep_runtime_reranks_with_the_bge_onnx_session` prova pontuação ONNX (relevante 0,4016 vs irrelevante 1,62e-5, abaixo do piso determinístico 0,0998). `eval run --split dev --mode deep --require-real --profile m0` exit 0: `rerank` = `rerank.bge-reranker-v2-m3@1.0@q8` CUDA/fp32/onnx, não compacto; `eval audit` do baseline → `onnx=5 deterministic=0 compact=0`.
+- UV2-03 → proveniência do Deep agora é tomada antes e depois do laço de consultas (`merge_provenance`), senão a evicção ociosa removia `embed_vision` de execuções longas e o audit falhava.
+- UV2-03 → stage recall@100 no dev/M0 Deep: união 0,822 → fused 0,747 → **rerank_input 0,207** → post_rerank 0,747 → final 0,567. O BGE real não recupera o que o documento de rerank não inclui; isso dimensiona UV2-90/91.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
 ## O que NÃO foi provado
@@ -87,7 +90,9 @@
 - **Qrels humanos:** 757 rótulos humanos em 52 consultas, mas `adjudicated=0`, `guideline=0` e sem amostra de dupla anotação; `judged@10` continua 0,07.
 - **Negativas/abstenção:** 1 negativa no test e 1 no dev, ambas `unclassified`; `neg_fpr=1,0` e nenhum limiar de abstenção calibrado.
 - **Splits/lockbox:** `validation` e detecção de vazamento existem, mas o conjunto real tem 0 consultas de validation e não há biblioteca lockbox.
-- **Perfil Full e Deep real:** o baseline foi medido com M0; Deep real e paridade ONNX/CUDA seguem pendentes.
+- **Perfil Full:** Deep real foi provado em M0 (UV2-03, `rerank` BGE q8 em CUDA); caption/OCR/faces/ASR completos e a paridade ONNX×CUDA formal seguem pendentes.
+- **Rerank input:** no Deep/M0 o `rerank_input` é 0,207 contra fused 0,747; o BGE não recupera o que o documento de rerank omite. A correção é UV2-90/91, não o modelo.
+- **Preload CUDA:** o log registra `Failed to preload cudart64_13.dll` antes de commitar sessões em CUDA; investigar antes de G3/G4.
 - **Qualidade do candidate recall:** medido por estágio (união 0,7688 → final 0,5052), mas em 20 consultas/M0; falta o conjunto v2 e qrels completos.
 - **Caminho exato:** filtro vazio desvia da matriz residente; cap de 100k e pós-filtro podem perder resultados.
 - **ANN/LTR:** não medidos; não são a prioridade até G0-B/G1.
@@ -97,7 +102,7 @@
 ## Próximos passos (ordem)
 
 1. UV2-97/98/99 (dados): adjudicação/guideline/dupla anotação, consultas de validation/lockbox e negativas classificadas com limiar de abstenção. UV2-95/96 estão feitos.
-2. UV2-03/05 + Full/Deep reais + paridade ONNX/CUDA: fechar G0-A.
+2. UV2-05 + Full real + paridade ONNX/CUDA: fechar G0-A. UV2-03 está feito (Deep real em M0, auditável).
 3. UV2-103 (dados): 100k/500k, HEIC/12–48 MP e ingestão concorrente; depois UV2-104 (gerações de índice). UV2-100/101/102 estão feitos.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
 5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.
