@@ -9,13 +9,13 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto (UV2-05, paridade ONNX/CUDA); G0-B parcial (UV2-95/96 feitos; UV2-97/98/99 mecanismos, dados pendentes) |
+| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto apenas na paridade ONNX×CUDA formal; G0-B parcial (UV2-95/96/05 feitos; UV2-97/98/99 mecanismos, dados pendentes) |
 | UV2-00 — Runtime único | `FEITO` | [`evidence/UV2-00.md`](evidence/UV2-00.md) | Runtime + app + paridade app×eval em fixture determinística; ONNX real/Deep fica como risco residual |
 | UV2-02 — Corrigir eval/calibrate | `FEITO` | [`evidence/UV2-02.md`](evidence/UV2-02.md) | Mesmo manager na ingestão e na consulta; strict por padrão |
 | UV2-01 — Proveniência por papel | `FEITO` | [`evidence/UV2-01.md`](evidence/UV2-01.md) | model_id de sessão + provider/dtype/mode/compact + index.* |
 | UV2-03 — Deep reranker | `FEITO` | [`evidence/UV2-03.md`](evidence/UV2-03.md) | Teste dedicado + `eval run --mode deep --require-real` em Full e M0; `rerank` BGE q8 ONNX/CUDA, não compacto; audit Full `onnx=6 deterministic=0 compact=0` |
 | UV2-04 — `eval audit` | `FEITO` | [`evidence/UV2-04.md`](evidence/UV2-04.md) | Auditoria real: 0 determinísticos/compactos; cobertura baixa vira G1 |
-| UV2-05 — `eval explain` | `PENDENTE` | — | Anexar 20 consultas em G0-A |
+| UV2-05 — `eval explain` | `FEITO` | [`evidence/UV2-05.md`](evidence/UV2-05.md) | 20 consultas Full/Deep no dev: união 0,7688 → final 0,8670; rerank_input 0,7807; artefato JSON anexado |
 | UV2-06 — Conjunto v2 | `PENDENTE` | — | 500 consultas naturais, qrels humanos, pooling e adjudicação |
 | UV2-07 — Métricas v2 | `PENDENTE` | — | Depende de UV2-95/96; Recall convencional, Success, MRR@10/100 e candidate recall por estágio |
 | UV2-08 — Gate dourado | `FEITO` | [`evidence/UV2-08.md`](evidence/UV2-08.md) | 100 consultas, Recall@10 0,995; teste estrutural, não qualidade semântica |
@@ -36,7 +36,7 @@
 | UV2-101 — Cap de 100k e pós-filtro | `FEITO` | [`evidence/UV2-101.md`](evidence/UV2-101.md) | Sem cap; FTS filtra antes do limite; teste de asset permitido abaixo do top-N |
 | UV2-102 — Planner cache + telemetria | `FEITO` | [`evidence/UV2-102.md`](evidence/UV2-102.md) | Cache por fingerprint; impressões assíncronas; evento ainda síncrono para manter o ID |
 | UV2-103 — Benchmarks reais + run manifest | `PARCIAL` | [`evidence/UV2-103.md`](evidence/UV2-103.md) | Filtros e manifest prontos; 200 assets medidos; faltam 100k/500k, HEIC/12–48 MP e ingestão concorrente |
-| UV2-104 — Gerações de índice e reindex | `PENDENTE` | — | Base + delta, swap atômico, schema 9 owner, backup/restore |
+| UV2-104 — Gerações de índice e reindex | `PARCIAL` | [`evidence/UV2-104.md`](evidence/UV2-104.md) | Schema 9 `0009`, registry/ponteiro, swap atômico, guarda de busca e restore 10k testados; faltam base+delta replay, `uv-cli index reindex` e manifesto no publish |
 | UV2-105 — Licenças e orçamento | `FEITO` | [`evidence/UV2-105.md`](evidence/UV2-105.md) | Pesos de rosto como `LicenseRef-InsightFace-NonCommercial`, teste impede regressão; full instalado medido 2.151,98 MB, meta revista para ≤ 2,2 GB (ADR-005) com 1,8 GB como comprimido; redistribuição ainda bloqueada |
 | UV2-106 — Deep visual/temporal | `PENDENTE` | — | Condicional a UV2-107; não é pré-requisito de G2 |
 | UV2-107 — Ablações por estágio | `PENDENTE` | — | Lexical, visual, híbrido, sem personalização, agregação, Fast/Deep |

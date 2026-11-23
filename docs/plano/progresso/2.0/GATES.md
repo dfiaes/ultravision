@@ -8,7 +8,7 @@
 
 | Gate | Onda | Status | Data | Commit | Implementador | Revisor | Comando | Evidência |
 |---|---|---|---:|---|---|---|---|---|
-| G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-23 | `9e0383f` + docs | agente OpenCode | pendente | G0-A incompleto (UV2-05, paridade ONNX/CUDA); Full/Deep real fechado em UV2-03; G0-B parcial (UV2-95/96 feitos; UV2-97/98/99 mecanismos, dados pendentes) | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-03](evidence/UV2-03.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) · [UV2-95](evidence/UV2-95.md) · [UV2-96](evidence/UV2-96.md) · [UV2-97](evidence/UV2-97.md) · [UV2-98](evidence/UV2-98.md) · [UV2-99](evidence/UV2-99.md) |
+| G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-23 | `4691d2f` + docs | agente OpenCode | pendente | G0-A incompleto apenas na paridade ONNX/CUDA formal (UV2-05 e Full/Deep fechados); G0-B parcial (UV2-95/96 feitos; UV2-97/98/99 mecanismos, dados pendentes) | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-03](evidence/UV2-03.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) · [UV2-95](evidence/UV2-95.md) · [UV2-96](evidence/UV2-96.md) · [UV2-97](evidence/UV2-97.md) · [UV2-98](evidence/UV2-98.md) · [UV2-99](evidence/UV2-99.md) |
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
 | G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | — |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
@@ -59,7 +59,7 @@ cargo xtask plan-check
 - [x] `fast` e `deep` usam o mesmo `SearchRuntime` do app com ONNX real/CUDA, não só fixture determinística (fast real em `baseline-test`; deep real em UV2-03).
 - [x] Deep usa BGE real (`uv-cli eval run --mode deep --require-real`) — Full e M0; ver `evidence/UV2-03.md`.
 - [x] Perfil Full executa caption/OCR/faces/ASR e registra cobertura por estágio (não M0): caption 100%, faces 69%, OCR 29,5%, transcript 5,5%, tags 52%; `onnx=6 deterministic=0 compact=0`. A completude por elegibilidade é G1.
-- [ ] `eval explain` de 20 consultas anexado.
+- [x] `eval explain` de 20 consultas anexado (`evidence/UV2-05.md`).
 - [x] O gate dourado de 100 consultas roda no CI como teste estrutural.
 - [x] Evidência `evidence/G0.md` atualizada com Full/Deep e hashes (UV2-03).
 
