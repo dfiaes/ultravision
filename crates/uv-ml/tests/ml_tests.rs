@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -170,6 +171,107 @@ fn manifest_rejects_bad_schema_duplicate_ids_and_path_traversal() {
         ModelManifest::parse_str(traversal),
         Err(ManifestError::UnsafePath { .. })
     ));
+}
+
+/// UV2-105: only the InsightFace *code* is MIT; the `buffalo_l` weights (SCRFD + ArcFace) are
+/// released for non-commercial research only. The manifest must never label a face weight with a
+/// permissive license again.
+#[test]
+fn manifest_face_weights_are_not_labeled_permissive() {
+    let manifest = ModelManifest::load(&workspace_manifest_path())
+        .expect("workspace models/manifest.json should parse and validate");
+
+    const PERMISSIVE: &[&str] = &[
+        "MIT",
+        "MIT-0",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "0BSD",
+        "Unlicense",
+        "CC0-1.0",
+        "MPL-2.0",
+    ];
+
+    let face_models: Vec<&ManifestModel> = manifest
+        .models
+        .iter()
+        .filter(|m| m.role == "face_det" || m.role == "face_emb")
+        .collect();
+    assert_eq!(
+        face_models.len(),
+        2,
+        "manifest must declare both face roles (face_det + face_emb)"
+    );
+
+    for model in face_models {
+        let license = model.license.trim();
+        assert!(
+            !PERMISSIVE
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(license)),
+            "{} ({}) is labeled '{license}', but the buffalo_l weights are non-commercial research only",
+            model.id,
+            model.role
+        );
+        assert!(
+            license.starts_with("LicenseRef-")
+                && license.to_ascii_lowercase().contains("noncommercial"),
+            "{} ({}) must carry an explicit non-commercial LicenseRef, got '{license}'",
+            model.id,
+            model.role
+        );
+    }
+}
+
+/// UV2-105: every entry must state a license, and the manifest embedded into the binary
+/// (`include_str!` in `uv-ml/src/downloader.rs`) must not drift from the workspace copy.
+#[test]
+fn manifest_declares_a_license_for_every_model_entry() {
+    let manifest = ModelManifest::load(&workspace_manifest_path())
+        .expect("workspace models/manifest.json should parse and validate");
+
+    for model in &manifest.models {
+        assert!(
+            !model.license.trim().is_empty(),
+            "{} ({}) declares an empty license",
+            model.id,
+            model.role
+        );
+    }
+
+    let embedded = ModelManifest::parse_str(uv_ml::embedded_default_manifest_json())
+        .expect("embedded manifest must parse and validate");
+    assert_eq!(
+        embedded, manifest,
+        "embedded manifest drifted from models/manifest.json"
+    );
+}
+
+/// UV2-105: packs must not ship the same weight payload twice (e.g. a CPU and a GPU copy of the
+/// same file). Variants are alternatives, not additions, so any repeated SHA-256 is a duplication.
+#[test]
+fn manifest_packs_do_not_declare_duplicate_weight_payloads() {
+    let manifest = ModelManifest::load(&workspace_manifest_path())
+        .expect("workspace models/manifest.json should parse and validate");
+
+    let mut seen: HashMap<&str, String> = HashMap::new();
+    for model in &manifest.models {
+        let baseline = model.files.iter().map(|f| ("baseline", f));
+        let variants = model
+            .variants
+            .iter()
+            .flat_map(|v| v.files.iter().map(move |f| (v.dtype.as_str(), f)));
+        for (kind, file) in baseline.chain(variants) {
+            if let Some(previous) = seen.insert(file.sha256.as_str(), model.id.clone()) {
+                panic!(
+                    "duplicate weight payload: {} is declared by both {previous} and {} ({kind})",
+                    file.path, model.id
+                );
+            }
+        }
+    }
 }
 
 #[test]

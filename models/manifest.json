@@ -192,7 +192,7 @@
       "role": "face_det",
       "name": "SCRFD 10G (buffalo_l)",
       "version": "1.0.0",
-      "license": "MIT",
+      "license": "LicenseRef-InsightFace-NonCommercial",
       "files": [
         {
           "path": "face/det.onnx",
@@ -209,7 +209,7 @@
       "name": "ArcFace R100 (buffalo_l)",
       "version": "1.0.0",
       "dim": 512,
-      "license": "MIT",
+      "license": "LicenseRef-InsightFace-NonCommercial",
       "files": [
         {
           "path": "face/emb.onnx",
