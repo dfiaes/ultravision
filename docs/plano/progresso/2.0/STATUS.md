@@ -9,7 +9,7 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto apenas na paridade ONNX×CUDA formal; G0-B parcial (UV2-95/96/05 feitos; UV2-97/98/99 mecanismos, dados pendentes) |
+| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A incompleto apenas na paridade app×eval com pesos reais (paridade numérica CPU×CUDA feita em `bba0e65`); G0-B parcial (UV2-95/96/05 feitos; UV2-97/98/99 mecanismos, dados pendentes) |
 | UV2-00 — Runtime único | `FEITO` | [`evidence/UV2-00.md`](evidence/UV2-00.md) | Runtime + app + paridade app×eval em fixture determinística; ONNX real/Deep fica como risco residual |
 | UV2-02 — Corrigir eval/calibrate | `FEITO` | [`evidence/UV2-02.md`](evidence/UV2-02.md) | Mesmo manager na ingestão e na consulta; strict por padrão |
 | UV2-01 — Proveniência por papel | `FEITO` | [`evidence/UV2-01.md`](evidence/UV2-01.md) | model_id de sessão + provider/dtype/mode/compact + index.* |
@@ -85,6 +85,7 @@
 - UV2-03 → evidência fechada com teste dedicado, baselines Deep Full/M0 e `eval audit` sem artefatos determinísticos; `cargo xtask ci-local` → **All hermetic checks passed**.
 - `cargo xtask ci` → **All checks passed** no HEAD `e79937f` (inclui testes `real_*` de GPU; schema 9/UV2-104 e suítes de app/CLI verdes).
 - UV2-03 → proveniência do Deep agora é tomada antes e depois do laço de consultas (`merge_provenance`), senão a evicção ociosa removia `embed_vision` de execuções longas e o audit falhava.
+- Paridade numérica CPU×CUDA com pesos reais (`bba0e65`): texto 768d cos 0,999272; BGE mantém a mesma ordem com Δsigmoid máximo 0,024920. Falta a paridade **app×eval** com pesos reais.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
 ## O que NÃO foi provado
