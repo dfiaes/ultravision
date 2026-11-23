@@ -761,6 +761,10 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
     let runtime = prepared.open_runtime(mode, require_real)?;
     let rel_map = load_asset_rel_map_canonical(runtime.index())?;
 
+    // Roles used only during ingestion (vision) can be idle-evicted while the query loop runs, and
+    // the reranker only commits after the first Deep query. Snapshot twice and merge so the
+    // baseline records every role that actually ran (UV2-01/UV2-03).
+    let mut provenance = collect_provenance(&runtime);
     let cancel = CancelToken::new();
     let ranked_queries = collect_ranked_queries(
         runtime.orchestrator(),
@@ -770,7 +774,7 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
         &cancel,
     )?;
     let (summary, per_query) = score_ranked_queries(&ranked_queries, &labels);
-    let provenance = collect_provenance(&runtime);
+    merge_provenance(&mut provenance, collect_provenance(&runtime));
 
     let baseline = EvalBaseline {
         version: EVAL_SET_VERSION,
@@ -2492,6 +2496,33 @@ pub(crate) fn collect_provenance(runtime: &SearchRuntime) -> BTreeMap<String, Ev
     provenance
 }
 
+/// Merges a later provenance snapshot into an earlier one.
+///
+/// The manager evicts idle sessions, so a role used only during ingestion (for example
+/// `embed_vision`) can be unloaded before a long query loop ends and disappear from the final
+/// snapshot. A real ONNX entry always wins over a deterministic or compact one; an existing entry
+/// is kept when both snapshots describe the same quality of session.
+pub(crate) fn merge_provenance(
+    into: &mut BTreeMap<String, EvalRoleProvenance>,
+    later: BTreeMap<String, EvalRoleProvenance>,
+) {
+    fn is_real(entry: &EvalRoleProvenance) -> bool {
+        entry.mode == "onnx" && !entry.compact
+    }
+    for (key, entry) in later {
+        match into.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if !is_real(slot.get()) && is_real(&entry) {
+                    slot.insert(entry);
+                }
+            }
+        }
+    }
+}
+
 /// Reads the model/dim/dtype actually stored in `vec_map` for each index space.
 fn collect_index_provenance(index: &SqliteVecIndex) -> BTreeMap<String, EvalRoleProvenance> {
     const SPACES: [&str; 4] = ["visual", "text", "audio", "face"];
@@ -2866,6 +2897,53 @@ mod tests {
             !provenance.contains_key("index.text"),
             "spaces without vectors must not be invented"
         );
+    }
+
+    #[test]
+    fn merge_provenance_keeps_real_roles_from_both_snapshots() {
+        fn real(model: &str) -> EvalRoleProvenance {
+            EvalRoleProvenance {
+                model_id: model.to_owned(),
+                provider: "cuda".to_owned(),
+                dtype: "int8".to_owned(),
+                mode: "onnx".to_owned(),
+                compact: false,
+                dim: None,
+            }
+        }
+        let fallback = EvalRoleProvenance {
+            model_id: "siglip2-base-224.text@1.1@int8".to_owned(),
+            provider: "deterministic-offline".to_owned(),
+            dtype: "deterministic".to_owned(),
+            mode: "deterministic".to_owned(),
+            compact: false,
+            dim: None,
+        };
+        let mut base = BTreeMap::from([
+            ("embed_text".to_owned(), fallback),
+            (
+                "embed_vision".to_owned(),
+                real("siglip2-base-224.vision@1.1@int8"),
+            ),
+        ]);
+        let later = BTreeMap::from([
+            (
+                "embed_text".to_owned(),
+                real("siglip2-base-224.text@1.1@int8"),
+            ),
+            (
+                "rerank".to_owned(),
+                real("rerank.bge-reranker-v2-m3@1.0@q8"),
+            ),
+        ]);
+
+        merge_provenance(&mut base, later);
+        assert_eq!(base["embed_vision"].mode, "onnx");
+        assert_eq!(
+            base["embed_text"].mode, "onnx",
+            "real evidence must replace a deterministic snapshot"
+        );
+        assert_eq!(base["rerank"].model_id, "rerank.bge-reranker-v2-m3@1.0@q8");
     }
 
     #[test]

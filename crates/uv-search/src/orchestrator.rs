@@ -219,6 +219,15 @@ impl SearchOrchestrator {
         &self.rrf_config
     }
 
+    /// Cross-encoder configured for [`uv_core::SearchMode::Deep`], when one was supplied.
+    ///
+    /// `None` in fast mode (and for callers that build the orchestrator without a reranker);
+    /// `Some(BgeReranker)` when [`crate::SearchRuntime`] built a deep runtime, which is what
+    /// UV2-03 verifies.
+    pub fn reranker(&self) -> Option<&Arc<dyn Reranker>> {
+        self.reranker.as_ref()
+    }
+
     pub fn set_rrf_config(&mut self, config: RrfConfig) {
         self.rrf_config = config;
     }
