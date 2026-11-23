@@ -63,8 +63,8 @@ fn make_library(tmp: &Path) -> PathBuf {
     ensure_photos_fixture(&photos, 5).unwrap();
     let library = tmp.join("library");
     let indexed = run_index(&IndexArgs {
-        library: library.clone(),
-        root: photos,
+        library: Some(library.clone()),
+        root: Some(photos),
         limit: None,
         profile: CliProfile::M0,
         json: true,
@@ -303,8 +303,8 @@ fn eval_build_collapses_exact_duplicates_to_the_canonical() {
     fs::create_dir_all(duplicate_abs.parent().unwrap()).unwrap();
     fs::copy(photos.join(&rel_path), &duplicate_abs).unwrap();
     run_index(&IndexArgs {
-        library: library.clone(),
-        root: photos.clone(),
+        library: Some(library.clone()),
+        root: Some(photos.clone()),
         limit: None,
         profile: CliProfile::M0,
         json: true,

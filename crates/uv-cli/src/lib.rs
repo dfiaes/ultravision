@@ -25,7 +25,9 @@ pub use cli::{
     DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs, EvalCalibrateArgs,
     EvalCommand, EvalExplainArgs, EvalFeedbackArgs, EvalFeedbackCommand, EvalFeedbackExportArgs,
     EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs, EvalSplit, ExportJsonArgs,
-    ImportJsonArgs, IndexArgs, PeopleArgs, SearchArgs, SetupArgs,
+    ImportJsonArgs, IndexAction, IndexArgs, IndexGenerationAbandonArgs, IndexGenerationArgs,
+    IndexGenerationCommand, IndexGenerationListArgs, IndexGenerationPublishArgs, PeopleArgs,
+    SearchArgs, SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,
@@ -51,8 +53,10 @@ pub use import_json::{
     resolve_db_path, run_import_json,
 };
 pub use library_ops::{
-    DbBackupOut, DbResetOut, DbRestoreOut, ExportJsonOut, run_db_backup, run_db_reset,
-    run_db_restore, run_export_json,
+    DbBackupOut, DbResetOut, DbRestoreOut, ExportJsonOut, IndexGenerationActionOut,
+    IndexGenerationListOut, IndexGenerationOut, run_db_backup, run_db_reset, run_db_restore,
+    run_export_json, run_index_generation_abandon, run_index_generation_list,
+    run_index_generation_publish,
 };
 pub use metrics::{
     EvalSummary, LatencySummary, QueryEvalResult, RankingMetrics, score_query_ranking,

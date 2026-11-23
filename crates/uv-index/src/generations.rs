@@ -36,10 +36,26 @@ impl SqliteVecIndex {
         })
     }
 
-    /// Publishes `generation` atomically and drops resident matrices so the next search loads the
-    /// new generation.
+    /// Publishes `generation` atomically (replaying the delta written during the build) and drops
+    /// resident matrices so the next search loads the new generation.
+    ///
+    /// Does not verify a recorded manifest; use
+    /// [`SqliteVecIndex::publish_generation_with_manifest`] when a hash must match. A generation
+    /// that recorded a manifest fails here until the expected hash is supplied.
     pub fn publish_generation(&self, generation: i64) -> Result<(), UvError> {
-        self.with_conn(|conn| IndexGenerationRepo::publish(conn, generation))?;
+        self.publish_generation_with_manifest(generation, None)
+    }
+
+    /// Publishes `generation` after verifying its recorded `manifest_sha256` against
+    /// `expected_manifest_sha256` (see [`IndexGenerationRepo::publish_with_manifest`]).
+    pub fn publish_generation_with_manifest(
+        &self,
+        generation: i64,
+        expected_manifest_sha256: Option<&str>,
+    ) -> Result<(), UvError> {
+        self.with_conn(|conn| {
+            IndexGenerationRepo::publish_with_manifest(conn, generation, expected_manifest_sha256)
+        })?;
         self.clear_matrix_cache()?;
         Ok(())
     }
@@ -88,10 +104,20 @@ impl GenerationBuild<'_> {
         })
     }
 
-    /// Atomically retires the previous generation, publishes this one, and invalidates the
-    /// resident matrices.
+    /// Atomically replays the delta, retires the previous generation, publishes this one, and
+    /// invalidates the resident matrices. Does not verify a recorded manifest; a build that
+    /// recorded one fails here until [`GenerationBuild::publish_with_manifest`] supplies it.
     pub fn publish(self) -> Result<(), UvError> {
         self.index.publish_generation(self.generation)
+    }
+
+    /// Publishes this generation after verifying its recorded manifest hash.
+    pub fn publish_with_manifest(
+        self,
+        expected_manifest_sha256: Option<&str>,
+    ) -> Result<(), UvError> {
+        self.index
+            .publish_generation_with_manifest(self.generation, expected_manifest_sha256)
     }
 
     /// Retires the build on purpose without publishing. The previous generation stays published.

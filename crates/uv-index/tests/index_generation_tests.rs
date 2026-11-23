@@ -227,7 +227,9 @@ fn publish_swaps_between_readers_without_mixed_results() {
 
     // Atomic swap.
     let generation = builder.generation();
-    builder.publish().unwrap();
+    builder
+        .publish_with_manifest(Some("swap-manifest"))
+        .unwrap();
     assert_eq!(writer.published_generation().unwrap(), generation);
 
     // The resident reader notices the swapped generation and reloads instead of serving a stale
@@ -254,6 +256,88 @@ fn publish_swaps_between_readers_without_mixed_results() {
     assert_eq!(new.state, uv_db::GenerationState::Published);
     assert_eq!(new.base_generation, Some(1));
     assert_eq!(new.vector_count, 3);
+}
+
+#[test]
+fn publish_replays_vectors_ingested_during_the_build() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let (a1, a2) = index
+        .with_conn(|conn| {
+            let ids = seed_assets(conn, 2);
+            Ok((ids[0], ids[1]))
+        })
+        .unwrap();
+
+    // Published generation 1.
+    index.upsert(&[item(a1, [1.0, 0.0, 0.0, 0.0])]).unwrap();
+
+    let builder = index.start_build(None).unwrap();
+    let generation = builder.generation();
+    // Builder re-embeds a1; ingest adds a2 to the still-published generation.
+    builder.upsert(&[item(a1, [0.0, 1.0, 0.0, 0.0])]).unwrap();
+    index.upsert(&[item(a2, [0.0, 0.0, 1.0, 0.0])]).unwrap();
+
+    // Before the swap the delta is already searchable through the old generation.
+    assert_eq!(top_asset(&index, [1.0, 0.0, 0.0, 0.0]), a1);
+    assert_eq!(top_asset(&index, [0.0, 0.0, 1.0, 0.0]), a2);
+
+    builder.publish().unwrap();
+
+    assert_eq!(index.published_generation().unwrap(), generation);
+    assert_eq!(
+        top_asset(&index, [0.0, 1.0, 0.0, 0.0]),
+        a1,
+        "builder payload wins for the re-embedded row"
+    );
+    assert_eq!(
+        top_asset(&index, [0.0, 0.0, 1.0, 0.0]),
+        a2,
+        "the vector ingested during the build survives the swap"
+    );
+    assert_eq!(
+        index.stats().unwrap().visual_count,
+        2,
+        "no duplicate row for the same identity"
+    );
+    let row = index
+        .with_conn(|conn| IndexGenerationRepo::get(conn, generation))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.vector_count, 2);
+}
+
+#[test]
+fn publish_requires_the_manifest_to_match() {
+    let index = SqliteVecIndex::in_memory().unwrap();
+    let asset = index.with_conn(|conn| Ok(seed_assets(conn, 1)[0])).unwrap();
+    index.upsert(&[item(asset, [1.0, 0.0, 0.0, 0.0])]).unwrap();
+
+    let builder = index.start_build(Some("sha-a")).unwrap();
+    let generation = builder.generation();
+    builder
+        .upsert(&[item(asset, [0.0, 1.0, 0.0, 0.0])])
+        .unwrap();
+    let _ = builder;
+
+    let err = index
+        .publish_generation_with_manifest(generation, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("requires the same"), "{err}");
+    assert_eq!(index.published_generation().unwrap(), 1);
+
+    let err = index
+        .publish_generation_with_manifest(generation, Some("sha-b"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("manifest mismatch"), "{err}");
+    assert_eq!(index.published_generation().unwrap(), 1);
+
+    index
+        .publish_generation_with_manifest(generation, Some("sha-a"))
+        .unwrap();
+    assert_eq!(index.published_generation().unwrap(), generation);
+    assert_eq!(top_asset(&index, [0.0, 1.0, 0.0, 0.0]), asset);
 }
 
 #[test]

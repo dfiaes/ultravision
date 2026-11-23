@@ -26,9 +26,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uv_app::service::CatalogDbStore;
 use uv_core::{AssetId, UvError};
-use uv_db::{db_check, open_in_memory, open_ro, open_rw};
+use uv_db::{IndexGeneration, IndexGenerationRepo, db_check, open_in_memory, open_ro, open_rw};
 
-use crate::cli::{DbBackupArgs, DbResetArgs, DbRestoreArgs, ExportJsonArgs};
+use crate::cli::{
+    DbBackupArgs, DbResetArgs, DbRestoreArgs, ExportJsonArgs, IndexGenerationAbandonArgs,
+    IndexGenerationListArgs, IndexGenerationPublishArgs,
+};
 use crate::fixtures::resolve_library_paths;
 
 /// Report produced by `uv-cli db backup`.
@@ -64,6 +67,111 @@ pub struct DbResetOut {
     pub schema_version: u32,
     pub integrity_ok: bool,
     pub foreign_keys_ok: bool,
+}
+
+/// One index generation as reported by `uv-cli index generation`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexGenerationOut {
+    pub id: i64,
+    pub state: String,
+    pub base_generation: Option<i64>,
+    pub asset_count: i64,
+    pub vector_count: i64,
+    pub manifest_sha256: Option<String>,
+    pub created_at_ms: i64,
+}
+
+impl From<IndexGeneration> for IndexGenerationOut {
+    fn from(generation: IndexGeneration) -> Self {
+        Self {
+            id: generation.id,
+            state: generation.state.as_str().to_owned(),
+            base_generation: generation.base_generation,
+            asset_count: generation.asset_count,
+            vector_count: generation.vector_count,
+            manifest_sha256: generation.manifest_sha256,
+            created_at_ms: generation.created_at_ms,
+        }
+    }
+}
+
+/// Report produced by `uv-cli index generation list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexGenerationListOut {
+    pub library_db: String,
+    pub published_generation: i64,
+    pub building_generation: Option<i64>,
+    pub generations: Vec<IndexGenerationOut>,
+}
+
+/// Report produced by `uv-cli index generation publish|abandon`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexGenerationActionOut {
+    pub library_db: String,
+    pub action: String,
+    pub generation: IndexGenerationOut,
+    pub published_generation: i64,
+    pub building_generation: Option<i64>,
+}
+
+/// Lists index generations and the published/building pointers (UV2-104).
+pub fn run_index_generation_list(
+    args: &IndexGenerationListArgs,
+) -> Result<IndexGenerationListOut, UvError> {
+    let (db_path, _) = resolve_library_paths(&args.library);
+    require_file(&db_path, "library database")?;
+    let conn = open_rw(&db_path)?;
+    Ok(IndexGenerationListOut {
+        library_db: db_path.to_string_lossy().into_owned(),
+        published_generation: IndexGenerationRepo::published_generation(&conn)?,
+        building_generation: IndexGenerationRepo::building_generation(&conn)?,
+        generations: IndexGenerationRepo::list(&conn)?
+            .into_iter()
+            .map(IndexGenerationOut::from)
+            .collect(),
+    })
+}
+
+/// Publishes a building generation atomically, optionally verifying its manifest (UV2-104).
+pub fn run_index_generation_publish(
+    args: &IndexGenerationPublishArgs,
+) -> Result<IndexGenerationActionOut, UvError> {
+    let (db_path, _) = resolve_library_paths(&args.library);
+    require_file(&db_path, "library database")?;
+    let conn = open_rw(&db_path)?;
+    IndexGenerationRepo::publish_with_manifest(&conn, args.id, args.manifest_sha256.as_deref())?;
+    index_generation_action(&conn, &db_path, "publish", args.id)
+}
+
+/// Retires a building generation without publishing it (UV2-104).
+pub fn run_index_generation_abandon(
+    args: &IndexGenerationAbandonArgs,
+) -> Result<IndexGenerationActionOut, UvError> {
+    let (db_path, _) = resolve_library_paths(&args.library);
+    require_file(&db_path, "library database")?;
+    let conn = open_rw(&db_path)?;
+    IndexGenerationRepo::abandon(&conn, args.id)?;
+    index_generation_action(&conn, &db_path, "abandon", args.id)
+}
+
+fn index_generation_action(
+    conn: &rusqlite::Connection,
+    db_path: &Path,
+    action: &str,
+    id: i64,
+) -> Result<IndexGenerationActionOut, UvError> {
+    let generation = IndexGenerationRepo::get(conn, id)?.ok_or_else(|| {
+        UvError::Database(format!(
+            "index generation {id} does not exist after {action}"
+        ))
+    })?;
+    Ok(IndexGenerationActionOut {
+        library_db: db_path.to_string_lossy().into_owned(),
+        action: action.to_owned(),
+        generation: IndexGenerationOut::from(generation),
+        published_generation: IndexGenerationRepo::published_generation(conn)?,
+        building_generation: IndexGenerationRepo::building_generation(conn)?,
+    })
 }
 
 /// Deletes the catalog, export and (optionally) the cache, then creates an empty schema.

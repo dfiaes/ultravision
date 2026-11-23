@@ -33,8 +33,8 @@ use crate::calibrate::{render_calibration_table, run_eval_calibrate};
 use crate::cli::{
     BenchAppArgs, BenchCommand, BenchFilter, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs,
     BenchThumbsArgs, Cli, CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand,
-    DuplicatesArgs, EvalArgs, EvalCommand, EvalFeedbackCommand, IndexArgs, PeopleArgs, SearchArgs,
-    SetupArgs,
+    DuplicatesArgs, EvalArgs, EvalCommand, EvalFeedbackCommand, IndexAction, IndexArgs,
+    IndexGenerationArgs, IndexGenerationCommand, PeopleArgs, SearchArgs, SetupArgs,
 };
 use crate::eval_set::{run_eval_build, run_eval_explain, run_eval_freeze, run_eval_set};
 use crate::feedback::{run_eval_feedback_export, run_eval_feedback_stats};
@@ -42,7 +42,10 @@ use crate::fixtures::{
     ensure_photos_fixture, ensure_queries_and_golden, load_labeled_queries, resolve_library_paths,
 };
 use crate::import_json::{ImportJsonOut, run_import_json};
-use crate::library_ops::{run_db_backup, run_db_reset, run_db_restore, run_export_json};
+use crate::library_ops::{
+    IndexGenerationActionOut, run_db_backup, run_db_reset, run_db_restore, run_export_json,
+    run_index_generation_abandon, run_index_generation_list, run_index_generation_publish,
+};
 use crate::metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
 use crate::report::{
     BuildEnvInfo, M0BenchmarkSuiteReport, render_eval_markdown, render_suite_markdown,
@@ -297,25 +300,33 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                 }
             }
         },
-        Command::Index(args) => {
-            let out = run_index(&args)?;
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out)
-                        .map_err(|e| UvError::InvalidInput(e.to_string()))?
-                );
+        Command::Index { action, args } => {
+            if let Some(action) = action {
+                match action {
+                    IndexAction::Generation(generation) => {
+                        run_index_generation_cli(generation)?;
+                    }
+                }
             } else {
-                println!(
-                    "indexed {} files ({} added, {} unchanged, {} thumbs, {} embeddings) in {} ms ({:.1} img/s)",
-                    out.scanned,
-                    out.added,
-                    out.skipped_unchanged,
-                    out.thumbs_generated,
-                    out.embeddings_computed,
-                    out.elapsed_ms,
-                    out.throughput_img_s
-                );
+                let out = run_index(&args)?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out)
+                            .map_err(|e| UvError::InvalidInput(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "indexed {} files ({} added, {} unchanged, {} thumbs, {} embeddings) in {} ms ({:.1} img/s)",
+                        out.scanned,
+                        out.added,
+                        out.skipped_unchanged,
+                        out.thumbs_generated,
+                        out.embeddings_computed,
+                        out.elapsed_ms,
+                        out.throughput_img_s
+                    );
+                }
             }
         }
         Command::Search(args) => {
@@ -864,6 +875,68 @@ fn print_json_pretty<T: Serialize>(value: &T) -> Result<(), UvError> {
     Ok(())
 }
 
+fn run_index_generation_cli(args: IndexGenerationArgs) -> Result<(), UvError> {
+    match args.action {
+        IndexGenerationCommand::List(list) => {
+            let out = run_index_generation_list(&list)?;
+            if list.json {
+                return print_json_pretty(&out);
+            }
+            println!(
+                "index generation list {}: published={} building={} ({} generation(s))",
+                out.library_db,
+                out.published_generation,
+                option_id(out.building_generation),
+                out.generations.len()
+            );
+            for generation in &out.generations {
+                println!(
+                    "  id={} state={} base={} assets={} vectors={} manifest={}",
+                    generation.id,
+                    generation.state,
+                    option_id(generation.base_generation),
+                    generation.asset_count,
+                    generation.vector_count,
+                    generation.manifest_sha256.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        IndexGenerationCommand::Publish(publish) => {
+            let json = publish.json;
+            let out = run_index_generation_publish(&publish)?;
+            print_index_generation_action(&out, json)
+        }
+        IndexGenerationCommand::Abandon(abandon) => {
+            let json = abandon.json;
+            let out = run_index_generation_abandon(&abandon)?;
+            print_index_generation_action(&out, json)
+        }
+    }
+}
+
+fn print_index_generation_action(
+    out: &IndexGenerationActionOut,
+    json: bool,
+) -> Result<(), UvError> {
+    if json {
+        return print_json_pretty(out);
+    }
+    println!(
+        "index generation {} {}: state={} published={} building={}",
+        out.action,
+        out.generation.id,
+        out.generation.state,
+        out.published_generation,
+        option_id(out.building_generation)
+    );
+    Ok(())
+}
+
+fn option_id(value: Option<i64>) -> String {
+    value.map_or_else(|| "-".to_owned(), |id| id.to_string())
+}
+
 pub fn run_db_check(args: &DbCheckArgs) -> Result<DbCheckOut, UvError> {
     let (db_path, _) = resolve_library_paths(&args.library);
     let conn = open_rw(&db_path)?;
@@ -1013,14 +1086,20 @@ fn probe_cli_tool(name: &str) -> bool {
 }
 
 pub fn run_index(args: &IndexArgs) -> Result<IndexOut, UvError> {
-    let (db_path, cache_dir) = resolve_library_paths(&args.library);
+    let library = args.library.as_deref().ok_or_else(|| {
+        UvError::InvalidInput("index requires --library (or use `index generation ...`)".to_owned())
+    })?;
+    let root = args.root.as_deref().ok_or_else(|| {
+        UvError::InvalidInput("index requires --root to ingest a media folder".to_owned())
+    })?;
+    let (db_path, cache_dir) = resolve_library_paths(library);
     let profile = match args.profile {
         CliProfile::M0 => IngestProfile::M0Default,
         CliProfile::Full => IngestProfile::Full,
     };
 
     let cancel = CancelToken::new();
-    let (effective_root, temp_stage) = prepare_limited_root(&args.root, args.limit, &cancel)?;
+    let (effective_root, temp_stage) = prepare_limited_root(root, args.limit, &cancel)?;
 
     let start = Instant::now();
     let stats = ingest_directory_into_library(&db_path, &cache_dir, &effective_root, profile)?;
@@ -1034,7 +1113,7 @@ pub fn run_index(args: &IndexArgs) -> Result<IndexOut, UvError> {
     let processed = (stats.added + stats.modified + stats.skipped_unchanged).max(1);
     Ok(IndexOut {
         library_db: db_path.to_string_lossy().into_owned(),
-        root: args.root.to_string_lossy().into_owned(),
+        root: root.to_string_lossy().into_owned(),
         scanned: stats.scanned,
         added: stats.added,
         skipped_unchanged: stats.skipped_unchanged,

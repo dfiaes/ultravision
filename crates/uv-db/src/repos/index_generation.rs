@@ -10,6 +10,18 @@
 //! and searchable; the half-built generation stays `building` until the next
 //! build retires it or it is purged.
 //!
+//! # Delta replay
+//!
+//! Incremental ingest keeps writing into the generation that is published while
+//! a build runs. To avoid losing those writes at the swap, [`publish`] first
+//! copies into the building generation every vector that exists in the previous
+//! published generation but not in the building one, matched by
+//! `space/model_id/asset_id/ref_kind/ref_id/scene_id/frame_id/ts_ms` and with the
+//! payload (`vec_*` row and optional `vec_full_blobs` row) duplicated under a new
+//! `vec_rowid`. A re-embedded row (same identity) keeps the builder's payload.
+//! This is a complement merge, not a journal: without tombstones the swap cannot
+//! tell an intentionally dropped row from a not-yet-built one.
+//!
 //! Older databases (before migration `0009`) have no `index_state` table nor a
 //! `vec_map.generation` column; [`generation_schema_present`] returns `false`
 //! and callers keep the legacy behaviour (every row is implicitly generation 1,
@@ -154,6 +166,19 @@ impl IndexGenerationRepo {
         Ok(Self::published_generation_if_supported(conn)?.unwrap_or(LEGACY_GENERATION_ID))
     }
 
+    /// Generation currently being filled by a reindex, if any.
+    pub fn building_generation(conn: &Connection) -> Result<Option<i64>, UvError> {
+        let pointer: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT building_generation FROM index_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_db()?;
+        Ok(pointer.flatten())
+    }
+
     /// Loads one generation, or `None` when the id does not exist.
     pub fn get(conn: &Connection, generation: i64) -> Result<Option<IndexGeneration>, UvError> {
         conn.query_row(
@@ -281,18 +306,67 @@ impl IndexGenerationRepo {
         Ok(())
     }
 
-    /// Publishes `generation` in **one** SQLite transaction: retires the previous
-    /// published generation, recomputes its vector count, and flips
-    /// `index_state.published_generation`.
+    /// Publishes `generation` in **one** SQLite transaction: replays the delta written to the
+    /// previous published generation while the build ran, retires that generation, recomputes the
+    /// vector count, and flips `index_state.published_generation`.
     ///
-    /// Any failure rolls the whole swap back, leaving the previous generation
-    /// published. Search never observes an intermediate state because the pointer
-    /// only changes when this transaction commits.
+    /// Any failure rolls the whole swap (including the delta replay) back, leaving the previous
+    /// generation published. Search never observes an intermediate state because the pointer only
+    /// changes when this transaction commits.
+    ///
+    /// The recorded manifest is not verified by this convenience wrapper; use
+    /// [`IndexGenerationRepo::publish_with_manifest`] to require a caller-supplied hash. A build
+    /// that recorded a manifest still fails here because it cannot be verified.
     pub fn publish(conn: &Connection, generation: i64) -> Result<(), UvError> {
-        with_savepoint(conn, "index_publish", || {
-            Self::ensure_building(conn, generation)?;
-            let now = now_unix_ms();
+        Self::publish_with_manifest(conn, generation, None)
+    }
 
+    /// Same as [`IndexGenerationRepo::publish`], but verifies the generation's recorded
+    /// `manifest_sha256` against `expected_manifest_sha256`.
+    ///
+    /// If the build recorded a manifest, the caller must provide the same one. If the build
+    /// recorded none, providing an expected hash is an error too: the publish cannot verify it.
+    pub fn publish_with_manifest(
+        conn: &Connection,
+        generation: i64,
+        expected_manifest_sha256: Option<&str>,
+    ) -> Result<(), UvError> {
+        with_savepoint(conn, "index_publish", || {
+            let row = Self::get(conn, generation)?.ok_or_else(|| {
+                UvError::Database(format!("index generation {generation} does not exist"))
+            })?;
+            if row.state != GenerationState::Building {
+                return Err(UvError::Database(format!(
+                    "index generation {generation} is {} (expected building)",
+                    row.state.as_str()
+                )));
+            }
+            verify_manifest(&row, expected_manifest_sha256)?;
+
+            let previous = raw_published_pointer(conn)?;
+            if let Some(previous) = previous {
+                if previous == generation {
+                    return Err(UvError::Database(format!(
+                        "index generation {generation} is already published"
+                    )));
+                }
+                let previous_row = Self::get(conn, previous)?.ok_or_else(|| {
+                    UvError::Database(format!(
+                        "published index generation {previous} is missing from the registry; \
+                         publish rolled back"
+                    ))
+                })?;
+                if previous_row.state != GenerationState::Published {
+                    return Err(UvError::Database(format!(
+                        "index_state.published_generation points at {previous}, which is {}; \
+                         publish rolled back",
+                        previous_row.state.as_str()
+                    )));
+                }
+                Self::replay_delta(conn, previous, generation)?;
+            }
+
+            let now = now_unix_ms();
             let vector_count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM vec_map WHERE generation = ?1",
@@ -336,6 +410,102 @@ impl IndexGenerationRepo {
             }
             Ok(())
         })
+    }
+
+    /// Copies into `to` every vector of `from` that has no counterpart (same
+    /// `space/model_id/asset_id/ref_kind/ref_id/scene_id/frame_id/ts_ms`) in `to`.
+    ///
+    /// Runs inside the caller's publish savepoint. Payload rows are duplicated under fresh
+    /// `vec_*` rowids, the full-precision `vec_full_blobs` row is copied when present, and the
+    /// new `vec_map` row is stamped with `to`. Returns the number of replayed vectors.
+    fn replay_delta(conn: &Connection, from: i64, to: i64) -> Result<u64, UvError> {
+        let mut replayed = 0_u64;
+        for space in ["visual", "audio", "text", "face"] {
+            let table = format!("vec_{space}");
+            let rows: Vec<DeltaVector> = {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT p.vec_rowid, p.ref_kind, p.ref_id, p.asset_id, p.scene_id,
+                                p.frame_id, p.ts_ms, p.model_id, p.dim, p.created_at, v.embedding
+                         FROM vec_map p
+                         JOIN {table} v ON v.rowid = p.vec_rowid
+                         WHERE p.generation = ?1 AND p.space = ?2
+                           AND NOT EXISTS (
+                             SELECT 1 FROM vec_map b
+                             WHERE b.generation = ?3
+                               AND b.space = p.space
+                               AND b.model_id = p.model_id
+                               AND b.asset_id = p.asset_id
+                               AND b.ref_kind = p.ref_kind
+                               AND b.ref_id IS p.ref_id
+                               AND b.scene_id IS p.scene_id
+                               AND b.frame_id IS p.frame_id
+                               AND b.ts_ms IS p.ts_ms
+                           )
+                         ORDER BY p.vec_rowid"
+                    ))
+                    .map_db()?;
+                stmt.query_map(params![from, space, to], |row| {
+                    Ok(DeltaVector {
+                        vec_rowid: row.get(0)?,
+                        ref_kind: row.get(1)?,
+                        ref_id: row.get(2)?,
+                        asset_id: row.get(3)?,
+                        scene_id: row.get(4)?,
+                        frame_id: row.get(5)?,
+                        ts_ms: row.get(6)?,
+                        model_id: row.get(7)?,
+                        dim: row.get(8)?,
+                        created_at: row.get(9)?,
+                        embedding: row.get(10)?,
+                    })
+                })
+                .map_db()?
+                .collect::<Result<Vec<_>, _>>()
+                .map_db()?
+            };
+            if rows.is_empty() {
+                continue;
+            }
+
+            let insert_payload = format!("INSERT INTO {table} (embedding) VALUES (?1)");
+            for row in rows {
+                conn.execute(&insert_payload, params![row.embedding])
+                    .map_db()?;
+                let new_rowid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO vec_map
+                       (space, vec_rowid, ref_kind, ref_id, asset_id, scene_id, frame_id, ts_ms,
+                        model_id, dim, created_at, generation)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        space,
+                        new_rowid,
+                        row.ref_kind,
+                        row.ref_id,
+                        row.asset_id,
+                        row.scene_id,
+                        row.frame_id,
+                        row.ts_ms,
+                        row.model_id,
+                        row.dim,
+                        row.created_at,
+                        to,
+                    ],
+                )
+                .map_db()?;
+                conn.execute(
+                    "INSERT INTO vec_full_blobs
+                       (space, vec_rowid, asset_id, model_id, embedding_f16)
+                     SELECT ?1, ?2, ?3, ?4, embedding_f16
+                     FROM vec_full_blobs WHERE space = ?1 AND vec_rowid = ?5",
+                    params![space, new_rowid, row.asset_id, row.model_id, row.vec_rowid],
+                )
+                .map_db()?;
+                replayed += 1;
+            }
+        }
+        Ok(replayed)
     }
 
     /// Retires a build that was abandoned on purpose. The published generation is
@@ -423,6 +593,64 @@ fn row_to_generation(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexGeneratio
         vector_count: row.get(5)?,
         manifest_sha256: row.get(6)?,
     })
+}
+
+/// One `vec_map` payload row selected for replay into the building generation.
+struct DeltaVector {
+    vec_rowid: i64,
+    ref_kind: String,
+    ref_id: Option<i64>,
+    asset_id: i64,
+    scene_id: Option<i64>,
+    frame_id: Option<i64>,
+    ts_ms: Option<i64>,
+    model_id: String,
+    dim: i64,
+    created_at: i64,
+    embedding: Vec<u8>,
+}
+
+/// Raw `index_state.published_generation`, without the "must be searchable" validation of
+/// [`IndexGenerationRepo::published_generation_if_supported`]. `publish_with_manifest` checks the
+/// pointed generation separately so a repair publish can proceed from a `NULL` pointer.
+fn raw_published_pointer(conn: &Connection) -> Result<Option<i64>, UvError> {
+    let pointer: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT published_generation FROM index_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_db()?;
+    match pointer {
+        Some(generation) => Ok(generation),
+        None => Err(UvError::Database(
+            "index_state singleton row is missing; publish rolled back".to_owned(),
+        )),
+    }
+}
+
+fn verify_manifest(
+    row: &IndexGeneration,
+    expected_manifest_sha256: Option<&str>,
+) -> Result<(), UvError> {
+    match (row.manifest_sha256.as_deref(), expected_manifest_sha256) {
+        (None, None) => Ok(()),
+        (Some(recorded), Some(expected)) if recorded == expected => Ok(()),
+        (Some(recorded), None) => Err(UvError::Database(format!(
+            "index generation {} recorded manifest {recorded}; publish requires the same \
+             --manifest-sha256 to verify it",
+            row.id
+        ))),
+        (None, Some(expected)) => Err(UvError::Database(format!(
+            "index generation {} did not record a manifest; cannot verify expected {expected}",
+            row.id
+        ))),
+        (Some(recorded), Some(expected)) => Err(UvError::Database(format!(
+            "manifest mismatch for index generation {}: recorded {recorded}, expected {expected}",
+            row.id
+        ))),
+    }
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, UvError> {

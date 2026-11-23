@@ -19,8 +19,13 @@ pub enum Command {
         #[command(subcommand)]
         action: DbCommand,
     },
-    /// Index a media root folder into an UltraVision library.
-    Index(IndexArgs),
+    /// Index a media root folder, or manage index generations (UV2-104).
+    Index {
+        #[command(subcommand)]
+        action: Option<IndexAction>,
+        #[command(flatten)]
+        args: IndexArgs,
+    },
     /// Search moments in an UltraVision library.
     Search(SearchArgs),
     /// Run performance benchmarks (ingest, search, thumbnails).
@@ -170,13 +175,73 @@ impl EvalProfile {
 #[derive(Debug, Args)]
 pub struct IndexArgs {
     #[arg(long)]
-    pub library: PathBuf,
+    pub library: Option<PathBuf>,
     #[arg(long)]
-    pub root: PathBuf,
+    pub root: Option<PathBuf>,
     #[arg(long)]
     pub limit: Option<usize>,
     #[arg(long, value_enum, default_value_t = CliProfile::Full)]
     pub profile: CliProfile,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Nested `uv-cli index ...` subcommands that are not a media ingest.
+#[derive(Debug, Subcommand)]
+pub enum IndexAction {
+    /// Inspect, publish or abandon index generations (UV2-104).
+    Generation(IndexGenerationArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct IndexGenerationArgs {
+    #[command(subcommand)]
+    pub action: IndexGenerationCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IndexGenerationCommand {
+    /// List generations and the published/building pointers.
+    List(IndexGenerationListArgs),
+    /// Publish a building generation atomically (delta replay + pointer swap).
+    Publish(IndexGenerationPublishArgs),
+    /// Retire a building generation without publishing it.
+    Abandon(IndexGenerationAbandonArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct IndexGenerationListArgs {
+    /// Library directory or `library.db` file.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Print the report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct IndexGenerationPublishArgs {
+    /// Id of the `building` generation to publish.
+    pub id: i64,
+    /// Library directory or `library.db` file.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Expected manifest SHA-256; required when the build recorded one.
+    #[arg(long, value_name = "SHA256")]
+    pub manifest_sha256: Option<String>,
+    /// Print the report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct IndexGenerationAbandonArgs {
+    /// Id of the `building` generation to abandon.
+    pub id: i64,
+    /// Library directory or `library.db` file.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Print the report as JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -704,6 +769,39 @@ mod tests {
                 ..
             } => args,
             other => panic!("expected `eval audit`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn index_generation_parses_without_ingest_arguments() {
+        let cli = parse(&["index", "generation", "list", "--library", "lib"]).expect("parse");
+        match cli.command {
+            Command::Index {
+                action: Some(IndexAction::Generation(generation)),
+                args,
+            } => {
+                assert!(args.library.is_none());
+                assert!(args.root.is_none());
+                match generation.action {
+                    IndexGenerationCommand::List(list) => {
+                        assert_eq!(list.library, PathBuf::from("lib"));
+                    }
+                    other => panic!("expected generation list, got {other:?}"),
+                }
+            }
+            other => panic!("expected `index generation list`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_index_keeps_the_ingest_arguments_optional_at_parse_time() {
+        let cli = parse(&["index", "--library", "lib", "--root", "photos"]).expect("parse");
+        match cli.command {
+            Command::Index { action: None, args } => {
+                assert_eq!(args.library, Some(PathBuf::from("lib")));
+                assert_eq!(args.root, Some(PathBuf::from("photos")));
+            }
+            other => panic!("expected plain `index`, got {other:?}"),
         }
     }
 

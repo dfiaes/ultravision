@@ -11,11 +11,13 @@ use uv_app::service::{
 use uv_cli::{
     BenchFilter, BenchIngestArgs, BenchSearchArgs, BenchThumbsArgs, CliSearchMode, DbBackupArgs,
     DbCheckArgs, DbResetArgs, DbRestoreArgs, DuplicatesArgs, EvalArgs, ExportJsonArgs,
-    ImportJsonArgs, IndexArgs, LabeledQuery, PeopleArgs, SearchArgs, SetupArgs,
+    ImportJsonArgs, IndexArgs, IndexGenerationAbandonArgs, IndexGenerationListArgs,
+    IndexGenerationPublishArgs, LabeledQuery, PeopleArgs, SearchArgs, SetupArgs,
     default_100_labeled_queries, ensure_photos_fixture, expected_rel_path, run_bench_ingest,
     run_bench_search, run_bench_thumbs, run_db_backup, run_db_check, run_db_reset, run_db_restore,
-    run_duplicates, run_eval, run_export_json, run_import_json, run_index, run_people, run_search,
-    run_setup,
+    run_duplicates, run_eval, run_export_json, run_import_json, run_index,
+    run_index_generation_abandon, run_index_generation_list, run_index_generation_publish,
+    run_people, run_search, run_setup,
 };
 use uv_core::{AssetKind, LibraryId};
 
@@ -69,8 +71,8 @@ fn cli_subcommands_end_to_end() {
 
     // 3. Index with --limit 10 (only first 10 files = theme 0 "cachorro na praia")
     let idx_out = run_index(&IndexArgs {
-        library: lib_dir.clone(),
-        root: photos_dir.clone(),
+        library: Some(lib_dir.clone()),
+        root: Some(photos_dir.clone()),
         limit: Some(10),
         profile: uv_cli::CliProfile::M0,
         json: true,
@@ -83,8 +85,8 @@ fn cli_subcommands_end_to_end() {
 
     // Index all 12 without limit (incremental skip of unchanged 10 + add 2 new)
     let idx_all = run_index(&IndexArgs {
-        library: lib_dir.clone(),
-        root: photos_dir.clone(),
+        library: Some(lib_dir.clone()),
+        root: Some(photos_dir.clone()),
         limit: None,
         profile: uv_cli::CliProfile::M0,
         json: true,
@@ -270,8 +272,8 @@ fn cli_setup_duplicates_and_people_work_end_to_end() {
     fs::copy(&src_photo, &dup_photo).unwrap();
 
     let idx = run_index(&IndexArgs {
-        library: lib_dir.clone(),
-        root: media_dir.clone(),
+        library: Some(lib_dir.clone()),
+        root: Some(media_dir.clone()),
         limit: None,
         profile: uv_cli::CliProfile::Full,
         json: true,
@@ -1316,4 +1318,74 @@ fn db_reset_clears_catalog_export_and_cache() {
         json: true,
     });
     assert!(refused.is_err(), "reset without --force must be refused");
+}
+
+#[test]
+fn index_generation_list_publish_and_abandon() {
+    let tmp = TempDirGuard::new("generations");
+    let library = tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    let db_path = library.join("library.db");
+
+    let conn = uv_db::open_rw(&db_path).unwrap();
+    let published = uv_db::IndexGenerationRepo::published_generation(&conn).unwrap();
+    assert_eq!(published, 1);
+    let build = uv_db::IndexGenerationRepo::start_build(&conn, Some("manifest-1")).unwrap();
+    drop(conn);
+
+    let listed = run_index_generation_list(&IndexGenerationListArgs {
+        library: library.clone(),
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(listed.published_generation, 1);
+    assert_eq!(listed.building_generation, Some(build));
+    assert_eq!(listed.generations.len(), 2);
+    assert_eq!(listed.generations[1].state, "building");
+
+    // A mismatch fails before touching the published pointer.
+    let err = run_index_generation_publish(&IndexGenerationPublishArgs {
+        id: build,
+        library: library.clone(),
+        manifest_sha256: Some("wrong".to_owned()),
+        json: true,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("manifest mismatch"), "{err}");
+    assert_eq!(
+        run_index_generation_list(&IndexGenerationListArgs {
+            library: library.clone(),
+            json: true,
+        })
+        .unwrap()
+        .published_generation,
+        1
+    );
+
+    let published_out = run_index_generation_publish(&IndexGenerationPublishArgs {
+        id: build,
+        library: library.clone(),
+        manifest_sha256: Some("manifest-1".to_owned()),
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(published_out.action, "publish");
+    assert_eq!(published_out.generation.state, "published");
+    assert_eq!(published_out.published_generation, build);
+    assert_eq!(published_out.building_generation, None);
+
+    let conn = uv_db::open_rw(&db_path).unwrap();
+    let to_abandon = uv_db::IndexGenerationRepo::start_build(&conn, None).unwrap();
+    drop(conn);
+    let abandoned = run_index_generation_abandon(&IndexGenerationAbandonArgs {
+        id: to_abandon,
+        library: library.clone(),
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(abandoned.action, "abandon");
+    assert_eq!(abandoned.generation.state, "retired");
+    assert_eq!(abandoned.published_generation, build);
+    assert_eq!(abandoned.building_generation, None);
 }
