@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-23
-> **HEAD:** `feb0db3` (evidência UV2-03) + docs Full
+> **HEAD:** `f63082f` (evidência Full/Deep UV2-03) + docs
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -82,6 +82,7 @@
 - UV2-03 → teste dedicado em `uv-search`: Fast não cross-scoreia e Deep registra o BGE q8; o `real_` prova pontuação ONNX (relevante 0,4016 vs irrelevante 1,62e-5, abaixo do piso determinístico 0,0998).
 - UV2-03 → `eval run --split dev --mode deep --require-real --profile full` exit 0 (41 consultas): **Recall@10 0,4143**, norm 0,5389, **Success@10 1,0**, MRR@10 0,7042, nDCG@10 0,5301, **judged@10 0,5075**, cand@100 0,8719; `rerank` = BGE q8 CUDA/fp32/onnx, não compacto; `eval audit` Full → **onnx=6 deterministic=0 compact=0**; stage recall união 0,822 → fused 0,924 → **rerank_input 0,796** → aggregated 0,942 → final 0,872.
 - UV2-03 → mesmo comando em M0/Deep (artefato separado): Recall@10 0,0718, judged@10 0,11, cand@100 0,5666; `onnx=5 deterministic=0 compact=0`. A diferença Full×M0 mostra que caption/OCR/faces são o que sustenta o retrieval, não o reranker.
+- UV2-03 → evidência fechada com teste dedicado, baselines Deep Full/M0 e `eval audit` sem artefatos determinísticos; `cargo xtask ci-local` → **All hermetic checks passed**.
 - UV2-03 → proveniência do Deep agora é tomada antes e depois do laço de consultas (`merge_provenance`), senão a evicção ociosa removia `embed_vision` de execuções longas e o audit falhava.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
