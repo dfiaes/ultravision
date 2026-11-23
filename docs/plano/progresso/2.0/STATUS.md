@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-23
-> **HEAD:** `9e0383f` (UV2-03 Full/Deep + ci-local) + docs
+> **HEAD:** `e79937f` (UV2-104 parcial + UV2-05/105/108) + docs
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
