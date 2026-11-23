@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-23
-> **HEAD:** `e79937f` (UV2-104 parcial + UV2-05/105/108) + docs
+> **HEAD:** `4d976a3` (UV2-104 + paridade app×eval) + docs
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -36,7 +36,7 @@
 | UV2-101 — Cap de 100k e pós-filtro | `FEITO` | [`evidence/UV2-101.md`](evidence/UV2-101.md) | Sem cap; FTS filtra antes do limite; teste de asset permitido abaixo do top-N |
 | UV2-102 — Planner cache + telemetria | `FEITO` | [`evidence/UV2-102.md`](evidence/UV2-102.md) | Cache por fingerprint; impressões assíncronas; evento ainda síncrono para manter o ID |
 | UV2-103 — Benchmarks reais + run manifest | `PARCIAL` | [`evidence/UV2-103.md`](evidence/UV2-103.md) | Filtros e manifest prontos; 200 assets medidos; faltam 100k/500k, HEIC/12–48 MP e ingestão concorrente |
-| UV2-104 — Gerações de índice e reindex | `PARCIAL` | [`evidence/UV2-104.md`](evidence/UV2-104.md) | Schema 9 `0009`, registry/ponteiro, swap atômico, guarda de busca e restore 10k testados; faltam base+delta replay, `uv-cli index reindex` e manifesto no publish |
+| UV2-104 — Gerações de índice e reindex | `FEITO` | [`evidence/UV2-104.md`](evidence/UV2-104.md) | Schema 9 `0009`, registry/ponteiro, swap atômico com **delta replay**, manifesto verificado, CLI `index generation`, restore 10k; tombstones/reindex completo/ANN ficam como follow-ups |
 | UV2-105 — Licenças e orçamento | `FEITO` | [`evidence/UV2-105.md`](evidence/UV2-105.md) | Pesos de rosto como `LicenseRef-InsightFace-NonCommercial`, teste impede regressão; full instalado medido 2.151,98 MB, meta revista para ≤ 2,2 GB (ADR-005) com 1,8 GB como comprimido; redistribuição ainda bloqueada |
 | UV2-106 — Deep visual/temporal | `PENDENTE` | — | Condicional a UV2-107; não é pré-requisito de G2 |
 | UV2-107 — Ablações por estágio | `PENDENTE` | — | Lexical, visual, híbrido, sem personalização, agregação, Fast/Deep |
@@ -83,9 +83,11 @@
 - UV2-03 → `eval run --split dev --mode deep --require-real --profile full` exit 0 (41 consultas): **Recall@10 0,4143**, norm 0,5389, **Success@10 1,0**, MRR@10 0,7042, nDCG@10 0,5301, **judged@10 0,5075**, cand@100 0,8719; `rerank` = BGE q8 CUDA/fp32/onnx, não compacto; `eval audit` Full → **onnx=6 deterministic=0 compact=0**; stage recall união 0,822 → fused 0,924 → **rerank_input 0,796** → aggregated 0,942 → final 0,872.
 - UV2-03 → mesmo comando em M0/Deep (artefato separado): Recall@10 0,0718, judged@10 0,11, cand@100 0,5666; `onnx=5 deterministic=0 compact=0`. A diferença Full×M0 mostra que caption/OCR/faces são o que sustenta o retrieval, não o reranker.
 - UV2-03 → evidência fechada com teste dedicado, baselines Deep Full/M0 e `eval audit` sem artefatos determinísticos; `cargo xtask ci-local` → **All hermetic checks passed**.
-- `cargo xtask ci` → **All checks passed** no HEAD `e79937f` (inclui testes `real_*` de GPU; schema 9/UV2-104 e suítes de app/CLI verdes).
+- `cargo xtask ci` → **All checks passed** no HEAD `4d976a3` (inclui testes `real_*` de GPU, paridade CPU×CUDA, paridade app×eval real e suítes de app/CLI).
 - UV2-03 → proveniência do Deep agora é tomada antes e depois do laço de consultas (`merge_provenance`), senão a evicção ociosa removia `embed_vision` de execuções longas e o audit falhava.
 - Paridade com pesos reais (`bba0e65`, `9a1f1a5`): CPU×CUDA com texto cos 0,999272 e BGE na mesma ordem (Δsigmoid máx. 0,024920); app×eval no mesmo banco retorna o mesmo top-10, com `embed_text` ONNX/CUDA não compacto.
+- UV2-104 → gerações de índice no schema 9 (`0009`): registry+ponteiro, busca só na publicada, swap atômico com **delta replay** das escritas que chegam durante o build, manifesto verificado e CLI `index generation list|publish|abandon`. Testes: 35 em `uv-db` (inclui restore 10k) e 42 em `uv-index` (build interrompido, leitores concorrentes, banco legado).
+- UV2-104 → `cargo xtask ci` verde na rodada de fechamento (delta replay + CLI): HEAD `4d976a3`.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
 ## O que NÃO foi provado
@@ -99,6 +101,7 @@
 - **Rerank input:** 0,207 (M0) e 0,796 (Full) contra fused 0,924. O BGE não recupera o que o documento de rerank omite; a correção é UV2-90/91, não o modelo.
 - **Qualidade do candidate recall:** no Full/Deep, união 0,822 → final 0,872; falta o conjunto v2, qrels completos e o lockbox.
 - **Caminho exato:** filtro vazio desvia da matriz residente; cap de 100k e pós-filtro podem perder resultados.
+- **Gerações de índice:** o delta replay cobre escritas que chegam durante o build; **tombstones** para remoções intencionais/troca de modelo, `index reindex` com re-embedding e swap de ANN (`ann_state`) seguem pendentes.
 - **ANN/LTR:** não medidos; não são a prioridade até G0-B/G1.
 - **Licença:** `buffalo_l` está marcado como MIT no manifesto, mas os pesos são de pesquisa não comercial.
 - **Proveniência de sessão versus índice:** os vetores ainda usam namespace `embed.embeddinggemma2.*`; rename/reindex é UV2-13.
@@ -107,7 +110,7 @@
 
 1. UV2-97/98/99 (dados): adjudicação/guideline/dupla anotação, consultas de validation/lockbox e negativas classificadas com limiar de abstenção. UV2-95/96 estão feitos.
 2. UV2-05 + paridade ONNX×CUDA: fechar G0-A. UV2-03 está feito (Deep real em Full e M0, auditável).
-3. UV2-103 (dados): 100k/500k, HEIC/12–48 MP e ingestão concorrente; depois UV2-104 (gerações de índice). UV2-100/101/102 estão feitos.
+3. UV2-103 (dados): 100k/500k, HEIC/12–48 MP e ingestão concorrente. UV2-100/101/102/104 estão feitos; tombstones, `index reindex` com re-embedding e ANN ficam como follow-ups.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
 5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.
 6. Só então WS-8 (90 → 91 → 92 → 93 → 94) e ANN de produção.
@@ -119,4 +122,4 @@
 - O app precisa reconstruir o runtime quando o toolbox muda; implementado nesta rodada.
 - O app Deep não reranqueava no caminho DB; corrigido com `from_parts(..., Some(BgeReranker), manager)`.
 - `run_search`/`run_bench_search`/`run_eval` legado usam `require_real:false` por compatibilidade hermética; a política explícita fica para UV2-01/G0.
-- `plan-check` agora aceita IDs de 2–3 dígitos; dependências, dono e HEAD × evidência ficam para UV2-108.
+- `plan-check` v2 (UV2-108) valida dependências, dono, commit×HEAD, artefatos e ADR; IDs de 2–3 dígitos continuam aceitos.
