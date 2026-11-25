@@ -1,7 +1,7 @@
 # UltraVision — Estado da implementação
 
-> Branch `ultravision-opencode` · atualizado em 2026-11-17
-> Fonte de verdade do escopo: [`plano/PLANO.md`](plano/PLANO.md).
+> Branch `ultravision-opencode` · atualizado em 2026-11-25
+> Fonte de verdade do escopo 1.x: [`plano/PLANO.md`](plano/PLANO.md); da 2.0: [`plano/PLANO-2.0.md`](plano/PLANO-2.0.md).
 > Progresso operacional: [`plano/progresso/`](plano/progresso/).
 
 ## Resumo
@@ -18,6 +18,11 @@
 
 O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace) está verde.
 O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local` + hook de pré-push.
+
+## UltraVision 2.0 — medição em andamento
+
+- **UV2-107 — PARCIAL:** `eval ablate` executa oito variantes sobre um snapshot SQLite do mesmo índice, sem reingerir mídia. A execução real em `dev`/Full manteve 880 vetores e fingerprint idênticos; `default_deep` reproduziu 41/41 top-10 do baseline. Faltam classes humanas anotadas nas consultas para a tabela por classe. Evidência: [`plano/progresso/2.0/evidence/UV2-107.md`](plano/progresso/2.0/evidence/UV2-107.md).
+- **Gate hermético:** `cargo xtask ci-local` passou no commit `9ea9142`; o `ci` completo mais recente continua registrado em `4d976a3`.
 
 ## Fase 0 — concluída (19/19)
 

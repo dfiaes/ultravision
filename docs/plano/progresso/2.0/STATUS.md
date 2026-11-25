@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
-> **Atualizado:** 2026-11-23
-> **HEAD:** `4d976a3` (UV2-104 + paridade app×eval) + docs
+> **Atualizado:** 2026-11-25
+> **HEAD:** `9ea9142` (UV2-107) + docs
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -9,7 +9,7 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A tecnicamente completo (paridade CPU×CUDA e app×eval com pesos reais); falta assinatura de revisor e ci no commit de fechamento; G0-B parcial (UV2-95/96/05 feitos; UV2-97/98/99 mecanismos, dados pendentes) |
+| **G0** — Verdade (G0-A + G0-B) | `EM ANDAMENTO` | [`evidence/G0.md`](evidence/G0.md) | G0-A tecnicamente completo (paridade CPU×CUDA e app×eval com pesos reais); falta assinatura de revisor e ci no commit de fechamento; G0-B parcial (UV2-95/96/05 feitos; UV2-107 medido; classes de consulta e UV2-97/98/99 ainda dependem de dados humanos) |
 | UV2-00 — Runtime único | `FEITO` | [`evidence/UV2-00.md`](evidence/UV2-00.md) | Runtime + app + paridade app×eval em fixture determinística; ONNX real/Deep fica como risco residual |
 | UV2-02 — Corrigir eval/calibrate | `FEITO` | [`evidence/UV2-02.md`](evidence/UV2-02.md) | Mesmo manager na ingestão e na consulta; strict por padrão |
 | UV2-01 — Proveniência por papel | `FEITO` | [`evidence/UV2-01.md`](evidence/UV2-01.md) | model_id de sessão + provider/dtype/mode/compact + index.* |
@@ -39,7 +39,7 @@
 | UV2-104 — Gerações de índice e reindex | `FEITO` | [`evidence/UV2-104.md`](evidence/UV2-104.md) | Schema 9 `0009`, registry/ponteiro, swap atômico com **delta replay**, manifesto verificado, CLI `index generation`, restore 10k; tombstones/reindex completo/ANN ficam como follow-ups |
 | UV2-105 — Licenças e orçamento | `FEITO` | [`evidence/UV2-105.md`](evidence/UV2-105.md) | Pesos de rosto como `LicenseRef-InsightFace-NonCommercial`, teste impede regressão; full instalado medido 2.151,98 MB, meta revista para ≤ 2,2 GB (ADR-005) com 1,8 GB como comprimido; redistribuição ainda bloqueada |
 | UV2-106 — Deep visual/temporal | `PENDENTE` | — | Condicional a UV2-107; não é pré-requisito de G2 |
-| UV2-107 — Ablações por estágio | `PENDENTE` | — | Lexical, visual, híbrido, sem personalização, agregação, Fast/Deep |
+| UV2-107 — Ablações por estágio | `PARCIAL` | [`evidence/UV2-107.md`](evidence/UV2-107.md) | `eval ablate` com oito variantes e índice congelado; 41/41 top-10 Deep idênticos ao baseline; falta classe anotada nas consultas |
 | UV2-108 — `plan-check` v2 | `FEITO` | [`evidence/UV2-108.md`](evidence/UV2-108.md) | Dependências (órfã/ciclo/FEITO×pendente), commit×HEAD, dono, artefatos únicos e ADR em evidência; 21 testes, `plan-check` verde |
 
 ## Fila de ranqueamento por evidência (WS-8, onda 2)
@@ -88,6 +88,7 @@
 - Paridade com pesos reais (`bba0e65`, `9a1f1a5`): CPU×CUDA com texto cos 0,999272 e BGE na mesma ordem (Δsigmoid máx. 0,024920); app×eval no mesmo banco retorna o mesmo top-10, com `embed_text` ONNX/CUDA não compacto.
 - UV2-104 → gerações de índice no schema 9 (`0009`): registry+ponteiro, busca só na publicada, swap atômico com **delta replay** das escritas que chegam durante o build, manifesto verificado e CLI `index generation list|publish|abandon`. Testes: 35 em `uv-db` (inclui restore 10k) e 42 em `uv-index` (build interrompido, leitores concorrentes, banco legado).
 - UV2-104 → `cargo xtask ci` verde na rodada de fechamento (delta replay + CLI): HEAD `4d976a3`.
+- UV2-107 → `eval ablate` real em dev/Full: oito variantes sobre o mesmo snapshot, 880 vetores e fingerprint inalterado; `default_deep` reproduz 41/41 top-10 do baseline. Lexical Fast nDCG 0,5017 vs default Fast 0,4611; personalização off 0,1798; Deep default 0,5301; sem agregação temporal cand@100 0,9275 vs 0,8796. A tabela por classe fica bloqueada em `unclassified`.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 
 ## O que NÃO foi provado
@@ -96,20 +97,21 @@
 - **Qrels humanos:** 757 rótulos humanos em 52 consultas, mas `adjudicated=0`, `guideline=0` e sem amostra de dupla anotação.
 - **Negativas/abstenção:** 1 negativa no test e 1 no dev, ambas `unclassified`; `neg_fpr=1,0` e nenhum limiar de abstenção calibrado.
 - **Splits/lockbox:** `validation` e detecção de vazamento existem, mas o conjunto real tem 0 consultas de validation e não há biblioteca lockbox.
-- **Paridade ONNX×CUDA formal:** as sessões commitam CUDA, mas o preload de `cudart64_13.dll` falha no log; falta o teste de paridade numérico ONNX×CUDA como critério de G0-A.
+- **Paridade ONNX×CUDA formal:** concluída em G0-A (texto cos 0,999272; BGE mesma ordem, Δsigmoid ≤ 0,024920); o aviso de preload de `cudart64_13.dll` permanece como risco residual de runtime.
 - **Cobertura Full:** caption 100%, faces 69%, OCR 29,5%, transcript 5,5%, tags 52% — executa, mas não cobre todos os elegíveis (G1).
 - **Rerank input:** 0,207 (M0) e 0,796 (Full) contra fused 0,924. O BGE não recupera o que o documento de rerank omite; a correção é UV2-90/91, não o modelo.
 - **Qualidade do candidate recall:** no Full/Deep, união 0,822 → final 0,872; falta o conjunto v2, qrels completos e o lockbox.
+- **Ablações por classe:** UV2-107 mediu as variantes, mas `queries.jsonl` não tem classe anotada; `by_class` contém somente `unclassified` e não pode decidir se visual pura/região/vídeo longo justifica UV2-106.
 - **Caminho exato:** filtro vazio desvia da matriz residente; cap de 100k e pós-filtro podem perder resultados.
 - **Gerações de índice:** o delta replay cobre escritas que chegam durante o build; **tombstones** para remoções intencionais/troca de modelo, `index reindex` com re-embedding e swap de ANN (`ann_state`) seguem pendentes.
 - **ANN/LTR:** não medidos; não são a prioridade até G0-B/G1.
-- **Licença:** `buffalo_l` está marcado como MIT no manifesto, mas os pesos são de pesquisa não comercial.
+- **Licença:** `buffalo_l`/ArcFace estão marcados como `LicenseRef-InsightFace-NonCommercial`; a redistribuição continua bloqueada até decisão de produto.
 - **Proveniência de sessão versus índice:** os vetores ainda usam namespace `embed.embeddinggemma2.*`; rename/reindex é UV2-13.
 
 ## Próximos passos (ordem)
 
-1. UV2-97/98/99 (dados): adjudicação/guideline/dupla anotação, consultas de validation/lockbox e negativas classificadas com limiar de abstenção. UV2-95/96 estão feitos.
-2. UV2-05 + paridade ONNX×CUDA: fechar G0-A. UV2-03 está feito (Deep real em Full e M0, auditável).
+1. UV2-97/98/99 + classes de UV2-107 (dados): adjudicação/guideline/dupla anotação, consultas de validation/lockbox, negativas classificadas com limiar de abstenção e classe anotada por consulta. UV2-95/96 estão feitos; UV2-107 tem harness/medição prontos.
+2. Fechar G0-A com revisor e `cargo xtask ci` no commit de fechamento; UV2-03/05 e as paridades CPU×CUDA/app×eval já estão feitos.
 3. UV2-103 (dados): 100k/500k, HEIC/12–48 MP e ingestão concorrente. UV2-100/101/102/104 estão feitos; tombstones, `index reindex` com re-embedding e ANN ficam como follow-ups.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
 5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.

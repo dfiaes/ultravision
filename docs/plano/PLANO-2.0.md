@@ -247,7 +247,7 @@ Medir e registrar, no mínimo:
 5. pós-agregação/diversidade;
 6. resultado final.
 
-Experimentos de **ranking** reutilizam o **mesmo índice congelado**. Reingerir o conjunto a cada candidato contamina a comparação com mudanças de caption/OCR/enriquecimento. Experimentos de **modelo/ingestão** criam uma geração de índice explícita (UV2-104).
+Experimentos de **ranking** reutilizam o **mesmo índice congelado**. Reingerir o conjunto a cada candidato contamina a comparação com mudanças de caption/OCR/enriquecimento. Experimentos de **modelo/ingestão** criam uma geração de índice explícita (UV2-104). O `eval ablate` (UV2-107) materializa um snapshot SQLite consistente, executa todas as variantes sobre o mesmo arquivo e exige fingerprint do conteúdo vetorial publicado idêntico antes/depois.
 
 #### 3.6.5 Negativas e abstenção
 
@@ -274,7 +274,7 @@ Cada execução gera um identificador único com:
 - origem dos qrels e cobertura de julgamento;
 - geração do índice utilizada.
 
-Artefatos de Fast, Deep e perfis diferentes **não compartilham nome**. Um resultado sem run manifest é tratado como não reproduzível.
+Artefatos de Fast, Deep e perfis diferentes **não compartilham nome**. Um resultado sem run manifest é tratado como não reproduzível. O `eval ablate` inclui commit/dirty, hashes reais de modelo/tokenizer, configuração de canais/personalização/agregação, geração publicada e fingerprint do índice; classes ausentes são reportadas como `unclassified`, nunca inferidas.
 
 ---
 
@@ -405,8 +405,10 @@ Toda tarefa tem: entrega, dependências, comando de aceite e evidência.
 | UV2-97 | Qrels auditáveis | origem, anotador, diretriz, revisão e adjudicação por rótulo; `ai_prelabel` marcado como auxiliar; `unjudged` explícito | `eval audit` rejeita gate com rótulo só de IA; amostra dupla anotada | `evidence/UV2-97.md` |
 | UV2-98 | Splits e lockbox | dev/validation/test lacrado + lockbox em biblioteca não vista; grupos de paráfrases/duplicatas; consultas naturais | nenhum vazamento entre splits; hash e data de abertura do test registrados | `evidence/UV2-98.md` |
 | UV2-99 | Negativas e abstenção | classes ausência/negação/hard negative; limiar de confiança; regra "nenhum resultado" | relatório risk–coverage; FPR só reportado com abstenção | `evidence/UV2-99.md` |
-| UV2-107 | Ablações por estágio | lexical, visual, híbrido exato, sem personalização, com agregação, Fast e Deep; mesmo índice congelado | tabela por classe mostra onde está o ganho real | `evidence/UV2-107.md` |
+| UV2-107 | Ablações por estágio | lexical, visual, híbrido exato, sem personalização, agregação temporal, Fast e Deep; mesmo índice congelado via `eval ablate` | tabela por classe mostra onde está o ganho real; classe deve ser anotada explicitamente em `queries.jsonl` | `evidence/UV2-107.md` |
 | UV2-108 | `plan-check` v2 | validar dependências, dono, ADR, HEAD × evidência e artefatos únicos | teste falha em dependência órfã e evidência de commit antigo | `evidence/UV2-108.md` |
+
+> **Estado UV2-107 (2026-11-25):** `PARCIAL`. O comando `eval ablate` e as oito variantes estão implementados e medidos em `dev`; o conjunto real não declara `class` nas consultas, então a tabela por classe contém apenas `unclassified`. Não inferir classes a partir do texto. Anotar, refreezear e repetir antes de fechar a tarefa ou decidir UV2-106.
 
 **Gate G0 — Verdade (G0-A + G0-B)**
 
@@ -681,7 +683,7 @@ uv-cli bench search --library <100k> --mode deep --p95-ms 250
 
 ### WS-9 — Deep visual/temporal (pós-G2, condicional)
 
-> **Onda:** 3, somente se as ablações (UV2-107) mostrarem que a classe visual pura, região ou vídeo longo é o gargalo. Não é pré-requisito de G2.
+> **Onda:** 3, somente se as ablações (UV2-107), com classes de consulta anotadas, mostrarem que visual pura, região ou vídeo longo é o gargalo. Não é pré-requisito de G2.
 
 | ID | Tarefa | Entrega | Aceite | Evidência |
 |---|---|---|---|---|
@@ -962,6 +964,7 @@ cargo xtask plan-check
 uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-deterministic --fail-on-ai-labels
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode fast --require-real
 uv-cli eval run --set E:\avaliacao-uv --split validation --profile full --mode deep --require-real
+uv-cli eval ablate --set E:\avaliacao-uv --library E:\avaliacao-uv\.eval\dev --split dev --profile full --require-real --out docs/plano/progresso/2.0/artifacts/UV2-107-ablation-dev-full.json
 uv-cli eval metrics --set E:\avaliacao-uv --split validation --recall-at 10,100 --mrr-at 10,100
 uv-cli eval compare --baseline baseline-g0b.json --candidate baseline-g1.json --paired --bootstrap 10000
 uv-cli eval frontier --set E:\avaliacao-uv --split validation --k 20,50,100 --report docs/benchmarks/rerank-frontier.md

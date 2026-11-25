@@ -100,3 +100,30 @@ Comando: `uv-cli eval calibrate --set E:\avaliacao-uv --split <dev|test> --out .
 > melhorias futuras e não bloqueiam o instalador. A próxima calibração usa bootstrap de IA +
 > feedback em uso; não repetir a revisão manual em massa. O F6.22.1 já remove cópias exatas do
 > `eval build`, então a próxima medição deve ser refeita.
+
+## UltraVision 2.0 — ablações por estágio (2026-11-25)
+
+Hardware: Dell G15 (Ryzen 7 5800H, 32 GB, RTX 3060 Laptop 6 GB), Windows 11, CUDA.
+Conjunto: `E:\avaliacao-uv`, split `dev`, 41 consultas, perfil Full, qrels humanos.
+Comando: `cargo run --release -p uv-cli -- eval ablate --set E:\avaliacao-uv --library E:\avaliacao-uv\.eval\dev --split dev --profile full --require-real --out ...`.
+
+| Variante | Recall@10 | nDCG@10 | MRR@10 | Success@10 | judged@10 | candidate recall@100 | p50 ms | p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `lexical_fast` | 0,4014 | 0,5017 | 0,6621 | 0,9750 | 0,4906 | 0,8155 | 7,91 | 18,02 |
+| `visual_fast` | 0,0940 | 0,1181 | 0,2434 | 0,6750 | 0,1275 | 0,8024 | 95,37 | 116,47 |
+| `hybrid_exact_fast` | 0,3649 | 0,4515 | 0,5996 | 0,9500 | 0,4375 | 0,9007 | 115,89 | 134,33 |
+| `default_fast` | 0,3760 | 0,4611 | 0,5831 | 0,9750 | 0,4550 | 0,8796 | 138,95 | 165,49 |
+| `default_no_personalization_fast` | 0,1530 | 0,1798 | 0,3093 | 0,8750 | 0,1950 | 0,8527 | 141,66 | 175,69 |
+| `default_no_aggregation_fast` | 0,3760 | 0,4611 | 0,5831 | 0,9750 | 0,4550 | 0,9275 | 139,02 | 156,10 |
+| `hybrid_exact_deep` | 0,3840 | 0,5081 | 0,7154 | 0,9750 | 0,4725 | 0,9024 | 4787,44 | 9131,94 |
+| `default_deep` | 0,4143 | 0,5301 | 0,7042 | 1,0000 | 0,5075 | 0,8719 | 9170,23 | 9779,03 |
+
+O snapshot tem geração 1, 880 vetores e fingerprint
+`1c1b163abc1166281e5cfdf3896d420a553e5b56176a3f692919bf732c70e3fb`, idêntico antes/depois.
+`default_deep` reproduziu 41/41 top-10 do baseline Deep. O DB de origem permaneceu em schema 8 e
+com o mesmo SHA-256; somente o snapshot temporário recebeu o schema 9.
+
+Leituras: lexical isolado supera o default Fast em 4,06 pp de nDCG; personalização off derruba
+28,13 pp; Deep default ganha 6,90 pp sobre Fast; agregação temporal off preserva o top-10 e eleva
+candidate recall@100 em 4,79 pp. Os tempos são sequenciais/warm, não orçamento de G2. As consultas
+não têm classe anotada (`unclassified`), portanto UV2-107 segue `PARCIAL` e não decide UV2-106.
