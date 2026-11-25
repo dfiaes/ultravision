@@ -25,6 +25,7 @@ use uv_ml::EmbeddingGemma2Embedder;
 
 use crate::normalizer::normalize_ptbr;
 use crate::parser::{DetailedQueryPlan, DeterministicQueryPlanner};
+use crate::pipeline::{SearchChannels, SearchPipelineConfig};
 
 const DEFAULT_MOMENT_WINDOW_MS: TsMs = 5_000;
 
@@ -130,6 +131,8 @@ pub struct SearchOutput {
     pub channels: ChannelStats,
     pub search_event_id: i64,
     pub trace: SearchTrace,
+    /// Effective depth after combining the request with planner hints.
+    pub effective_mode: SearchMode,
 }
 
 /// One asset above the custom-tag threshold, with the visual evidence behind its score (F3.4).
@@ -164,6 +167,7 @@ pub struct SearchOrchestrator {
     personalizer: Arc<Mutex<LinearPersonalizer>>,
     rrf_config: RrfConfig,
     diversity_config: SearchDiversityConfig,
+    pipeline_config: SearchPipelineConfig,
     moment_window_ms: TsMs,
     catalog_cache: Mutex<Option<CachedCatalog>>,
     catalog_cache_loads: AtomicUsize,
@@ -184,6 +188,7 @@ impl SearchOrchestrator {
             personalizer: Arc::new(Mutex::new(LinearPersonalizer::default())),
             rrf_config: RrfConfig::default(),
             diversity_config: SearchDiversityConfig::default(),
+            pipeline_config: SearchPipelineConfig::default(),
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
@@ -204,6 +209,7 @@ impl SearchOrchestrator {
             personalizer: Arc::new(Mutex::new(LinearPersonalizer::default())),
             rrf_config: RrfConfig::default(),
             diversity_config: SearchDiversityConfig::default(),
+            pipeline_config: SearchPipelineConfig::default(),
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
@@ -238,6 +244,18 @@ impl SearchOrchestrator {
 
     pub fn set_diversity_config(&mut self, config: SearchDiversityConfig) {
         self.diversity_config = config;
+    }
+
+    /// Explicit channel/personalization policy used by evaluation ablations (UV2-107).
+    pub fn pipeline_config(&self) -> &SearchPipelineConfig {
+        &self.pipeline_config
+    }
+
+    /// Changes the pipeline without rebuilding models or the index.
+    ///
+    /// Defaults preserve production behavior; disabled channels produce no hits at all.
+    pub fn set_pipeline_config(&mut self, config: SearchPipelineConfig) {
+        self.pipeline_config = config;
     }
 
     /// Number of times the planner catalog maps were actually reloaded (UV2-102 diagnostic).
@@ -324,53 +342,61 @@ impl SearchOrchestrator {
         let mut channel_hits: Vec<ChannelHit> = Vec::new();
         let mut stats = ChannelStats::default();
 
-        if !semantic_query.is_empty() {
+        if !semantic_query.is_empty() && self.pipeline_config.channels.any_dense() {
             let (q_bytes, q_dim, q_full_f32) = self.embedder.embed_query(semantic_query)?;
             let k_knn = (limit * 2).max(50);
 
             // 2a. kNN Visual
-            let visual_hits = self.run_knn_channel(
-                Space::Visual,
-                model_ids::EMBED_GEMMA2_VISION,
-                &q_bytes,
-                q_dim,
-                k_knn,
-                &merged_filter,
-                q_full_f32.as_deref(),
-                RrfChannel::Visual,
-            )?;
-            stats.visual_hits = visual_hits.len();
-            channel_hits.extend(visual_hits);
+            if self.pipeline_config.channels.visual {
+                let visual_hits = self.run_knn_channel(
+                    Space::Visual,
+                    model_ids::EMBED_GEMMA2_VISION,
+                    &q_bytes,
+                    q_dim,
+                    k_knn,
+                    &merged_filter,
+                    q_full_f32.as_deref(),
+                    RrfChannel::Visual,
+                )?;
+                stats.visual_hits = visual_hits.len();
+                channel_hits.extend(visual_hits);
+            }
 
             cancel.check()?;
 
             // 2b. kNN Audio
-            let audio_hits = self.run_knn_channel(
-                Space::Audio,
-                model_ids::EMBED_GEMMA2_AUDIO,
-                &q_bytes,
-                q_dim,
-                k_knn,
-                &merged_filter,
-                q_full_f32.as_deref(),
-                RrfChannel::Audio,
-            )?;
-            stats.audio_hits = audio_hits.len();
-            channel_hits.extend(audio_hits);
+            if self.pipeline_config.channels.audio {
+                let audio_hits = self.run_knn_channel(
+                    Space::Audio,
+                    model_ids::EMBED_GEMMA2_AUDIO,
+                    &q_bytes,
+                    q_dim,
+                    k_knn,
+                    &merged_filter,
+                    q_full_f32.as_deref(),
+                    RrfChannel::Audio,
+                )?;
+                stats.audio_hits = audio_hits.len();
+                channel_hits.extend(audio_hits);
+            }
+
+            cancel.check()?;
 
             // 2c. kNN Text
-            let text_hits = self.run_knn_channel(
-                Space::Text,
-                model_ids::EMBED_GEMMA2_TEXT,
-                &q_bytes,
-                q_dim,
-                k_knn,
-                &merged_filter,
-                q_full_f32.as_deref(),
-                RrfChannel::Text,
-            )?;
-            stats.text_hits = text_hits.len();
-            channel_hits.extend(text_hits);
+            if self.pipeline_config.channels.text {
+                let text_hits = self.run_knn_channel(
+                    Space::Text,
+                    model_ids::EMBED_GEMMA2_TEXT,
+                    &q_bytes,
+                    q_dim,
+                    k_knn,
+                    &merged_filter,
+                    q_full_f32.as_deref(),
+                    RrfChannel::Text,
+                )?;
+                stats.text_hits = text_hits.len();
+                channel_hits.extend(text_hits);
+            }
         }
 
         cancel.check()?;
@@ -389,8 +415,18 @@ impl SearchOrchestrator {
 
         let (fts_hits, face_hits) = self.index.with_conn(|conn| {
             let allowed_assets = load_filtered_asset_set(conn, &merged_filter)?;
-            let fts = run_fts_channels(conn, &fts_query, limit * 2, allowed_assets.as_ref())?;
-            let faces = run_face_channel(conn, &merged_filter.people, allowed_assets.as_ref())?;
+            let fts = run_fts_channels(
+                conn,
+                &fts_query,
+                limit * 2,
+                allowed_assets.as_ref(),
+                &self.pipeline_config.channels,
+            )?;
+            let faces = if self.pipeline_config.channels.face {
+                run_face_channel(conn, &merged_filter.people, allowed_assets.as_ref())?
+            } else {
+                Vec::new()
+            };
             Ok((fts, faces))
         })?;
         // `ChannelStats` has no per-source field for caption/OCR/speech yet, so `fts_hits`
@@ -401,7 +437,11 @@ impl SearchOrchestrator {
         channel_hits.extend(face_hits);
 
         // If no search terms were supplied (filter-only browsing), pull matching assets directly.
-        if channel_hits.is_empty() && has_any_filter(&merged_filter) {
+        // The fallback is lexical evidence and must not leak into visual-only ablations.
+        if channel_hits.is_empty()
+            && has_any_filter(&merged_filter)
+            && self.pipeline_config.channels.fts_lexical
+        {
             let filter_assets = self
                 .index
                 .with_conn(|conn| AssetRepo::list_filtered(conn, &merged_filter, limit, 0))?;
@@ -424,6 +464,9 @@ impl SearchOrchestrator {
 
         cancel.check()?;
 
+        // Defense in depth: a disabled channel must never create a candidate, even if a future
+        // retrieval path forgets its local guard.
+        channel_hits.retain(|hit| self.pipeline_config.channels.enables(hit.channel));
         let trace_channel_union = unique_asset_ids(channel_hits.iter().map(|hit| hit.asset_id));
 
         // 3. RRF Fusion (k = 60) + Metadata priors
@@ -449,6 +492,7 @@ impl SearchOrchestrator {
             .collect();
 
         let mut rrf_cfg = self.rrf_config.clone();
+        self.pipeline_config.apply_to_rrf(&mut rrf_cfg);
         if !merged_filter.people.is_empty() {
             // Boost composite face + scene intersection strongly when a person was requested.
             rrf_cfg.scene_intersection_boost = 0.08;
@@ -522,32 +566,50 @@ impl SearchOrchestrator {
             }
         }
 
-        // 5. Linear Personalizer reordering
-        let personalized_order: Vec<(FusedCandidate, f32)> = {
-            let personalizer = self
-                .personalizer
-                .lock()
-                .map_err(|_| UvError::Other("personalizer lock poisoned".to_owned()))?;
-            let inputs: Vec<(FusedCandidate, AssetId, f32, CandidateFeatures)> = fused
-                .drain(..)
-                .map(|cand| {
-                    let asset_id = cand.asset_id;
-                    let base =
-                        cand.rrf_score + rerank_bonuses.get(&asset_id).copied().unwrap_or(0.0);
-                    let feat = build_candidate_features(asset_id, &cand.breakdown, &asset_ctx);
-                    (cand, asset_id, base, feat)
+        // 5. Linear Personalizer reordering. The ablation switch removes both the linear model
+        // and the favorite/rating priors applied to `rrf_cfg` above.
+        let reordered_fused: Vec<FusedCandidate> = if self.pipeline_config.personalization {
+            let personalized_order: Vec<(FusedCandidate, f32)> = {
+                let personalizer = self
+                    .personalizer
+                    .lock()
+                    .map_err(|_| UvError::Other("personalizer lock poisoned".to_owned()))?;
+                let inputs: Vec<(FusedCandidate, AssetId, f32, CandidateFeatures)> = fused
+                    .drain(..)
+                    .map(|cand| {
+                        let asset_id = cand.asset_id;
+                        let base =
+                            cand.rrf_score + rerank_bonuses.get(&asset_id).copied().unwrap_or(0.0);
+                        let feat = build_candidate_features(asset_id, &cand.breakdown, &asset_ctx);
+                        (cand, asset_id, base, feat)
+                    })
+                    .collect();
+                personalizer.rerank(inputs)
+            };
+            personalized_order
+                .into_iter()
+                .map(|(mut cand, final_score)| {
+                    cand.rrf_score = final_score;
+                    cand
+                })
+                .collect()
+        } else {
+            let mut scored: Vec<(FusedCandidate, f32)> = fused
+                .into_iter()
+                .map(|mut cand| {
+                    let score =
+                        cand.rrf_score + rerank_bonuses.get(&cand.asset_id).copied().unwrap_or(0.0);
+                    cand.rrf_score = score;
+                    (cand, score)
                 })
                 .collect();
-            personalizer.rerank(inputs)
+            scored.sort_by(|(left, left_score), (right, right_score)| {
+                right_score
+                    .total_cmp(left_score)
+                    .then_with(|| left.asset_id.cmp(&right.asset_id))
+            });
+            scored.into_iter().map(|(cand, _)| cand).collect()
         };
-
-        let reordered_fused: Vec<FusedCandidate> = personalized_order
-            .into_iter()
-            .map(|(mut cand, final_score)| {
-                cand.rrf_score = final_score;
-                cand
-            })
-            .collect();
 
         // 6. Group into Moments (5s windows for video) + attach Evidence & thumbnails, then apply
         // the F6.14 diversity pass on the final order.
@@ -632,6 +694,7 @@ impl SearchOrchestrator {
                 aggregated: trace_aggregated,
                 final_results: trace_final,
             },
+            effective_mode,
         })
     }
 
@@ -1166,6 +1229,7 @@ fn run_fts_channels(
     query: &str,
     limit: usize,
     allowed: Option<&HashSet<AssetId>>,
+    channels: &SearchChannels,
 ) -> Result<Vec<ChannelHit>, UvError> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
@@ -1181,7 +1245,9 @@ fn run_fts_channels(
     };
 
     // Asset fields -> `FtsLexical` (tags, note, people, place and the explicit file-name bonus).
-    if let Some(fts_query) = scoped_fts_query(ASSET_LEXICAL_COLUMNS, query) {
+    if channels.fts_lexical
+        && let Some(fts_query) = scoped_fts_query(ASSET_LEXICAL_COLUMNS, query)
+    {
         let mut stmt = conn
             .prepare(
                 "
@@ -1229,7 +1295,9 @@ fn run_fts_channels(
     }
 
     // Verified AI caption -> `Caption`.
-    if let Some(fts_query) = scoped_fts_query("caption", query) {
+    if channels.caption
+        && let Some(fts_query) = scoped_fts_query("caption", query)
+    {
         let mut stmt = conn
             .prepare(
                 "
@@ -1280,54 +1348,58 @@ fn run_fts_channels(
     }
 
     // Spoken ASR text -> `Speech`.
-    let speech_hits = SearchRepo::search_transcript_fts(conn, query, fetch_limit)?;
-    let speech_hits: Vec<_> = speech_hits
-        .into_iter()
-        .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
-        .take(limit)
-        .collect();
-    let rare_speech = speech_hits.len() <= 5;
-    for (rank, h) in speech_hits.into_iter().enumerate() {
-        hits.push(ChannelHit {
-            channel: RrfChannel::Speech,
-            asset_id: h.asset_id,
-            scene_id: h.scene_id,
-            ts_ms: Some(h.start_ms),
-            rank,
-            raw_score: bm25_to_score(h.bm25_rank),
-            evidence: Some(Evidence::Speech {
-                segment: h.segment_id,
-                text: h.text,
-                start_ms: h.start_ms,
-                end_ms: h.end_ms,
-            }),
-            is_rare_fts_term: rare_speech,
-        });
+    if channels.speech {
+        let speech_hits = SearchRepo::search_transcript_fts(conn, query, fetch_limit)?;
+        let speech_hits: Vec<_> = speech_hits
+            .into_iter()
+            .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
+            .take(limit)
+            .collect();
+        let rare_speech = speech_hits.len() <= 5;
+        for (rank, h) in speech_hits.into_iter().enumerate() {
+            hits.push(ChannelHit {
+                channel: RrfChannel::Speech,
+                asset_id: h.asset_id,
+                scene_id: h.scene_id,
+                ts_ms: Some(h.start_ms),
+                rank,
+                raw_score: bm25_to_score(h.bm25_rank),
+                evidence: Some(Evidence::Speech {
+                    segment: h.segment_id,
+                    text: h.text,
+                    start_ms: h.start_ms,
+                    end_ms: h.end_ms,
+                }),
+                is_rare_fts_term: rare_speech,
+            });
+        }
     }
 
     // Recognized frame text -> `Ocr`.
-    let ocr_hits = SearchRepo::search_ocr_fts(conn, query, fetch_limit)?;
-    let ocr_hits: Vec<_> = ocr_hits
-        .into_iter()
-        .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
-        .take(limit)
-        .collect();
-    let rare_ocr = ocr_hits.len() <= 5;
-    for (rank, h) in ocr_hits.into_iter().enumerate() {
-        hits.push(ChannelHit {
-            channel: RrfChannel::Ocr,
-            asset_id: h.asset_id,
-            scene_id: h.scene_id,
-            ts_ms: Some(h.ts_ms),
-            rank,
-            raw_score: bm25_to_score(h.bm25_rank),
-            evidence: Some(Evidence::Ocr {
-                block: h.block_id,
-                text: h.text,
-                ts_ms: h.ts_ms,
-            }),
-            is_rare_fts_term: rare_ocr,
-        });
+    if channels.ocr {
+        let ocr_hits = SearchRepo::search_ocr_fts(conn, query, fetch_limit)?;
+        let ocr_hits: Vec<_> = ocr_hits
+            .into_iter()
+            .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
+            .take(limit)
+            .collect();
+        let rare_ocr = ocr_hits.len() <= 5;
+        for (rank, h) in ocr_hits.into_iter().enumerate() {
+            hits.push(ChannelHit {
+                channel: RrfChannel::Ocr,
+                asset_id: h.asset_id,
+                scene_id: h.scene_id,
+                ts_ms: Some(h.ts_ms),
+                rank,
+                raw_score: bm25_to_score(h.bm25_rank),
+                evidence: Some(Evidence::Ocr {
+                    block: h.block_id,
+                    text: h.text,
+                    ts_ms: h.ts_ms,
+                }),
+                is_rare_fts_term: rare_ocr,
+            });
+        }
     }
 
     Ok(hits)
@@ -1924,7 +1996,7 @@ mod tests {
 
     fn channels_for(index: &SqliteVecIndex, query: &str) -> Vec<(RrfChannel, AssetId)> {
         index
-            .with_conn(|conn| run_fts_channels(conn, query, 10, None))
+            .with_conn(|conn| run_fts_channels(conn, query, 10, None, &SearchChannels::all()))
             .unwrap()
             .into_iter()
             .map(|hit| (hit.channel, hit.asset_id))
@@ -2010,7 +2082,7 @@ mod tests {
             .with_conn(|conn| {
                 let asset = seed_test_asset(conn, "nome_que_nao_casa.jpg", None);
                 AssetRepo::set_ai_caption(conn, asset, Some("um cavalo branco na neve"))?;
-                run_fts_channels(conn, "cavalo", 10, None)
+                run_fts_channels(conn, "cavalo", 10, None, &SearchChannels::all())
             })
             .unwrap();
 
@@ -2112,7 +2184,8 @@ mod tests {
                     ids.push(seed_test_asset(conn, name, Some("termo comum")));
                 }
                 let allowed: HashSet<AssetId> = [*ids.last().unwrap()].into_iter().collect();
-                let hits = run_fts_channels(conn, "termo", 1, Some(&allowed))?;
+                let hits =
+                    run_fts_channels(conn, "termo", 1, Some(&allowed), &SearchChannels::all())?;
                 assert_eq!(hits.len(), 1, "the allowed asset must survive the limit");
                 assert_eq!(hits[0].asset_id, *ids.last().unwrap());
                 Ok(())

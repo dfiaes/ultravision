@@ -987,6 +987,19 @@ pub(crate) fn collect_ranked_queries(
     mode: SearchMode,
     cancel: &CancelToken,
 ) -> Result<Vec<EvalRankedQuery>, UvError> {
+    collect_ranked_queries_with_options(orchestrator, queries, rel_map, mode, true, false, cancel)
+}
+
+/// UV2-107 variant with explicit moment aggregation and optional effective-mode enforcement.
+pub(crate) fn collect_ranked_queries_with_options(
+    orchestrator: &SearchOrchestrator,
+    queries: &[&EvalQuery],
+    rel_map: &HashMap<AssetId, String>,
+    mode: SearchMode,
+    group_into_moments: bool,
+    enforce_mode: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<EvalRankedQuery>, UvError> {
     let mut ranked_queries = Vec::with_capacity(queries.len());
     for (position, query) in queries.iter().enumerate() {
         let started = Instant::now();
@@ -997,12 +1010,18 @@ pub(crate) fn collect_ranked_queries(
                 filters: AssetFilter::default(),
                 // Top-100 candidates measure retrieval; recall/nDCG still truncate to top-10.
                 limit: 100,
-                group_into_moments: true,
+                group_into_moments,
             },
             SearchToken((position + 1) as u64),
             cancel,
             &mut |_| {},
         )?;
+        if enforce_mode && out.effective_mode != mode {
+            return Err(invalid(format!(
+                "consulta {} pediu modo {:?}, mas o planner forçou {:?}; a ablação não mistura modos",
+                query.id, mode, out.effective_mode
+            )));
+        }
         let took_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let mut ranked = Vec::new();
@@ -2660,7 +2679,7 @@ fn rel_slash(path: &Path, base: &Path) -> String {
         .join("/")
 }
 
-fn sha256_file(path: &Path) -> Result<String, UvError> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, UvError> {
     let mut hasher = Sha256::new();
     let mut file = File::open(path)?;
     let mut buffer = [0u8; 64 * 1024];

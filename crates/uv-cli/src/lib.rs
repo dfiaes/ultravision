@@ -1,5 +1,6 @@
 //! UltraVision CLI library exposing M0 gate checks, indexing, search, benchmarks, and evaluation.
 
+pub mod ablate;
 pub mod audit;
 pub mod calibrate;
 pub mod cli;
@@ -12,6 +13,11 @@ pub mod library_ops;
 pub mod metrics;
 pub mod report;
 
+pub use ablate::{
+    AblationBaselineRef, AblationGitInfo, AblationGridConfig, AblationIndexFingerprint,
+    AblationModelEvidence, AblationModelFile, AblationModelSpec, AblationParity, AblationReport,
+    AblationRun, AblationVariantConfig, render_ablation_table, run_eval_ablate,
+};
 pub use audit::{
     EvalAuditCoverage, EvalAuditCoverageRow, EvalAuditProvenanceModes, EvalAuditReport,
     EvalAuditStage, EvalAuditStrict, EvalAuditVectors, render_eval_audit_table, run_eval_audit,
@@ -22,12 +28,12 @@ pub use calibrate::{
 pub use cli::{
     BenchCommand, BenchFilter, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs,
     Cli, CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
-    DbRestoreArgs, DuplicatesArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs, EvalCalibrateArgs,
-    EvalCommand, EvalExplainArgs, EvalFeedbackArgs, EvalFeedbackCommand, EvalFeedbackExportArgs,
-    EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs, EvalSplit, ExportJsonArgs,
-    ImportJsonArgs, IndexAction, IndexArgs, IndexGenerationAbandonArgs, IndexGenerationArgs,
-    IndexGenerationCommand, IndexGenerationListArgs, IndexGenerationPublishArgs, PeopleArgs,
-    SearchArgs, SetupArgs,
+    DbRestoreArgs, DuplicatesArgs, EvalAblateArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs,
+    EvalCalibrateArgs, EvalCommand, EvalExplainArgs, EvalFeedbackArgs, EvalFeedbackCommand,
+    EvalFeedbackExportArgs, EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs,
+    EvalSplit, ExportJsonArgs, ImportJsonArgs, IndexAction, IndexArgs, IndexGenerationAbandonArgs,
+    IndexGenerationArgs, IndexGenerationCommand, IndexGenerationListArgs,
+    IndexGenerationPublishArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,

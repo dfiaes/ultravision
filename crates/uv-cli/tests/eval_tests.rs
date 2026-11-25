@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use rusqlite::params;
 use serde_json::{Value, json};
 use uv_cli::{
-    CliProfile, CliSearchMode, EvalBuildArgs, EvalCalibrateArgs, EvalFeedbackExportArgs,
-    EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs, EvalSplit, IndexArgs,
-    ensure_photos_fixture, run_eval_build, run_eval_calibrate, run_eval_feedback_export,
-    run_eval_feedback_stats, run_eval_freeze, run_eval_set, run_index,
+    CliProfile, CliSearchMode, EvalAblateArgs, EvalBuildArgs, EvalCalibrateArgs,
+    EvalFeedbackExportArgs, EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs,
+    EvalSplit, IndexArgs, ensure_photos_fixture, run_eval_ablate, run_eval_build,
+    run_eval_calibrate, run_eval_feedback_export, run_eval_feedback_stats, run_eval_freeze,
+    run_eval_set, run_index,
 };
 use uv_db::{EvalFeedbackRepo, NewEvalFeedback};
 use uv_search::normalize_ptbr;
@@ -541,6 +542,108 @@ fn eval_freeze_and_run_need_real_labels_and_record_a_baseline() {
     })
     .unwrap();
     assert_ne!(forced.set_sha256, frozen.set_sha256);
+}
+
+#[test]
+fn eval_ablate_reuses_one_frozen_index_and_groups_explicit_query_classes() {
+    let tmp = TempDirGuard::new("ablate");
+    let library = make_library(tmp.path());
+    let set = build_set(tmp.path(), &library, "set");
+
+    let classified: Vec<String> = draft_queries(&set)
+        .iter()
+        .map(|draft| {
+            json!({
+                "id": draft["id"],
+                "query": draft["query"],
+                "lang": draft["lang"],
+                "split": draft["split"],
+                "negative": draft["negative"],
+                "class": "scene",
+            })
+            .to_string()
+        })
+        .collect();
+    fs::write(
+        set.join("queries.jsonl"),
+        format!("{}\n", classified.join("\n")),
+    )
+    .unwrap();
+    write_human_labels(&set);
+    run_eval_freeze(&EvalFreezeArgs {
+        set: set.clone(),
+        force: false,
+        accept_prelabels: false,
+        json: true,
+    })
+    .unwrap();
+
+    let baseline = run_eval_set(&EvalRunArgs {
+        set: set.clone(),
+        split: EvalSplit::Dev,
+        mode: CliSearchMode::Deep,
+        profile: EvalProfile::M0,
+        require_real: false,
+        allow_deterministic: true,
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(baseline.mode, "deep");
+
+    let out = tmp.path().join("ablation.json");
+    let report = run_eval_ablate(&EvalAblateArgs {
+        set: set.clone(),
+        library: set.join(".eval/dev"),
+        out: out.clone(),
+        split: EvalSplit::Dev,
+        profile: EvalProfile::M0,
+        require_real: false,
+        allow_deterministic: true,
+        json: true,
+    })
+    .unwrap();
+
+    assert_eq!(report.runs.len(), 8);
+    let ids: Vec<_> = report
+        .runs
+        .iter()
+        .map(|run| run.config.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "lexical_fast",
+            "visual_fast",
+            "hybrid_exact_fast",
+            "default_fast",
+            "default_no_personalization_fast",
+            "default_no_aggregation_fast",
+            "hybrid_exact_deep",
+            "default_deep",
+        ]
+    );
+    assert!(report.index_unchanged);
+    assert_eq!(report.index_before, report.index_after);
+    assert_eq!(
+        report.source_db_sha256_before,
+        report.source_db_sha256_after
+    );
+    assert!(report.class_annotation_complete);
+    assert_eq!(
+        report.class_counts.get("scene"),
+        Some(&report.query_classes.len())
+    );
+    assert!(
+        report
+            .runs
+            .iter()
+            .all(|run| run.by_class.contains_key("scene"))
+    );
+    assert!(report.acceptance_complete);
+    assert!(out.is_file());
+    assert!(out.with_extension("md").is_file());
+    let parity = report.parity.expect("Deep baseline parity");
+    assert!(parity.top10_exact_match, "{parity:?}");
 }
 
 /// Hand-written labels for the tiny fixture set: one relevant media per positive query, explicit

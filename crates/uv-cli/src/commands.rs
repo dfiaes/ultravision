@@ -28,6 +28,7 @@ use uv_ml::{
 };
 use uv_search::{SearchRuntime, SearchRuntimeOptions};
 
+use crate::ablate::{render_ablation_table, run_eval_ablate};
 use crate::audit::{render_eval_audit_table, run_eval_audit};
 use crate::calibrate::{render_calibration_table, run_eval_calibrate};
 use crate::cli::{
@@ -605,6 +606,19 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                             result.query
                         );
                     }
+                }
+            }
+            Some(EvalCommand::Ablate(ablate_args)) => {
+                let out = run_eval_ablate(&ablate_args)?;
+                if ablate_args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    print!("{}", render_ablation_table(&out));
+                    println!(
+                        "\nJSON: {}\nTabela: {}",
+                        ablate_args.out.display(),
+                        ablate_args.out.with_extension("md").display()
+                    );
                 }
             }
             Some(EvalCommand::Explain(explain_args)) => {

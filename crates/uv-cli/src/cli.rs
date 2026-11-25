@@ -408,6 +408,8 @@ pub enum EvalCommand {
     Freeze(EvalFreezeArgs),
     /// Run a frozen split through the search orchestrator and write a baseline.
     Run(EvalRunArgs),
+    /// Run stage ablations over an existing frozen index without re-ingesting media (UV2-107).
+    Ablate(EvalAblateArgs),
     /// Explain the retrieval stages and candidate recall of a sample of queries (UV2-96).
     Explain(EvalExplainArgs),
     /// Sweep RRF weights and diversity thresholds against a frozen, human-labeled set (F6.14).
@@ -530,6 +532,35 @@ pub struct EvalRunArgs {
     #[arg(long, conflicts_with = "require_real")]
     pub allow_deterministic: bool,
     /// Print the baseline as JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `uv-cli eval ablate` (UV2-107).
+#[derive(Debug, Args)]
+pub struct EvalAblateArgs {
+    /// Frozen evaluation set directory.
+    #[arg(long, value_name = "DIR")]
+    pub set: PathBuf,
+    /// Existing library directory or `library.db` to snapshot; media is never re-ingested.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// JSON report destination. A Markdown table is written next to it (`<out>.md`).
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+    /// Split to evaluate.
+    #[arg(long, value_enum, default_value_t = EvalSplit::Dev)]
+    pub split: EvalSplit,
+    /// Profile recorded for the existing index; it does not trigger ingestion.
+    #[arg(long, value_enum, default_value_t = EvalProfile::Full)]
+    pub profile: EvalProfile,
+    /// Require real ONNX weights and verify their files for the run manifest.
+    #[arg(long, conflicts_with = "allow_deterministic")]
+    pub require_real: bool,
+    /// Explicitly allow the deterministic offline fallback (tests only).
+    #[arg(long, conflicts_with = "require_real")]
+    pub allow_deterministic: bool,
+    /// Print the report as JSON instead of the Markdown table.
     #[arg(long)]
     pub json: bool,
 }
@@ -884,6 +915,54 @@ mod tests {
         assert_eq!(explain.profile, EvalProfile::Full);
         assert_eq!(explain.limit, 20);
         assert_eq!(explain.split, EvalSplit::Dev);
+    }
+
+    #[test]
+    fn eval_ablate_requires_an_existing_index_and_defaults_to_dev_full() {
+        let args = match parse(&[
+            "eval",
+            "ablate",
+            "--set",
+            "set",
+            "--library",
+            "library.db",
+            "--out",
+            "ablation.json",
+        ])
+        .expect("parse eval ablate")
+        .command
+        {
+            Command::Eval {
+                action: Some(EvalCommand::Ablate(args)),
+                ..
+            } => args,
+            other => panic!("expected `eval ablate`, got {other:?}"),
+        };
+        assert_eq!(args.set, PathBuf::from("set"));
+        assert_eq!(args.library, PathBuf::from("library.db"));
+        assert_eq!(args.out, PathBuf::from("ablation.json"));
+        assert_eq!(args.split, EvalSplit::Dev);
+        assert_eq!(args.profile, EvalProfile::Full);
+        assert!(!args.require_real);
+        assert!(!args.allow_deterministic);
+    }
+
+    #[test]
+    fn eval_ablate_rejects_require_real_with_allow_deterministic() {
+        let error = parse(&[
+            "eval",
+            "ablate",
+            "--set",
+            "set",
+            "--library",
+            "library.db",
+            "--out",
+            "ablation.json",
+            "--require-real",
+            "--allow-deterministic",
+        ])
+        .expect_err("--require-real and --allow-deterministic must conflict");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
