@@ -161,6 +161,7 @@ fn cli_subcommands_end_to_end() {
         require_real: false,
         allow_deterministic: true,
         query_cache: false,
+        query_cache_capacity: 0,
         first_card_ms: 50.0,
         filter: BenchFilter::None,
         during_ingest: None,
@@ -172,6 +173,9 @@ fn cli_subcommands_end_to_end() {
     assert_eq!(bs.queries_count, 2);
     assert_eq!(bs.warm.count, 12); // (8 - 2) * 2
     assert_eq!(bs.first_partial.count, 12);
+    let hydration = bs.hydration.expect("hydration diagnostics");
+    assert_eq!(hydration.searches, 12);
+    assert!(hydration.total_assets_avg >= hydration.partial_assets_avg);
     assert!(!bs.manifest.require_real);
     assert!(bs.manifest.deterministic_fallback_allowed);
     let cache = bs.query_cache.expect("query cache diagnostics");

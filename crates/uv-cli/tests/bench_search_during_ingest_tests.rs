@@ -104,6 +104,7 @@ fn bench_search_ingests_real_media_only_into_a_temporary_snapshot() {
         require_real: false,
         allow_deterministic: true,
         query_cache: false,
+        query_cache_capacity: 0,
         first_card_ms: 50.0,
         filter: BenchFilter::None,
         during_ingest: Some(during_media),

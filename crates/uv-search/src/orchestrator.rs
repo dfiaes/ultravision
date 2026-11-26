@@ -37,7 +37,11 @@ const DEFAULT_MOMENT_WINDOW_MS: TsMs = 5_000;
 const HYDRATION_CHUNK_SIZE: usize = 500;
 
 /// Default number of fully-ranked searches kept in the query result cache (UV2-35).
-pub const DEFAULT_QUERY_CACHE_CAPACITY: usize = 64;
+///
+/// A cycle over more distinct queries than the capacity evicts everything before the next round,
+/// so 128 covers the 100-query benchmark set with headroom while keeping the cache small (entries
+/// hold one page of moments plus the trace).
+pub const DEFAULT_QUERY_CACHE_CAPACITY: usize = 128;
 
 type EmbeddedQuery = (Vec<u8>, usize, Option<Vec<f32>>);
 type CatalogMaps = (
@@ -320,6 +324,19 @@ pub struct SearchTrace {
     pub final_results: Vec<AssetId>,
 }
 
+/// How many asset-context rows one search hydrated, split around the first partial (UV2-38b).
+///
+/// The head-first path hydrates only the RRF head before emitting `SearchPartial` and loads the
+/// remaining fused candidates afterwards for the final result. A cache hit hydrates nothing, so
+/// both counters are `0` there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HydrationStats {
+    /// Unique asset rows hydrated before the first `SearchPartial`.
+    pub partial_assets: usize,
+    /// Unique asset rows hydrated across the whole search (partial + final phases).
+    pub total_assets: usize,
+}
+
 /// Output summary of a completed search run.
 #[derive(Clone, Debug)]
 pub struct SearchOutput {
@@ -337,6 +354,8 @@ pub struct SearchOutput {
     /// first-paint latency. `None` only when the search failed before a partial could be emitted;
     /// a cached search records its own value because it replays a fresh partial event.
     pub first_partial_ms: Option<u64>,
+    /// Head-first hydration diagnostics (UV2-38b).
+    pub hydration: HydrationStats,
 }
 
 /// One asset above the custom-tag threshold, with the visual evidence behind its score (F3.4).
@@ -375,6 +394,8 @@ pub struct SearchOrchestrator {
     moment_window_ms: TsMs,
     catalog_cache: Mutex<Option<CachedCatalog>>,
     catalog_cache_loads: AtomicUsize,
+    /// Cumulative asset-context rows hydrated by searches (UV2-38b diagnostic).
+    hydration_rows_loaded: AtomicUsize,
     /// Fully-ranked searches keyed by query/plan/filters/config (UV2-35).
     ///
     /// Entries are dropped when the catalog fingerprint, published generation, `space_journal`
@@ -404,6 +425,7 @@ impl SearchOrchestrator {
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
+            hydration_rows_loaded: AtomicUsize::new(0),
             query_cache: Mutex::new(QueryResultCache::new(DEFAULT_QUERY_CACHE_CAPACITY)),
             personalization_revision: AtomicU64::new(0),
             telemetry_tx,
@@ -427,6 +449,7 @@ impl SearchOrchestrator {
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
+            hydration_rows_loaded: AtomicUsize::new(0),
             query_cache: Mutex::new(QueryResultCache::new(DEFAULT_QUERY_CACHE_CAPACITY)),
             personalization_revision: AtomicU64::new(0),
             telemetry_tx,
@@ -477,6 +500,15 @@ impl SearchOrchestrator {
     /// Number of times the planner catalog maps were actually reloaded (UV2-102 diagnostic).
     pub fn catalog_cache_loads(&self) -> usize {
         self.catalog_cache_loads.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative number of asset-context rows hydrated by searches (UV2-38b diagnostic).
+    ///
+    /// Counts unique asset ids loaded per search, so a first page that hydrates `limit` candidates
+    /// for the partial and the rest for the final result adds the full candidate count. Cache hits
+    /// hydrate nothing and therefore add `0`.
+    pub fn hydration_rows_loaded(&self) -> usize {
+        self.hydration_rows_loaded.load(Ordering::Relaxed)
     }
 
     /// Cumulative query result cache diagnostics (UV2-35).
@@ -698,6 +730,7 @@ impl SearchOrchestrator {
                 trace: cached.trace.clone(),
                 effective_mode: cached.effective_mode,
                 first_partial_ms: Some(partial_ms),
+                hydration: HydrationStats::default(),
             });
         }
 
@@ -838,27 +871,17 @@ impl SearchOrchestrator {
         channel_hits.retain(|hit| self.pipeline_config.channels.enables(hit.channel));
         let trace_channel_union = unique_asset_ids(channel_hits.iter().map(|hit| hit.asset_id));
 
-        // 3. RRF Fusion (k = 60) + Metadata priors
+        // 3. RRF Fusion (k = 60) + Metadata priors.
+        //
+        // Fusion only consumes favorite/rating, so those priors are loaded for every candidate with
+        // a narrow projection. The full asset context is hydrated head-first in step 3b (UV2-38b).
         let candidate_ids: Vec<AssetId> = {
             let set: HashSet<AssetId> = channel_hits.iter().map(|h| h.asset_id).collect();
             set.into_iter().collect()
         };
-        let asset_ctx = self
+        let meta_hints = self
             .index
-            .with_conn(|conn| load_asset_context(conn, &candidate_ids))?;
-
-        let meta_hints: HashMap<AssetId, AssetMetadataHint> = asset_ctx
-            .iter()
-            .map(|(id, ctx)| {
-                (
-                    *id,
-                    AssetMetadataHint {
-                        favorite: ctx.favorite,
-                        rating: ctx.rating,
-                    },
-                )
-            })
-            .collect();
+            .with_conn(|conn| load_asset_priors(conn, &candidate_ids))?;
 
         let mut rrf_cfg = self.rrf_config.clone();
         self.pipeline_config.apply_to_rrf(&mut rrf_cfg);
@@ -872,27 +895,58 @@ impl SearchOrchestrator {
         let mut trace_rerank_input = Vec::new();
         let mut trace_post_rerank = trace_fused.clone();
 
-        // Emit SearchPartial immediately before Deep cross-encoder reranking. The cap over-fetches
-        // when diversity is enabled so the pass can replace near-duplicates with distinct results
-        // that sit just below the requested limit.
+        // Diversity over-fetches when enabled so the pass can replace near-duplicates with distinct
+        // results sitting just below the requested limit.
         let moment_cap = if self.diversity_config.enabled {
             limit.saturating_mul(4)
         } else {
             limit
         };
-        let partial_moments = apply_diversity(
-            build_moments(
-                &fused,
-                &channel_hits,
-                &asset_ctx,
-                request.group_into_moments,
-                self.moment_window_ms,
-                moment_cap,
-            ),
-            &asset_ctx,
-            &self.diversity_config,
+
+        // 3b. Head-first partial (UV2-38b). Hydrate only the RRF head needed to paint `limit`
+        // moments, emit `SearchPartial`, then hydrate the tail for the final result. Starting at
+        // `limit` covers the common case; diversity extends the head to the `limit * 4` over-fetch
+        // only when the first page cannot fill `limit` distinct assets.
+        let mut head_len = limit.min(fused.len());
+        let mut head_ctx = self
+            .index
+            .with_conn(|conn| load_asset_context(conn, &fused_asset_ids(&fused[..head_len])))?;
+        let mut partial_moments = build_partial_moments(
+            &fused[..head_len],
+            &channel_hits,
+            &head_ctx,
+            request.group_into_moments,
+            self.moment_window_ms,
+            moment_cap,
             limit,
+            &self.diversity_config,
         );
+        if self.diversity_config.enabled && head_len < fused.len() {
+            let distinct_assets: HashSet<AssetId> =
+                partial_moments.iter().map(|moment| moment.asset).collect();
+            if distinct_assets.len() < limit {
+                let extended_len = moment_cap.min(fused.len());
+                let extra = self.index.with_conn(|conn| {
+                    load_asset_context(conn, &fused_asset_ids(&fused[head_len..extended_len]))
+                })?;
+                head_ctx.extend(extra);
+                head_len = extended_len;
+                partial_moments = build_partial_moments(
+                    &fused[..head_len],
+                    &channel_hits,
+                    &head_ctx,
+                    request.group_into_moments,
+                    self.moment_window_ms,
+                    moment_cap,
+                    limit,
+                    &self.diversity_config,
+                );
+            }
+        }
+        let partial_hydrated_assets = head_ctx.len();
+        self.hydration_rows_loaded
+            .fetch_add(partial_hydrated_assets, Ordering::Relaxed);
+
         on_event(AppEvent::SearchPartial {
             token,
             items: partial_moments.clone(),
@@ -902,6 +956,20 @@ impl SearchOrchestrator {
         let first_partial_ms = started.elapsed().as_millis() as u64;
 
         cancel.check()?;
+
+        // 3c. Hydrate the remaining fused candidates for reranking, personalization and the final
+        // aggregation. Merged with the head context this is exactly the map loaded by the previous
+        // all-at-once path, so the final result and trace are unchanged.
+        let mut asset_ctx = head_ctx;
+        if head_len < fused.len() {
+            let rest = self
+                .index
+                .with_conn(|conn| load_asset_context(conn, &fused_asset_ids(&fused[head_len..])))?;
+            self.hydration_rows_loaded
+                .fetch_add(rest.len(), Ordering::Relaxed);
+            asset_ctx.extend(rest);
+        }
+        let total_hydrated_assets = asset_ctx.len();
 
         // 4. Optional Deep mode cross-encoder Reranker on Top-50 candidates with textual evidence.
         //
@@ -1061,6 +1129,10 @@ impl SearchOrchestrator {
             trace,
             effective_mode,
             first_partial_ms: Some(first_partial_ms),
+            hydration: HydrationStats {
+                partial_assets: partial_hydrated_assets,
+                total_assets: total_hydrated_assets,
+            },
         })
     }
 
@@ -1942,6 +2014,51 @@ fn run_face_channel(
         .collect())
 }
 
+/// Loads the favorite/rating priors RRF needs, without hydrating the full asset context (UV2-38b).
+///
+/// `fuse_rrf` only reads [`AssetMetadataHint`], so the head-first path can fuse the complete
+/// candidate set with this narrow projection and defer scenes/places/thumbnails to the head and
+/// final hydration phases.
+fn load_asset_priors(
+    conn: &Connection,
+    asset_ids: &[AssetId],
+) -> Result<HashMap<AssetId, AssetMetadataHint>, UvError> {
+    let mut unique = Vec::with_capacity(asset_ids.len());
+    let mut seen = HashSet::with_capacity(asset_ids.len());
+    for &asset_id in asset_ids {
+        if seen.insert(asset_id) {
+            unique.push(asset_id);
+        }
+    }
+
+    let mut map = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(HYDRATION_CHUNK_SIZE) {
+        let placeholders = bind_placeholders(chunk.len(), 1);
+        let sql = format!("SELECT id, rating, favorite FROM assets WHERE id IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql).map_db()?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter().copied()), |row| {
+                Ok((
+                    row.get::<_, AssetId>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_db()?;
+        for row in rows {
+            let (asset_id, rating, favorite) = row.map_db()?;
+            map.insert(
+                asset_id,
+                AssetMetadataHint {
+                    favorite: favorite != 0,
+                    rating,
+                },
+            );
+        }
+    }
+    Ok(map)
+}
+
 /// Loads asset metadata, thumbnail, places and scenes for the given assets in `IN (...)` batches.
 ///
 /// Replaces the per-asset N+1 (`AssetRepo::get_by_id` plus one query each for derivatives, places
@@ -2175,6 +2292,33 @@ fn apply_diversity(
         .collect()
 }
 
+/// Builds the `SearchPartial` page from the already-hydrated RRF head (UV2-38b).
+#[allow(clippy::too_many_arguments)]
+fn build_partial_moments(
+    fused: &[FusedCandidate],
+    hits: &[ChannelHit],
+    asset_ctx: &HashMap<AssetId, AssetCtx>,
+    group_into_moments: bool,
+    window_ms: TsMs,
+    moment_cap: usize,
+    limit: usize,
+    diversity: &SearchDiversityConfig,
+) -> Vec<Moment> {
+    apply_diversity(
+        build_moments(
+            fused,
+            hits,
+            asset_ctx,
+            group_into_moments,
+            window_ms,
+            moment_cap,
+        ),
+        asset_ctx,
+        diversity,
+        limit,
+    )
+}
+
 fn build_moments(
     fused: &[FusedCandidate],
     hits: &[ChannelHit],
@@ -2364,6 +2508,10 @@ impl Drop for SearchOrchestrator {
         }
         // `telemetry_tx` is dropped after this body; the worker then leaves `recv()` and exits.
     }
+}
+
+fn fused_asset_ids(fused: &[FusedCandidate]) -> Vec<AssetId> {
+    fused.iter().map(|cand| cand.asset_id).collect()
 }
 
 fn unique_asset_ids(ids: impl IntoIterator<Item = AssetId>) -> Vec<AssetId> {

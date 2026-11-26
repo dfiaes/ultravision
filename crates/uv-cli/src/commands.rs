@@ -146,6 +146,37 @@ pub struct BenchSearchManifest {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HydrationReport {
+    pub searches: usize,
+    pub partial_assets_avg: f64,
+    pub total_assets_avg: f64,
+    pub partial_assets_max: usize,
+    pub total_assets_max: usize,
+    pub rows_loaded: usize,
+}
+
+impl HydrationReport {
+    fn from_samples(partial: &[usize], total: &[usize]) -> Self {
+        let searches = partial.len();
+        let average = |values: &[usize]| {
+            if values.is_empty() {
+                0.0
+            } else {
+                values.iter().sum::<usize>() as f64 / values.len() as f64
+            }
+        };
+        Self {
+            searches,
+            partial_assets_avg: average(partial),
+            total_assets_avg: average(total),
+            partial_assets_max: partial.iter().copied().max().unwrap_or(0),
+            total_assets_max: total.iter().copied().max().unwrap_or(0),
+            rows_loaded: total.iter().sum(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BenchSearchOut {
     pub env: BuildEnvInfo,
     pub queries_path: String,
@@ -165,6 +196,8 @@ pub struct BenchSearchOut {
     pub first_partial: LatencySummary,
     #[serde(default)]
     pub pass_first_partial_p95_le_budget: bool,
+    #[serde(default)]
+    pub hydration: Option<HydrationReport>,
     #[serde(default)]
     pub during_ingest: Option<DuringIngestReport>,
     #[serde(default)]
@@ -458,6 +491,17 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                             "FAIL"
                         }
                     );
+                    if let Some(hydration) = &out.hydration {
+                        println!(
+                            "  hydration: partial avg={:.1} max={} | total avg={:.1} max={} | rows={} over {} searches",
+                            hydration.partial_assets_avg,
+                            hydration.partial_assets_max,
+                            hydration.total_assets_avg,
+                            hydration.total_assets_max,
+                            hydration.rows_loaded,
+                            hydration.searches
+                        );
+                    }
                     if let Some(cache) = &out.query_cache {
                         println!(
                             "  query cache: hits={} misses={} insertions={} evictions={} invalidations={} capacity={}",
@@ -1464,6 +1508,10 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     )?;
     if !args.query_cache {
         runtime.orchestrator_mut().set_query_cache_capacity(0);
+    } else if args.query_cache_capacity > 0 {
+        runtime
+            .orchestrator_mut()
+            .set_query_cache_capacity(args.query_cache_capacity);
     }
     let orchestrator = runtime.orchestrator();
 
@@ -1492,6 +1540,8 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let warmup = args.warmup.min(repeat.saturating_sub(1));
     let mut warm_samples = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut first_partial_samples = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut hydration_partial_assets = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut hydration_total_assets = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut tok_id = 1000_u64;
     for rep in 0..repeat {
         if rep == warmup
@@ -1521,6 +1571,8 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
                 if let Some(first_ms) = output.first_partial_ms {
                     first_partial_samples.push(first_ms as f64);
                 }
+                hydration_partial_assets.push(output.hydration.partial_assets);
+                hydration_total_assets.push(output.hydration.total_assets);
             }
         }
     }
@@ -1528,6 +1580,8 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let cold_pass = LatencySummary::from_samples(&cold_samples);
     let warm = LatencySummary::from_samples(&warm_samples);
     let first_partial = LatencySummary::from_samples(&first_partial_samples);
+    let hydration =
+        HydrationReport::from_samples(&hydration_partial_assets, &hydration_total_assets);
     let measured_search_calls = (repeat - warmup) * queries.len();
     let mut during_ingest = None;
     if let Some(worker) = during_worker.as_ref() {
@@ -1606,6 +1660,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         warm,
         pass_first_partial_p95_le_budget: first_partial.p95_ms <= args.first_card_ms,
         first_partial,
+        hydration: Some(hydration),
         during_ingest,
         query_cache,
         manifest: BenchSearchManifest {
@@ -1847,6 +1902,7 @@ pub fn run_bench_suite(args: &BenchSuiteArgs) -> Result<M0BenchmarkSuiteReport, 
         require_real: false,
         allow_deterministic: false,
         query_cache: false,
+        query_cache_capacity: 0,
         first_card_ms: 50.0,
         filter: BenchFilter::None,
         during_ingest: None,

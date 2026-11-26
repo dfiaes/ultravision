@@ -431,6 +431,9 @@ pub struct BenchSearchArgs {
     /// Enable the per-orchestrator query cache (benchmark default is off).
     #[arg(long)]
     pub query_cache: bool,
+    /// Query-cache entry capacity; `0` keeps the orchestrator default of 128.
+    #[arg(long, default_value_t = 0, requires = "query_cache")]
+    pub query_cache_capacity: usize,
     /// Budget for the warm first-partial p95, in milliseconds.
     #[arg(long, default_value_t = 50.0)]
     pub first_card_ms: f64,
@@ -1208,6 +1211,24 @@ mod tests {
             Command::Bench {
                 action: BenchCommand::Search(args),
             } => assert!(args.query_cache),
+            other => panic!("expected `bench search`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_search_parses_query_cache_capacity() {
+        let cli = parse(&[
+            "bench",
+            "search",
+            "--query-cache",
+            "--query-cache-capacity",
+            "256",
+        ])
+        .expect("parse bench search");
+        match cli.command {
+            Command::Bench {
+                action: BenchCommand::Search(args),
+            } => assert_eq!(args.query_cache_capacity, 256),
             other => panic!("expected `bench search`, got {other:?}"),
         }
     }

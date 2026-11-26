@@ -2033,3 +2033,239 @@ fn first_partial_ms_is_recorded_and_before_finished() {
         ));
     }
 }
+
+/// Seeds `count` photos that all share one person/face confidence.
+///
+/// The face channel is not truncated by the requested limit, so this gives a deterministic
+/// candidate pool larger than the page size without needing dense vectors.
+fn seed_face_candidates(
+    count: usize,
+    volume: &str,
+    confidence: f64,
+) -> (Arc<SqliteVecIndex>, Vec<AssetId>, i64) {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let mut ids = Vec::with_capacity(count);
+    let person = index
+        .with_conn(|conn| {
+            let person = PersonFaceRepo::create_person(conn, "Ana", 1000).unwrap();
+            for idx in 0..count {
+                let asset = seed_asset(
+                    conn,
+                    volume,
+                    &format!("rosto_{idx:02}.jpg"),
+                    AssetKind::Photo,
+                    1000 + idx as i64,
+                    0,
+                    false,
+                    None,
+                );
+                PersonFaceRepo::insert_face(
+                    conn,
+                    &NewFace {
+                        asset_id: asset,
+                        scene_id: None,
+                        frame_id: None,
+                        ts_ms: None,
+                        x1: 0.1,
+                        y1: 0.1,
+                        x2: 0.5,
+                        y2: 0.5,
+                        det_confidence: Some(confidence),
+                        quality: Some(0.9),
+                        blur_score: None,
+                        pose_yaw: None,
+                        pose_pitch: None,
+                        embedding_model: model_ids::FACE_ARCFACE_R100.to_string(),
+                        person_id: Some(person),
+                        cluster_id: None,
+                        cluster_conf: None,
+                        created_at: 1000,
+                    },
+                )
+                .unwrap();
+                ids.push(asset);
+            }
+            Ok(person)
+        })
+        .unwrap();
+    (index, ids, person)
+}
+
+fn face_only_request(person: i64, limit: usize) -> SearchRequest {
+    SearchRequest {
+        query: String::new(),
+        mode: SearchMode::Fast,
+        filters: AssetFilter {
+            people: vec![person],
+            ..AssetFilter::default()
+        },
+        limit,
+        group_into_moments: true,
+    }
+}
+
+/// UV2-38b: the head-first partial is the coherent head of the final page and never exceeds the
+/// requested limit, even when the fused candidate set is much larger.
+#[test]
+fn head_first_partial_matches_final_head() {
+    let count = 60;
+    let limit = 5;
+    let (index, expected_ids, person) = seed_face_candidates(count, "vol-head-first", 0.95);
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    let mut partial_items = None;
+    let out = orchestrator
+        .search(
+            &face_only_request(person, limit),
+            SearchToken(60),
+            &CancelToken::new(),
+            &mut |event| {
+                if let AppEvent::SearchPartial { items, .. } = event {
+                    partial_items = Some(items);
+                }
+            },
+        )
+        .expect("head-first search");
+
+    let partial = partial_items.expect("SearchPartial must be emitted");
+    assert!(!partial.is_empty(), "partial must paint the first page");
+    assert!(
+        partial.len() <= limit,
+        "partial must respect the limit: got {} for limit {limit}",
+        partial.len()
+    );
+    assert_eq!(out.moments.len(), limit);
+    assert_eq!(
+        partial
+            .iter()
+            .map(|moment| moment.asset)
+            .collect::<Vec<_>>(),
+        out.moments
+            .iter()
+            .take(partial.len())
+            .map(|moment| moment.asset)
+            .collect::<Vec<_>>(),
+        "the partial must be the head of the final page in the same order"
+    );
+    assert_eq!(
+        out.moments
+            .iter()
+            .map(|moment| moment.asset)
+            .collect::<Vec<_>>(),
+        expected_ids[..limit].to_vec(),
+        "equal face confidences must keep the id-ascending order"
+    );
+}
+
+/// UV2-38b: head-first hydration must not change the final result, its scores or its trace.
+///
+/// The reference is derived in-test from the deterministic face-only candidate pool: equal
+/// confidence means the face channel ranks by `asset_id`, and RRF scores are
+/// `face_weight / (k + rank + 1)` because no other channel/boost applies.
+#[test]
+fn head_first_does_not_change_final_results() {
+    let count = 60;
+    let limit = 7;
+    let (index, expected_ids, person) = seed_face_candidates(count, "vol-head-reference", 0.95);
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let mut orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+    orchestrator.set_diversity_config(uv_index::SearchDiversityConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    let mut pipeline = *orchestrator.pipeline_config();
+    pipeline.personalization = false;
+    orchestrator.set_pipeline_config(pipeline);
+
+    let out = orchestrator
+        .search(
+            &face_only_request(person, limit),
+            SearchToken(61),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .expect("reference search");
+
+    let cfg = orchestrator.rrf_config();
+    let expected: Vec<(AssetId, f32)> = expected_ids
+        .iter()
+        .take(limit)
+        .enumerate()
+        .map(|(rank, asset)| {
+            (
+                *asset,
+                cfg.face_weight / (cfg.k.max(1.0) + (rank + 1) as f32),
+            )
+        })
+        .collect();
+
+    assert_eq!(out.moments.len(), limit);
+    for (moment, (asset, score)) in out.moments.iter().zip(&expected) {
+        assert_eq!(moment.asset, *asset, "order must follow RRF rank");
+        assert!(
+            (moment.score - score).abs() < 1e-6,
+            "score for asset {} changed: {} != {}",
+            moment.asset,
+            moment.score,
+            score
+        );
+    }
+
+    assert_eq!(out.channels.face_hits, count);
+    assert_eq!(out.channels.fts_hits, 0);
+    assert_eq!(out.channels.reranked, 0);
+    assert_eq!(out.trace.channel_union, expected_ids);
+    assert_eq!(out.trace.fused, expected_ids);
+    assert_eq!(out.trace.aggregated, expected_ids[..limit].to_vec());
+    assert_eq!(out.trace.final_results, expected_ids[..limit].to_vec());
+}
+
+/// UV2-38b: the partial hydrates only the head (`limit`), and the final result hydrates the rest.
+#[test]
+fn head_first_hydrates_fewer_rows_before_partial() {
+    let count = 60;
+    let limit = 5;
+    let (index, _ids, person) = seed_face_candidates(count, "vol-head-hydration", 0.95);
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    let mut partial_len = None;
+    let out = orchestrator
+        .search(
+            &face_only_request(person, limit),
+            SearchToken(62),
+            &CancelToken::new(),
+            &mut |event| {
+                if let AppEvent::SearchPartial { items, .. } = event {
+                    partial_len = Some(items.len());
+                }
+            },
+        )
+        .expect("head-first search");
+
+    assert_eq!(partial_len, Some(limit));
+    assert!(
+        out.hydration.partial_assets > 0,
+        "the partial must hydrate its head"
+    );
+    assert!(
+        out.hydration.partial_assets <= limit,
+        "the partial must not hydrate more than `limit` assets: {}",
+        out.hydration.partial_assets
+    );
+    assert_eq!(
+        out.hydration.total_assets, count,
+        "the final result must hydrate every fused candidate"
+    );
+    assert!(
+        out.hydration.total_assets > out.hydration.partial_assets,
+        "the tail must be hydrated after the partial: {:?}",
+        out.hydration
+    );
+    assert_eq!(
+        orchestrator.hydration_rows_loaded(),
+        out.hydration.total_assets,
+        "the cumulative diagnostic must match this single miss"
+    );
+}
