@@ -11,12 +11,27 @@
 //! dangling `building` row is retired by the next [`SqliteVecIndex::start_build`]
 //! or via [`IndexGenerationRepo::purge`] after it is retired.
 
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uv_core::{UvError, VectorItem};
 
 use crate::vec_index::SqliteVecIndex;
-use uv_db::IndexGenerationRepo;
+use uv_db::{IndexGenerationRepo, SqliteResultExt};
 
 impl SqliteVecIndex {
+    /// Runs a generation registry mutation under `BEGIN IMMEDIATE`, so lifecycle validation and
+    /// the write that depends on it cannot be separated by another connection.
+    pub(crate) fn with_immediate_transaction<R>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<R, UvError>,
+    ) -> Result<R, UvError> {
+        self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_db()?;
+            let result = f(&tx)?;
+            tx.commit().map_db()?;
+            Ok(result)
+        })
+    }
+
     /// Id of the generation search currently reads (schema 9 only).
     pub fn published_generation(&self) -> Result<i64, UvError> {
         self.with_conn(IndexGenerationRepo::published_generation)
@@ -28,8 +43,9 @@ impl SqliteVecIndex {
         &self,
         manifest_sha256: Option<&str>,
     ) -> Result<GenerationBuild<'_>, UvError> {
-        let generation =
-            self.with_conn(|conn| IndexGenerationRepo::start_build(conn, manifest_sha256))?;
+        let generation = self.with_immediate_transaction(|conn| {
+            IndexGenerationRepo::start_build(conn, manifest_sha256)
+        })?;
         Ok(GenerationBuild {
             index: self,
             generation,
@@ -53,7 +69,7 @@ impl SqliteVecIndex {
         generation: i64,
         expected_manifest_sha256: Option<&str>,
     ) -> Result<(), UvError> {
-        self.with_conn(|conn| {
+        self.with_immediate_transaction(|conn| {
             IndexGenerationRepo::publish_with_manifest(conn, generation, expected_manifest_sha256)
         })?;
         self.clear_matrix_cache()?;
@@ -84,7 +100,7 @@ impl GenerationBuild<'_> {
         items: &[(&VectorItem, Option<&[f32]>)],
     ) -> Result<Vec<i64>, UvError> {
         self.index
-            .upsert_in_generation(Some(self.generation), items)
+            .upsert_with_full_blobs_in_generation(Some(self.generation), items)
     }
 
     /// Inserts vectors without full-precision blobs into the building generation.
@@ -92,14 +108,14 @@ impl GenerationBuild<'_> {
         let paired: Vec<(&VectorItem, Option<&[f32]>)> =
             items.iter().map(|item| (item, None)).collect();
         self.index
-            .upsert_in_generation(Some(self.generation), &paired)?;
+            .upsert_with_full_blobs_in_generation(Some(self.generation), &paired)?;
         Ok(())
     }
 
     /// Records how many assets/vectors the builder intends the generation to hold. Invisible to
     /// search; [`IndexGenerationRepo::publish`] recomputes the vector count from `vec_map`.
     pub fn record_counts(&self, asset_count: i64, vector_count: i64) -> Result<(), UvError> {
-        self.index.with_conn(|conn| {
+        self.index.with_immediate_transaction(|conn| {
             IndexGenerationRepo::record_counts(conn, self.generation, asset_count, vector_count)
         })
     }
@@ -123,6 +139,6 @@ impl GenerationBuild<'_> {
     /// Retires the build on purpose without publishing. The previous generation stays published.
     pub fn abandon(self) -> Result<(), UvError> {
         self.index
-            .with_conn(|conn| IndexGenerationRepo::abandon(conn, self.generation))
+            .with_immediate_transaction(|conn| IndexGenerationRepo::abandon(conn, self.generation))
     }
 }

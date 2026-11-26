@@ -20,9 +20,11 @@ pub use repos::{
     NewFrame, NewJob, NewOcrBlock, NewPersonMerge, NewPlace, NewScene, NewSearchEvent,
     NewSearchImpression, NewTranscriptSegment, NewTranscriptWord, NewVectorEntry, OcrBlockRecord,
     OcrFtsHit, PersonFaceRepo, PersonMergeRecord, PersonMergeRepo, PersonRecord, PersonSummary,
-    SceneRecord, SceneRepo, SearchRepo, SmartFolderRecord, StageStatusRecord, StageStatusRepo,
-    StoredVectorRow, TagAlbumRepo, TagRecord, TranscriptFtsHit, TranscriptSegmentRecord,
-    VolumeRecord, VolumeRepo, append_asset_filter_clauses, sanitize_fts5_query,
+    SceneRecord, SceneRepo, SearchRepo, SmartFolderRecord, SpaceJournalEntry,
+    SpaceJournalOperation, SpaceJournalRepo, StageStatusRecord, StageStatusRepo, StoredVectorRow,
+    TagAlbumRepo, TagRecord, TranscriptFtsHit, TranscriptSegmentRecord, VectorTombstone,
+    VectorTombstoneFilter, VolumeRecord, VolumeRepo, append_asset_filter_clauses,
+    sanitize_fts5_query,
 };
 
 /// Re-exported so crates that must hold a `Connection` (ADR-0003) do not need a

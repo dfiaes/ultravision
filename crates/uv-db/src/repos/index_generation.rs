@@ -19,8 +19,8 @@
 //! `space/model_id/asset_id/ref_kind/ref_id/scene_id/frame_id/ts_ms` and with the
 //! payload (`vec_*` row and optional `vec_full_blobs` row) duplicated under a new
 //! `vec_rowid`. A re-embedded row (same identity) keeps the builder's payload.
-//! This is a complement merge, not a journal: without tombstones the swap cannot
-//! tell an intentionally dropped row from a not-yet-built one.
+//! The schema-10 `space_journal` complements this merge: an identity deleted at or
+//! after the source row's creation time is never replayed into the new generation.
 //!
 //! Older databases (before migration `0009`) have no `index_state` table nor a
 //! `vec_map.generation` column; [`generation_schema_present`] returns `false`
@@ -30,6 +30,7 @@
 //! [`publish`]: IndexGenerationRepo::publish
 
 use crate::error::{SqliteResultExt, now_unix_ms, with_savepoint};
+use crate::repos::space_journal::SpaceJournalRepo;
 use rusqlite::{Connection, OptionalExtension, params};
 use uv_core::UvError;
 
@@ -367,9 +368,22 @@ impl IndexGenerationRepo {
             }
 
             let now = now_unix_ms();
+            let live_clause = if SpaceJournalRepo::journal_schema_present(conn)? {
+                " AND NOT EXISTS (
+                     SELECT 1 FROM space_journal j
+                     WHERE j.operation = 'delete'
+                       AND j.space = m.space AND j.model_id = m.model_id
+                       AND j.asset_id = m.asset_id AND j.ref_kind = m.ref_kind
+                       AND j.ref_id IS m.ref_id AND j.scene_id IS m.scene_id
+                       AND j.frame_id IS m.frame_id AND j.ts_ms IS m.ts_ms
+                       AND j.deleted_at_ms >= m.created_at
+                   )"
+            } else {
+                ""
+            };
             let vector_count: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM vec_map WHERE generation = ?1",
+                    &format!("SELECT COUNT(*) FROM vec_map m WHERE m.generation = ?1{live_clause}"),
                     params![generation],
                     |row| row.get(0),
                 )
@@ -412,7 +426,7 @@ impl IndexGenerationRepo {
         })
     }
 
-    /// Copies into `to` every vector of `from` that has no counterpart (same
+    /// Copies into `to` every live vector of `from` that has no live counterpart (same
     /// `space/model_id/asset_id/ref_kind/ref_id/scene_id/frame_id/ts_ms`) in `to`.
     ///
     /// Runs inside the caller's publish savepoint. Payload rows are duplicated under fresh
@@ -420,6 +434,21 @@ impl IndexGenerationRepo {
     /// new `vec_map` row is stamped with `to`. Returns the number of replayed vectors.
     fn replay_delta(conn: &Connection, from: i64, to: i64) -> Result<u64, UvError> {
         let mut replayed = 0_u64;
+        let tombstone_clause = if SpaceJournalRepo::journal_schema_present(conn)? {
+            " AND NOT EXISTS (
+                  SELECT 1 FROM space_journal j
+                  WHERE j.operation = 'delete'
+                    AND j.space = {alias}.space AND j.model_id = {alias}.model_id
+                    AND j.asset_id = {alias}.asset_id AND j.ref_kind = {alias}.ref_kind
+                    AND j.ref_id IS {alias}.ref_id AND j.scene_id IS {alias}.scene_id
+                    AND j.frame_id IS {alias}.frame_id AND j.ts_ms IS {alias}.ts_ms
+                    AND j.deleted_at_ms >= {alias}.created_at
+                )"
+        } else {
+            ""
+        };
+        let source_tombstone_clause = tombstone_clause.replace("{alias}", "p");
+        let builder_tombstone_clause = tombstone_clause.replace("{alias}", "b");
         for space in ["visual", "audio", "text", "face"] {
             let table = format!("vec_{space}");
             let rows: Vec<DeltaVector> = {
@@ -441,7 +470,9 @@ impl IndexGenerationRepo {
                                AND b.scene_id IS p.scene_id
                                AND b.frame_id IS p.frame_id
                                AND b.ts_ms IS p.ts_ms
+                                {builder_tombstone_clause}
                            )
+                            {source_tombstone_clause}
                          ORDER BY p.vec_rowid"
                     ))
                     .map_db()?;

@@ -797,16 +797,11 @@ impl SearchOrchestrator {
         // The UI needs to distinguish "no visual vectors at all" (indexing/model issue) from
         // "nothing crossed the threshold" (adjustable by the user).
         let vector_count = self.index.with_conn(|conn| {
-            conn.query_row(
-                "SELECT COUNT(DISTINCT asset_id) FROM vec_map WHERE space = ?1 AND model_id = ?2",
-                params![
-                    Space::Visual.as_str(),
-                    model_ids::EMBED_GEMMA2_VISION.as_str()
-                ],
-                |row| row.get::<_, i64>(0),
+            SearchRepo::count_live_vectors(
+                conn,
+                Space::Visual,
+                model_ids::EMBED_GEMMA2_VISION.as_str(),
             )
-            .map_db()
-            .map(|count| usize::try_from(count.max(0)).unwrap_or(usize::MAX))
         })?;
         if vector_count == 0 {
             return Ok(CustomTagScore {

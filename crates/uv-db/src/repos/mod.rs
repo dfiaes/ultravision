@@ -8,6 +8,7 @@ pub mod model;
 pub mod person_face;
 pub mod person_merge;
 pub mod search;
+pub mod space_journal;
 pub mod stage;
 pub mod tag_album;
 pub mod volume;
@@ -33,6 +34,10 @@ pub use search::{
     AssetFtsHit, NewOcrBlock, NewSearchEvent, NewSearchImpression, NewTranscriptSegment,
     NewTranscriptWord, NewVectorEntry, OcrBlockRecord, OcrFtsHit, SearchRepo, StoredVectorRow,
     TranscriptFtsHit, TranscriptSegmentRecord, sanitize_fts5_query,
+};
+pub use space_journal::{
+    SpaceJournalEntry, SpaceJournalOperation, SpaceJournalRepo, VectorTombstone,
+    VectorTombstoneFilter,
 };
 pub use stage::{StageStatusRecord, StageStatusRepo};
 pub use tag_album::{AlbumRecord, NewPlace, SmartFolderRecord, TagAlbumRepo, TagRecord};

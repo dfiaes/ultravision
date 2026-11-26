@@ -3,7 +3,7 @@ use crate::matrix::{
     DEFAULT_MATRIX_BUDGET_BYTES, MatrixCache, MatrixCacheStats, VectorMatrix, decode_row_into,
     scan_top_k,
 };
-use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,8 @@ use uv_core::{
     bytes_to_i8_vec, cosine_similarity_f32, truncate_and_l2_normalize,
 };
 use uv_db::{
-    IndexGenerationRepo, SearchRepo, SqliteResultExt, now_unix_ms, open_in_memory, open_rw,
+    IndexGenerationRepo, NewVectorEntry, SearchRepo, SpaceJournalRepo, SqliteResultExt,
+    VectorTombstoneFilter, now_unix_ms, open_in_memory, open_rw,
 };
 
 /// Vector index backed by SQLite (`vec_*`, `vec_map`, and `vec_full_blobs`).
@@ -29,6 +30,15 @@ use uv_db::{
 /// keeps answering from the previous generation. A missing/`NULL` pointer is an error, never a
 /// silently half-indexed result. Pre-schema-9 databases have no generation column and keep the
 /// legacy unfiltered path.
+///
+/// # Intentional deletions (UV2-104 P0)
+///
+/// `delete_asset` and `delete_space` journal exact tombstones and remove all payload/map rows in
+/// one transaction. Matrix, row-scan, stats, catalog, and duplicate reads exclude tombstoned
+/// versions; generation replay preserves the source creation time and skips those versions too.
+/// New writes advance `created_at` to a per-identity logical version past the latest tombstone, so
+/// a delete/reinsert in one millisecond remains visible. Journal watermark changes invalidate
+/// matrices held by other connections.
 ///
 /// # Contiguous `fp16` matrices (F2.7)
 ///
@@ -59,8 +69,20 @@ use uv_db::{
 pub struct SqliteVecIndex {
     conn: Arc<Mutex<Connection>>,
     matrices: Mutex<MatrixCache>,
-    /// Published generation the resident matrices were loaded from (`None` = legacy schema).
-    matrix_generation: Mutex<Option<i64>>,
+    /// Published generation and journal watermark of the resident matrices (`None` = legacy/no
+    /// journal entries). Both stamps are captured together so cache validation cannot mix them.
+    matrix_snapshot: Mutex<MatrixSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MatrixSnapshot {
+    generation: Option<i64>,
+    journal_id: Option<i64>,
+}
+
+struct MatrixLoad {
+    matrix: VectorMatrix,
+    snapshot: MatrixSnapshot,
 }
 
 impl SqliteVecIndex {
@@ -73,7 +95,10 @@ impl SqliteVecIndex {
         Self {
             conn: Arc::new(Mutex::new(conn)),
             matrices: Mutex::new(MatrixCache::new(budget_bytes)),
-            matrix_generation: Mutex::new(None),
+            matrix_snapshot: Mutex::new(MatrixSnapshot {
+                generation: None,
+                journal_id: None,
+            }),
         }
     }
 
@@ -105,6 +130,12 @@ impl SqliteVecIndex {
             .map_err(|_| UvError::Database("SqliteVecIndex matrix cache mutex poisoned".to_owned()))
     }
 
+    fn matrix_snapshot_guard(&self) -> Result<std::sync::MutexGuard<'_, MatrixSnapshot>, UvError> {
+        self.matrix_snapshot
+            .lock()
+            .map_err(|_| UvError::Database("SqliteVecIndex snapshot mutex poisoned".to_owned()))
+    }
+
     /// Loads (or reuses) the contiguous `fp16` matrix of `space`.
     ///
     /// The matrix contains every vector of the space's **dominant** `(model_id, element_dim)`
@@ -115,47 +146,75 @@ impl SqliteVecIndex {
     /// represented at that `dim` are counted in [`VectorMatrix::skipped_rows`] and remain
     /// reachable through the row-scan fallback.
     ///
-    /// The read runs in a single read transaction on the shared connection; the connection
-    /// mutex is released before the matrix is built and the cache mutex is only taken for the
-    /// lookup and for the insertion, so a cold load never blocks other readers for long.
+    /// The rows, published generation, and journal watermark are read in one SQLite snapshot.
+    /// The connection mutex is released before the matrix is built. A cold load is inserted only
+    /// if that snapshot still matches the cache stamp; otherwise it is retried, so a concurrent
+    /// publish/delete cannot be overwritten by a late load from another connection.
     ///
-    /// A cached matrix is returned after checking the published-generation stamp (one tiny
-    /// `index_state` read); the matrix itself is not reloaded while the generation is unchanged.
-    /// Budget and eviction follow [`crate::matrix`] (LRU, [`DEFAULT_MATRIX_BUDGET_BYTES`] by
-    /// default).
+    /// A cached matrix is returned after checking both stamps in one tiny read transaction; the
+    /// matrix itself is not reloaded while they are unchanged. Budget and eviction follow
+    /// [`crate::matrix`] (LRU, [`DEFAULT_MATRIX_BUDGET_BYTES`] by default).
     pub fn load_matrix(&self, space: Space) -> Result<Arc<VectorMatrix>, UvError> {
-        self.refresh_matrix_generation()?;
-        if let Some(cached) = self.matrices()?.get(space) {
+        // Take the cache stamp before reading SQLite so another loader cannot publish a newer
+        // stamp between this validation and the cache lookup.
+        let mut snapshot = self.matrix_snapshot_guard()?;
+        let current = self.current_matrix_snapshot()?;
+        let mut cache = self.matrices()?;
+        if *snapshot != current {
+            cache.clear();
+            *snapshot = current;
+        }
+        if let Some(cached) = cache.get(space) {
             return Ok(cached);
         }
+        drop(cache);
+        drop(snapshot);
 
-        let matrix = Arc::new(self.load_matrix_from_db(space)?);
-        self.matrices()?.insert(Arc::clone(&matrix));
-        Ok(matrix)
+        let loaded = self.load_matrix_from_db(space)?;
+        self.finish_matrix_load(space, loaded)
     }
 
-    /// Drops resident matrices when the published generation changed on another connection.
-    ///
-    /// A publish through this same [`SqliteVecIndex`] already clears the cache explicitly; this
-    /// guard covers a second process/connection (for example a CLI reindex) so a resident matrix
-    /// from the retired generation is never served after the swap. On a pre-schema-9 database the
-    /// generation is `None` and nothing changes.
-    fn refresh_matrix_generation(&self) -> Result<Option<i64>, UvError> {
-        let current = {
-            let guard = self
-                .conn
-                .lock()
-                .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
-            IndexGenerationRepo::published_generation_if_supported(&guard)?
-        };
-        let mut cached = self.matrix_generation.lock().map_err(|_| {
-            UvError::Database("SqliteVecIndex generation mutex poisoned".to_owned())
-        })?;
-        if *cached != current {
-            self.matrices()?.clear();
-            *cached = current;
+    /// Inserts a decoded matrix only while its snapshot is still current. A newer resident
+    /// matrix is retained; otherwise the stale load is discarded and retried.
+    fn finish_matrix_load(
+        &self,
+        space: Space,
+        mut loaded: MatrixLoad,
+    ) -> Result<Arc<VectorMatrix>, UvError> {
+        loop {
+            let matrix = Arc::new(loaded.matrix);
+            let mut snapshot = self.matrix_snapshot_guard()?;
+            let current = self.current_matrix_snapshot()?;
+            let mut cache = self.matrices()?;
+            if *snapshot != current {
+                cache.clear();
+                *snapshot = current;
+            }
+            if loaded.snapshot == current {
+                if let Some(cached) = cache.get(space) {
+                    return Ok(cached);
+                }
+                cache.insert(Arc::clone(&matrix));
+                return Ok(matrix);
+            }
+            if let Some(cached) = cache.get(space) {
+                return Ok(cached);
+            }
+            drop(cache);
+            drop(snapshot);
+            loaded = self.load_matrix_from_db(space)?;
         }
-        Ok(current)
+    }
+
+    fn current_matrix_snapshot(&self) -> Result<MatrixSnapshot, UvError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
+        let tx = guard.unchecked_transaction().map_db()?;
+        let snapshot = matrix_snapshot(&tx)?;
+        tx.commit().map_db()?;
+        Ok(snapshot)
     }
 
     /// kNN over the contiguous `fp16` matrix of `space`: cosine similarity, linear scan,
@@ -231,7 +290,7 @@ impl SqliteVecIndex {
 
     /// Reads the dominant `(model_id, dim)` pair of the **published** generation of `space` and
     /// materializes its rows. Building/retired generations are never read.
-    fn load_matrix_from_db(&self, space: Space) -> Result<VectorMatrix, UvError> {
+    fn load_matrix_from_db(&self, space: Space) -> Result<MatrixLoad, UvError> {
         let table = vec_table(space);
         let guard = self
             .conn
@@ -239,9 +298,11 @@ impl SqliteVecIndex {
             .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
         let tx = guard.unchecked_transaction().map_db()?;
 
-        // Resolved inside the read transaction: the matrix and the generation pointer come from
-        // the same snapshot, so a concurrent publish can never produce a mixed matrix.
-        let generation = IndexGenerationRepo::published_generation_if_supported(&tx)?;
+        // Resolve the rows and both invalidation stamps from the same SQLite snapshot. The
+        // generation pointer alone is insufficient: a delete can change the journal watermark
+        // without publishing a new generation.
+        let snapshot = matrix_snapshot(&tx)?;
+        let generation = snapshot.generation;
         let mut target_sql = String::from(
             "
             SELECT m.model_id, COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) AS elem_dim
@@ -255,6 +316,9 @@ impl SqliteVecIndex {
         if let Some(generation) = generation {
             target_args.push(Value::Integer(generation));
             target_sql.push_str(&format!(" AND m.generation = ?{}", target_args.len()));
+        }
+        if let Some(predicate) = tombstone_predicate(&tx, "m")? {
+            target_sql.push_str(&format!(" AND {predicate}"));
         }
         target_sql.push_str(
             " GROUP BY m.model_id, elem_dim
@@ -272,7 +336,10 @@ impl SqliteVecIndex {
             .map_db()?;
 
         let Some((model_id, dim)) = target else {
-            return Ok(VectorMatrix::empty(space));
+            return Ok(MatrixLoad {
+                matrix: VectorMatrix::empty(space),
+                snapshot,
+            });
         };
 
         let rows: Vec<StoredMatrixRow> = {
@@ -293,6 +360,9 @@ impl SqliteVecIndex {
             if let Some(generation) = generation {
                 args.push(Value::Integer(generation));
                 sql.push_str(&format!(" AND m.generation = ?{}", args.len()));
+            }
+            if let Some(predicate) = tombstone_predicate(&tx, "m")? {
+                sql.push_str(&format!(" AND {predicate}"));
             }
             sql.push_str(" ORDER BY m.vec_rowid");
 
@@ -335,7 +405,7 @@ impl SqliteVecIndex {
 
         let mut matrix = VectorMatrix::new(space, dim, model_id, data, row_ids, asset_ids)?;
         matrix.skipped_rows = skipped_rows;
-        Ok(matrix)
+        Ok(MatrixLoad { matrix, snapshot })
     }
 
     /// Resident matrix that can answer `q` exactly, if any (never loads on demand).
@@ -347,10 +417,14 @@ impl SqliteVecIndex {
             return None;
         }
         // On error the SQL fallback runs and surfaces the same clear generation error.
-        self.refresh_matrix_generation().ok()?;
-        self.matrices()
-            .ok()?
-            .get_compatible(q.space, q.model.as_str(), q.dim)
+        let mut snapshot = self.matrix_snapshot_guard().ok()?;
+        let current = self.current_matrix_snapshot().ok()?;
+        let mut cache = self.matrices().ok()?;
+        if *snapshot != current {
+            cache.clear();
+            *snapshot = current;
+        }
+        cache.get_compatible(q.space, q.model.as_str(), q.dim)
     }
 
     /// Scores `q` against a resident matrix, mirroring the SQL path's two stages.
@@ -399,12 +473,15 @@ impl SqliteVecIndex {
         &self,
         items: &[(&VectorItem, Option<&[f32]>)],
     ) -> Result<Vec<i64>, UvError> {
-        self.upsert_in_generation(None, items)
+        self.upsert_with_full_blobs_in_generation(None, items)
     }
 
-    /// Inserts vectors tagged with `generation`; `None` resolves the published generation (or
-    /// generation 1 on a legacy database). Builder code passes the id of its `building` generation.
-    pub(crate) fn upsert_in_generation(
+    /// Inserts vectors into an explicit generation, optionally with full-precision blobs.
+    ///
+    /// `None` preserves [`SqliteVecIndex::upsert_with_full_blobs`]: rows go to the currently
+    /// published generation (generation 1 on a legacy database). `Some(id)` requires an existing
+    /// `building` generation and leaves the resident search matrices untouched.
+    pub fn upsert_with_full_blobs_in_generation(
         &self,
         generation: Option<i64>,
         items: &[(&VectorItem, Option<&[f32]>)],
@@ -427,12 +504,16 @@ impl SqliteVecIndex {
             }
         }
 
-        let mut guard = self
+        let guard = self
             .conn
             .lock()
             .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
 
-        let has_generations = IndexGenerationRepo::generation_schema_present(&guard)?;
+        // Resolve and validate the target only after acquiring SQLite's write lock. A deferred
+        // transaction would allow a concurrent publish/abandon between validation and insert.
+        let tx = rusqlite::Transaction::new_unchecked(&guard, TransactionBehavior::Immediate)
+            .map_db()?;
+        let has_generations = IndexGenerationRepo::generation_schema_present(&tx)?;
         let (generation, published_write) = match (generation, has_generations) {
             (Some(_), false) => {
                 return Err(UvError::Database(
@@ -441,91 +522,39 @@ impl SqliteVecIndex {
                 ));
             }
             (Some(generation), true) => {
-                IndexGenerationRepo::ensure_building(&guard, generation)?;
+                IndexGenerationRepo::ensure_building(&tx, generation)?;
                 (Some(generation), false)
             }
             (None, true) => (
-                Some(IndexGenerationRepo::current_write_generation(&guard)?),
+                Some(IndexGenerationRepo::current_write_generation(&tx)?),
                 true,
             ),
             (None, false) => (None, true),
         };
 
-        let tx = guard.transaction().map_db()?;
-        let now = now_unix_ms();
         let mut rowids = Vec::with_capacity(items.len());
 
         for (item, full_opt) in items {
-            let table = vec_table(item.space);
-            let insert_vec_sql = format!("INSERT INTO {table} (embedding) VALUES (?1)");
-            tx.execute(&insert_vec_sql, params![item.data]).map_db()?;
-            let vec_rowid = tx.last_insert_rowid();
-
-            if let Some(generation) = generation {
-                tx.execute(
-                    "
-                    INSERT INTO vec_map (
-                      space, vec_rowid, ref_kind, ref_id, asset_id, scene_id, frame_id, ts_ms, model_id, dim, created_at, generation
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                    ",
-                    params![
-                        item.space.as_str(),
-                        vec_rowid,
-                        item.ref_kind.as_str(),
-                        item.ref_id,
-                        item.asset,
-                        item.scene,
-                        item.frame,
-                        item.ts_ms,
-                        item.model.as_str(),
-                        item.dim as i64,
-                        now,
-                        generation,
-                    ],
-                )
-                .map_db()?;
-            } else {
-                tx.execute(
-                    "
-                    INSERT INTO vec_map (
-                      space, vec_rowid, ref_kind, ref_id, asset_id, scene_id, frame_id, ts_ms, model_id, dim, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                    ",
-                    params![
-                        item.space.as_str(),
-                        vec_rowid,
-                        item.ref_kind.as_str(),
-                        item.ref_id,
-                        item.asset,
-                        item.scene,
-                        item.frame,
-                        item.ts_ms,
-                        item.model.as_str(),
-                        item.dim as i64,
-                        now,
-                    ],
-                )
-                .map_db()?;
-            }
-
-            if let Some(full_f32) = full_opt {
-                let encoded = encode_f16_slice(full_f32);
-                tx.execute(
-                    "
-                    INSERT INTO vec_full_blobs (space, vec_rowid, asset_id, model_id, embedding_f16)
-                    VALUES (?1, ?2, ?3, ?4, ?5)
-                    ",
-                    params![
-                        item.space.as_str(),
-                        vec_rowid,
-                        item.asset,
-                        item.model.as_str(),
-                        encoded,
-                    ],
-                )
-                .map_db()?;
-            }
-
+            let dim = i32::try_from(item.dim).map_err(|_| {
+                UvError::InvalidInput("vector dim exceeds the database i32 range".to_owned())
+            })?;
+            let entry = NewVectorEntry {
+                space: item.space,
+                embedding: item.data.clone(),
+                ref_kind: item.ref_kind,
+                ref_id: item.ref_id,
+                asset_id: item.asset,
+                scene_id: item.scene,
+                frame_id: item.frame,
+                ts_ms: item.ts_ms,
+                model_id: item.model.as_str().to_owned(),
+                dim,
+                created_at: now_unix_ms(),
+                full_blob_f16: full_opt.map(encode_f16_slice),
+            };
+            // The repository owns the shared monotonic-version semantics used by direct catalog
+            // writes too. This immediate transaction protects its generation validation/insert.
+            let vec_rowid = SearchRepo::insert_vector_in_generation(&tx, &entry, generation)?;
             rowids.push(vec_rowid);
         }
 
@@ -543,6 +572,21 @@ impl SqliteVecIndex {
         }
 
         Ok(rowids)
+    }
+
+    /// Generation-targeted wrapper without full-precision blobs.
+    ///
+    /// `None` has the same semantics as [`SqliteVecIndex::upsert`]; `Some(id)` writes only to an
+    /// existing `building` generation.
+    pub fn upsert_in_generation(
+        &self,
+        generation: Option<i64>,
+        items: &[VectorItem],
+    ) -> Result<(), UvError> {
+        let paired: Vec<(&VectorItem, Option<&[f32]>)> =
+            items.iter().map(|item| (item, None)).collect();
+        self.upsert_with_full_blobs_in_generation(generation, &paired)?;
+        Ok(())
     }
 
     /// Executes kNN search with an optional full-precision query vector (e.g. `768d` `f32`) for
@@ -685,42 +729,16 @@ impl VectorIndex for SqliteVecIndex {
     }
 
     fn delete_asset(&self, asset: AssetId) -> Result<(), UvError> {
-        let mut guard = self
+        let guard = self
             .conn
             .lock()
             .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
-        let tx = guard.transaction().map_db()?;
-
-        let mut stmt = tx
-            .prepare("SELECT space, vec_rowid FROM vec_map WHERE asset_id = ?1")
+        let tx = rusqlite::Transaction::new_unchecked(&guard, TransactionBehavior::Immediate)
             .map_db()?;
-        let rows: Vec<(String, i64)> = stmt
-            .query_map(params![asset], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_db()?
-            .collect::<Result<Vec<_>, _>>()
-            .map_db()?;
-        drop(stmt);
-
-        for (space_s, rowid) in rows {
-            let table = match space_s.as_str() {
-                "visual" => "vec_visual",
-                "audio" => "vec_audio",
-                "text" => "vec_text",
-                "face" => "vec_face",
-                _ => continue,
-            };
-            let del_sql = format!("DELETE FROM {table} WHERE rowid = ?1");
-            tx.execute(&del_sql, params![rowid]).map_db()?;
-        }
-
-        tx.execute(
-            "DELETE FROM vec_full_blobs WHERE asset_id = ?1",
-            params![asset],
-        )
-        .map_db()?;
-        tx.execute("DELETE FROM vec_map WHERE asset_id = ?1", params![asset])
-            .map_db()?;
-
+        let filter = VectorTombstoneFilter::asset(asset);
+        let deleted_at =
+            vector_deletion_timestamp(&tx, "asset_id = ?1", vec![Value::Integer(asset)])?;
+        SpaceJournalRepo::delete_vectors(&tx, &filter, deleted_at)?;
         tx.commit().map_db()?;
         drop(guard);
         self.clear_matrix_cache()?;
@@ -732,7 +750,19 @@ impl VectorIndex for SqliteVecIndex {
             .conn
             .lock()
             .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
-        SearchRepo::delete_vectors_for_space(&guard, space, model.as_str())?;
+        let tx = rusqlite::Transaction::new_unchecked(&guard, TransactionBehavior::Immediate)
+            .map_db()?;
+        let filter = VectorTombstoneFilter::space_model(space, model.as_str());
+        let deleted_at = vector_deletion_timestamp(
+            &tx,
+            "space = ?1 AND model_id = ?2",
+            vec![
+                Value::Text(space.as_str().to_owned()),
+                Value::Text(model.as_str().to_owned()),
+            ],
+        )?;
+        SpaceJournalRepo::delete_vectors(&tx, &filter, deleted_at)?;
+        tx.commit().map_db()?;
         drop(guard);
         self.invalidate_matrix(space)?;
         Ok(())
@@ -748,17 +778,22 @@ impl VectorIndex for SqliteVecIndex {
         let count_space = |space: Space| -> Result<i64, UvError> {
             let table = vec_table(space);
             match generation {
-                Some(generation) => guard
-                    .query_row(
-                        &format!(
-                            "SELECT COUNT(*) FROM {table} v
-                             JOIN vec_map m ON m.space = ?1 AND m.vec_rowid = v.rowid
-                             WHERE m.generation = ?2"
-                        ),
-                        params![space.as_str(), generation],
-                        |r| r.get(0),
-                    )
-                    .map_db(),
+                Some(generation) => {
+                    let live = tombstone_predicate(&guard, "m")?
+                        .map(|predicate| format!(" AND {predicate}"))
+                        .unwrap_or_default();
+                    guard
+                        .query_row(
+                            &format!(
+                                "SELECT COUNT(*) FROM {table} v
+                                 JOIN vec_map m ON m.space = ?1 AND m.vec_rowid = v.rowid
+                                 WHERE m.generation = ?2{live}"
+                            ),
+                            params![space.as_str(), generation],
+                            |r| r.get(0),
+                        )
+                        .map_db()
+                }
                 None => guard
                     .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                     .map_db(),
@@ -771,30 +806,37 @@ impl VectorIndex for SqliteVecIndex {
         let face_count = count_space(Space::Face)?;
 
         let vec_bytes: i64 = match generation {
-            Some(generation) => guard
-                .query_row(
-                    "
+            Some(generation) => {
+                let live = tombstone_predicate(&guard, "m")?
+                    .map(|predicate| format!(" AND {predicate}"))
+                    .unwrap_or_default();
+                guard
+                    .query_row(
+                        &format!(
+                            "
                     SELECT
                       COALESCE((SELECT SUM(LENGTH(v.embedding)) FROM vec_visual v
                                 JOIN vec_map m ON m.space = 'visual' AND m.vec_rowid = v.rowid
-                                WHERE m.generation = ?1), 0) +
+                                WHERE m.generation = ?1{live}), 0) +
                       COALESCE((SELECT SUM(LENGTH(v.embedding)) FROM vec_audio v
                                 JOIN vec_map m ON m.space = 'audio' AND m.vec_rowid = v.rowid
-                                WHERE m.generation = ?1), 0) +
+                                WHERE m.generation = ?1{live}), 0) +
                       COALESCE((SELECT SUM(LENGTH(v.embedding)) FROM vec_text v
                                 JOIN vec_map m ON m.space = 'text' AND m.vec_rowid = v.rowid
-                                WHERE m.generation = ?1), 0) +
+                                WHERE m.generation = ?1{live}), 0) +
                       COALESCE((SELECT SUM(LENGTH(v.embedding)) FROM vec_face v
                                 JOIN vec_map m ON m.space = 'face' AND m.vec_rowid = v.rowid
-                                WHERE m.generation = ?1), 0) +
+                                WHERE m.generation = ?1{live}), 0) +
                       COALESCE((SELECT SUM(LENGTH(f.embedding_f16)) FROM vec_full_blobs f
                                 JOIN vec_map m ON m.space = f.space AND m.vec_rowid = f.vec_rowid
-                                WHERE m.generation = ?1), 0)
-                    ",
-                    params![generation],
-                    |r| r.get(0),
-                )
-                .map_db()?,
+                                WHERE m.generation = ?1{live}), 0)
+                    "
+                        ),
+                        params![generation],
+                        |r| r.get(0),
+                    )
+                    .map_db()?
+            }
             None => guard
                 .query_row(
                     "
@@ -830,6 +872,32 @@ fn vec_table(space: Space) -> &'static str {
     }
 }
 
+/// Reads both matrix invalidation stamps from one caller-owned SQLite snapshot.
+fn matrix_snapshot(conn: &Connection) -> Result<MatrixSnapshot, UvError> {
+    Ok(MatrixSnapshot {
+        generation: IndexGenerationRepo::published_generation_if_supported(conn)?,
+        journal_id: SpaceJournalRepo::latest_id_if_supported(conn)?,
+    })
+}
+
+/// SQL predicate shared by matrix and row-scan reads. `alias` is an internal SQL table alias.
+fn tombstone_predicate(conn: &Connection, alias: &str) -> Result<Option<String>, UvError> {
+    if !SpaceJournalRepo::journal_schema_present(conn)? {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "NOT EXISTS (
+           SELECT 1 FROM space_journal j
+           WHERE j.operation = 'delete'
+             AND j.space = {alias}.space AND j.model_id = {alias}.model_id
+             AND j.asset_id = {alias}.asset_id AND j.ref_kind = {alias}.ref_kind
+             AND j.ref_id IS {alias}.ref_id AND j.scene_id IS {alias}.scene_id
+             AND j.frame_id IS {alias}.frame_id AND j.ts_ms IS {alias}.ts_ms
+             AND j.deleted_at_ms >= {alias}.created_at
+         )"
+    )))
+}
+
 /// One `vec_map` row plus its raw `vec_full_blobs` payload, as read by `load_matrix_from_db`.
 struct StoredMatrixRow {
     vec_rowid: i64,
@@ -837,6 +905,24 @@ struct StoredMatrixRow {
     dim: i64,
     embedding: Vec<u8>,
     full_blob: Option<Vec<u8>>,
+}
+
+/// Captures a deletion time after the write lock is held and raises it to the newest creation in
+/// the deletion scope when logical versions have advanced beyond the wall clock.
+fn vector_deletion_timestamp(
+    conn: &Connection,
+    scope: &str,
+    args: Vec<Value>,
+) -> Result<i64, UvError> {
+    let latest_created: Option<i64> = conn
+        .query_row(
+            &format!("SELECT MAX(created_at) FROM vec_map WHERE {scope}"),
+            rusqlite::params_from_iter(args),
+            |row| row.get(0),
+        )
+        .map_db()?;
+    let now = now_unix_ms();
+    Ok(latest_created.map_or(now, |created| now.max(created)))
 }
 
 fn validate_vector_item(item: &VectorItem) -> Result<(), UvError> {
@@ -953,6 +1039,9 @@ fn load_filtered_candidates(
         args.push(Value::Integer(generation));
         clauses.push(format!("m.generation = ?{}", args.len()));
     }
+    if let Some(predicate) = tombstone_predicate(conn, "m")? {
+        clauses.push(predicate);
+    }
 
     let needs_asset_join = q.filter.is_some();
     if let Some(filter) = q.filter {
@@ -1046,4 +1135,86 @@ fn cosine_similarity_i8(a: &[i8], b: &[i8]) -> f32 {
         return 0.0;
     }
     ((dot as f64) / denom).clamp(-1.0, 1.0) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use uv_core::{RefKind, i8_slice_to_bytes, model_ids};
+
+    struct TempDb(PathBuf);
+
+    impl TempDb {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("uv_matrix_race_{name}_{nanos}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.join("library.db"))
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn stale_matrix_load_cannot_overwrite_a_newer_journal_snapshot() {
+        let tmp = TempDb::new("journal");
+        let writer = SqliteVecIndex::open(&tmp.0).unwrap();
+        writer
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO volumes (id, label, kind) VALUES ('v1', 'Test', 'fixed')",
+                    [],
+                )
+                .map_db()?;
+                conn.execute(
+                    "INSERT INTO assets
+                       (id, volume_id, rel_path, file_name, kind, size_bytes, mtime_ns, status,
+                        created_at, updated_at)
+                     VALUES (1, 'v1', 'a.jpg', 'a.jpg', 'photo', 1, 1, 'ready', 1, 1)",
+                    [],
+                )
+                .map_db()?;
+                Ok(())
+            })
+            .unwrap();
+        writer
+            .upsert(&[VectorItem {
+                space: Space::Visual,
+                model: model_ids::EMBED_GEMMA2_VISION,
+                dim: 4,
+                data: i8_slice_to_bytes(&[127, 0, 0, 0]),
+                ref_kind: RefKind::Photo,
+                ref_id: Some(1),
+                asset: 1,
+                scene: None,
+                frame: None,
+                ts_ms: None,
+            }])
+            .unwrap();
+
+        let reader = SqliteVecIndex::new(uv_db::open_ro(&tmp.0).unwrap());
+        let stale = reader.load_matrix_from_db(Space::Visual).unwrap();
+        assert_eq!(stale.matrix.rows(), 1);
+
+        // Deterministic interleaving: the decode above has snapshot A; another connection then
+        // deletes and this reader caches snapshot B before snapshot A attempts insertion.
+        writer.delete_asset(1).unwrap();
+        let newer = reader.load_matrix(Space::Visual).unwrap();
+        assert_eq!(newer.rows(), 0);
+        assert_ne!(stale.snapshot, reader.current_matrix_snapshot().unwrap());
+
+        let retained = reader.finish_matrix_load(Space::Visual, stale).unwrap();
+        assert!(Arc::ptr_eq(&newer, &retained));
+        assert_eq!(retained.rows(), 0);
+        assert_eq!(reader.matrix_cache_stats().unwrap().loads, 1);
+    }
 }

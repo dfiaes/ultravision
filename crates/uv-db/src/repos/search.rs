@@ -1,7 +1,8 @@
-use crate::error::{OptionalExt, SqliteResultExt, with_savepoint};
+use crate::error::{OptionalExt, SqliteResultExt, now_unix_ms, with_savepoint};
 use crate::repos::asset::vec_table_name;
 use crate::repos::index_generation::IndexGenerationRepo;
-use rusqlite::{Connection, params, types::Value};
+use crate::repos::space_journal::{SpaceJournalOperation, SpaceJournalRepo, VectorTombstone};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params, types::Value};
 use uv_core::{
     AssetId, FrameId, OcrBlockId, RefKind, SceneId, SearchMode, SegmentId, Space, TsMs, UvError,
 };
@@ -556,12 +557,27 @@ impl SearchRepo {
         Ok(rows)
     }
 
-    /// Inserts a vector into `vec_<space>`, `vec_map`, and optionally `vec_full_blobs` in one savepoint.
+    /// Inserts a vector into `vec_<space>`, `vec_map`, and optionally `vec_full_blobs` atomically.
     ///
-    /// When the database carries schema 9 (`vec_map.generation`), the row is tagged with the
-    /// currently published generation, so incremental ingest stays visible to search. A
-    /// pre-schema-9 database keeps the legacy `INSERT` without the column.
+    /// In autocommit mode, an immediate transaction covers generation resolution and the write, so
+    /// a concurrent publish cannot retire the selected generation between those steps. Inside an
+    /// existing transaction, both steps join that transaction; its caller then owns the write lock
+    /// and generation lifecycle. When the database carries schema 9 (`vec_map.generation`), the row
+    /// is tagged with the currently published generation. A pre-schema-9 database keeps the legacy
+    /// `INSERT` without the column.
     pub fn insert_vector(conn: &Connection, entry: &NewVectorEntry) -> Result<i64, UvError> {
+        if conn.is_autocommit() {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_db()?;
+            let generation = if IndexGenerationRepo::generation_schema_present(&tx)? {
+                Some(IndexGenerationRepo::current_write_generation(&tx)?)
+            } else {
+                None
+            };
+            let vec_rowid = Self::insert_vector_in_generation(&tx, entry, generation)?;
+            tx.commit().map_db()?;
+            return Ok(vec_rowid);
+        }
+
         let generation = if IndexGenerationRepo::generation_schema_present(conn)? {
             Some(IndexGenerationRepo::current_write_generation(conn)?)
         } else {
@@ -572,14 +588,20 @@ impl SearchRepo {
 
     /// Inserts a vector explicitly tagged with `generation` (`None` = legacy schema).
     ///
-    /// Builder code passes the `building` generation it is filling; regular callers go through
-    /// [`SearchRepo::insert_vector`]. The caller is responsible for the generation lifecycle.
+    /// Builder code passes the `building` generation it is filling. The caller owns generation
+    /// resolution/lifecycle and must prevent a concurrent publish from retiring `generation` before
+    /// this insert commits; regular callers should use [`SearchRepo::insert_vector`], which acquires
+    /// the required immediate transaction. This method only protects its own writes with a savepoint.
+    ///
+    /// `created_at` is treated as a logical version and advanced past any previous vector or
+    /// tombstone for the same identity. The adjusted value is persisted in `vec_map`.
     pub fn insert_vector_in_generation(
         conn: &Connection,
         entry: &NewVectorEntry,
         generation: Option<i64>,
     ) -> Result<i64, UvError> {
         with_savepoint(conn, "vec_insert", || {
+            let created_at = monotonic_created_at(conn, entry)?;
             let table = vec_table_name(entry.space);
             let insert_sql = format!("INSERT INTO {table} (embedding) VALUES (?1)");
             conn.execute(&insert_sql, params![entry.embedding])
@@ -604,7 +626,7 @@ impl SearchRepo {
                         entry.ts_ms,
                         entry.model_id,
                         entry.dim,
-                        entry.created_at,
+                        created_at,
                         generation,
                     ],
                 )
@@ -627,7 +649,7 @@ impl SearchRepo {
                         entry.ts_ms,
                         entry.model_id,
                         entry.dim,
-                        entry.created_at,
+                        created_at,
                     ],
                 )
                 .map_db()?;
@@ -686,6 +708,19 @@ impl SearchRepo {
             args.push(Value::Integer(generation));
             sql.push_str(&format!(" AND m.generation = ?{}", args.len()));
         }
+        if SpaceJournalRepo::journal_schema_present(conn)? {
+            sql.push_str(
+                " AND NOT EXISTS (
+                     SELECT 1 FROM space_journal j
+                     WHERE j.operation = 'delete'
+                       AND j.space = m.space AND j.model_id = m.model_id
+                       AND j.asset_id = m.asset_id AND j.ref_kind = m.ref_kind
+                       AND j.ref_id IS m.ref_id AND j.scene_id IS m.scene_id
+                       AND j.frame_id IS m.frame_id AND j.ts_ms IS m.ts_ms
+                       AND j.deleted_at_ms >= m.created_at
+                   )",
+            );
+        }
         let mut stmt = conn.prepare(&sql).map_db()?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(args), |r| {
@@ -709,6 +744,50 @@ impl SearchRepo {
         Ok(rows)
     }
 
+    /// Counts distinct assets with at least one live vector for one `(space, model_id)` pair.
+    ///
+    /// Only the published generation is visible; pre-schema-9 databases treat every row as the
+    /// implicit legacy generation. Tombstones use the same version-aware predicate as
+    /// [`SearchRepo::load_vectors`].
+    pub fn count_live_vectors(
+        conn: &Connection,
+        space: Space,
+        model_id: &str,
+    ) -> Result<usize, UvError> {
+        let generation = IndexGenerationRepo::published_generation_if_supported(conn)?;
+        let mut args: Vec<Value> = vec![
+            Value::Text(space.as_str().to_owned()),
+            Value::Text(model_id.to_owned()),
+        ];
+        let mut sql = "SELECT COUNT(DISTINCT m.asset_id)
+             FROM vec_map m
+             WHERE m.space = ?1 AND m.model_id = ?2"
+            .to_owned();
+        if let Some(generation) = generation {
+            args.push(Value::Integer(generation));
+            sql.push_str(&format!(" AND m.generation = ?{}", args.len()));
+        }
+        if SpaceJournalRepo::journal_schema_present(conn)? {
+            sql.push_str(
+                " AND NOT EXISTS (
+                     SELECT 1 FROM space_journal j
+                     WHERE j.operation = 'delete'
+                       AND j.space = m.space AND j.model_id = m.model_id
+                       AND j.asset_id = m.asset_id AND j.ref_kind = m.ref_kind
+                       AND j.ref_id IS m.ref_id AND j.scene_id IS m.scene_id
+                       AND j.frame_id IS m.frame_id AND j.ts_ms IS m.ts_ms
+                       AND j.deleted_at_ms >= m.created_at
+                   )",
+            );
+        }
+        let count: i64 = conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |row| row.get(0))
+            .map_db()?;
+        usize::try_from(count).map_err(|_| {
+            UvError::Database("live vector asset count exceeds the supported range".to_owned())
+        })
+    }
+
     /// Point-lookup of the full 768d `fp16` blob for exact Matryoshka top-K re-ranking.
     pub fn get_full_blob(
         conn: &Connection,
@@ -725,58 +804,73 @@ impl SearchRepo {
     }
 
     /// Deletes every vector of one space that belongs to `asset_id` (catalog re-sync).
+    ///
+    /// In autocommit mode, an immediate transaction covers scope selection, journaling, and
+    /// deletion. Inside an existing transaction, the work joins it directly. Each tombstone is
+    /// stamped at or after that row's logical creation version, even when it is ahead of the wall
+    /// clock.
     pub fn delete_vectors_for_asset(
         conn: &Connection,
         asset_id: AssetId,
         space: Space,
     ) -> Result<usize, UvError> {
-        with_savepoint(conn, "vec_delete_asset", || {
-            let table = vec_table_name(space);
-            let del_vec_sql = format!(
-                "DELETE FROM {table} WHERE rowid IN (SELECT vec_rowid FROM vec_map WHERE space = ?1 AND asset_id = ?2)"
-            );
-            let removed = conn
-                .execute(&del_vec_sql, params![space.as_str(), asset_id])
-                .map_db()?;
-            conn.execute(
-                "DELETE FROM vec_full_blobs WHERE space = ?1 AND asset_id = ?2",
-                params![space.as_str(), asset_id],
-            )
-            .map_db()?;
-            conn.execute(
-                "DELETE FROM vec_map WHERE space = ?1 AND asset_id = ?2",
-                params![space.as_str(), asset_id],
-            )
-            .map_db()?;
-            Ok(removed)
-        })
+        if conn.is_autocommit() {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_db()?;
+            let removed = delete_vectors_with_logical_time(
+                &tx,
+                "m.space = ?1 AND m.asset_id = ?2",
+                vec![
+                    Value::Text(space.as_str().to_owned()),
+                    Value::Integer(asset_id),
+                ],
+                "f.space = ?1 AND f.asset_id = ?2",
+            )?;
+            tx.commit().map_db()?;
+            return Ok(removed);
+        }
+        delete_vectors_with_logical_time(
+            conn,
+            "m.space = ?1 AND m.asset_id = ?2",
+            vec![
+                Value::Text(space.as_str().to_owned()),
+                Value::Integer(asset_id),
+            ],
+            "f.space = ?1 AND f.asset_id = ?2",
+        )
     }
 
+    /// Deletes every vector in one `(space, model_id)` scope with per-row logical timestamps.
+    ///
+    /// Only autocommit callers acquire a new immediate transaction; callers inside an existing
+    /// transaction join it directly and retain ownership of its lock and commit/rollback.
     pub fn delete_vectors_for_space(
         conn: &Connection,
         space: Space,
         model_id: &str,
     ) -> Result<usize, UvError> {
-        with_savepoint(conn, "vec_delete_space", || {
-            let table = vec_table_name(space);
-            let del_vec_sql = format!(
-                "DELETE FROM {table} WHERE rowid IN (SELECT vec_rowid FROM vec_map WHERE space = ?1 AND model_id = ?2)"
-            );
-            let removed = conn
-                .execute(&del_vec_sql, params![space.as_str(), model_id])
-                .map_db()?;
-            conn.execute(
-                "DELETE FROM vec_full_blobs WHERE space = ?1 AND model_id = ?2",
-                params![space.as_str(), model_id],
-            )
-            .map_db()?;
-            conn.execute(
-                "DELETE FROM vec_map WHERE space = ?1 AND model_id = ?2",
-                params![space.as_str(), model_id],
-            )
-            .map_db()?;
-            Ok(removed)
-        })
+        if conn.is_autocommit() {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_db()?;
+            let removed = delete_vectors_with_logical_time(
+                &tx,
+                "m.space = ?1 AND m.model_id = ?2",
+                vec![
+                    Value::Text(space.as_str().to_owned()),
+                    Value::Text(model_id.to_owned()),
+                ],
+                "f.space = ?1 AND f.model_id = ?2",
+            )?;
+            tx.commit().map_db()?;
+            return Ok(removed);
+        }
+        delete_vectors_with_logical_time(
+            conn,
+            "m.space = ?1 AND m.model_id = ?2",
+            vec![
+                Value::Text(space.as_str().to_owned()),
+                Value::Text(model_id.to_owned()),
+            ],
+            "f.space = ?1 AND f.model_id = ?2",
+        )
     }
 
     pub fn log_search_event(conn: &Connection, evt: &NewSearchEvent) -> Result<i64, UvError> {
@@ -848,6 +942,152 @@ impl SearchRepo {
     }
 }
 
+/// Atomically journals and removes a vector scope, advancing each deletion timestamp past that
+/// row's logical creation version when the wall clock is behind it.
+fn delete_vectors_with_logical_time(
+    conn: &Connection,
+    map_clause: &str,
+    args: Vec<Value>,
+    blob_clause: &str,
+) -> Result<usize, UvError> {
+    with_savepoint(conn, "vec_delete_logical", || {
+        if !SpaceJournalRepo::journal_schema_present(conn)? {
+            return Err(UvError::Database(
+                "space_journal is not available in this database (migration 0010 is missing)"
+                    .to_owned(),
+            ));
+        }
+        let now = now_unix_ms();
+        let select_sql = format!(
+            "SELECT m.space, m.model_id, m.asset_id, m.ref_kind, m.ref_id, m.scene_id,
+                    m.frame_id, m.ts_ms, m.created_at, m.vec_rowid
+             FROM vec_map m WHERE {map_clause} ORDER BY m.space, m.vec_rowid"
+        );
+        let rows: Vec<(VectorTombstone, i64)> = {
+            let mut stmt = conn.prepare(&select_sql).map_db()?;
+            stmt.query_map(rusqlite::params_from_iter(args.iter().cloned()), |row| {
+                let space_s: String = row.get(0)?;
+                let ref_kind_s: String = row.get(3)?;
+                let created_at: i64 = row.get(8)?;
+                Ok((
+                    VectorTombstone {
+                        operation: SpaceJournalOperation::Delete,
+                        space: parse_space(&space_s),
+                        model_id: row.get(1)?,
+                        asset_id: row.get(2)?,
+                        ref_kind: parse_ref_kind(&ref_kind_s),
+                        ref_id: row.get(4)?,
+                        scene_id: row.get(5)?,
+                        frame_id: row.get(6)?,
+                        ts_ms: row.get(7)?,
+                        vector_created_at_ms: created_at,
+                        deleted_at_ms: now.max(created_at),
+                    },
+                    row.get(9)?,
+                ))
+            })
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?
+        };
+
+        for (tombstone, _) in &rows {
+            SpaceJournalRepo::record_delete(conn, tombstone)?;
+        }
+        for (tombstone, vec_rowid) in &rows {
+            let table = vec_table_name(tombstone.space);
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE rowid = ?1"),
+                params![vec_rowid],
+            )
+            .map_db()?;
+            conn.execute(
+                "DELETE FROM vec_full_blobs WHERE space = ?1 AND vec_rowid = ?2",
+                params![tombstone.space.as_str(), vec_rowid],
+            )
+            .map_db()?;
+            conn.execute(
+                "DELETE FROM vec_map WHERE space = ?1 AND vec_rowid = ?2",
+                params![tombstone.space.as_str(), vec_rowid],
+            )
+            .map_db()?;
+        }
+        conn.execute(
+            &format!("DELETE FROM vec_full_blobs AS f WHERE {blob_clause}"),
+            rusqlite::params_from_iter(args),
+        )
+        .map_db()?;
+        Ok(rows.len())
+    })
+}
+
+/// Advances a caller-supplied timestamp into a strictly newer logical version for one identity.
+fn monotonic_created_at(conn: &Connection, entry: &NewVectorEntry) -> Result<i64, UvError> {
+    let mut created_at = entry.created_at;
+    let previous_created_at: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(m.created_at)
+             FROM vec_map m
+             WHERE m.space = ?1 AND m.model_id = ?2 AND m.asset_id = ?3
+               AND m.ref_kind = ?4 AND m.ref_id IS ?5 AND m.scene_id IS ?6
+               AND m.frame_id IS ?7 AND m.ts_ms IS ?8",
+            params![
+                entry.space.as_str(),
+                entry.model_id,
+                entry.asset_id,
+                entry.ref_kind.as_str(),
+                entry.ref_id,
+                entry.scene_id,
+                entry.frame_id,
+                entry.ts_ms,
+            ],
+            |row| row.get(0),
+        )
+        .map_db()?;
+    if let Some(previous) = previous_created_at
+        && previous >= created_at
+    {
+        created_at = previous.checked_add(1).ok_or_else(|| {
+            UvError::InvalidInput(
+                "vector logical version exhausted the i64 timestamp range".to_owned(),
+            )
+        })?;
+    }
+    if SpaceJournalRepo::journal_schema_present(conn)? {
+        let deleted_at: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(j.deleted_at_ms)
+                 FROM space_journal j
+                 WHERE j.operation = 'delete'
+                   AND j.space = ?1 AND j.model_id = ?2 AND j.asset_id = ?3
+                   AND j.ref_kind = ?4 AND j.ref_id IS ?5 AND j.scene_id IS ?6
+                   AND j.frame_id IS ?7 AND j.ts_ms IS ?8",
+                params![
+                    entry.space.as_str(),
+                    entry.model_id,
+                    entry.asset_id,
+                    entry.ref_kind.as_str(),
+                    entry.ref_id,
+                    entry.scene_id,
+                    entry.frame_id,
+                    entry.ts_ms,
+                ],
+                |row| row.get(0),
+            )
+            .map_db()?;
+        if let Some(deleted) = deleted_at
+            && deleted >= created_at
+        {
+            created_at = deleted.checked_add(1).ok_or_else(|| {
+                UvError::InvalidInput(
+                    "vector logical version exhausted the i64 timestamp range".to_owned(),
+                )
+            })?;
+        }
+    }
+    Ok(created_at)
+}
+
 /// Sanitizes arbitrary user input (including PT-BR accents, hyphens, parentheses) into safe FTS5 tokens.
 pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
@@ -860,6 +1100,15 @@ pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
         None
     } else {
         Some(tokens.join(" "))
+    }
+}
+
+fn parse_space(value: &str) -> Space {
+    match value {
+        "audio" => Space::Audio,
+        "text" => Space::Text,
+        "face" => Space::Face,
+        _ => Space::Visual,
     }
 }
 

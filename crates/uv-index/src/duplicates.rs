@@ -323,6 +323,19 @@ fn load_asset_visual_vectors(conn: &Connection) -> Result<HashMap<AssetId, Vec<f
         args.push(rusqlite::types::Value::Integer(generation));
         sql.push_str(&format!(" AND vm.generation = ?{}", args.len()));
     }
+    if uv_db::SpaceJournalRepo::journal_schema_present(conn)? {
+        sql.push_str(
+            " AND NOT EXISTS (
+                 SELECT 1 FROM space_journal j
+                 WHERE j.operation = 'delete'
+                   AND j.space = vm.space AND j.model_id = vm.model_id
+                   AND j.asset_id = vm.asset_id AND j.ref_kind = vm.ref_kind
+                   AND j.ref_id IS vm.ref_id AND j.scene_id IS vm.scene_id
+                   AND j.frame_id IS vm.frame_id AND j.ts_ms IS vm.ts_ms
+                   AND j.deleted_at_ms >= vm.created_at
+               )",
+        );
+    }
     sql.push_str(" ORDER BY CASE vm.ref_kind WHEN 'photo' THEN 0 ELSE 1 END, vm.vec_rowid ASC");
 
     let mut stmt = conn

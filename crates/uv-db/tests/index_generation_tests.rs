@@ -1,13 +1,17 @@
 //! UV2-104: index generation registry, atomic publish and 10k backup/restore.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
 use uv_core::{RefKind, Space};
 use uv_db::{
     GenerationState, IndexGenerationRepo, LEGACY_GENERATION_ID, NewVectorEntry, SearchRepo,
-    db_check, open_in_memory, open_ro, open_rw,
+    SpaceJournalOperation, SpaceJournalRepo, VectorTombstone, db_check, open_in_memory, open_ro,
+    open_rw,
 };
 
 struct TempDbDir {
@@ -181,6 +185,79 @@ fn publish_retires_previous_generation_and_rolls_back_on_failure() {
     );
 }
 
+static INSERT_LOCK_OBSERVED: AtomicBool = AtomicBool::new(false);
+
+fn observe_insert_lock(_: i32) -> bool {
+    INSERT_LOCK_OBSERVED.store(true, Ordering::Release);
+    thread::yield_now();
+    true
+}
+
+#[test]
+fn insert_vector_waits_for_the_write_lock_before_resolving_the_generation() {
+    let tmp = TempDbDir::new("insert_generation_lock");
+    let db_path = tmp.db_path();
+    let writer = open_rw(&db_path).unwrap();
+    let publisher = open_rw(&db_path).unwrap();
+    publisher
+        .execute(
+            "INSERT INTO volumes (id, label, kind) VALUES ('v1', 'Test', 'fixed')",
+            [],
+        )
+        .unwrap();
+    seed_asset(&publisher, 1).unwrap();
+    let build = IndexGenerationRepo::start_build(&publisher, None).unwrap();
+    publisher.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    writer.busy_handler(Some(observe_insert_lock)).unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let inserter = thread::spawn(move || {
+        let result = SearchRepo::insert_vector(
+            &writer,
+            &NewVectorEntry {
+                space: Space::Visual,
+                embedding: vec![0xDD; 16],
+                ref_kind: RefKind::Photo,
+                ref_id: Some(1),
+                asset_id: 1,
+                scene_id: None,
+                frame_id: None,
+                ts_ms: None,
+                model_id: "test-embed".to_owned(),
+                dim: 4,
+                created_at: 2000,
+                full_blob_f16: None,
+            },
+        );
+        done_tx.send(result).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !INSERT_LOCK_OBSERVED.swap(false, Ordering::AcqRel) {
+        assert!(
+            Instant::now() < deadline,
+            "inserter did not reach BEGIN IMMEDIATE"
+        );
+        thread::yield_now();
+    }
+    IndexGenerationRepo::publish(&publisher, build).unwrap();
+    publisher.execute_batch("COMMIT;").unwrap();
+
+    done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    inserter.join().unwrap();
+    assert_eq!(
+        IndexGenerationRepo::published_generation(&publisher).unwrap(),
+        build
+    );
+    assert_eq!(
+        count_generation(&publisher, build),
+        1,
+        "the insert must resolve the generation after the concurrent publish commits"
+    );
+}
+
 #[test]
 fn start_build_retires_a_dangling_build_and_abandon_clears_the_pointer() {
     let conn = open_in_memory().unwrap();
@@ -314,6 +391,82 @@ fn publish_replays_delta_written_to_the_previous_generation() {
         stored_payload(&conn, 1, 2),
         [0xCC; 16],
         "the retired generation is left untouched"
+    );
+}
+
+#[test]
+fn publish_replays_live_source_when_builder_counterpart_is_tombstoned() {
+    let conn = open_in_memory().unwrap();
+    conn.execute(
+        "INSERT INTO volumes (id, label, kind) VALUES ('v1', 'Test', 'fixed')",
+        [],
+    )
+    .unwrap();
+    seed_asset(&conn, 1).unwrap();
+    // The builder has an older, tombstoned version of asset 1. The published source is a newer
+    // live version with the same logical identity, so the tombstone must not suppress replay.
+    seed_vector_for_asset(&conn, 1, 1, &[0xAA; 16]).unwrap();
+    conn.execute(
+        "UPDATE vec_map SET created_at = 3000 WHERE generation = 1 AND asset_id = 1",
+        [],
+    )
+    .unwrap();
+    let build = IndexGenerationRepo::start_build(&conn, None).unwrap();
+    seed_vector_for_asset(&conn, 1, build, &[0xBB; 16]).unwrap();
+    SpaceJournalRepo::record_delete(
+        &conn,
+        &VectorTombstone {
+            operation: SpaceJournalOperation::Delete,
+            space: Space::Visual,
+            model_id: "test-embed".to_owned(),
+            asset_id: 1,
+            ref_kind: RefKind::Photo,
+            ref_id: Some(1),
+            scene_id: None,
+            frame_id: None,
+            ts_ms: None,
+            vector_created_at_ms: 1000,
+            deleted_at_ms: 2000,
+        },
+    )
+    .unwrap();
+
+    IndexGenerationRepo::publish(&conn, build).unwrap();
+
+    let replayed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM vec_map WHERE generation = ?1 AND created_at = 3000",
+            params![build],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(replayed, 1, "the live source version must be replayed");
+    let replayed_payload: Vec<u8> = conn
+        .query_row(
+            "SELECT v.embedding
+             FROM vec_map m JOIN vec_visual v ON v.rowid = m.vec_rowid
+             WHERE m.generation = ?1 AND m.created_at = 3000",
+            params![build],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        replayed_payload, [0xAA; 16],
+        "the replayed payload must come from the live source"
+    );
+    assert_eq!(
+        SearchRepo::load_vectors(&conn, Space::Visual, "test-embed")
+            .unwrap()
+            .len(),
+        1,
+        "the tombstoned builder version stays hidden"
+    );
+    assert_eq!(
+        IndexGenerationRepo::get(&conn, build)
+            .unwrap()
+            .unwrap()
+            .vector_count,
+        1
     );
 }
 
@@ -523,7 +676,7 @@ fn backup_and_restore_preserve_published_generation_on_10k_assets() {
         IndexGenerationRepo::published_generation(&conn).unwrap(),
         generation
     );
-    assert_eq!(db_check(&conn).unwrap().schema_version, 9);
+    assert_eq!(db_check(&conn).unwrap().schema_version, 10);
     drop(conn);
 
     let backup_path = tmp.dir.join("library.backup.db");
@@ -541,7 +694,7 @@ fn backup_and_restore_preserve_published_generation_on_10k_assets() {
         db_check(&backup).unwrap()
     };
     assert!(backup_report.integrity_ok && backup_report.foreign_keys_ok);
-    assert_eq!(backup_report.schema_version, 9);
+    assert_eq!(backup_report.schema_version, 10);
 
     let restored_path = tmp.dir.join("restored").join("library.db");
     std::fs::create_dir_all(restored_path.parent().unwrap()).unwrap();
@@ -551,7 +704,7 @@ fn backup_and_restore_preserve_published_generation_on_10k_assets() {
     let restored = open_rw(&restored_path).unwrap();
     let report = db_check(&restored).unwrap();
     assert!(report.integrity_ok && report.foreign_keys_ok);
-    assert_eq!(report.schema_version, 9);
+    assert_eq!(report.schema_version, 10);
     assert_eq!(
         IndexGenerationRepo::published_generation(&restored).unwrap(),
         generation
