@@ -3,6 +3,7 @@
 > Branch `ultravision-opencode` · atualizado em 2026-11-25
 > Fonte de verdade do escopo 1.x: [`plano/PLANO.md`](plano/PLANO.md); da 2.0: [`plano/PLANO-2.0.md`](plano/PLANO-2.0.md).
 > Progresso operacional: [`plano/progresso/`](plano/progresso/).
+> **Escopo V2:** Windows pessoal, sem distribuição/assinatura; macOS fora de escopo ([ADR-006](adr/ADR-006-personal-windows-v2-scope.md)).
 
 ## Resumo
 

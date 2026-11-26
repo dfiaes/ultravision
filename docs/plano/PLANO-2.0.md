@@ -568,17 +568,22 @@ uv-cli bench ingest --root fixtures/videos-100 --min-fast 10 --min-full 2
 | UV2-59 | Segurança/privacidade | `SECURITY.md`, `PRIVACY.md` | docs publicados | `evidence/UV2-59.md` |
 | UV2-105 | Licenças e orçamento de modelos | reconciliar `buffalo_l`/ArcFace (pesos de pesquisa não comercial), nome/hash/origem, tamanho instalado vs comprimido, packs sem duplicar CPU/GPU | manifesto sem licença incorreta; `full ≤ 1,8 GB` demonstrado ou meta revista com ADR; bloqueia distribuição | `evidence/UV2-105.md` |
 
+> **Escopo ADR-006:** para a V2 Windows pessoal, `UV2-52` (assinatura), `UV2-53` (auto-update público) e a parte de redistribuição de `UV2-55` ficam fora do escopo. O manifesto mantém a licença honesta dos pesos; não há distribuição. `UV2-54` (checksum/retomada) continua útil para o pacote online pessoal.
+
 **Gate G4 — Distribuição**
 
 ```powershell
-powershell -File installer/verify-signature.ps1 -Path dist\UltraVision-Setup.exe
+powershell -File installer/build-installer.ps1 -Version 2.0.0 -Variant All
+powershell -File installer/verify-artifacts.ps1 -DistDir dist
 uv-cli db migrate --to 10 --backup --fixture fixtures/db-10k
 uv-cli db restore --backup <auto> && uv-cli db check --integrity
 ```
 
-`PASS` se: assinatura válida; tamanhos da §3.4; migração/restore ok; online default; licenças presentes; UV2-105 fechado (nenhum peso não comercial distribuído sem decisão explícita).
+`PASS` se: artefatos têm hash e tamanhos declarados; instalação limpa, upgrade 1.0.10 → 2.0.0 e rollback passam; migração/restore ok; online default medido; licenças locais corretas no manifesto. Assinatura Authenticode não é exigida para uso pessoal.
 
 ### WS-5 — macOS e Apple Silicon (G5)
+
+> **Fora de escopo da V2 Windows pessoal (ADR-006).** CoreML, notarização, Apple Developer ID e M3 Max não bloqueiam a entrega; ficam como trabalho futuro para uma versão pública/multi-plataforma.
 
 | ID | Tarefa | Entrega | Aceite | Evidência |
 |---|---|---|---|---|
@@ -655,7 +660,7 @@ cargo xtask arch-check
 cargo xtask plan-check
 ```
 
-`PASS` se: nenhum arquivo novo > 2.000 linhas; todos os `feito` com evidência; gates G0–G6 com commit; nenhum P0 aberto.
+`PASS` se: nenhum arquivo novo > 2.000 linhas; todos os `feito` com evidência; gates G0–G4 e G6 com commit/comando/revisor (G5 fora de escopo pelo ADR-006); nenhum P0 aberto.
 
 ### WS-8 — Ranqueamento por evidência: fronteira qualidade × custo (G2)
 
@@ -806,6 +811,7 @@ Uma tarefa só é `feito` quando **todos** os itens abaixo forem verdadeiros:
 | D50 | Negativas exigem abstenção calibrada | top-k que sempre retorna resultado torna a meta de ≤5% de FPR inexequível |
 | D51 | Regra de não inferioridade no limite superior do IC | média de perda de 0,8 pp com IC até 4 pp não prova perda máxima de 1 pp |
 | D52 | Busca e distribuição em trilhas separadas | instalador/macOS/espaço não podem bloquear a evolução da qualidade e performance |
+| D53 | V2 final é Windows pessoal, sem distribuição: G4 sem assinatura/licenças de redistribuição e G5 macOS fora de escopo (ADR-006) | o proprietário usa o sistema localmente; certificados, notarização e permissão comercial não são pré-requisitos dessa entrega |
 
 ### 10.2 Riscos e mitigação
 
@@ -878,7 +884,7 @@ Regras:
 - `PASS` exige todos os campos.
 - `FAIL` bloqueia a onda seguinte.
 - Um gate só pode ser reaberto com ADR e novo commit.
-- O release 2.0.0 exige G0–G7 `PASS`.
+- O release **pessoal Windows 2.0.0** exige G0–G4 e G6–G7 `PASS`; G5 (macOS) está fora de escopo pelo ADR-006.
 
 ### 11.4 Regra de desvio
 

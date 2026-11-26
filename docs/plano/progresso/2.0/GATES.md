@@ -12,8 +12,8 @@
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
 | G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | [UV2-31](evidence/UV2-31.md) · [UV2-32](evidence/UV2-32.md) · [UV2-33](evidence/UV2-33.md) · [UV2-34](evidence/UV2-34.md) · [UV2-35](evidence/UV2-35.md) · [UV2-36](evidence/UV2-36.md) · [UV2-37](evidence/UV2-37.md) · [UV2-38](evidence/UV2-38.md) · [UV2-39](evidence/UV2-39.md) |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
-| G4 — Distribuição | 2 | `BLOQUEADO` | — | — | — | — | assinatura + UV2-105 licenças (feito) + migração/restore + tamanhos (2,2 GB instalado/1,8 GB comprimido, ADR-005) | [UV2-105](evidence/UV2-105.md) |
-| G5 — macOS | 3 | `BLOQUEADO` | — | — | — | — | notarização + benchmark M3 Max | — |
+| G4 — Pacote Windows pessoal | 2 | `EM ANDAMENTO` | — | — | — | pendente | `installer/build-installer.ps1 -Version 2.0.0 -Variant All` + `installer/verify-artifacts.ps1` + migração/restore | [UV2-105](evidence/UV2-105.md) · [ADR-006](../../adr/ADR-006-personal-windows-v2-scope.md) |
+| G5 — macOS | 3 | `FORA DE ESCOPO` | 2026-11-26 | — | proprietário | — | ADR-006: V2 Windows pessoal, sem distribuição | [ADR-006](../../adr/ADR-006-personal-windows-v2-scope.md) |
 | G6 — Liberar espaço | 3 | `BLOQUEADO` | — | — | — | — | `space apply --dry-run && space undo` | — |
 | G7 — Anti-drift | 4 | `BLOQUEADO` | — | — | — | — | `cargo xtask arch-check && cargo xtask plan-check` | [UV2-108](evidence/UV2-108.md) |
 
@@ -159,24 +159,29 @@ uv-cli bench ingest --root fixtures/videos-100 --min-fast 10 --min-full 2
 - [ ] Retomada após interrupção sem duplicar trabalho.
 - [ ] Métricas por estágio no JSON, com `skipped` explicado por elegibilidade/falha.
 
-## G4 — Distribuição
+## G4 — Pacote Windows pessoal
+
+> Escopo ADR-006: instalável não assinado para uso local; sem distribuição/comercialização.
 
 ```powershell
-powershell -File installer/verify-signature.ps1 -Path dist\UltraVision-Setup.exe
+powershell -File installer/build-installer.ps1 -Version 2.0.0 -Variant All
+powershell -File installer/verify-artifacts.ps1 -DistDir dist
 uv-cli db migrate --to 10 --backup --fixture fixtures/db-10k
-uv-cli db check --integrity
-uv-cli db restore --backup <auto>
+uv-cli db restore --backup <auto> && uv-cli db check --integrity
 ```
 
 **PASS somente se:**
 
-- [ ] Assinatura `Valid` no app e no instalador.
+- [ ] Build reproduzível com hashes e tamanhos dos três artefatos (Offline, CUDA, Online).
+- [ ] Instalação limpa, upgrade 1.0.10 → 2.0.0 e rollback testados sem perder a biblioteca.
 - [ ] Online ≤ 35 MB; core ≤ 700 MB; full ≤ 2,2 GB instalado / ≤ 1,8 GB comprimido **demonstrado** (ADR-005; instalado vs comprimido declarado).
 - [ ] Migração 8→10 com backup, `integrity_check` ok e restore testado; geração de índice publicada atomicamente.
-- [ ] UV2-105: licenças reconciliadas (`buffalo_l`/ArcFace não são MIT); nome/hash/origem conferem; nenhum peso não comercial distribuído sem decisão explícita.
-- [ ] Auto-update 1.0.10 → 2.0.0 e rollback testados.
+- [ ] Manifesto mantém `LicenseRef-InsightFace-NonCommercial`; não há redistribuição.
+- [ ] Smoke test executa `uv-app.exe` e `uv-cli.exe` após instalar.
 
 ## G5 — macOS
+
+**FORA DE ESCOPO** pela ADR-006. Não bloqueia a V2 Windows pessoal. Comandos originais ficam como referência para uma versão pública futura:
 
 ```bash
 codesign --verify --deep --strict UltraVision.app
@@ -224,7 +229,7 @@ cargo xtask plan-check
 
 - [ ] Nenhum arquivo novo acima de 2.000 linhas.
 - [ ] Toda tarefa `feito` tem `evidence/<ID>.md`.
-- [ ] Todos os gates G0–G6 (incluindo G0-A/G0-B) têm commit, comando e revisor.
+- [ ] Todos os gates G0–G4 e G6 (incluindo G0-A/G0-B) têm commit, comando e revisor; G5 está fora de escopo pelo ADR-006.
 - [ ] Toda execução de gate tem run manifest reproduzível.
 - [ ] Nenhum P0 aberto.
 - [ ] `PLANO-2.0.md`, `IMPLEMENTATION-STATUS.md` e `metricas.md` atualizados.
