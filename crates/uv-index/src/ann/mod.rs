@@ -51,6 +51,16 @@
 //! dropping the handle also performs a best-effort save. A published namespace whose payload
 //! is missing or corrupt is reported as an error instead of silently degrading to an empty
 //! index.
+//!
+//! # Integration with [`crate::SqliteVecIndex`]
+//!
+//! [`crate::SqliteVecIndex`] keeps the exact path as its default. `set_ann_enabled(true)` makes
+//! it try the published namespace first, and `rebuild_ann_index(space, model)` builds the
+//! namespace from the **SQLite published generation** (see [`crate::AnnBuildReport`]). Query
+//! results are accepted only when the ANN generation still matches the SQLite generation and
+//! the live corpus membership; every other case falls back to the exact matrix/row scan and is
+//! counted in [`crate::AnnQueryStats`]. An in-memory database has no `<library>/ann/` root and
+//! reports the build as [`crate::AnnBuildStatus::SkippedNoLibraryRoot`].
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -62,8 +72,11 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uv_core::{ModelId, Space, UvError};
 
 mod hnsw;
+mod service;
 
 pub use hnsw::HnswAnnIndex;
+pub use service::{AnnBuildReport, AnnBuildStatus, AnnQueryStats};
+pub(crate) use service::{AnnState, library_root_for};
 
 /// Directory name under the library root that owns every ANN artifact.
 pub const ANN_DIR_NAME: &str = "ann";

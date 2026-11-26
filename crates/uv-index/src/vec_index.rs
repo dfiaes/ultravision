@@ -1,3 +1,4 @@
+use crate::ann::{AnnState, library_root_for};
 use crate::f16::{decode_f16_bytes, encode_f16_slice};
 use crate::matrix::{
     DEFAULT_MATRIX_BUDGET_BYTES, MatrixCache, MatrixCacheStats, VectorMatrix, decode_row_into,
@@ -72,6 +73,8 @@ pub struct SqliteVecIndex {
     /// Published generation and journal watermark of the resident matrices (`None` = legacy/no
     /// journal entries). Both stamps are captured together so cache validation cannot mix them.
     matrix_snapshot: Mutex<MatrixSnapshot>,
+    /// Opt-in ANN state: library root, publication cache and fallback counters.
+    pub(crate) ann: AnnState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +95,7 @@ impl SqliteVecIndex {
 
     /// Builds an index whose resident-matrix cache is capped at `budget_bytes`.
     pub fn with_matrix_budget(conn: Connection, budget_bytes: usize) -> Self {
+        let ann = AnnState::new(library_root_for(&conn));
         Self {
             conn: Arc::new(Mutex::new(conn)),
             matrices: Mutex::new(MatrixCache::new(budget_bytes)),
@@ -99,6 +103,7 @@ impl SqliteVecIndex {
                 generation: None,
                 journal_id: None,
             }),
+            ann,
         }
     }
 
@@ -601,6 +606,15 @@ impl SqliteVecIndex {
         }
         validate_knn_query(q)?;
 
+        // Opt-in ANN first step. `None` means the published namespace could not answer
+        // safely; the exact matrix/row-scan path below is unchanged and the reason is
+        // recorded in `ann_query_stats`.
+        if self.ann_enabled()
+            && let Some(hits) = self.try_ann_knn(q, full_query_f32)?
+        {
+            return Ok(hits);
+        }
+
         // Fast path: a resident matrix of the same space/model answers an unfiltered query
         // without decoding a single `BLOB`. Filters stay on the SQL row scan (pushdown).
         if let Some(matrix) = self.matrix_for_query(q) {
@@ -863,7 +877,7 @@ impl VectorIndex for SqliteVecIndex {
     }
 }
 
-fn vec_table(space: Space) -> &'static str {
+pub(crate) fn vec_table(space: Space) -> &'static str {
     match space {
         Space::Visual => "vec_visual",
         Space::Audio => "vec_audio",
@@ -881,7 +895,10 @@ fn matrix_snapshot(conn: &Connection) -> Result<MatrixSnapshot, UvError> {
 }
 
 /// SQL predicate shared by matrix and row-scan reads. `alias` is an internal SQL table alias.
-fn tombstone_predicate(conn: &Connection, alias: &str) -> Result<Option<String>, UvError> {
+pub(crate) fn tombstone_predicate(
+    conn: &Connection,
+    alias: &str,
+) -> Result<Option<String>, UvError> {
     if !SpaceJournalRepo::journal_schema_present(conn)? {
         return Ok(None);
     }
@@ -980,7 +997,7 @@ fn decode_vector_blob(blob: &[u8], dim: usize) -> Option<Vec<f32>> {
 /// The logical dimension is always `q.dim`; only the storage layout varies (`i8`, `f16` or
 /// `f32`). This keeps `embed_query`'s `i8` payload and the face path's `f32` payload on the
 /// same comparison plane.
-fn decode_query_f32(q: &KnnQuery<'_>) -> Result<Vec<f32>, UvError> {
+pub(crate) fn decode_query_f32(q: &KnnQuery<'_>) -> Result<Vec<f32>, UvError> {
     decode_vector_blob(q.vector, q.dim).ok_or_else(|| {
         UvError::InvalidInput(format!(
             "knn query vector byte len {} does not match an i8/f16/f32 layout for {:?} dim {}",
@@ -1105,7 +1122,7 @@ fn load_full_blobs_for_candidates(
     Ok(map)
 }
 
-fn bytes_to_f32_vec(bytes: &[u8]) -> Result<Vec<f32>, UvError> {
+pub(crate) fn bytes_to_f32_vec(bytes: &[u8]) -> Result<Vec<f32>, UvError> {
     if !bytes.len().is_multiple_of(4) {
         return Err(UvError::InvalidInput(format!(
             "f32 byte buffer length {} is not a multiple of 4",
