@@ -12,9 +12,9 @@
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
 | G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | [UV2-31](evidence/UV2-31.md) · [UV2-32](evidence/UV2-32.md) · [UV2-33](evidence/UV2-33.md) · [UV2-34](evidence/UV2-34.md) · [UV2-35](evidence/UV2-35.md) · [UV2-36](evidence/UV2-36.md) · [UV2-37](evidence/UV2-37.md) · [UV2-38](evidence/UV2-38.md) · [UV2-39](evidence/UV2-39.md) |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
-| G4 — Pacote Windows pessoal | 2 | `EM ANDAMENTO` | — | — | — | pendente | `installer/build-installer.ps1 -Version 2.0.0 -Variant All` + `installer/verify-artifacts.ps1` + migração/restore | [UV2-105](evidence/UV2-105.md) · [ADR-006](../../../adr/ADR-006-personal-windows-v2-scope.md) |
+| G4 — Pacote Windows pessoal | 2 | `EM ANDAMENTO` | 2026-11-26 | `2f2d034` | agente OpenCode | proprietário (pendente) | build All + verify-artifacts + smoke Online/Offline | [G4](evidence/G4.md) · [UV2-105](evidence/UV2-105.md) · [ADR-006](../../../adr/ADR-006-personal-windows-v2-scope.md) |
 | G5 — macOS | 3 | `FORA DE ESCOPO` | 2026-11-26 | — | proprietário | — | ADR-006: V2 Windows pessoal, sem distribuição | [G5 fora de escopo](evidence/G5-out-of-scope.md) |
-| G6 — Liberar espaço | 3 | `BLOQUEADO` | — | — | — | — | `space apply --dry-run && space undo` | — |
+| G6 — Liberar espaço | 3 | `EM ANDAMENTO` | 2026-11-26 | `2f2d034` | agente OpenCode | pendente | `uv-cli space report/apply/undo` (report, dry-run, hardlink, undo) | [G6](evidence/G6.md) |
 | G7 — Anti-drift | 4 | `BLOQUEADO` | — | — | — | — | `cargo xtask arch-check && cargo xtask plan-check` | [UV2-108](evidence/UV2-108.md) |
 
 ## Como fechar um gate
@@ -172,12 +172,12 @@ uv-cli db restore --backup <auto> && uv-cli db check --integrity
 
 **PASS somente se:**
 
-- [ ] Build reproduzível com hashes e tamanhos dos três artefatos (Offline, CUDA, Online).
-- [ ] Instalação limpa, upgrade 1.0.10 → 2.0.0 e rollback testados sem perder a biblioteca.
-- [ ] Online ≤ 35 MB; core ≤ 700 MB; full ≤ 2,2 GB instalado / ≤ 1,8 GB comprimido **demonstrado** (ADR-005; instalado vs comprimido declarado).
-- [ ] Migração 8→10 com backup, `integrity_check` ok e restore testado; geração de índice publicada atomicamente.
-- [ ] Manifesto mantém `LicenseRef-InsightFace-NonCommercial`; não há redistribuição.
-- [ ] Smoke test executa `uv-app.exe` e `uv-cli.exe` após instalar.
+- [x] Build reproduzível com hashes e tamanhos dos três artefatos (Offline, CUDA, Online).
+- [ ] Instalação limpa, upgrade 1.0.10 → 2.0.0 e rollback testados sem perder a biblioteca. (instalação/reinstalação/desinstalação OK; upgrade real pendente)
+- [x] Online ≤ 35 MB; core ≤ 700 MB; full ≤ 2,2 GB instalado / ≤ 1,8 GB comprimido **demonstrado** (ADR-005; instalado vs comprimido declarado).
+- [x] Migração 8→10 com backup, `integrity_check` ok e restore testado; geração de índice publicada atomicamente.
+- [x] Manifesto mantém `LicenseRef-InsightFace-NonCommercial`; não há redistribuição.
+- [x] Smoke test executa `uv-app.exe` e `uv-cli.exe` após instalar.
 
 ## G5 — macOS
 
@@ -204,10 +204,12 @@ uv-cli bench ingest --root fixtures/photos-1k --min-fast 60 --min-full 15
 
 ```powershell
 uv-cli space report --library <fixture> --json
-uv-cli space apply --dry-run --report space-dry.json
-uv-cli space apply --hardlink --journal space-journal.jsonl
-uv-cli space undo --journal space-journal.jsonl
+uv-cli space apply --library <fixture> --dry-run --report space-dry.json
+uv-cli space apply --library <fixture> --hardlink --journal space-journal.jsonl
+uv-cli space undo --library <fixture> --journal space-journal.jsonl
 ```
+
+**Implementado em `2f2d034`:** relatório, dry-run, hardlink e undo de duplicatas exatas passam em 10 testes. O gate continua `EM ANDAMENTO` porque quarentena/arquivo externo/lixeira, UI de vídeo e o relatório final de 10 GB (UV2-73..79) não foram entregues.
 
 **PASS somente se:**
 
@@ -246,3 +248,4 @@ cargo xtask plan-check
 | G5 | | | | |
 | G6 | | | | |
 | G7 | | | | |
+

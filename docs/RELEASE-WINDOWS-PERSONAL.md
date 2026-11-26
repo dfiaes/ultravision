@@ -172,6 +172,8 @@ Get-Content .\dist\SHA256SUMS.txt
 
 O instalador é **por usuário**, instala em `%LOCALAPPDATA%\Programs\UltraVision` e preserva `%LOCALAPPDATA%\UltraVision`. O `AppId` é fixo e `UsePreviousAppDir=yes` mantém o diretório em upgrades. O instalador fecha `uv-app.exe`/`uv-cli.exe` em execução antes de substituir os binários.
 
+> **Upgrade sem rede:** use a variante **Offline DirectML**. O `.iss` limpa `{app}\models` antes de copiar os arquivos; a variante Online não traz pesos e tentaria baixá-los novamente no setup.
+
 ### 5.1 Smoke automatizado
 
 O script `installer\smoke-install.ps1` instala em um diretório temporário (`-DIR`), usa uma biblioteca e um `models` temporários e **não toca** em `%LOCALAPPDATA%\UltraVision`. Feche o UltraVision antes. Rode uma variante por vez:

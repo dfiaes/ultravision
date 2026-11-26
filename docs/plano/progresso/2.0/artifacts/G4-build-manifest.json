@@ -1,0 +1,30 @@
+{
+    "schemaVersion":  1,
+    "product":  "UltraVision",
+    "version":  "2.0.0",
+    "commit":  "2f2d034f5ac32a6e2616ce9808f86c980aa0c501",
+    "timestampUtc":  "2026-11-26T22:10:22.3743371Z",
+    "artifacts":  [
+                      {
+                          "variant":  "Offline-DirectML",
+                          "file":  "UltraVision-Setup.exe",
+                          "bytes":  1593077445,
+                          "sha256":  "4299b5b2796e68840af2548649deedd1e464908e88c9b6d5fbb53c4467c194ad",
+                          "estimatedInstalledBytes":  2217425729
+                      },
+                      {
+                          "variant":  "Offline-CUDA",
+                          "file":  "UltraVision-Setup-CUDA.exe",
+                          "bytes":  2738231321,
+                          "sha256":  "4251c449595a72b48abf5acc6cd22c0f17e3996d610903dec3c32e3d265a5922",
+                          "estimatedInstalledBytes":  3844227641
+                      },
+                      {
+                          "variant":  "Online",
+                          "file":  "UltraVision-Setup-Online.exe",
+                          "bytes":  25396442,
+                          "sha256":  "fb9772238ac07f57cebcf62a6b70a36f7e3e2364b500b27b6a024e85ffeecc99",
+                          "estimatedInstalledBytes":  65442338
+                      }
+                  ]
+}

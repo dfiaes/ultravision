@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-26
-> **HEAD:** `7ff9995` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
+> **HEAD:** `2f2d034` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
 > **Escopo do release:** V2 Windows pessoal, sem distribuição/comercialização. G4 exige pacote instalável, hashes e smoke test, não assinatura; G5/macOS está fora de escopo. Decisão: [`ADR-006`](../../../adr/ADR-006-personal-windows-v2-scope.md).
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
@@ -55,11 +55,19 @@
 | UV2-33 — Upsert/delete/tombstone | `FEITO` | [`evidence/UV2-33.md`](evidence/UV2-33.md) | 10k inserts + 10k deletes; tombstone append-only com reparo no reopen e compactação no rebuild |
 | UV2-34 — Recall gate | `PARCIAL` | [`evidence/UV2-34.md`](evidence/UV2-34.md) | `ann check` real em 200 assets/357 vetores 768d: k-th-distance **1,0000** (estrito 0,546 por rajadas quase idênticas), 100 fallbacks=0; `bench --ann` p95 84,75 ms vs 90,91 exact; falta 100k/500k e fan-out de vídeo |
 | UV2-35 — Cache de consulta | `FEITO` | [`evidence/UV2-35.md`](evidence/UV2-35.md) | 200 assets: off p95 84,33 ms / on p95 **1,33 ms** (1000 hits/100 misses); invalidação por catálogo/geração/journal/personalização; novo event id por hit |
-| UV2-36 — Conexões de leitura | `FEITO` | [`evidence/UV2-36.md`](evidence/UV2-36.md) | `ReadPool` + adoção no `SqliteVecIndex`/orquestrador; busca concorrente a 32 fotos com p95 91,97 ms e overlap; telemetria no writer (36c follow-up) |
+| UV2-36 — Conexões de leitura | `FEITO` | [`evidence/UV2-36.md`](evidence/UV2-36.md) | `ReadPool` + adoção no `SqliteVecIndex`/orquestrador; busca concorrente a 32 fotos com p95 91,97 ms e overlap; evento síncrono + impressões em lote no worker |
 | UV2-37 — Canais paralelos | `PARCIAL` | [`evidence/UV2-37.md`](evidence/UV2-37.md) | Canais em `std::thread::scope` sobre o pool, paridade 1×4 de resultado/trace/telemetria; em 200 assets ganho dentro do ruído (p95 90,91 vs 92,78 ms); falta 100k |
 | UV2-38 — Streaming de resultados | `PARCIAL` | [`evidence/UV2-38.md`](evidence/UV2-38.md) | Parcial antes do rerank + head-first (10 vs 64 assets no bench concorrente); timings: embed 61,8 ms, retrieval 6,6, hydrate 0,9, aggregate 0,0; p95 85,7 ms (10) / 95,3 ms (100); < 50 ms em 100k não provado |
 | UV2-39 — Hidratação em lote | `FEITO` | [`evidence/UV2-39.md`](evidence/UV2-39.md) | Contador de statements: 9 consultas para 125 assets (0,07/resultado) e 13 para 62; p95 com 100 resultados caiu a 95,3 ms após remover reagregação/diversidade O(n²) |
 
+
+## Onda 3 — entrega pessoal Windows
+
+| Item | Status | Evidência | Observação |
+|---|---|---|---|
+| UV2-58 — CI remoto Windows | `FEITO` | [`evidence/UV2-58.md`](evidence/UV2-58.md) | `windows-ci.yml` + `windows-package.yml` (Online hospedado, Offline/CUDA self-hosted); validado com actionlint/PyYAML/AST e `verify-artifacts` real |
+| Pacote Windows 2.0.0 | `PARCIAL` | [`evidence/G4.md`](evidence/G4.md) | Offline DirectML 1.519 MiB / 2,09 GiB instalado, CUDA 2.611 MiB, Online 24,22 MiB; build `2f2d034`, hashes validados, smoke Online/Offline PASS; falta upgrade real 1.0.10 e aceite do proprietário |
+| Espaço (G6) | `PARCIAL` | [`evidence/G6.md`](evidence/G6.md) | CLI `space report/apply/undo`; hardlink + undo + dry-run testados; faltam quarentena, UI e relatório real de 10 GB |
 
 ## Fila de ranqueamento por evidência (WS-8, onda 2)
 
@@ -119,8 +127,18 @@
 - UV2-36 → `ReadPool` adotado por `SqliteVecIndex`/orquestrador (matriz, catálogo, canais, hidratação); 7 testes novos provam paridade e 4 leitores durante 120 inserts. Bench com 50 fotos reais e 32 fotos ingeridas na janela medida: overlap=true, warm p95 **91,97 ms** (UV2-103 antes do pool: 100,67 ms).
 - UV2-38/39 → parcial emitido antes do rerank, head-first hidrata `partial_assets` 10 em média contra `total_assets` 63,9 no bench concorrente; timings por estágio em 200 assets: **embed 61,8 ms**, retrieval 6,6 ms, hydrate 0,9 ms, aggregate 0,0 (limit 10) e 68,5/8,4/1,1/0,3 ms (limit 100). Hidratação usa 9 statements para 125 assets (0,07 por resultado); primeiro parcial p95 85 ms (10) / 94 ms (100), budget de 50 ms dominado pelo embedding. A agregação de 100 resultados caiu de 156,3 para **95,3 ms** de p95 após reuso do parcial e diversidade incremental.
 - `cargo xtask ci` → **All checks passed** em `8d11151`; `cargo clippy --workspace --all-targets -- -D warnings` verde em `e14af53`.
+- `cargo xtask ci` → **All checks passed** em `1625957` (já com ANN delta, CI, instalador, espaço e telemetria); `ci-local` verde em `d93a6dd`.
+- UV2-31/32 → ANN incremental: `sync_ann_delta` com watermark em `sync.txt`, snapshot `keys.txt`, replay idempotente, fallback exato observável; 11 testes de integração ANN.
+- UV2-36c → evento de busca síncrono + impressões em lote transacional no worker; 11 testes de telemetria no `uv-db`.
+- G6 → `space report/apply/undo`: hardlink de duplicatas exatas, dry-run imutável, undo com validação de hash/journal e 10 testes; E2E manual confirmou link count 2 e restauração.
+- UV2-58 → workflows Windows de CI e pacote (Online hospedado; Offline/CUDA self-hosted), validados com actionlint/PyYAML/AST e `verify-artifacts` real.
+- Migração → checksum de migração agora normaliza LF e aceita o checksum CRLF legado das bibliotecas 1.x; teste de regressão cobre o upgrade.
+- Pacote Windows 2.0.0 → build reproduzível com manifesto/hashes; smoke Online e Offline DirectML com instalação, `db check`, reinstalação e desinstalação preservando a biblioteca. Números finais na evidência G4.
 
 ## O que NÃO foi provado
+
+- **Entrega Windows pessoal:** o pacote 2.0.0, hashes e smoke Online/Offline estão prontos; o upgrade a partir do instalador 1.0.10 real não foi executado (a biblioteca 1.0.9 existente abriu em schema 10 e o smoke reinstala por cima da mesma versão). A aceitação final do proprietário é o passo humano restante.
+- **G3 throughput real:** `fixtures/photos-1k` é sintética (192×144) e `fixtures/videos-100` não existe; nenhum número de throughput com mídia real 1k/100 foi produzido.
 
 - **Cobertura de julgamento:** `judged@10 = 0,0700` no baseline M0 antigo; no Deep/Full de UV2-03 sobe para **0,5075**, ainda abaixo do alvo de G1 (0,80). O Recall@10 convencional de 0,0584 segue como baseline M0 de 11 consultas.
 - **Qrels humanos:** 757 rótulos humanos em 52 consultas, mas `adjudicated=0`, `guideline=0` e sem amostra de dupla anotação.
@@ -148,9 +166,10 @@
 3. UV2-103 (dados): biblioteca real 100k/500k, HEIC/12–48 MP e matriz Fast/Deep/perfis. A fixture real de 60 mídias, a busca concorrente em 50 fotos e os benchmarks sintéticos 50k/100k/500k foram executados; tombstones e reindex vetorial de UV2-104 estão feitos. ANN integrada e cache medido; falta o recall real 768d e o primeiro card em 100k.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
 5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.
-6. UV2-36c: tirar a telemetria do caminho do ator; depois UV2-37 (canais paralelos com o pool) e UV2-39 (contador de statements).
-7. UV2-31..34 de produção: build/publicação da ANN no reindex, `AnnQueryStats` no run manifest, recall estrito com tie-break de produto e medição 100k/500k com filtros reais e vídeo.
-8. Só então WS-8 (90 → 91 → 92 → 93 → 94) e LTR.
+6. Instalar o pacote `2.0.0` no Windows pessoal (Offline DirectML recomendado), validar a biblioteca existente e assinar a aceitação do proprietário; o smoke automatizado já cobre instalação/reinstalação/desinstalação.
+7. Medir G3 com mídia real (1k fotos e 100 vídeos); as fixtures atuais não servem para o aceite.
+8. G6 restante: quarentena/arquivo externo/lixeira, UI de vídeo duplicado e relatório real de 10 GB.
+9. Só então WS-8 (90 → 91 → 92 → 93 → 94) e LTR.
 
 ## Achados da auditoria que viraram requisito
 
@@ -160,6 +179,7 @@
 - O app Deep não reranqueava no caminho DB; corrigido com `from_parts(..., Some(BgeReranker), manager)`.
 - `run_search`/`run_bench_search`/`run_eval` legado usam `require_real:false` por compatibilidade hermética; a política explícita fica para UV2-01/G0.
 - `plan-check` v2 (UV2-108) valida dependências, dono, commit×HEAD, artefatos e ADR; IDs de 2–3 dígitos continuam aceitos.
+
 
 
 

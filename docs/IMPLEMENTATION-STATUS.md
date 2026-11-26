@@ -209,6 +209,10 @@ Progresso detalhado e evidências em [`plano/progresso/2.0/STATUS.md`](plano/pro
 | Canais paralelos (UV2-37) | mecanismo pronto, ganho não medido em escala | paridade 1×4; ruído em 200 assets |
 | Streaming/head-first (UV2-38) | parcial limitado e antes do rerank | embed 61,8 ms de 71,9; p95 85,7 ms (10) / 94,0 ms (100) |
 | Hidratação em lote (UV2-39) | sem N+1, contador de statements | 9 consultas para 125 assets (0,07/resultado); p95 95,3 ms em 100 |
+| ANN incremental (UV2-31/32) | delta com watermark/journal, fallback exato | `sync.txt`/`keys.txt`; 11 testes de integração |
+| Telemetria (UV2-36c) | evento síncrono + impressões em lote | 11 testes de atomicidade/lote |
+| Distribuição pessoal (G4) | instalador 2.0.0 não assinado; smoke Online/Offline | DirectML 2,09 GiB instalado; Online 24,22 MiB; ver `evidence/G4.md` |
+| Espaço (G6) | report/dry-run/hardlink/undo de duplicatas exatas | 10 testes + E2E; quarentena/UI pendentes |
 
 G2 continua `BLOQUEADO`: faltam biblioteca real 100k/500k, filtros finos/fan-out de vídeo,
 tie-break de recall estrito e revisores. O primeiro card não cumpre 50 ms neste host porque o
