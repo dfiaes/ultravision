@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::Arc;
@@ -17,14 +18,15 @@ use uv_db::{
     SqliteResultExt, WriterConfig, db_check, open_rw,
 };
 use uv_index::{
-    AnnBuildReport, AnnBuildStatus, AnnQueryStats, DuplicateGroup, DuplicateOptions,
-    SqliteVecIndex, decode_f16_bytes, find_duplicates,
+    AnnBuildReport, AnnBuildStatus, AnnQueryStats, DuplicateGroup, DuplicateMatchKind,
+    DuplicateOptions, SqliteVecIndex, decode_f16_bytes, find_duplicates,
 };
 use uv_ingest::{
     FaceClusterOptions, IngestConfig, IngestOrchestrator, IngestProfile, IngestStats,
-    cluster_faces, scan_directory,
+    MoveJournalEntry, MoveJournalMode, MoveJournalStatus, append_move_journal_entry, cluster_faces,
+    same_volume, scan_directory,
 };
-use uv_media::{DefaultThumbnailer, content_addressed_rel_path};
+use uv_media::{DefaultThumbnailer, content_addressed_rel_path, content_hash};
 use uv_ml::{
     ModelManagerConfig, OrtModelManager, ProvisionOptions, SystemOcrEngine,
     check_system_ocr_available, detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned,
@@ -44,7 +46,8 @@ use crate::cli::{
     BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli, CliProfile,
     CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs, EvalCommand,
     EvalFeedbackCommand, IndexAction, IndexArgs, IndexGenerationArgs, IndexGenerationCommand,
-    PeopleArgs, SearchArgs, SetupArgs,
+    PeopleArgs, SearchArgs, SetupArgs, SpaceApplyArgs, SpaceCommand, SpaceReportArgs,
+    SpaceUndoArgs,
 };
 use crate::eval_set::{run_eval_build, run_eval_explain, run_eval_freeze, run_eval_set};
 use crate::feedback::{run_eval_feedback_export, run_eval_feedback_stats};
@@ -1256,6 +1259,32 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                 }
             }
         }
+        Command::Space { action } => match action {
+            SpaceCommand::Report(args) => {
+                let out = run_space_report(&args)?;
+                if args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    print_space_report_summary(&out);
+                }
+            }
+            SpaceCommand::Apply(args) => {
+                let out = run_space_apply(&args)?;
+                if args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    print_space_apply_summary(&out);
+                }
+            }
+            SpaceCommand::Undo(args) => {
+                let out = run_space_undo(&args)?;
+                if args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    print_space_undo_summary(&out);
+                }
+            }
+        },
         Command::People(args) => {
             let out = run_people(&args)?;
             if args.json {
@@ -2296,6 +2325,1301 @@ pub fn run_duplicates(args: &DuplicatesArgs) -> Result<DuplicatesOut, UvError> {
         total_duplicate_assets,
         groups,
     })
+}
+
+/// Prefix of a hardlink entry written by `space apply --hardlink`.
+const SPACE_LINK_PREFIX: &str = "space-link-";
+/// Prefix of an undo entry written by `space undo`.
+const SPACE_RESTORE_PREFIX: &str = "space-restore-";
+/// Windows `MAX_PATH` limit used by the move executor; longer paths are refused.
+const SPACE_MAX_PATH_CHARS: usize = 259;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceRiskOut {
+    /// Stable machine-readable kind (`missing_file`, `cross_volume`, ...).
+    pub kind: String,
+    /// `error` (the copy cannot be used) or `warning` (it can, with a caveat).
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<AssetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceMemberOut {
+    pub asset_id: AssetId,
+    pub rel_path: String,
+    pub path: String,
+    pub volume_id: String,
+    pub size_bytes: u64,
+    pub exists: bool,
+    /// `true` when the file size and 128-bit content hash still match the catalog.
+    pub hash_ok: bool,
+    pub same_volume_as_canonical: bool,
+    /// Eligible for a same-volume hardlink in `space apply`.
+    pub linkable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceGroupOut {
+    pub group_id: String,
+    pub content_hash: String,
+    pub size_bytes: u64,
+    pub canonical_asset_id: AssetId,
+    pub canonical_path: String,
+    pub members: Vec<SpaceMemberOut>,
+    /// Copies beyond the canonical one (never fewer than zero).
+    pub extra_copies: usize,
+    /// Nominal bytes reclaimable if every extra copy were removed/quarantined.
+    pub reclaimable_bytes: u64,
+    /// Extra copies that can become hardlinks on the canonical volume.
+    pub hardlinkable_copies: usize,
+    pub hardlink_reclaimable_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceReportOut {
+    pub library_db: String,
+    pub generated_at_ms: i64,
+    /// Active assets (`missing`/`ignored` excluded).
+    pub assets: usize,
+    /// Sum of `assets.size_bytes`; deliberately logical, not physical.
+    pub total_logical_bytes: u64,
+    pub exact_duplicate_groups: usize,
+    /// Extra copies across every exact group (sum of `members.len() - 1`).
+    pub duplicate_copies: usize,
+    pub reclaimable_bytes: u64,
+    pub hardlink_candidates: usize,
+    pub hardlink_reclaimable_bytes: u64,
+    /// Active assets without a usable 128-bit `content_hash`.
+    pub assets_without_hash: usize,
+    pub risks: Vec<SpaceRiskOut>,
+    pub groups: Vec<SpaceGroupOut>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceItemStatus {
+    Planned,
+    Done,
+    Failed,
+    Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceApplyItemOut {
+    pub asset_id: AssetId,
+    pub canonical_asset_id: AssetId,
+    pub canonical_path: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub status: SpaceItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceApplyOut {
+    pub library_db: String,
+    pub mode: String,
+    pub dry_run: bool,
+    pub hardlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_path: Option<String>,
+    /// Eligible copies found before execution.
+    pub planned: usize,
+    pub hardlinked: usize,
+    /// Nominal bytes reclaimed by links created in this run.
+    pub bytes_reclaimed: u64,
+    /// Bytes that a dry-run would reclaim.
+    pub bytes_planned: u64,
+    pub failed: usize,
+    pub skipped: usize,
+    pub report: SpaceReportOut,
+    pub items: Vec<SpaceApplyItemOut>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceUndoItemOut {
+    pub move_id: String,
+    pub asset_id: AssetId,
+    pub canonical_path: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub status: SpaceItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceUndoOut {
+    pub library_db: String,
+    pub journal_path: String,
+    pub undone: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub bytes_restored: u64,
+    pub items: Vec<SpaceUndoItemOut>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct SpaceAssetRow {
+    id: AssetId,
+    volume_id: String,
+    mount_path: String,
+    rel_path: String,
+    size_bytes: i64,
+    content_hash: Option<[u8; 16]>,
+    abs_path: PathBuf,
+}
+
+/// Reports logical size, exact duplicate groups, reclaimable bytes, and data risks.
+pub fn run_space_report(args: &SpaceReportArgs) -> Result<SpaceReportOut, UvError> {
+    let (db_path, _) = resolve_library_paths(&args.library);
+    if !db_path.is_file() {
+        return Err(UvError::InvalidInput(format!(
+            "library database not found: {}",
+            db_path.display()
+        )));
+    }
+    build_space_report(&db_path, &args.library)
+}
+
+fn build_space_report(db_path: &Path, library: &Path) -> Result<SpaceReportOut, UvError> {
+    let conn = open_rw(db_path)?;
+    let (rows, invalid_hashes) = load_space_assets(&conn, library)?;
+    let mut total_logical_bytes = 0_u64;
+    for row in &rows {
+        total_logical_bytes =
+            total_logical_bytes.saturating_add(u64::try_from(row.size_bytes).unwrap_or(0));
+    }
+    let assets_without_hash =
+        invalid_hashes + rows.iter().filter(|row| row.content_hash.is_none()).count();
+    let by_id: HashMap<AssetId, &SpaceAssetRow> = rows.iter().map(|row| (row.id, row)).collect();
+
+    // Reuse the canonical duplicate detector (uv-index) and keep only exact-hash groups: a
+    // hardlink is only safe when both paths have the same bytes, never for a near-duplicate.
+    let duplicate_groups = find_duplicates(&conn, &DuplicateOptions::default())?;
+    let mut groups = Vec::new();
+    let mut risks = Vec::new();
+
+    for group in duplicate_groups {
+        if group.match_kind != DuplicateMatchKind::ExactHash {
+            continue;
+        }
+        // A near-duplicate edge can merge two exact-hash groups into one uv-index group. Split it
+        // back by `(content_hash, size)` so a near-duplicate never blocks a safe exact pair.
+        let mut exact: BTreeMap<([u8; 16], i64), Vec<&SpaceAssetRow>> = BTreeMap::new();
+        for asset in &group.assets {
+            if let Some(row) = by_id.get(&asset.asset_id).copied()
+                && let Some(hash) = row.content_hash
+            {
+                exact.entry((hash, row.size_bytes)).or_default().push(row);
+            }
+        }
+        for ((hash, declared_size), mut members) in exact {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_by_key(|member| (space_volume_key(member), member.id));
+
+            let size_bytes = u64::try_from(declared_size).unwrap_or(0);
+            let mut volume_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for member in &members {
+                *volume_counts.entry(space_volume_key(member)).or_default() += 1;
+            }
+            let best_volume = volume_counts
+                .iter()
+                .max_by(|(key_a, count_a), (key_b, count_b)| {
+                    count_a.cmp(count_b).then_with(|| key_b.cmp(key_a))
+                })
+                .map(|(key, _)| key.clone());
+            let canonical_id = best_volume
+                .as_ref()
+                .and_then(|volume| {
+                    members
+                        .iter()
+                        .find(|member| {
+                            member.id == group.recommended_keep_id
+                                && &space_volume_key(member) == volume
+                        })
+                        .or_else(|| {
+                            members
+                                .iter()
+                                .filter(|member| &space_volume_key(member) == volume)
+                                .min_by_key(|member| member.id)
+                        })
+                })
+                .map_or(members[0].id, |member| member.id);
+            let canonical = members
+                .iter()
+                .find(|member| member.id == canonical_id)
+                .copied()
+                .unwrap_or(members[0]);
+
+            let canonical_verify =
+                verify_space_file(canonical.abs_path.as_path(), hash, size_bytes);
+            let canonical_ok = canonical_verify.is_ok();
+            if size_bytes == 0 {
+                risks.push(SpaceRiskOut {
+                kind: "zero_byte_group".to_owned(),
+                severity: "warning".to_owned(),
+                asset_id: Some(canonical.id),
+                path: Some(canonical.abs_path.to_string_lossy().into_owned()),
+                message:
+                    "arquivos vazios não liberam espaço; o grupo foi mantido apenas no relatório"
+                        .to_owned(),
+            });
+            }
+
+            let mut out_members = Vec::with_capacity(members.len());
+            for member in &members {
+                let is_canonical = member.id == canonical.id;
+                let exists = member.abs_path.is_file();
+                let verify_error = if is_canonical {
+                    canonical_verify.clone().err()
+                } else if !exists {
+                    Some("arquivo ausente no disco".to_owned())
+                } else {
+                    verify_space_file(member.abs_path.as_path(), hash, size_bytes).err()
+                };
+                let hash_ok = exists && verify_error.is_none();
+                let same = is_canonical || space_same_volume(canonical, member);
+                let same_path =
+                    space_path_key(&canonical.abs_path) == space_path_key(&member.abs_path);
+                let too_long =
+                    member.abs_path.to_string_lossy().chars().count() > SPACE_MAX_PATH_CHARS;
+                let linkable = !is_canonical
+                    && canonical_ok
+                    && hash_ok
+                    && same
+                    && !same_path
+                    && size_bytes > 0
+                    && !too_long;
+
+                if let Some(error) = verify_error.as_ref() {
+                    risks.push(SpaceRiskOut {
+                        kind: if exists {
+                            "content_changed".to_owned()
+                        } else {
+                            "missing_file".to_owned()
+                        },
+                        severity: "error".to_owned(),
+                        asset_id: Some(member.id),
+                        path: Some(member.abs_path.to_string_lossy().into_owned()),
+                        message: error.clone(),
+                    });
+                }
+                if !is_canonical && hash_ok {
+                    if !same {
+                        risks.push(SpaceRiskOut {
+                            kind: "cross_volume".to_owned(),
+                            severity: "warning".to_owned(),
+                            asset_id: Some(member.id),
+                            path: Some(member.abs_path.to_string_lossy().into_owned()),
+                            message: "duplicata exata em outro volume; hardlink não é possível"
+                                .to_owned(),
+                        });
+                    }
+                    if same_path {
+                        risks.push(SpaceRiskOut {
+                        kind: "duplicate_path".to_owned(),
+                        severity: "error".to_owned(),
+                        asset_id: Some(member.id),
+                        path: Some(member.abs_path.to_string_lossy().into_owned()),
+                        message: "dois assets apontam para o mesmo caminho; o path não pode ser vinculado a si mesmo"
+                            .to_owned(),
+                    });
+                    }
+                    if too_long {
+                        risks.push(SpaceRiskOut {
+                        kind: "path_too_long".to_owned(),
+                        severity: "warning".to_owned(),
+                        asset_id: Some(member.id),
+                        path: Some(member.abs_path.to_string_lossy().into_owned()),
+                        message: format!(
+                            "o caminho excede {SPACE_MAX_PATH_CHARS} caracteres; hardlink recusado"
+                        ),
+                    });
+                    }
+                }
+
+                out_members.push(SpaceMemberOut {
+                    asset_id: member.id,
+                    rel_path: member.rel_path.clone(),
+                    path: member.abs_path.to_string_lossy().into_owned(),
+                    volume_id: member.volume_id.clone(),
+                    size_bytes: u64::try_from(member.size_bytes).unwrap_or(0),
+                    exists,
+                    hash_ok,
+                    same_volume_as_canonical: same,
+                    linkable,
+                    error: verify_error,
+                });
+            }
+
+            let extra_copies = out_members.len().saturating_sub(1);
+            let hardlinkable_copies = out_members.iter().filter(|member| member.linkable).count();
+            groups.push(SpaceGroupOut {
+                group_id: format!("{}_{}", group.group_id, hex::encode(hash)),
+                content_hash: hex::encode(hash),
+                size_bytes,
+                canonical_asset_id: canonical.id,
+                canonical_path: canonical.abs_path.to_string_lossy().into_owned(),
+                members: out_members,
+                extra_copies,
+                reclaimable_bytes: size_bytes.saturating_mul(extra_copies as u64),
+                hardlinkable_copies,
+                hardlink_reclaimable_bytes: size_bytes.saturating_mul(hardlinkable_copies as u64),
+            });
+        }
+    }
+
+    if assets_without_hash > 0 {
+        risks.push(SpaceRiskOut {
+            kind: "hash_missing".to_owned(),
+            severity: "warning".to_owned(),
+            asset_id: None,
+            path: None,
+            message: format!(
+                "{assets_without_hash} asset(s) sem content_hash válido; duplicatas exatas podem não ser detectadas"
+            ),
+        });
+    }
+
+    groups.sort_by(|left, right| {
+        right
+            .hardlink_reclaimable_bytes
+            .cmp(&left.hardlink_reclaimable_bytes)
+            .then_with(|| right.reclaimable_bytes.cmp(&left.reclaimable_bytes))
+            .then_with(|| left.group_id.cmp(&right.group_id))
+    });
+    risks.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.asset_id.cmp(&right.asset_id))
+    });
+
+    let duplicate_copies = groups.iter().map(|group| group.extra_copies).sum();
+    let reclaimable_bytes = groups.iter().map(|group| group.reclaimable_bytes).sum();
+    let hardlink_candidates = groups.iter().map(|group| group.hardlinkable_copies).sum();
+    let hardlink_reclaimable_bytes = groups
+        .iter()
+        .map(|group| group.hardlink_reclaimable_bytes)
+        .sum();
+
+    Ok(SpaceReportOut {
+        library_db: db_path.to_string_lossy().into_owned(),
+        generated_at_ms: uv_db::now_unix_ms(),
+        assets: rows.len(),
+        total_logical_bytes,
+        exact_duplicate_groups: groups.len(),
+        duplicate_copies,
+        reclaimable_bytes,
+        hardlink_candidates,
+        hardlink_reclaimable_bytes,
+        assets_without_hash,
+        risks,
+        groups,
+    })
+}
+
+fn load_space_assets(
+    conn: &Connection,
+    library: &Path,
+) -> Result<(Vec<SpaceAssetRow>, usize), UvError> {
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT a.id, a.volume_id, a.rel_path, a.size_bytes, a.content_hash,
+                   COALESCE(v.mount_path, '')
+            FROM assets a
+            LEFT JOIN volumes v ON v.id = a.volume_id
+            WHERE a.status NOT IN ('missing', 'ignored')
+            ORDER BY a.id ASC
+            ",
+        )
+        .map_err(|error| UvError::Database(error.to_string()))?;
+    let raw_rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, AssetId>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(|error| UvError::Database(error.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| UvError::Database(error.to_string()))?;
+
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    let mut invalid_hashes = 0_usize;
+    for (id, volume_id, rel_path, size_bytes, content_hash, mount_path) in raw_rows {
+        let content_hash = match content_hash {
+            Some(bytes) => match <[u8; 16]>::try_from(bytes.as_slice()) {
+                Ok(hash) => Some(hash),
+                Err(_) => {
+                    invalid_hashes += 1;
+                    None
+                }
+            },
+            None => None,
+        };
+        let abs_path = space_asset_path(library, &volume_id, &mount_path, &rel_path);
+        rows.push(SpaceAssetRow {
+            id,
+            volume_id,
+            mount_path,
+            rel_path,
+            size_bytes,
+            content_hash,
+            abs_path,
+        });
+    }
+    Ok((rows, invalid_hashes))
+}
+
+fn space_asset_path(library: &Path, volume_id: &str, mount_path: &str, rel_path: &str) -> PathBuf {
+    let base = if !mount_path.is_empty() {
+        Some(PathBuf::from(mount_path))
+    } else {
+        volume_id.strip_prefix("root:").map(PathBuf::from)
+    };
+    base.map_or_else(|| library.join(rel_path), |root| root.join(rel_path))
+}
+
+fn space_volume_key(asset: &SpaceAssetRow) -> String {
+    space_volume_key_parts(&asset.volume_id, &asset.mount_path)
+}
+
+fn space_volume_key_parts(volume_id: &str, mount_path: &str) -> String {
+    let raw = match volume_id.strip_prefix("root:") {
+        Some(root) => root,
+        None if mount_path.is_empty() => volume_id,
+        None => mount_path,
+    };
+    let normalized = uv_platform::normalize_local_path(Path::new(raw));
+    let text = normalized.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
+    }
+}
+
+fn space_same_volume(left: &SpaceAssetRow, right: &SpaceAssetRow) -> bool {
+    let left_key = space_volume_key(left);
+    let right_key = space_volume_key(right);
+    let keys_equal = if cfg!(windows) {
+        left_key.eq_ignore_ascii_case(&right_key)
+    } else {
+        left_key == right_key
+    };
+    keys_equal && same_volume(&left.abs_path, &right.abs_path)
+}
+
+fn space_path_key(path: &Path) -> String {
+    let normalized = uv_platform::normalize_local_path(path);
+    let text = normalized.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
+    }
+}
+
+fn verify_space_file(path: &Path, expected: [u8; 16], size_bytes: u64) -> Result<(), String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("arquivo inacessível ({}): {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err("o caminho não é um arquivo regular".to_owned());
+    }
+    if metadata.len() != size_bytes {
+        return Err(format!(
+            "tamanho divergente: catálogo={size_bytes}, disco={}",
+            metadata.len()
+        ));
+    }
+    let actual = content_hash(path)
+        .map_err(|error| format!("falha ao calcular o hash de {}: {error}", path.display()))?;
+    if actual != expected {
+        return Err(
+            "hash do conteúdo divergiu do catálogo; reindexe antes de liberar espaço".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Plans or executes exact-duplicate reclamation.
+pub fn run_space_apply(args: &SpaceApplyArgs) -> Result<SpaceApplyOut, UvError> {
+    if !args.dry_run && !args.hardlink {
+        return Err(UvError::InvalidInput(
+            "space apply requer --dry-run ou --hardlink".to_owned(),
+        ));
+    }
+    let (db_path, _) = resolve_library_paths(&args.library);
+    if !db_path.is_file() {
+        return Err(UvError::InvalidInput(format!(
+            "library database not found: {}",
+            db_path.display()
+        )));
+    }
+    let journal_path = args.journal.clone();
+    if args.hardlink && !args.dry_run && journal_path.is_none() {
+        return Err(UvError::InvalidInput(
+            "space apply --hardlink requer --journal".to_owned(),
+        ));
+    }
+
+    let mut warnings = Vec::new();
+    let mut active_targets = HashSet::new();
+    if args.hardlink && !args.dry_run {
+        let journal = journal_path
+            .as_deref()
+            .ok_or_else(|| UvError::InvalidInput("journal ausente".to_owned()))?;
+        let entries = read_space_journal_strict(journal, false)?;
+        active_targets = active_space_link_targets(&entries);
+    }
+
+    let report = build_space_report(&db_path, &args.library)?;
+    let mut out = SpaceApplyOut {
+        library_db: report.library_db.clone(),
+        mode: if args.dry_run {
+            "dry_run".to_owned()
+        } else {
+            "hardlink".to_owned()
+        },
+        dry_run: args.dry_run,
+        hardlink: args.hardlink,
+        report_path: args
+            .report
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        journal_path: journal_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        planned: 0,
+        hardlinked: 0,
+        bytes_reclaimed: 0,
+        bytes_planned: 0,
+        failed: 0,
+        skipped: 0,
+        report,
+        items: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    for group in &out.report.groups {
+        let Some(canonical) = group
+            .members
+            .iter()
+            .find(|member| member.asset_id == group.canonical_asset_id)
+        else {
+            continue;
+        };
+        let hash = parse_space_hash(&group.content_hash)?;
+        for member in &group.members {
+            if member.asset_id == canonical.asset_id {
+                continue;
+            }
+            if !member.linkable {
+                out.skipped += 1;
+                out.items.push(SpaceApplyItemOut {
+                    asset_id: member.asset_id,
+                    canonical_asset_id: canonical.asset_id,
+                    canonical_path: canonical.path.clone(),
+                    path: member.path.clone(),
+                    size_bytes: group.size_bytes,
+                    status: SpaceItemStatus::Skipped,
+                    error: Some(member.error.clone().unwrap_or_else(|| {
+                        "cópia não elegível para hardlink (volume, caminho ou hash)".to_owned()
+                    })),
+                });
+                continue;
+            }
+            if active_targets.contains(&space_path_key(Path::new(&member.path))) {
+                out.skipped += 1;
+                out.items.push(SpaceApplyItemOut {
+                    asset_id: member.asset_id,
+                    canonical_asset_id: canonical.asset_id,
+                    canonical_path: canonical.path.clone(),
+                    path: member.path.clone(),
+                    size_bytes: group.size_bytes,
+                    status: SpaceItemStatus::Skipped,
+                    error: Some("já aplicado por uma entrada ativa do journal".to_owned()),
+                });
+                continue;
+            }
+
+            out.planned += 1;
+            out.bytes_planned = out.bytes_planned.saturating_add(group.size_bytes);
+            if args.dry_run {
+                out.items.push(SpaceApplyItemOut {
+                    asset_id: member.asset_id,
+                    canonical_asset_id: canonical.asset_id,
+                    canonical_path: canonical.path.clone(),
+                    path: member.path.clone(),
+                    size_bytes: group.size_bytes,
+                    status: SpaceItemStatus::Planned,
+                    error: None,
+                });
+                continue;
+            }
+
+            let journal = journal_path.as_deref().ok_or_else(|| {
+                UvError::InvalidInput("space apply --hardlink requer --journal".to_owned())
+            })?;
+            let link_result = link_space_copy(
+                Path::new(&canonical.path),
+                Path::new(&member.path),
+                hash,
+                group.size_bytes,
+            );
+            match link_result {
+                Ok(()) => {
+                    let entry = space_link_entry(canonical, member, hash);
+                    match append_move_journal_entry(journal, &entry) {
+                        Ok(()) => {
+                            out.hardlinked += 1;
+                            out.bytes_reclaimed =
+                                out.bytes_reclaimed.saturating_add(group.size_bytes);
+                            out.items.push(SpaceApplyItemOut {
+                                asset_id: member.asset_id,
+                                canonical_asset_id: canonical.asset_id,
+                                canonical_path: canonical.path.clone(),
+                                path: member.path.clone(),
+                                size_bytes: group.size_bytes,
+                                status: SpaceItemStatus::Done,
+                                error: None,
+                            });
+                        }
+                        Err(error) => {
+                            let revert = restore_independent_copy(
+                                Path::new(&canonical.path),
+                                Path::new(&member.path),
+                                hash,
+                                group.size_bytes,
+                            );
+                            let revert_note = match revert {
+                                Ok(()) => "a cópia independente foi restaurada".to_owned(),
+                                Err(revert_error) => {
+                                    let warning = format!(
+                                        "{}: hardlink criado, journal falhou e a reversão falhou: {revert_error}",
+                                        member.path
+                                    );
+                                    warnings.push(warning.clone());
+                                    warning
+                                }
+                            };
+                            out.failed += 1;
+                            out.items.push(SpaceApplyItemOut {
+                                asset_id: member.asset_id,
+                                canonical_asset_id: canonical.asset_id,
+                                canonical_path: canonical.path.clone(),
+                                path: member.path.clone(),
+                                size_bytes: group.size_bytes,
+                                status: SpaceItemStatus::Failed,
+                                error: Some(format!(
+                                    "falha ao gravar o journal: {error}; {revert_note}"
+                                )),
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    out.failed += 1;
+                    out.items.push(SpaceApplyItemOut {
+                        asset_id: member.asset_id,
+                        canonical_asset_id: canonical.asset_id,
+                        canonical_path: canonical.path.clone(),
+                        path: member.path.clone(),
+                        size_bytes: group.size_bytes,
+                        status: SpaceItemStatus::Failed,
+                        error: Some(error),
+                    });
+                }
+            }
+        }
+    }
+
+    out.warnings = warnings;
+    if let Some(path) = &args.report {
+        write_json_pretty(path, &out)?;
+    }
+    Ok(out)
+}
+
+fn link_space_copy(
+    canonical: &Path,
+    duplicate: &Path,
+    hash: [u8; 16],
+    size_bytes: u64,
+) -> Result<(), String> {
+    let parent = duplicate
+        .parent()
+        .ok_or_else(|| "a cópia não tem pasta pai".to_owned())?;
+    let temp = space_temp_path(parent, duplicate);
+    fs::hard_link(canonical, &temp).map_err(|error| {
+        format!(
+            "criar hardlink de {} em {}: {error}",
+            canonical.display(),
+            temp.display()
+        )
+    })?;
+    let result = (|| -> Result<(), String> {
+        verify_space_file(&temp, hash, size_bytes)?;
+        fs::rename(&temp, duplicate).map_err(|error| {
+            format!(
+                "substituir a cópia {} pelo hardlink: {error}",
+                duplicate.display()
+            )
+        })?;
+        if let Err(error) = verify_space_file(duplicate, hash, size_bytes) {
+            let revert = restore_independent_copy(canonical, duplicate, hash, size_bytes);
+            let note = match revert {
+                Ok(()) => "a cópia independente foi restaurada".to_owned(),
+                Err(revert_error) => {
+                    format!("a reversão também falhou: {revert_error}")
+                }
+            };
+            return Err(format!("verificação pós-hardlink falhou: {error}; {note}"));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn restore_independent_copy(
+    canonical: &Path,
+    duplicate: &Path,
+    hash: [u8; 16],
+    size_bytes: u64,
+) -> Result<(), String> {
+    let parent = duplicate
+        .parent()
+        .ok_or_else(|| "a cópia não tem pasta pai".to_owned())?;
+    let temp = space_temp_path(parent, duplicate);
+    let result = (|| -> Result<(), String> {
+        let mut input = File::open(canonical)
+            .map_err(|error| format!("abrir a canônica {}: {error}", canonical.display()))?;
+        let mut output = File::options()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|error| format!("criar {}: {error}", temp.display()))?;
+        std::io::copy(&mut input, &mut output)
+            .map_err(|error| format!("copiar {}: {error}", canonical.display()))?;
+        output
+            .sync_all()
+            .map_err(|error| format!("sincronizar {}: {error}", temp.display()))?;
+        drop(output);
+        verify_space_file(&temp, hash, size_bytes)?;
+        fs::rename(&temp, duplicate).map_err(|error| {
+            format!(
+                "restaurar a cópia independente em {}: {error}",
+                duplicate.display()
+            )
+        })?;
+        verify_space_file(duplicate, hash, size_bytes)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn space_temp_path(parent: &Path, duplicate: &Path) -> PathBuf {
+    let stamp = uv_db::now_unix_ms();
+    let name = duplicate
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "copia".to_owned());
+    for attempt in 0..1000_u32 {
+        let candidate = parent.join(format!(
+            ".uv-space-{}-{stamp}-{attempt}-{name}.tmp",
+            std::process::id()
+        ));
+        if candidate.symlink_metadata().is_err() {
+            return candidate;
+        }
+    }
+    parent.join(format!(
+        ".uv-space-{}-{stamp}-{name}.tmp",
+        std::process::id()
+    ))
+}
+
+fn space_link_entry(
+    canonical: &SpaceMemberOut,
+    duplicate: &SpaceMemberOut,
+    hash: [u8; 16],
+) -> MoveJournalEntry {
+    let now_ms = uv_db::now_unix_ms();
+    MoveJournalEntry {
+        move_id: space_move_id(
+            "space-link",
+            Path::new(&canonical.path),
+            Path::new(&duplicate.path),
+            "",
+            now_ms,
+        ),
+        asset_id: duplicate.asset_id,
+        source: canonical.path.clone(),
+        target: duplicate.path.clone(),
+        content_hash: hex::encode(hash),
+        mode: MoveJournalMode::Copy,
+        timestamp_ms: now_ms,
+        status: MoveJournalStatus::Done,
+        error: None,
+        from_volume_id: Some(canonical.volume_id.clone()),
+        from_rel_path: Some(canonical.rel_path.clone()),
+        to_volume_id: Some(duplicate.volume_id.clone()),
+        to_rel_path: Some(duplicate.rel_path.clone()),
+        undo_of: None,
+    }
+}
+
+fn space_restore_entry(
+    link: &MoveJournalEntry,
+    status: MoveJournalStatus,
+    error: Option<String>,
+) -> MoveJournalEntry {
+    let now_ms = uv_db::now_unix_ms();
+    MoveJournalEntry {
+        move_id: space_move_id(
+            "space-restore",
+            Path::new(&link.source),
+            Path::new(&link.target),
+            &link.move_id,
+            now_ms,
+        ),
+        asset_id: link.asset_id,
+        source: link.source.clone(),
+        target: link.target.clone(),
+        content_hash: link.content_hash.clone(),
+        mode: MoveJournalMode::Copy,
+        timestamp_ms: now_ms,
+        status,
+        error,
+        from_volume_id: link.from_volume_id.clone(),
+        from_rel_path: link.from_rel_path.clone(),
+        to_volume_id: link.to_volume_id.clone(),
+        to_rel_path: link.to_rel_path.clone(),
+        undo_of: Some(link.move_id.clone()),
+    }
+}
+
+fn space_move_id(
+    prefix: &str,
+    canonical: &Path,
+    duplicate: &Path,
+    seed: &str,
+    now_ms: i64,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(duplicate.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(seed.as_bytes());
+    hasher.update(&now_ms.to_le_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    format!("{prefix}-{}", &hasher.finalize().to_hex()[..16])
+}
+
+/// Restores every hardlink recorded by a `space apply --hardlink` journal.
+pub fn run_space_undo(args: &SpaceUndoArgs) -> Result<SpaceUndoOut, UvError> {
+    let (db_path, _) = resolve_library_paths(&args.library);
+    if !db_path.is_file() {
+        return Err(UvError::InvalidInput(format!(
+            "library database not found: {}",
+            db_path.display()
+        )));
+    }
+    let entries = read_space_journal_strict(&args.journal, true)?;
+    let undone_ids: HashSet<String> = entries
+        .iter()
+        .filter(|entry| {
+            entry.move_id.starts_with(SPACE_RESTORE_PREFIX)
+                && entry.status == MoveJournalStatus::Undone
+        })
+        .filter_map(|entry| entry.undo_of.clone())
+        .collect();
+    let mut links: Vec<&MoveJournalEntry> = entries
+        .iter()
+        .filter(|entry| {
+            entry.move_id.starts_with(SPACE_LINK_PREFIX)
+                && entry.status == MoveJournalStatus::Done
+                && !undone_ids.contains(&entry.move_id)
+        })
+        .collect();
+    links.sort_by(|left, right| {
+        left.timestamp_ms
+            .cmp(&right.timestamp_ms)
+            .then_with(|| left.move_id.cmp(&right.move_id))
+    });
+
+    let mut out = SpaceUndoOut {
+        library_db: db_path.to_string_lossy().into_owned(),
+        journal_path: args.journal.to_string_lossy().into_owned(),
+        undone: 0,
+        failed: 0,
+        skipped: 0,
+        bytes_restored: 0,
+        items: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    for link in links.into_iter().rev() {
+        let hash = match parse_space_hash(&link.content_hash) {
+            Ok(hash) => hash,
+            Err(error) => {
+                out.failed += 1;
+                out.items.push(SpaceUndoItemOut {
+                    move_id: link.move_id.clone(),
+                    asset_id: link.asset_id,
+                    canonical_path: link.source.clone(),
+                    path: link.target.clone(),
+                    size_bytes: 0,
+                    status: SpaceItemStatus::Failed,
+                    error: Some(error.to_string()),
+                });
+                continue;
+            }
+        };
+        let canonical = Path::new(&link.source);
+        let duplicate = Path::new(&link.target);
+        let outcome = undo_space_link(canonical, duplicate, hash);
+        let entry = match &outcome {
+            Ok(()) => {
+                let size_bytes = fs::metadata(duplicate).map(|meta| meta.len()).unwrap_or(0);
+                out.undone += 1;
+                out.bytes_restored = out.bytes_restored.saturating_add(size_bytes);
+                out.items.push(SpaceUndoItemOut {
+                    move_id: link.move_id.clone(),
+                    asset_id: link.asset_id,
+                    canonical_path: link.source.clone(),
+                    path: link.target.clone(),
+                    size_bytes,
+                    status: SpaceItemStatus::Done,
+                    error: None,
+                });
+                space_restore_entry(link, MoveJournalStatus::Undone, None)
+            }
+            Err(error) => {
+                out.failed += 1;
+                out.items.push(SpaceUndoItemOut {
+                    move_id: link.move_id.clone(),
+                    asset_id: link.asset_id,
+                    canonical_path: link.source.clone(),
+                    path: link.target.clone(),
+                    size_bytes: 0,
+                    status: SpaceItemStatus::Failed,
+                    error: Some(error.clone()),
+                });
+                space_restore_entry(link, MoveJournalStatus::UndoFailed, Some(error.clone()))
+            }
+        };
+        if let Err(error) = append_move_journal_entry(&args.journal, &entry) {
+            out.warnings.push(format!(
+                "não foi possível gravar o journal {}: {error}",
+                args.journal.display()
+            ));
+        }
+    }
+
+    Ok(out)
+}
+
+fn undo_space_link(canonical: &Path, duplicate: &Path, hash: [u8; 16]) -> Result<(), String> {
+    if space_path_key(canonical) == space_path_key(duplicate) {
+        return Err(
+            "journal inválido: a canônica e a cópia apontam para o mesmo caminho".to_owned(),
+        );
+    }
+    let canonical_meta = fs::metadata(canonical)
+        .map_err(|error| format!("canônica inacessível ({}): {error}", canonical.display()))?;
+    if !canonical_meta.is_file() {
+        return Err("a canônica não é um arquivo regular".to_owned());
+    }
+    let size_bytes = canonical_meta.len();
+    verify_space_file(canonical, hash, size_bytes)?;
+    if duplicate.symlink_metadata().is_ok() {
+        let duplicate_meta = fs::metadata(duplicate)
+            .map_err(|error| format!("cópia inacessível ({}): {error}", duplicate.display()))?;
+        if !duplicate_meta.is_file() {
+            return Err("a cópia não é um arquivo regular; nada foi restaurado".to_owned());
+        }
+        verify_space_file(duplicate, hash, size_bytes)
+            .map_err(|error| format!("arquivo divergente; nada foi restaurado: {error}"))?;
+    }
+    restore_independent_copy(canonical, duplicate, hash, size_bytes)
+}
+
+fn read_space_journal_strict(
+    path: &Path,
+    require_exists: bool,
+) -> Result<Vec<MoveJournalEntry>, UvError> {
+    if path.symlink_metadata().is_err() {
+        if require_exists {
+            return Err(UvError::InvalidInput(format!(
+                "journal não encontrado: {}",
+                path.display()
+            )));
+        }
+        return Ok(Vec::new());
+    }
+    if !path.is_file() {
+        return Err(UvError::InvalidInput(format!(
+            "o journal não é um arquivo: {}",
+            path.display()
+        )));
+    }
+    let file = File::open(path)?;
+    let mut entries = Vec::new();
+    let mut ids = HashSet::new();
+    for (line_no, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|error| {
+            UvError::InvalidInput(format!(
+                "journal inválido ({} linha {}): {error}",
+                path.display(),
+                line_no + 1
+            ))
+        })?;
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let entry: MoveJournalEntry = serde_json::from_str(line).map_err(|error| {
+            UvError::InvalidInput(format!(
+                "journal inválido ({} linha {}): {error}",
+                path.display(),
+                line_no + 1
+            ))
+        })?;
+        if !ids.insert(entry.move_id.clone()) {
+            return Err(UvError::InvalidInput(format!(
+                "journal inválido ({} linha {}): move_id duplicado {}",
+                path.display(),
+                line_no + 1,
+                entry.move_id
+            )));
+        }
+        if entry.source.is_empty() || entry.target.is_empty() {
+            return Err(UvError::InvalidInput(format!(
+                "journal inválido ({} linha {}): caminho de origem/destino vazio",
+                path.display(),
+                line_no + 1
+            )));
+        }
+        parse_space_hash(&entry.content_hash).map_err(|error| {
+            UvError::InvalidInput(format!(
+                "journal inválido ({} linha {}): {error}",
+                path.display(),
+                line_no + 1
+            ))
+        })?;
+        if entry.move_id.starts_with(SPACE_LINK_PREFIX) {
+            if entry.mode != MoveJournalMode::Copy || entry.status != MoveJournalStatus::Done {
+                return Err(UvError::InvalidInput(format!(
+                    "journal inválido ({} linha {}): entrada de hardlink fora do estado esperado",
+                    path.display(),
+                    line_no + 1
+                )));
+            }
+            if entry.undo_of.is_some() {
+                return Err(UvError::InvalidInput(format!(
+                    "journal inválido ({} linha {}): hardlink não pode ter undo_of",
+                    path.display(),
+                    line_no + 1
+                )));
+            }
+        } else if entry.move_id.starts_with(SPACE_RESTORE_PREFIX) {
+            if entry.mode != MoveJournalMode::Copy
+                || !matches!(
+                    entry.status,
+                    MoveJournalStatus::Undone | MoveJournalStatus::UndoFailed
+                )
+            {
+                return Err(UvError::InvalidInput(format!(
+                    "journal inválido ({} linha {}): entrada de undo fora do estado esperado",
+                    path.display(),
+                    line_no + 1
+                )));
+            }
+            if entry.undo_of.is_none() {
+                return Err(UvError::InvalidInput(format!(
+                    "journal inválido ({} linha {}): undo sem undo_of",
+                    path.display(),
+                    line_no + 1
+                )));
+            }
+        } else {
+            return Err(UvError::InvalidInput(format!(
+                "journal inválido ({} linha {}): entrada não pertence ao space apply",
+                path.display(),
+                line_no + 1
+            )));
+        }
+        entries.push(entry);
+    }
+
+    let links: HashMap<&str, &MoveJournalEntry> = entries
+        .iter()
+        .filter(|entry| entry.move_id.starts_with(SPACE_LINK_PREFIX))
+        .map(|entry| (entry.move_id.as_str(), entry))
+        .collect();
+    let mut undone_seen: HashSet<&str> = HashSet::new();
+    for entry in &entries {
+        if !entry.move_id.starts_with(SPACE_RESTORE_PREFIX) {
+            continue;
+        }
+        let undo_of = entry.undo_of.as_deref().ok_or_else(|| {
+            UvError::InvalidInput("journal inválido: undo sem undo_of".to_owned())
+        })?;
+        let link = links.get(undo_of).ok_or_else(|| {
+            UvError::InvalidInput(format!(
+                "journal inválido: undo aponta para um hardlink inexistente ({undo_of})"
+            ))
+        })?;
+        if link.asset_id != entry.asset_id
+            || link.source != entry.source
+            || link.target != entry.target
+            || !link.content_hash.eq_ignore_ascii_case(&entry.content_hash)
+        {
+            return Err(UvError::InvalidInput(format!(
+                "journal inválido: a entrada de undo não corresponde ao hardlink {undo_of}"
+            )));
+        }
+        if entry.status == MoveJournalStatus::Undone && !undone_seen.insert(undo_of) {
+            return Err(UvError::InvalidInput(format!(
+                "journal inválido: o hardlink {undo_of} foi desfeito mais de uma vez"
+            )));
+        }
+    }
+    Ok(entries)
+}
+
+fn active_space_link_targets(entries: &[MoveJournalEntry]) -> HashSet<String> {
+    let undone: HashSet<String> = entries
+        .iter()
+        .filter(|entry| {
+            entry.move_id.starts_with(SPACE_RESTORE_PREFIX)
+                && entry.status == MoveJournalStatus::Undone
+        })
+        .filter_map(|entry| entry.undo_of.clone())
+        .collect();
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.move_id.starts_with(SPACE_LINK_PREFIX)
+                && entry.status == MoveJournalStatus::Done
+                && !undone.contains(&entry.move_id)
+        })
+        .map(|entry| space_path_key(Path::new(&entry.target)))
+        .collect()
+}
+
+fn parse_space_hash(raw: &str) -> Result<[u8; 16], UvError> {
+    let bytes = hex::decode(raw.trim())
+        .map_err(|error| UvError::InvalidInput(format!("hash inválido no journal: {error}")))?;
+    <[u8; 16]>::try_from(bytes.as_slice())
+        .map_err(|_| UvError::InvalidInput("hash do journal não tem 16 bytes".to_owned()))
+}
+
+fn print_space_report_summary(out: &SpaceReportOut) {
+    println!(
+        "space report: {} assets, {} bytes lógicos, {} grupos exatos, {} cópias extras, {} bytes recuperáveis (hardlink: {} bytes em {} cópias), {} riscos",
+        out.assets,
+        out.total_logical_bytes,
+        out.exact_duplicate_groups,
+        out.duplicate_copies,
+        out.reclaimable_bytes,
+        out.hardlink_reclaimable_bytes,
+        out.hardlink_candidates,
+        out.risks.len()
+    );
+    for group in out.groups.iter().take(50) {
+        println!(
+            "  [{}] size={} keep={} copias={} hardlink={} ({} bytes)",
+            group.content_hash,
+            group.size_bytes,
+            group.canonical_path,
+            group.extra_copies,
+            group.hardlinkable_copies,
+            group.hardlink_reclaimable_bytes
+        );
+    }
+    for risk in &out.risks {
+        eprintln!(
+            "  risco [{}] {}: {} ({})",
+            risk.kind,
+            risk.path.as_deref().unwrap_or("-"),
+            risk.message,
+            risk.severity
+        );
+    }
+}
+
+fn print_space_apply_summary(out: &SpaceApplyOut) {
+    println!(
+        "space apply ({}): planned={} hardlinked={} failed={} skipped={} bytes_reclaimed={} bytes_planned={} journal={}",
+        out.mode,
+        out.planned,
+        out.hardlinked,
+        out.failed,
+        out.skipped,
+        out.bytes_reclaimed,
+        out.bytes_planned,
+        out.journal_path.as_deref().unwrap_or("-")
+    );
+    for item in &out.items {
+        if item.status == SpaceItemStatus::Failed {
+            eprintln!(
+                "  falha [{}]: {}",
+                item.path,
+                item.error.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    for warning in &out.warnings {
+        eprintln!("  aviso: {warning}");
+    }
+}
+
+fn print_space_undo_summary(out: &SpaceUndoOut) {
+    println!(
+        "space undo: undone={} failed={} skipped={} bytes_restored={} journal={}",
+        out.undone, out.failed, out.skipped, out.bytes_restored, out.journal_path
+    );
+    for item in &out.items {
+        if item.status == SpaceItemStatus::Failed {
+            eprintln!(
+                "  falha [{}]: {}",
+                item.path,
+                item.error.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    for warning in &out.warnings {
+        eprintln!("  aviso: {warning}");
+    }
 }
 
 pub fn run_people(args: &PeopleArgs) -> Result<PeopleOut, UvError> {

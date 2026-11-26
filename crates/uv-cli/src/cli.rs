@@ -59,6 +59,11 @@ pub enum Command {
     },
     /// List exact and near-duplicate media groups in an UltraVision library.
     Duplicates(DuplicatesArgs),
+    /// Report, apply, and undo exact-duplicate space reclamation (G6).
+    Space {
+        #[command(subcommand)]
+        action: SpaceCommand,
+    },
     /// List detected people and face/asset counts in an UltraVision library.
     People(PeopleArgs),
     /// Import a legacy `library.json` catalog into `library.db` (F2.3, D14).
@@ -1109,6 +1114,61 @@ pub struct DuplicatesArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum SpaceCommand {
+    /// Report logical size, exact duplicates, reclaimable bytes, and risks (G6/UV2-70/UV2-79).
+    Report(SpaceReportArgs),
+    /// Plan a dry-run or replace exact duplicates with hardlinks (G6/UV2-72/UV2-76).
+    Apply(SpaceApplyArgs),
+    /// Restore every hardlink recorded in a `space apply` journal (G6/UV2-73).
+    Undo(SpaceUndoArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SpaceReportArgs {
+    /// Library directory or the `library.db` file.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Print the report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SpaceApplyArgs {
+    /// Library directory or the `library.db` file.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Verify and write the per-group report without touching any media file.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Replace exact duplicates with hardlinks to the canonical copy (same volume only).
+    #[arg(long)]
+    pub hardlink: bool,
+    /// JSON report written to this file (dry-run or hardlink).
+    #[arg(long, value_name = "FILE")]
+    pub report: Option<PathBuf>,
+    /// JSONL journal appended by `--hardlink`; required to undo the run.
+    #[arg(long, value_name = "FILE")]
+    pub journal: Option<PathBuf>,
+    /// Print the apply report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SpaceUndoArgs {
+    /// Library directory or the `library.db` file.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Journal written by `space apply --hardlink`.
+    #[arg(long, value_name = "FILE")]
+    pub journal: PathBuf,
+    /// Print the undo report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct PeopleArgs {
     #[arg(long)]
@@ -1838,5 +1898,91 @@ mod tests {
         );
         assert_eq!(combined.p50_ms, 60.0);
         assert_eq!(combined.p95_ms, 120.0);
+    }
+
+    #[test]
+    fn space_report_parses_library_and_json() {
+        let cli =
+            parse(&["space", "report", "--library", "lib", "--json"]).expect("parse space report");
+        match cli.command {
+            Command::Space {
+                action: SpaceCommand::Report(args),
+            } => {
+                assert_eq!(args.library, PathBuf::from("lib"));
+                assert!(args.json);
+            }
+            other => panic!("expected `space report`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn space_apply_parses_dry_run_and_hardlink() {
+        let cli = parse(&[
+            "space",
+            "apply",
+            "--library",
+            "lib",
+            "--dry-run",
+            "--report",
+            "out/report.json",
+        ])
+        .expect("parse space apply --dry-run");
+        match cli.command {
+            Command::Space {
+                action: SpaceCommand::Apply(args),
+            } => {
+                assert_eq!(args.library, PathBuf::from("lib"));
+                assert!(args.dry_run);
+                assert!(!args.hardlink);
+                assert_eq!(args.report, Some(PathBuf::from("out/report.json")));
+                assert_eq!(args.journal, None);
+            }
+            other => panic!("expected `space apply`, got {other:?}"),
+        }
+
+        let cli = parse(&[
+            "space",
+            "apply",
+            "--library",
+            "lib",
+            "--hardlink",
+            "--journal",
+            "out/journal.jsonl",
+        ])
+        .expect("parse space apply --hardlink");
+        match cli.command {
+            Command::Space {
+                action: SpaceCommand::Apply(args),
+            } => {
+                assert!(args.hardlink);
+                assert!(!args.dry_run);
+                assert_eq!(args.journal, Some(PathBuf::from("out/journal.jsonl")));
+            }
+            other => panic!("expected `space apply`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn space_undo_parses_journal() {
+        let cli = parse(&[
+            "space",
+            "undo",
+            "--library",
+            "lib",
+            "--journal",
+            "out/journal.jsonl",
+            "--json",
+        ])
+        .expect("parse space undo");
+        match cli.command {
+            Command::Space {
+                action: SpaceCommand::Undo(args),
+            } => {
+                assert_eq!(args.library, PathBuf::from("lib"));
+                assert_eq!(args.journal, PathBuf::from("out/journal.jsonl"));
+                assert!(args.json);
+            }
+            other => panic!("expected `space undo`, got {other:?}"),
+        }
     }
 }
