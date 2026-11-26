@@ -206,50 +206,42 @@ fn undo_args(library: &Path, journal: &Path) -> SpaceUndoArgs {
 }
 
 fn link_count(path: &Path) -> u64 {
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::AsRawHandle;
 
-        #[repr(C)]
-        struct FileTime {
-            low: u32,
-            high: u32,
-        }
-
-        #[repr(C)]
-        struct ByHandleFileInformation {
-            file_attributes: u32,
-            creation_time: FileTime,
-            last_access_time: FileTime,
-            last_write_time: FileTime,
-            volume_serial_number: u32,
-            file_size_high: u32,
-            file_size_low: u32,
-            number_of_links: u32,
-            file_index_high: u32,
-            file_index_low: u32,
-        }
-
-        unsafe extern "system" {
-            fn GetFileInformationByHandle(
-                file: *mut core::ffi::c_void,
-                info: *mut ByHandleFileInformation,
-            ) -> i32;
-        }
-
-        let file = fs::File::open(path).unwrap();
-        // SAFETY: the struct is plain-old-data and the handle stays open for the call.
-        let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
-        // SAFETY: `file` owns a valid handle and `info` points to writable storage.
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-        assert_ne!(ok, 0, "GetFileInformationByHandle failed");
-        u64::from(info.number_of_links)
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).unwrap().nlink()
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
     }
+
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let file = fs::File::open(path).unwrap();
+    // SAFETY: the struct is plain-old-data and the handle stays open for the call.
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a valid handle and `info` points to writable storage.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    assert_ne!(ok, 0, "GetFileInformationByHandle failed");
+    u64::from(info.number_of_links)
 }
 
 fn set_mtime(path: &Path, seconds: u64) {
@@ -595,6 +587,72 @@ fn space_undo_rejects_an_invalid_journal() {
     );
     assert_eq!(link_count(&fixture.canonical), 1);
     assert_eq!(link_count(&fixture.duplicate), 1);
+
+    let reserved = fixture.library.join("move_journal.jsonl");
+    let error = run_space_apply(&apply_args(
+        &fixture.library,
+        false,
+        true,
+        None,
+        Some(&reserved),
+    ))
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("reservado"),
+        "the F6.13 journal must stay dedicated: {error}"
+    );
+    assert!(!reserved.exists());
+    assert_eq!(link_count(&fixture.canonical), 1);
+}
+
+#[test]
+fn space_apply_refuses_output_paths_that_collide_with_media_or_db() {
+    let fixture = PairFixture::same_volume(None);
+    let before = fs::read(&fixture.duplicate).unwrap();
+
+    let error = run_space_apply(&apply_args(
+        &fixture.library,
+        true,
+        false,
+        Some(&fixture.duplicate),
+        None,
+    ))
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("não pode sobrescrever"),
+        "report must not overwrite a media asset: {error}"
+    );
+    assert_eq!(fs::read(&fixture.duplicate).unwrap(), before);
+
+    let db_path = fixture.library.join("library.db");
+    let error = run_space_apply(&apply_args(
+        &fixture.library,
+        false,
+        true,
+        None,
+        Some(&db_path),
+    ))
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("não pode sobrescrever"),
+        "journal must not overwrite the database: {error}"
+    );
+    assert!(db_path.is_file());
+
+    let same = fixture.temp.path().join("same-output.jsonl");
+    let error = run_space_apply(&apply_args(
+        &fixture.library,
+        false,
+        true,
+        Some(&same),
+        Some(&same),
+    ))
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("devem ser arquivos diferentes"),
+        "journal and report must be distinct files: {error}"
+    );
+    assert!(!same.exists());
 }
 
 #[test]

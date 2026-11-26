@@ -2494,6 +2494,13 @@ pub fn run_space_report(args: &SpaceReportArgs) -> Result<SpaceReportOut, UvErro
 }
 
 fn build_space_report(db_path: &Path, library: &Path) -> Result<SpaceReportOut, UvError> {
+    build_space_report_with_assets(db_path, library).map(|(report, _)| report)
+}
+
+fn build_space_report_with_assets(
+    db_path: &Path,
+    library: &Path,
+) -> Result<(SpaceReportOut, Vec<SpaceAssetRow>), UvError> {
     let conn = open_rw(db_path)?;
     let (rows, invalid_hashes) = load_space_assets(&conn, library)?;
     let mut total_logical_bytes = 0_u64;
@@ -2728,7 +2735,7 @@ fn build_space_report(db_path: &Path, library: &Path) -> Result<SpaceReportOut, 
         .map(|group| group.hardlink_reclaimable_bytes)
         .sum();
 
-    Ok(SpaceReportOut {
+    let report = SpaceReportOut {
         library_db: db_path.to_string_lossy().into_owned(),
         generated_at_ms: uv_db::now_unix_ms(),
         assets: rows.len(),
@@ -2741,7 +2748,8 @@ fn build_space_report(db_path: &Path, library: &Path) -> Result<SpaceReportOut, 
         assets_without_hash,
         risks,
         groups,
-    })
+    };
+    Ok((report, rows))
 }
 
 fn load_space_assets(
@@ -2803,12 +2811,21 @@ fn load_space_assets(
 }
 
 fn space_asset_path(library: &Path, volume_id: &str, mount_path: &str, rel_path: &str) -> PathBuf {
-    let base = if !mount_path.is_empty() {
-        Some(PathBuf::from(mount_path))
-    } else {
-        volume_id.strip_prefix("root:").map(PathBuf::from)
-    };
-    base.map_or_else(|| library.join(rel_path), |root| root.join(rel_path))
+    let mut candidates = Vec::with_capacity(3);
+    if !mount_path.is_empty() {
+        candidates.push(PathBuf::from(mount_path).join(rel_path));
+    }
+    if let Some(root) = volume_id.strip_prefix("root:") {
+        candidates.push(PathBuf::from(root).join(rel_path));
+    }
+    candidates.push(library.join(rel_path));
+    if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
+        return found.clone();
+    }
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| library.join(rel_path))
 }
 
 fn space_volume_key(asset: &SpaceAssetRow) -> String {
@@ -2893,6 +2910,18 @@ pub fn run_space_apply(args: &SpaceApplyArgs) -> Result<SpaceApplyOut, UvError> 
             "space apply --hardlink requer --journal".to_owned(),
         ));
     }
+    if let Some(journal) = journal_path.as_deref() {
+        ensure_space_output_path("journal", journal, &space_library_protected_paths(&db_path))?;
+        ensure_dedicated_space_journal(journal)?;
+    }
+    if let Some(report_path) = args.report.as_deref()
+        && report_path.is_dir()
+    {
+        return Err(UvError::InvalidInput(format!(
+            "--report deve ser um arquivo, não uma pasta: {}",
+            report_path.display()
+        )));
+    }
 
     let mut warnings = Vec::new();
     let mut active_targets = HashSet::new();
@@ -2904,7 +2933,22 @@ pub fn run_space_apply(args: &SpaceApplyArgs) -> Result<SpaceApplyOut, UvError> 
         active_targets = active_space_link_targets(&entries);
     }
 
-    let report = build_space_report(&db_path, &args.library)?;
+    let (report, assets) = build_space_report_with_assets(&db_path, &args.library)?;
+    if let (Some(journal), Some(report_path)) = (journal_path.as_deref(), args.report.as_deref())
+        && space_path_key(journal) == space_path_key(report_path)
+    {
+        return Err(UvError::InvalidInput(
+            "--journal e --report devem ser arquivos diferentes".to_owned(),
+        ));
+    }
+    let mut protected_paths = space_library_protected_paths(&db_path);
+    protected_paths.extend(assets.iter().map(|row| space_path_key(&row.abs_path)));
+    if let Some(journal) = journal_path.as_deref() {
+        ensure_space_output_path("journal", journal, &protected_paths)?;
+    }
+    if let Some(report_path) = args.report.as_deref() {
+        ensure_space_output_path("report", report_path, &protected_paths)?;
+    }
     let mut out = SpaceApplyOut {
         library_db: report.library_db.clone(),
         mode: if args.dry_run {
@@ -3263,6 +3307,14 @@ pub fn run_space_undo(args: &SpaceUndoArgs) -> Result<SpaceUndoOut, UvError> {
             db_path.display()
         )));
     }
+    let mut protected_paths = space_library_protected_paths(&db_path);
+    {
+        let conn = open_rw(&db_path)?;
+        let (assets, _) = load_space_assets(&conn, &args.library)?;
+        protected_paths.extend(assets.iter().map(|row| space_path_key(&row.abs_path)));
+    }
+    ensure_space_output_path("journal", &args.journal, &protected_paths)?;
+    ensure_dedicated_space_journal(&args.journal)?;
     let entries = read_space_journal_strict(&args.journal, true)?;
     let undone_ids: HashSet<String> = entries
         .iter()
@@ -3381,6 +3433,43 @@ fn undo_space_link(canonical: &Path, duplicate: &Path, hash: [u8; 16]) -> Result
             .map_err(|error| format!("arquivo divergente; nada foi restaurado: {error}"))?;
     }
     restore_independent_copy(canonical, duplicate, hash, size_bytes)
+}
+
+fn space_library_protected_paths(db_path: &Path) -> HashSet<String> {
+    let mut paths = HashSet::new();
+    paths.insert(space_path_key(db_path));
+    paths.insert(space_path_key(&db_path.with_file_name("library.json")));
+    for suffix in ["-wal", "-shm"] {
+        let mut sibling = db_path.as_os_str().to_os_string();
+        sibling.push(suffix);
+        paths.insert(space_path_key(Path::new(&sibling)));
+    }
+    paths
+}
+
+fn ensure_space_output_path(
+    kind: &str,
+    path: &Path,
+    protected: &HashSet<String>,
+) -> Result<(), UvError> {
+    if protected.contains(&space_path_key(path)) {
+        return Err(UvError::InvalidInput(format!(
+            "{kind} não pode sobrescrever um arquivo da biblioteca ou um asset: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_dedicated_space_journal(path: &Path) -> Result<(), UvError> {
+    let reserved = std::ffi::OsStr::new(uv_ingest::move_executor::MOVE_JOURNAL_FILE);
+    if path.file_name().is_some_and(|name| name == reserved) {
+        return Err(UvError::InvalidInput(format!(
+            "o journal do space não pode ser {} (reservado ao move executor); use um arquivo dedicado",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn read_space_journal_strict(
