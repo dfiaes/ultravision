@@ -141,7 +141,7 @@ uv-cli eval frontier --set E:\avaliacao-uv --split validation --k 20,50,100 --re
 
 > UV2-94 (batching por comprimento) é otimização de throughput, não critério de G2; entra depois do gate se o p95 Deep estiver no limite.
 
-**Estado em 2026-11-26 (`9e4531c`):** ANN HNSW persistente com `ann build`/`ann check`, `--ann` opt-in em `search`/`bench search` (p95 84,75 ms vs 90,91 exato em 200 assets, 1400/1400 servidas) e reindex `--ann` sincronizando a geração; recall real 768d com k-th-distance **1,0000** (estrito 0,546 por rajadas quase idênticas). Cache LRU derruba o p95 de 200 assets para 1,33 ms no hit. `ReadPool` adotado, canais paralelos com paridade 1×4, busca concorrente a 32 fotos com p95 91,97 ms; primeiro parcial p95 de 90 ms com ingestão ativa (orçamento de 50 ms não cumprido; embedding da consulta domina). O gate continua `BLOQUEADO`: falta 100k/500k reais, filtros/fan-out, tie-break de produto para recall estrito e revisores.
+**Estado em 2026-11-26 (`7de0553`):** ANN HNSW persistente com `ann build`/`ann check`, `--ann` opt-in em `search`/`bench search` (p95 84,75 ms vs 90,91 exato em 200 assets, 1400/1400 servidas) e reindex `--ann` sincronizando a geração; recall real 768d com k-th-distance **1,0000** (estrito 0,546 por rajadas quase idênticas). Cache LRU derruba o p95 de 200 assets para 1,33 ms no hit. `ReadPool` adotado, canais paralelos com paridade 1×4, busca concorrente a 32 fotos com p95 91,97 ms; primeiro parcial p95 de 90 ms com ingestão ativa (orçamento de 50 ms não cumprido; embedding da consulta domina). O gate continua `BLOQUEADO`: falta 100k/500k reais, filtros/fan-out, tie-break de produto para recall estrito e revisores.
 
 ## G3 — Throughput
 

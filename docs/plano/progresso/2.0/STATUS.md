@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-26
-> **HEAD:** `9e4531c` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
+> **HEAD:** `7de0553` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
