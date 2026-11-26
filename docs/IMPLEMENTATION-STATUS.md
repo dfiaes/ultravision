@@ -25,7 +25,7 @@ O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local
 - **UV2-30 — FEITO:** benchmark sintético controlado mediu 50k/100k/500k (warm p95 24,76/65,72/293,48 ms; RAM/vetor e VRAM declarados). O caminho exato falha o orçamento de G2 em 100k e a escrita concorrente expõe a recarga da matriz. Evidência: [`plano/progresso/2.0/evidence/UV2-30.md`](plano/progresso/2.0/evidence/UV2-30.md).
 - **UV2-103 — PARCIAL:** busca real com 50 fotos de 12,17–16,78 MP, 100 consultas, Fast strict e 32 fotos novas durante a janela medida: warm p95 100,67 ms, overlap comprovado, origem/WAL intactos e snapshot removido. Ainda faltam biblioteca real 100k/500k, HEIC/12–48 MP completo, filtros finos e Fast/Deep/perfis. Evidência: [`plano/progresso/2.0/evidence/UV2-103.md`](plano/progresso/2.0/evidence/UV2-103.md).
 - **UV2-107 — PARCIAL:** `eval ablate` executa oito variantes sobre um snapshot SQLite do mesmo índice, sem reingerir mídia. A execução real em `dev`/Full manteve 880 vetores e fingerprint idênticos; `default_deep` reproduziu 41/41 top-10 do baseline. Faltam classes humanas anotadas nas consultas para a tabela por classe. Evidência: [`plano/progresso/2.0/evidence/UV2-107.md`](plano/progresso/2.0/evidence/UV2-107.md).
-- **Gate hermético:** `cargo xtask ci-local` passou no commit `9ea9142`; o `ci` completo mais recente continua registrado em `4d976a3`. A rodada UV2-103/104 será revalidada após as correções de atomicidade e resumibilidade.
+- **Gate hermético:** `cargo xtask ci-local` passou na árvore final de evidências (`9cc2cbe`) e no código `0662aa4`; o `ci` completo mais recente continua registrado em `4d976a3`.
 
 ## Fase 0 — concluída (19/19)
 
