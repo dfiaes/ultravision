@@ -2819,13 +2819,13 @@ fn space_asset_path(library: &Path, volume_id: &str, mount_path: &str, rel_path:
         candidates.push(PathBuf::from(root).join(rel_path));
     }
     candidates.push(library.join(rel_path));
-    if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
-        return found.clone();
-    }
-    candidates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| library.join(rel_path))
+    let chosen = candidates
+        .iter()
+        .find(|candidate| candidate.is_file())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+        .unwrap_or_else(|| library.join(rel_path));
+    uv_platform::normalize_local_path(&chosen)
 }
 
 fn space_volume_key(asset: &SpaceAssetRow) -> String {
@@ -3307,12 +3307,27 @@ pub fn run_space_undo(args: &SpaceUndoArgs) -> Result<SpaceUndoOut, UvError> {
             db_path.display()
         )));
     }
-    let mut protected_paths = space_library_protected_paths(&db_path);
-    {
+    let (asset_path_keys, known_volume_ids) = {
         let conn = open_rw(&db_path)?;
         let (assets, _) = load_space_assets(&conn, &args.library)?;
-        protected_paths.extend(assets.iter().map(|row| space_path_key(&row.abs_path)));
-    }
+        let asset_path_keys: HashSet<String> = assets
+            .iter()
+            .map(|row| space_path_key(&row.abs_path))
+            .collect();
+        let known_volume_ids: HashSet<String> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM volumes")
+                .map_err(|error| UvError::Database(error.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| UvError::Database(error.to_string()))?;
+            rows.collect::<Result<HashSet<_>, _>>()
+                .map_err(|error| UvError::Database(error.to_string()))?
+        };
+        (asset_path_keys, known_volume_ids)
+    };
+    let mut protected_paths = space_library_protected_paths(&db_path);
+    protected_paths.extend(asset_path_keys.iter().cloned());
     ensure_space_output_path("journal", &args.journal, &protected_paths)?;
     ensure_dedicated_space_journal(&args.journal)?;
     let entries = read_space_journal_strict(&args.journal, true)?;
@@ -3337,6 +3352,21 @@ pub fn run_space_undo(args: &SpaceUndoArgs) -> Result<SpaceUndoOut, UvError> {
             .cmp(&right.timestamp_ms)
             .then_with(|| left.move_id.cmp(&right.move_id))
     });
+    for link in &links {
+        let target_known = asset_path_keys.contains(&space_path_key(Path::new(&link.target)));
+        let volume_known = link
+            .to_volume_id
+            .as_deref()
+            .is_some_and(|volume| known_volume_ids.contains(volume));
+        if !target_known && !volume_known {
+            return Err(UvError::InvalidInput(format!(
+                "journal não pertence à biblioteca {}: alvo {} / volume {} desconhecidos",
+                db_path.display(),
+                link.target,
+                link.to_volume_id.as_deref().unwrap_or("-")
+            )));
+        }
+    }
 
     let mut out = SpaceUndoOut {
         library_db: db_path.to_string_lossy().into_owned(),

@@ -656,6 +656,30 @@ fn space_apply_refuses_output_paths_that_collide_with_media_or_db() {
 }
 
 #[test]
+fn space_undo_rejects_a_journal_from_another_library() {
+    let first = PairFixture::same_volume(None);
+    let journal_path = first.temp.path().join("space-journal.jsonl");
+    run_space_apply(&apply_args(
+        &first.library,
+        false,
+        true,
+        None,
+        Some(&journal_path),
+    ))
+    .unwrap();
+    assert_eq!(link_count(&first.canonical), 2);
+
+    let second = PairFixture::same_volume(None);
+    let error = run_space_undo(&undo_args(&second.library, &journal_path)).unwrap_err();
+    assert!(
+        error.to_string().contains("não pertence à biblioteca"),
+        "undo must refuse a journal from another library: {error}"
+    );
+    assert_eq!(link_count(&first.canonical), 2);
+    assert_eq!(link_count(&first.duplicate), 2);
+}
+
+#[test]
 fn space_undo_refuses_a_divergent_duplicate() {
     let fixture = PairFixture::same_volume(None);
     let journal_path = fixture.temp.path().join("space-journal.jsonl");
