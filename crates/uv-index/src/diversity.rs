@@ -8,6 +8,7 @@
 //! Near-duplicates are moved to the tail of the result list, not dropped: when fewer than `limit`
 //! distinct results exist, the suppressed items fill the remaining slots in their original order.
 
+#[cfg(test)]
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -103,6 +104,117 @@ pub fn diversity_order(
 
     let mut selected: Vec<usize> = Vec::with_capacity(limit);
     let mut skipped: Vec<usize> = Vec::new();
+    // `best_similarity[i]` is `max_similarity(i, selected)`: `0.0` while nothing similar was
+    // selected, exactly like the reference's `fold(0.0, f32::max)`.
+    let mut best_similarity = vec![0.0_f32; items.len()];
+    // `active[i]` mirrors the reference's `remaining`: cleared when the candidate is selected or
+    // when a selected item with a different asset is a near-duplicate (`skipped`, used for the
+    // tail).
+    let mut active = vec![true; items.len()];
+    let mut available = items.len();
+
+    while selected.len() < limit && available > 0 {
+        let mut best: Option<(usize, f32)> = None;
+        for index in 0..items.len() {
+            if !active[index] {
+                continue;
+            }
+            let mmr = lambda * relevance(index) - (1.0 - lambda) * best_similarity[index];
+            let replace = match best {
+                None => true,
+                Some((_, best_score)) => mmr.total_cmp(&best_score).is_gt(),
+            };
+            if replace {
+                best = Some((index, mmr));
+            }
+        }
+
+        let Some((index, _)) = best else {
+            break;
+        };
+        selected.push(index);
+        active[index] = false;
+        available -= 1;
+
+        let Some(hash) = phashes.get(&items[index].asset_id).copied() else {
+            continue;
+        };
+        for candidate in 0..items.len() {
+            if !active[candidate] {
+                continue;
+            }
+            let same_asset = items[candidate].asset_id == items[index].asset_id;
+            let similarity = phashes
+                .get(&items[candidate].asset_id)
+                .copied()
+                .map(|other| {
+                    let distance = ((hash as u64) ^ (other as u64)).count_ones();
+                    (distance, 1.0 - distance as f32 / 64.0)
+                });
+            if let Some((distance, similarity)) = similarity {
+                if !same_asset && distance <= threshold {
+                    active[candidate] = false;
+                    skipped.push(candidate);
+                    available -= 1;
+                } else if !same_asset && similarity > best_similarity[candidate] {
+                    best_similarity[candidate] = similarity;
+                }
+            }
+        }
+    }
+
+    // Fill the tail with suppressed near-duplicates in the original relevance order.
+    skipped.sort_unstable();
+    let mut order = selected;
+    for index in skipped {
+        if order.len() >= limit {
+            break;
+        }
+        if !order.contains(&index) {
+            order.push(index);
+        }
+    }
+    order
+}
+
+/// Straightforward reference implementation of [`diversity_order`], kept for the parity test.
+#[cfg(test)]
+fn diversity_order_reference(
+    items: &[DiversityItem],
+    phashes: &HashMap<AssetId, i64>,
+    config: &SearchDiversityConfig,
+    limit: usize,
+) -> Vec<usize> {
+    let limit = limit.min(items.len());
+    if limit == 0 {
+        return Vec::new();
+    }
+    if !config.enabled || items.len() <= 1 {
+        return (0..limit).collect();
+    }
+
+    let max_score = items
+        .iter()
+        .map(|item| item.score)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_score = items
+        .iter()
+        .map(|item| item.score)
+        .fold(f32::INFINITY, f32::min);
+    let span = max_score - min_score;
+    let relevance = |index: usize| -> f32 {
+        if span > 0.0 {
+            ((items[index].score - min_score) / span).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+
+    let threshold = config.phash_max_distance.min(64);
+    let lambda = config.mmr_lambda.clamp(0.0, 1.0);
+
+    let mut selected: Vec<usize> = Vec::with_capacity(limit);
+    let mut skipped: Vec<usize> = Vec::new();
     let mut remaining: Vec<usize> = (0..items.len()).collect();
 
     while selected.len() < limit && !remaining.is_empty() {
@@ -154,6 +266,7 @@ pub fn diversity_order(
     order
 }
 
+#[cfg(test)]
 fn is_near_duplicate(
     items: &[DiversityItem],
     phashes: &HashMap<AssetId, i64>,
@@ -175,6 +288,7 @@ fn is_near_duplicate(
     })
 }
 
+#[cfg(test)]
 fn max_similarity(
     items: &[DiversityItem],
     phashes: &HashMap<AssetId, i64>,
@@ -277,5 +391,50 @@ mod tests {
             diversity_order(&items, &phashes, &config(4, 1.0), 10),
             vec![0, 1, 2]
         );
+    }
+
+    fn next_u64(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    }
+
+    #[test]
+    fn optimized_order_matches_the_reference_on_random_inputs() {
+        let mut state = 0x5151_2727_9393_4242_u64;
+        for case in 0..2_000 {
+            let len = (next_u64(&mut state) % 28) as usize;
+            let asset_span = 1 + (next_u64(&mut state) % 12) as AssetId;
+            let mut items = Vec::with_capacity(len);
+            for index in 0..len {
+                items.push(DiversityItem {
+                    // Collisions create repeated assets, exactly like several windows of one video.
+                    asset_id: (index as AssetId % asset_span).max(1),
+                    score: ((next_u64(&mut state) % 11) as f32) / 10.0,
+                });
+            }
+            let mut phashes = HashMap::new();
+            for asset in 1..=asset_span {
+                if next_u64(&mut state).is_multiple_of(4) {
+                    continue; // missing pHash
+                }
+                phashes.insert(asset, next_u64(&mut state) as i64);
+            }
+            let config = SearchDiversityConfig {
+                enabled: !next_u64(&mut state).is_multiple_of(5),
+                phash_max_distance: (next_u64(&mut state) % 12) as u32,
+                mmr_lambda: ((next_u64(&mut state) % 11) as f32) / 10.0,
+            };
+            let limit = (next_u64(&mut state) % (len as u64 + 3)) as usize;
+
+            let reference = diversity_order_reference(&items, &phashes, &config, limit);
+            let optimized = diversity_order(&items, &phashes, &config, limit);
+            assert_eq!(
+                optimized, reference,
+                "case {case} diverged (len={len}, asset_span={asset_span}, limit={limit}, \
+                 config={config:?}, items={items:?})"
+            );
+        }
     }
 }
