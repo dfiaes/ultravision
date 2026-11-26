@@ -11,9 +11,11 @@ pub mod rrf;
 pub mod vec_index;
 
 pub use ann::{
-    ANN_DIR_NAME, ANN_FORMAT, AnnBuildReport, AnnBuildStatus, AnnConfig, AnnFallbackReason, AnnHit,
-    AnnIndex, AnnMetadata, AnnNamespace, AnnQueryStats, AnnSearchMode, AnnSearchResult, AnnStore,
-    AnnVector, DEFAULT_ANN_EF_CONSTRUCTION, DEFAULT_ANN_EF_SEARCH, DEFAULT_ANN_M, HnswAnnIndex,
+    ANN_DIR_NAME, ANN_FORMAT, ANN_KEYS_FILE, ANN_SYNC_FILE, AnnBuildReport, AnnBuildStatus,
+    AnnConfig, AnnFallbackReason, AnnHit, AnnIndex, AnnMetadata, AnnNamespace, AnnQueryStats,
+    AnnSearchMode, AnnSearchResult, AnnStore, AnnSyncReport, AnnSyncStats, AnnSyncStatus,
+    AnnSyncWatermark, AnnVector, DEFAULT_ANN_EF_CONSTRUCTION, DEFAULT_ANN_EF_SEARCH, DEFAULT_ANN_M,
+    HnswAnnIndex,
 };
 pub use diversity::{
     DEFAULT_SEARCH_MMR_LAMBDA, DEFAULT_SEARCH_PHASH_MAX_DISTANCE, DiversityItem,

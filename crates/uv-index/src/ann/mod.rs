@@ -14,6 +14,8 @@
 //!   manifest.txt       // format, space, model, generation, dim, HNSW config
 //!   index.usearch      // usearch HNSW payload (vectors + graph)
 //!   tombstones.log     // append-only logical deletions: "+<key>" / "-<key>"
+//!   keys.txt           // atomic snapshot of member keys + their SQLite logical version
+//!   sync.txt           // atomic `space_journal` watermark for this generation
 //!
 //! <library>/ann/<space>/<model>/published   // one line: the generation search may read
 //! ```
@@ -34,6 +36,17 @@
 //! reopen and defensively filters results, so a deletion is visible even if an older payload
 //! is restored. Upserting a tombstoned key appends a `-<key>` record and makes it visible
 //! again. Machine keys are `i64` `vec_map.vec_rowid` values, matching [`crate::SqliteVecIndex`].
+//!
+//! # Incremental delta sync
+//!
+//! A published generation is kept current after each committed upsert/delete in the published
+//! SQLite generation. [`crate::SqliteVecIndex::sync_ann_delta`] compares the live member set
+//! with `keys.txt`, upserts new/re-versioned keys, deletes keys that left the corpus, flushes
+//! the payload, replaces `keys.txt`, and only then advances `sync.txt`. The watermark records
+//! the `space_journal` id, member count and highest key; a crash before the atomic watermark
+//! write replays the same idempotent delta. A new SQLite generation never mutates the old
+//! namespace, and a failed sync leaves the previous publication intact while marking it
+//! untrusted, so search uses the exact path until a later sync succeeds.
 //!
 //! # Exact fallback
 //!
@@ -75,7 +88,10 @@ mod hnsw;
 mod service;
 
 pub use hnsw::HnswAnnIndex;
-pub use service::{AnnBuildReport, AnnBuildStatus, AnnQueryStats};
+pub use service::{
+    AnnBuildReport, AnnBuildStatus, AnnQueryStats, AnnSyncReport, AnnSyncStats, AnnSyncStatus,
+    AnnSyncWatermark,
+};
 pub(crate) use service::{AnnState, library_root_for};
 
 /// Directory name under the library root that owns every ANN artifact.
@@ -98,6 +114,12 @@ const INDEX_FILE: &str = "index.usearch";
 const INDEX_TMP_FILE: &str = "index.usearch.tmp";
 const TOMBSTONE_FILE: &str = "tombstones.log";
 const PUBLISHED_FILE: &str = "published";
+
+/// Atomic file that records how far a generation has consumed `space_journal`.
+pub const ANN_SYNC_FILE: &str = "sync.txt";
+
+/// Atomic snapshot of the keys (and their SQLite logical versions) inside a generation.
+pub const ANN_KEYS_FILE: &str = "keys.txt";
 
 /// HNSW parameters used by an [`AnnIndex`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

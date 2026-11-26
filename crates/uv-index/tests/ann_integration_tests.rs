@@ -12,7 +12,10 @@ use uv_core::{
     AssetFilter, AssetKind, KnnQuery, RefKind, Space, VectorIndex, VectorItem, i8_slice_to_bytes,
     model_ids,
 };
-use uv_index::{AnnBuildStatus, AnnNamespace, AnnStore, SqliteVecIndex};
+use uv_index::{
+    ANN_KEYS_FILE, ANN_SYNC_FILE, AnnBuildStatus, AnnIndex, AnnNamespace, AnnStore, AnnSyncStatus,
+    SqliteVecIndex,
+};
 
 struct TempDbDir {
     dir: PathBuf,
@@ -452,28 +455,69 @@ fn deleted_vectors_are_never_returned_by_the_ann_path() {
     let query = &corpus[0];
     // The first visual row belongs to asset 1; deleting it changes the live corpus.
     index.delete_asset(1).unwrap();
+    let sync = index.ann_sync_stats();
+    assert!(
+        sync.applied >= 1 && sync.deleted >= 1,
+        "delete_asset must apply the delta to the published ANN: {sync:?}"
+    );
     index.set_ann_enabled(true);
     index.reset_ann_query_stats();
-    let stale = knn(&index, Space::Visual, model, query, K, None);
+    let fresh = knn(&index, Space::Visual, model, query, K, None);
     assert!(
-        !stale.contains(&1),
+        !fresh.contains(&1),
         "deleted vec_rowid must never be returned"
     );
-    assert!(index.ann_query_stats().corpus_mismatch >= 1);
+    assert!(
+        index.ann_query_stats().served >= 1,
+        "the incrementally updated ANN must answer without a rebuild"
+    );
+    assert_eq!(index.ann_query_stats().corpus_mismatch, 0);
+
+    // Replaying from a lost watermark is idempotent: the live key set and the ANN already
+    // agree, so no vector is inserted twice.
+    let store = AnnStore::open(tmp.root()).unwrap();
+    let namespace = AnnNamespace::new(Space::Visual, model, 1);
+    let before = index
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM vec_map WHERE space = 'visual' AND generation = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(uv_db::db_err)
+        })
+        .unwrap();
+    std::fs::remove_file(store.namespace_dir(namespace).join(ANN_SYNC_FILE)).unwrap();
+    let replay = index.sync_ann_delta(Space::Visual, model).unwrap();
+    assert_eq!(replay.status, AnnSyncStatus::UpToDate);
+    assert_eq!(replay.upserted, 0);
+    assert_eq!(replay.deleted, 0);
+    let after = index
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM vec_map WHERE space = 'visual' AND generation = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(uv_db::db_err)
+        })
+        .unwrap();
+    assert_eq!(before, after);
+    index.reset_ann_query_stats();
+    let replayed = knn(&index, Space::Visual, model, query, K, None);
+    assert!(!replayed.contains(&1));
+    assert_eq!(index.ann_query_stats().served, 1);
 
     // Rebuild the namespace from the current (post-delete) published generation.
-    AnnStore::open(tmp.root())
-        .unwrap()
-        .discard(AnnNamespace::new(Space::Visual, model, 1))
-        .unwrap();
+    store.discard(namespace).unwrap();
     let report = index.rebuild_ann_index(Space::Visual, model).unwrap();
     assert_eq!(report.status, AnnBuildStatus::Published);
     assert_eq!(report.vectors, N - 1);
 
     index.reset_ann_query_stats();
-    let fresh = knn(&index, Space::Visual, model, query, K, None);
+    let rebuilt = knn(&index, Space::Visual, model, query, K, None);
     assert!(
-        !fresh.contains(&1),
+        !rebuilt.contains(&1),
         "a rebuilt ANN must not resurrect a tombstone"
     );
     assert!(index.ann_query_stats().served >= 1);
@@ -690,4 +734,352 @@ fn full_blob_longer_than_the_element_dim_builds_at_the_full_dimension() {
     let stats = index.ann_query_stats();
     assert_eq!(stats.served, 1, "full-blob corpus must be served by ANN");
     assert_eq!(stats.fallbacks(), 0);
+}
+
+#[test]
+fn incremental_upsert_is_served_without_rebuild() {
+    const DIM: usize = 12;
+    const N: usize = 120;
+    const K: usize = 8;
+
+    let tmp = TempDbDir::new("incremental_upsert");
+    let index = SqliteVecIndex::open(tmp.db_path()).unwrap();
+    index
+        .with_conn(|conn| {
+            seed_assets(conn, N + 1);
+            Ok(())
+        })
+        .unwrap();
+    let model = model_ids::EMBED_GEMMA2_VISION;
+    let corpus = clustered(N + 1, DIM, 6, 0x5151_0001);
+
+    let initial: Vec<VectorItem> = corpus[..N]
+        .iter()
+        .enumerate()
+        .map(|(offset, values)| item(Space::Visual, model, offset as i64 + 1, values))
+        .collect();
+    index.upsert(&initial).unwrap();
+    let report = index.rebuild_ann_index(Space::Visual, model).unwrap();
+    assert_eq!(report.status, AnnBuildStatus::Published);
+    assert_eq!(report.generation, Some(1));
+
+    let new_item = item(Space::Visual, model, N as i64 + 1, &corpus[N]);
+    let rowids = index.upsert_with_full_blobs(&[(&new_item, None)]).unwrap();
+    assert_eq!(rowids.len(), 1);
+    let new_key = rowids[0];
+
+    let sync = index.ann_sync_stats();
+    assert!(
+        sync.applied >= 1 && sync.upserted >= 1,
+        "the post-commit hook must apply the delta: {sync:?}"
+    );
+    assert_eq!(
+        index.published_generation().unwrap(),
+        1,
+        "the delta must not create a SQLite generation"
+    );
+    assert_eq!(
+        index
+            .ann_published_generation(Space::Visual, model)
+            .unwrap(),
+        Some(1),
+        "the delta must not rebuild or republish the ANN namespace"
+    );
+
+    let query = &corpus[N];
+    let exact = knn_exact(&index, Space::Visual, model, query, K, None);
+    index.set_ann_enabled(true);
+    index.reset_ann_query_stats();
+    let ann = knn(&index, Space::Visual, model, query, K, None);
+    assert_eq!(as_set(&ann), as_set(&exact));
+    assert!(
+        ann.contains(&new_key),
+        "the newly ingested vector must be reachable through ANN"
+    );
+    let stats = index.ann_query_stats();
+    assert_eq!(stats.served, 1);
+    assert_eq!(stats.fallbacks(), 0);
+}
+
+#[test]
+fn replaying_a_lost_watermark_does_not_duplicate_vectors() {
+    const DIM: usize = 10;
+    const N: usize = 80;
+
+    let tmp = TempDbDir::new("watermark_replay");
+    let index = SqliteVecIndex::open(tmp.db_path()).unwrap();
+    index
+        .with_conn(|conn| {
+            seed_assets(conn, N + 1);
+            Ok(())
+        })
+        .unwrap();
+    let model = model_ids::EMBED_GEMMA2_VISION;
+    let corpus = clustered(N + 1, DIM, 5, 0x5252_0002);
+    let initial: Vec<VectorItem> = corpus[..N]
+        .iter()
+        .enumerate()
+        .map(|(offset, values)| item(Space::Visual, model, offset as i64 + 1, values))
+        .collect();
+    index.upsert(&initial).unwrap();
+    assert_eq!(
+        index
+            .rebuild_ann_index(Space::Visual, model)
+            .unwrap()
+            .status,
+        AnnBuildStatus::Published
+    );
+    let extra = item(Space::Visual, model, N as i64 + 1, &corpus[N]);
+    index.upsert_with_full_blobs(&[(&extra, None)]).unwrap();
+
+    let store = AnnStore::open(tmp.root()).unwrap();
+    let namespace = AnnNamespace::new(Space::Visual, model, 1);
+    let before = store
+        .open_generation(namespace)
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .len;
+    assert_eq!(before, N + 1);
+    let watermark = index
+        .ann_sync_watermark(Space::Visual, model)
+        .unwrap()
+        .expect("watermark after a successful sync");
+    assert_eq!(watermark.generation, 1);
+    assert_eq!(watermark.members, N + 1);
+
+    // Simulate a crash that lost the watermark file after the payload was already updated.
+    std::fs::remove_file(store.namespace_dir(namespace).join(ANN_SYNC_FILE)).unwrap();
+    let replay = index.sync_ann_delta(Space::Visual, model).unwrap();
+    assert_eq!(replay.status, AnnSyncStatus::UpToDate);
+    assert_eq!(replay.upserted, 0);
+    assert_eq!(replay.deleted, 0);
+    assert_eq!(replay.watermark.map(|w| w.members), Some(N + 1));
+    let after = store
+        .open_generation(namespace)
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .len;
+    assert_eq!(after, before, "replay must not insert a duplicate vector");
+
+    index.set_ann_enabled(true);
+    index.reset_ann_query_stats();
+    let hits = knn(&index, Space::Visual, model, &corpus[N], 8, None);
+    assert!(!hits.is_empty());
+    assert_eq!(index.ann_query_stats().served, 1);
+}
+
+#[test]
+fn failed_delta_sync_preserves_the_generation_and_forces_exact_fallback() {
+    const DIM: usize = 10;
+    const N: usize = 60;
+    const K: usize = 6;
+
+    let tmp = TempDbDir::new("failed_delta");
+    let index = SqliteVecIndex::open(tmp.db_path()).unwrap();
+    index
+        .with_conn(|conn| {
+            seed_assets(conn, N + 1);
+            Ok(())
+        })
+        .unwrap();
+    let model = model_ids::EMBED_GEMMA2_VISION;
+    let corpus = clustered(N + 1, DIM, 5, 0x5353_0003);
+    let initial: Vec<VectorItem> = corpus[..N]
+        .iter()
+        .enumerate()
+        .map(|(offset, values)| item(Space::Visual, model, offset as i64 + 1, values))
+        .collect();
+    index.upsert(&initial).unwrap();
+    assert_eq!(
+        index
+            .rebuild_ann_index(Space::Visual, model)
+            .unwrap()
+            .status,
+        AnnBuildStatus::Published
+    );
+
+    let store = AnnStore::open(tmp.root()).unwrap();
+    let namespace = AnnNamespace::new(Space::Visual, model, 1);
+    let keys_path = store.namespace_dir(namespace).join(ANN_KEYS_FILE);
+    std::fs::remove_file(&keys_path).unwrap();
+    std::fs::create_dir(&keys_path).unwrap();
+
+    let new_item = item(Space::Visual, model, N as i64 + 1, &corpus[N]);
+    index.upsert_with_full_blobs(&[(&new_item, None)]).unwrap();
+
+    let sync = index.ann_sync_stats();
+    assert!(
+        sync.failed >= 1,
+        "the forced failure must be counted: {sync:?}"
+    );
+    assert_eq!(
+        index
+            .ann_published_generation(Space::Visual, model)
+            .unwrap(),
+        Some(1),
+        "a failed sync must not move the publication pointer"
+    );
+    assert!(
+        store.namespace_dir(namespace).is_dir(),
+        "a failed sync must not discard the generation"
+    );
+
+    let query = &corpus[N];
+    let exact = knn_exact(&index, Space::Visual, model, query, K, None);
+    index.set_ann_enabled(true);
+    index.reset_ann_query_stats();
+    let fallback = knn(&index, Space::Visual, model, query, K, None);
+    assert_eq!(as_set(&fallback), as_set(&exact));
+    let query_stats = index.ann_query_stats();
+    assert_eq!(query_stats.served, 0);
+    assert!(query_stats.sync_failed >= 1);
+
+    // Removing the obstruction lets the same idempotent delta complete and re-enable ANN.
+    std::fs::remove_dir_all(&keys_path).unwrap();
+    let recovered = index.sync_ann_delta(Space::Visual, model).unwrap();
+    assert_eq!(recovered.status, AnnSyncStatus::Applied);
+    assert_eq!(recovered.watermark.map(|w| w.members), Some(N + 1));
+
+    index.reset_ann_query_stats();
+    let served = knn(&index, Space::Visual, model, query, K, None);
+    assert_eq!(as_set(&served), as_set(&exact));
+    assert_eq!(index.ann_query_stats().served, 1);
+    assert_eq!(index.ann_query_stats().sync_failed, 0);
+    let metadata = store
+        .open_generation(namespace)
+        .unwrap()
+        .metadata()
+        .unwrap();
+    assert_eq!(metadata.len, N + 1, "recovery must not duplicate vectors");
+}
+
+#[test]
+fn a_new_sqlite_generation_invalidates_the_sync_watermark() {
+    const DIM: usize = 10;
+    const N: usize = 70;
+    const K: usize = 6;
+
+    let tmp = TempDbDir::new("generation_watermark");
+    let index = SqliteVecIndex::open(tmp.db_path()).unwrap();
+    index
+        .with_conn(|conn| {
+            seed_assets(conn, N);
+            Ok(())
+        })
+        .unwrap();
+    let model = model_ids::EMBED_GEMMA2_VISION;
+    let first = clustered(N, DIM, 5, 0x5454_0004);
+    let items: Vec<VectorItem> = first
+        .iter()
+        .enumerate()
+        .map(|(offset, values)| item(Space::Visual, model, offset as i64 + 1, values))
+        .collect();
+    index.upsert(&items).unwrap();
+    assert_eq!(
+        index
+            .rebuild_ann_index(Space::Visual, model)
+            .unwrap()
+            .status,
+        AnnBuildStatus::Published
+    );
+    assert_eq!(
+        index
+            .ann_sync_watermark(Space::Visual, model)
+            .unwrap()
+            .map(|watermark| watermark.generation),
+        Some(1)
+    );
+
+    let builder = index.start_build(None).unwrap();
+    let generation_two = builder.generation();
+    let second = clustered(N, DIM, 5, 0x5555_0005);
+    let replacement: Vec<VectorItem> = second
+        .iter()
+        .enumerate()
+        .map(|(offset, values)| item(Space::Visual, model, offset as i64 + 1, values))
+        .collect();
+    builder.upsert(&replacement).unwrap();
+    builder.publish().unwrap();
+
+    let skipped = index.sync_ann_delta(Space::Visual, model).unwrap();
+    assert_eq!(skipped.status, AnnSyncStatus::SkippedGenerationMismatch);
+    assert_eq!(skipped.generation, Some(generation_two));
+    assert_eq!(skipped.upserted, 0);
+    assert_eq!(skipped.deleted, 0);
+
+    let query = &second[9];
+    let exact = knn_exact(&index, Space::Visual, model, query, K, None);
+    index.set_ann_enabled(true);
+    index.reset_ann_query_stats();
+    let fallback = knn(&index, Space::Visual, model, query, K, None);
+    assert_eq!(as_set(&fallback), as_set(&exact));
+    assert_eq!(index.ann_query_stats().served, 0);
+    assert!(index.ann_query_stats().generation_mismatch >= 1);
+
+    let rebuilt = index.rebuild_ann_index(Space::Visual, model).unwrap();
+    assert_eq!(rebuilt.status, AnnBuildStatus::Published);
+    assert_eq!(rebuilt.generation, Some(generation_two));
+    assert_eq!(
+        index
+            .ann_sync_watermark(Space::Visual, model)
+            .unwrap()
+            .map(|watermark| watermark.generation),
+        Some(generation_two)
+    );
+
+    index.reset_ann_query_stats();
+    let served = knn(&index, Space::Visual, model, query, K, None);
+    assert_eq!(as_set(&served), as_set(&exact));
+    assert_eq!(index.ann_query_stats().served, 1);
+}
+
+#[test]
+fn delete_after_reopen_applies_the_delta_on_the_next_ann_query() {
+    const DIM: usize = 10;
+    const N: usize = 60;
+    const K: usize = 6;
+
+    let tmp = TempDbDir::new("delete_after_reopen");
+    let index = SqliteVecIndex::open(tmp.db_path()).unwrap();
+    index
+        .with_conn(|conn| {
+            seed_assets(conn, N);
+            Ok(())
+        })
+        .unwrap();
+    let model = model_ids::EMBED_GEMMA2_VISION;
+    let corpus = clustered(N, DIM, 5, 0x5656_0006);
+    let items: Vec<VectorItem> = corpus
+        .iter()
+        .enumerate()
+        .map(|(offset, values)| item(Space::Visual, model, offset as i64 + 1, values))
+        .collect();
+    index.upsert(&items).unwrap();
+    assert_eq!(
+        index
+            .rebuild_ann_index(Space::Visual, model)
+            .unwrap()
+            .status,
+        AnnBuildStatus::Published
+    );
+    drop(index);
+
+    // A fresh handle has no in-memory model registry, so the delete is deferred.
+    let index = SqliteVecIndex::open(tmp.db_path()).unwrap();
+    index.delete_asset(1).unwrap();
+
+    let query = &corpus[0];
+    let exact = knn_exact(&index, Space::Visual, model, query, K, None);
+    assert!(!exact.contains(&1));
+    index.set_ann_enabled(true);
+    index.reset_ann_query_stats();
+    let served = knn(&index, Space::Visual, model, query, K, None);
+    assert_eq!(as_set(&served), as_set(&exact));
+    assert_eq!(index.ann_query_stats().served, 1);
+    assert!(
+        index.ann_sync_stats().applied >= 1,
+        "the query must resolve the deferred delete before answering"
+    );
 }

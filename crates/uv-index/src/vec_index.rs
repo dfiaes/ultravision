@@ -661,6 +661,21 @@ impl SqliteVecIndex {
                     self.invalidate_matrix(space)?;
                 }
             }
+
+            // Keep the published ANN generation current by delta. `sync_ann_after_commit` is
+            // best-effort: the SQLite commit above already succeeded, and a sync failure marks
+            // the namespace untrusted so queries fall back to the exact path instead of serving
+            // stale vectors.
+            let mut targets: Vec<(Space, ModelId)> = Vec::new();
+            for (item, _) in items {
+                let target = (item.space, item.model);
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+            for (space, model) in targets {
+                self.sync_ann_after_commit(space, model);
+            }
         }
 
         Ok(rowids)
@@ -834,6 +849,22 @@ impl VectorIndex for SqliteVecIndex {
             .conn
             .lock()
             .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
+        // Capture the namespaces before their rows disappear; the ANN sync has only the
+        // persisted model string to map back to a `ModelId`.
+        let targets = {
+            let mut stmt = guard
+                .prepare("SELECT DISTINCT space, model_id FROM vec_map WHERE asset_id = ?1")
+                .map_db()?;
+            stmt.query_map(params![asset], |row| {
+                Ok((
+                    parse_space_str(&row.get::<_, String>(0)?),
+                    row.get::<_, String>(1)?,
+                ))
+            })
+            .map_db()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_db()?
+        };
         let tx = rusqlite::Transaction::new_unchecked(&guard, TransactionBehavior::Immediate)
             .map_db()?;
         let filter = VectorTombstoneFilter::asset(asset);
@@ -843,6 +874,7 @@ impl VectorIndex for SqliteVecIndex {
         tx.commit().map_db()?;
         drop(guard);
         self.clear_matrix_cache()?;
+        self.sync_ann_targets_after_commit(&targets);
         Ok(())
     }
 
@@ -866,6 +898,7 @@ impl VectorIndex for SqliteVecIndex {
         tx.commit().map_db()?;
         drop(guard);
         self.invalidate_matrix(space)?;
+        self.sync_ann_after_commit(space, model);
         Ok(())
     }
 
@@ -970,6 +1003,15 @@ pub(crate) fn vec_table(space: Space) -> &'static str {
         Space::Audio => "vec_audio",
         Space::Text => "vec_text",
         Space::Face => "vec_face",
+    }
+}
+
+fn parse_space_str(value: &str) -> Space {
+    match value {
+        "audio" => Space::Audio,
+        "text" => Space::Text,
+        "face" => Space::Face,
+        _ => Space::Visual,
     }
 }
 
