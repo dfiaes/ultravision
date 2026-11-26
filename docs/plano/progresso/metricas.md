@@ -178,3 +178,28 @@ ficaram inalteradas (assets sem `updated_at`, tags, pessoas, faces, cenas, OCR/F
 derivativos, duplicatas, stage status não-embedding e FTS de assets). O pack instalado não tem modelo
 de embedding de áudio, então os 10 vídeos ficaram fora desse reindex. Detalhes em
 [`2.0/evidence/UV2-104.md`](2.0/evidence/UV2-104.md).
+
+### ANN — recall contra o caminho exato
+
+| Corpus | Dimensão | Recall@10 | Config |
+|---|---:|---:|---|
+| 10k sintéticos clustered (128 centros + ruído 0,25) | 64 | **1,0000** | M=32, efC=200, efS=64 |
+| 500 sintéticos × 2 spaces, caminho integrado | 64 | ≥ 0,98 (1,0) | mesmos `vec_rowid` do exato; filtro por `AssetKind` |
+| 10k uniformemente aleatórios (adversarial) | 64 | 0,93 | efS=64 |
+
+Mídia real 768d, filtros finos e fan-out de vídeo ainda não medidos. Evidência em
+[`2.0/evidence/UV2-34.md`](2.0/evidence/UV2-34.md).
+
+### Cache de consulta e primeiro parcial — 200 assets
+
+Biblioteca `E:\avaliacao-uv\.eval\test`, 100 consultas × 10 passes, 3 warmups, Fast, pesos reais (CUDA).
+
+| Configuração | warm p50 | warm p95 | warm p99 | hits | misses | evictions |
+|---|---:|---:|---:|---:|---:|---:|
+| cache off | 72,11 ms | 84,33 ms | 88,01 ms | 0 | 0 | 0 |
+| cache on (128) | **0,75 ms** | **1,33 ms** | 11,69 ms | 1000 | 100 | 0 |
+
+Primeiro parcial: cache off p50/p95 71,00/83,00 ms; cache on p50/p95 0,00/1,00 ms. Hidratação no
+caminho sem cache: parcial 40 assets em média (máx. 40), total 62 (máx. 78). O orçamento de 50 ms em
+100k não está provado; em 200 assets o embedding da consulta domina. Artefatos em
+[`2.0/evidence/UV2-35.md`](2.0/evidence/UV2-35.md) e [`2.0/evidence/UV2-38.md`](2.0/evidence/UV2-38.md).

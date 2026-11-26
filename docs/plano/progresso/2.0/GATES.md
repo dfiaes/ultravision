@@ -10,7 +10,7 @@
 |---|---|---|---:|---|---|---|---|---|
 | G0 — Verdade (G0-A + G0-B) | 0 | `EM ANDAMENTO` | 2026-11-26 | `0662aa4` + docs | agente OpenCode | pendente | G0-A tecnicamente completo (paridade CPU×CUDA e app×eval com pesos reais); falta assinatura de revisor e ci no commit de fechamento; G0-B parcial (UV2-95/96 feitos; UV2-107 medido; UV2-103/104/30 acrescentaram medição real/sintética, mas classes de consulta e UV2-97/98/99 ainda dependem de dados humanos) | [G0](evidence/G0.md) · [UV2-00](evidence/UV2-00.md) · [UV2-01](evidence/UV2-01.md) · [UV2-02](evidence/UV2-02.md) · [UV2-03](evidence/UV2-03.md) · [UV2-04](evidence/UV2-04.md) · [UV2-08](evidence/UV2-08.md) · [UV2-30](evidence/UV2-30.md) · [UV2-95](evidence/UV2-95.md) · [UV2-96](evidence/UV2-96.md) · [UV2-97](evidence/UV2-97.md) · [UV2-98](evidence/UV2-98.md) · [UV2-99](evidence/UV2-99.md) · [UV2-103](evidence/UV2-103.md) · [UV2-104](evidence/UV2-104.md) · [UV2-107](evidence/UV2-107.md) |
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
-| G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | — |
+| G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | [UV2-31](evidence/UV2-31.md) · [UV2-32](evidence/UV2-32.md) · [UV2-33](evidence/UV2-33.md) · [UV2-34](evidence/UV2-34.md) · [UV2-35](evidence/UV2-35.md) · [UV2-36](evidence/UV2-36.md) · [UV2-38](evidence/UV2-38.md) · [UV2-39](evidence/UV2-39.md) |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
 | G4 — Distribuição | 2 | `BLOQUEADO` | — | — | — | — | assinatura + UV2-105 licenças (feito) + migração/restore + tamanhos (2,2 GB instalado/1,8 GB comprimido, ADR-005) | [UV2-105](evidence/UV2-105.md) |
 | G5 — macOS | 3 | `BLOQUEADO` | — | — | — | — | notarização + benchmark M3 Max | — |
@@ -140,6 +140,8 @@ uv-cli eval frontier --set E:\avaliacao-uv --split validation --k 20,50,100 --re
 - [ ] Nenhuma configuração default custa > 1 pp de nDCG@10 por < 2× de throughput; o modo throughput opt-in (≥8×) pode aceitar até 2 pp com IC 95% e ADR.
 
 > UV2-94 (batching por comprimento) é otimização de throughput, não critério de G2; entra depois do gate se o p95 Deep estiver no limite.
+
+**Estado em 2026-11-26 (`cf249d9`):** ANN HNSW persistente com recall sintético 1,0000 (10k 64d clustered; 500 vetores × 2 spaces no caminho integrado) e fallback exato observável; cache LRU derruba o p95 de 200 assets de 84,33 ms para 1,33 ms no hit; `ReadPool` pronto mas ainda não adotado pela busca; primeiro parcial p95 de 83 ms em 200 assets (orçamento de 50 ms não cumprido; embedding da consulta domina). O gate continua `BLOQUEADO`: falta mídia real 100k/500k, recall 768d com filtros/fan-out, `ann check` e revisores.
 
 ## G3 — Throughput
 

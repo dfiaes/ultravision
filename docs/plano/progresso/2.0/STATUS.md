@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-26
-> **HEAD:** `0662aa4` (schema 10 + UV2-103/104/30) + docs de evidência
+> **HEAD:** `cf249d9` (ANN integrada + cache/head-first) + docs de evidência
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -42,6 +42,23 @@
 | UV2-106 — Deep visual/temporal | `PENDENTE` | — | Condicional a UV2-107; não é pré-requisito de G2 |
 | UV2-107 — Ablações por estágio | `PARCIAL` | [`evidence/UV2-107.md`](evidence/UV2-107.md) | `eval ablate` com oito variantes e índice congelado; 41/41 top-10 Deep idênticos ao baseline; falta classe anotada nas consultas |
 | UV2-108 — `plan-check` v2 | `FEITO` | [`evidence/UV2-108.md`](evidence/UV2-108.md) | Dependências (órfã/ciclo/FEITO×pendente), commit×HEAD, dono, artefatos únicos e ADR em evidência; 21 testes, `plan-check` verde |
+
+## Onda 2 — latência (ANN, cache, leitura)
+
+> Implementação iniciada sem fechar G2; cada tarefa só vira `FEITO` com comando, evidência e revisão. Nenhum número abaixo substitui a medição real de 100k/500k de UV2-103.
+
+| Item | Status | Evidência | Observação |
+|---|---|---|---|
+| UV2-31 — `AnnIndex` trait | `FEITO` | [`evidence/UV2-31.md`](evidence/UV2-31.md) | Trait + usearch com fallback exato explícito (`mode`/`fallback_reason`); 70 testes em `uv-index` |
+| UV2-32 — HNSW persistente | `FEITO` | [`evidence/UV2-32.md`](evidence/UV2-32.md) | `<library>/ann/<space>/<model>/g<generation>/`, publish atômico, reopen sem perda, M=32/efC=200/efS=64 |
+| UV2-33 — Upsert/delete/tombstone | `FEITO` | [`evidence/UV2-33.md`](evidence/UV2-33.md) | 10k inserts + 10k deletes; tombstone append-only com reparo no reopen e compactação no rebuild |
+| UV2-34 — Recall gate | `PARCIAL` | [`evidence/UV2-34.md`](evidence/UV2-34.md) | recall@10 1,0000 em 10k 64d clustered; integrado com mesmos `vec_rowid` e filtro; falta mídia real 768d e `ann check` |
+| UV2-35 — Cache de consulta | `FEITO` | [`evidence/UV2-35.md`](evidence/UV2-35.md) | 200 assets: off p95 84,33 ms / on p95 **1,33 ms** (1000 hits/100 misses); invalidação por catálogo/geração/journal/personalização; novo event id por hit |
+| UV2-36 — Conexões de leitura | `PARCIAL` | [`evidence/UV2-36.md`](evidence/UV2-36.md) | `ReadPool` bounded read-only + `DbHandle::read_pool()` com 12 testes; busca ainda lê pela conexão do ator (36b/36c pendentes) |
+| UV2-37 — Canais paralelos | `PENDENTE` | — | Depende de 36b (pool adotado no runtime) e de ANN no caminho de busca |
+| UV2-38 — Streaming de resultados | `PARCIAL` | [`evidence/UV2-38.md`](evidence/UV2-38.md) | Parcial antes do rerank + head-first (`partial_assets` 40 vs `total` 62); p95 83 ms em 200 assets, embedding da consulta domina; < 50 ms em 100k não provado |
+| UV2-39 — Hidratação em lote | `PARCIAL` | [`evidence/UV2-39.md`](evidence/UV2-39.md) | `IN (...)` de 500 para vetores e contexto; 301 → 4 consultas por página de 100 (analítico); falta contador de statements |
+
 
 ## Fila de ranqueamento por evidência (WS-8, onda 2)
 
@@ -93,6 +110,11 @@
 - UV2-104 → `cargo xtask ci` verde na rodada de fechamento (delta replay + CLI): HEAD `4d976a3`.
 - UV2-107 → `eval ablate` real em dev/Full: oito variantes sobre o mesmo snapshot, 880 vetores e fingerprint inalterado; `default_deep` reproduz 41/41 top-10 do baseline. Lexical Fast nDCG 0,5017 vs default Fast 0,4611; personalização off 0,1798; Deep default 0,5301; sem agregação temporal cand@100 0,9275 vs 0,8796. A tabela por classe fica bloqueada em `unclassified`.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
+- UV2-31..34 → ANN HNSW persistente atrás de `AnnIndex`, com publicação por geração em `<library>/ann/` e tombstones; recall@10 **1,0000** em 10k vetores 64d clustered e mesmos `vec_rowid` do exato em 500 vetores × 2 spaces. O caminho de busca usa ANN só com `set_ann_enabled(true)`, valida geração/dimensão/corpus e cai no exato com motivo contado (`AnnQueryStats`).
+- UV2-35 → cache LRU por consulta/plano/geração/filtros: 200 assets, 100 consultas ×10, cache **off** p95 84,33 ms → **on** p95 **1,33 ms** (p50 0,74 ms), 1000 hits/100 misses e 0 evictions com capacidade 128; hits emitem novo `search_event_id` e impressões novas.
+- UV2-38/39 → parcial emitido antes do rerank, head-first hidrata `partial_assets` 40 em média contra `total_assets` 62; em 200 assets o primeiro parcial fica em p95 **83 ms** (embedding da consulta ~70 ms), e no hit do cache p95 **1 ms**.
+- UV2-36 → `ReadPool` read-only bounded (default 4 conexões, 8 MiB de cache/conexão, `query_only=ON`, timeout via `Condvar`) com 12 testes, incluindo 2 leitores durante 120 inserts do ator.
+- `cargo xtask ci-local` → **All hermetic checks passed** em `19938c4`; `cargo clippy --workspace --all-targets -- -D warnings` verde em `cf249d9` após ANN + head-first.
 
 ## O que NÃO foi provado
 
@@ -107,7 +129,10 @@
 - **Ablações por classe:** UV2-107 mediu as variantes, mas `queries.jsonl` não tem classe anotada; `by_class` contém somente `unclassified` e não pode decidir se visual pura/região/vídeo longo justifica UV2-106.
 - **Caminho exato:** as correções de filtro/cap/pós-filtro estão provadas, mas o benchmark sintético mostrou p95 65,72 ms em 100k e 293,48 ms em 500k no caminho sem filtro; o orçamento de G2 não é cumprido sem ANN/cache e caminho filtrado melhor.
 - **Gerações de índice:** o delta replay cobre escritas que chegam durante o build; tombstones e `index reindex --vectors-only` estão implementados e medidos em mídia real. Reindex de artefatos compartilhados não vetoriais, áudio (modelo ausente no pack) e swap de ANN (`ann_state`) seguem pendentes.
-- **ANN/LTR:** não implementados. O benchmark sintético de UV2-30 mostra que ANN/cache são necessários para G2, mas o recall ANN ≥ 0,98, o cache e o LTR continuam não medidos.
+- **ANN/LTR:** a ANN existe e está integrada (opt-in) com recall sintético ≥ 0,98 e fallback exato observável, mas o recall em mídia real 768d, com filtros finos e fan-out de vídeo, não foi medido; `uv-cli ann check` ainda não existe. LTR não foi implementado.
+- **Latência de primeiro card:** o parcial chega antes do rerank, mas p95 de 83 ms em 200 assets (peso real, CUDA) está acima do orçamento de 50 ms; o gargalo medido é o embedding da consulta, não a hidratação. Falta a decomposição em 100k.
+- **Conexões de leitura:** o `ReadPool` está pronto e testado, mas o caminho de busca ainda usa a conexão única do ator; "busca não bloqueia ingestão" segue sem prova até UV2-36b.
+- **Hidratação:** os lotes `IN (...)` reduzem consultas por página (301 → 4 para 100 resultados, analítico), mas não há contador de statements por busca para provar o critério do plano.
 - **Licença:** `buffalo_l`/ArcFace estão marcados como `LicenseRef-InsightFace-NonCommercial`; a redistribuição continua bloqueada até decisão de produto.
 - **Proveniência de sessão versus índice:** os vetores ainda usam namespace `embed.embeddinggemma2.*`; rename/reindex é UV2-13.
 
@@ -115,10 +140,12 @@
 
 1. UV2-97/98/99 + classes de UV2-107 (dados): adjudicação/guideline/dupla anotação, consultas de validation/lockbox, negativas classificadas com limiar de abstenção e classe anotada por consulta. UV2-95/96 estão feitos; UV2-107 tem harness/medição prontos.
 2. Fechar G0-A com revisor e `cargo xtask ci` no commit de fechamento; UV2-03/05 e as paridades CPU×CUDA/app×eval já estão feitos.
-3. UV2-103 (dados): biblioteca real 100k/500k, HEIC/12–48 MP e matriz Fast/Deep/perfis. A fixture real de 60 mídias, a busca concorrente em 50 fotos e os benchmarks sintéticos 50k/100k/500k foram executados; tombstones e reindex vetorial de UV2-104 estão feitos. ANN é necessária pelos números e segue como próxima onda.
+3. UV2-103 (dados): biblioteca real 100k/500k, HEIC/12–48 MP e matriz Fast/Deep/perfis. A fixture real de 60 mídias, a busca concorrente em 50 fotos e os benchmarks sintéticos 50k/100k/500k foram executados; tombstones e reindex vetorial de UV2-104 estão feitos. ANN integrada e cache medido; falta o recall real 768d e o primeiro card em 100k.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
 5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.
-6. Só então WS-8 (90 → 91 → 92 → 93 → 94) e ANN de produção.
+6. UV2-36b/36c: adotar o `ReadPool` no runtime de busca e tirar a telemetria do caminho; depois UV2-37 (canais paralelos com o pool) e UV2-39 (contador de statements).
+7. UV2-31..34 de produção: `uv-cli ann check`, build/publicação da ANN no reindex e medição de recall/filtros em mídia real; `AnnQueryStats` deve aparecer no run manifest.
+8. Só então WS-8 (90 → 91 → 92 → 93 → 94) e LTR.
 
 ## Achados da auditoria que viraram requisito
 

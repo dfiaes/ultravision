@@ -1,0 +1,80 @@
+{
+  "env": {
+    "os": "windows",
+    "arch": "x86_64",
+    "build_profile": "dev",
+    "git_commit": "19938c4",
+    "rust_edition": "2024",
+    "timestamp_unix_ms": 1795697228359
+  },
+  "queries_path": "fixtures\\queries.jsonl",
+  "library_db": "E:\\avaliacao-uv\\.eval\\test\\library.db",
+  "benchmark_snapshot_db": null,
+  "mode": "fast",
+  "queries_count": 100,
+  "repeat": 10,
+  "warmup": 3,
+  "cold_first_query_ms": 4818.0667,
+  "cold_pass": {
+    "count": 100,
+    "min_ms": 43.692099999999996,
+    "p50_ms": 55.7808,
+    "p95_ms": 62.177299999999995,
+    "p99_ms": 69.1249,
+    "max_ms": 76.3101,
+    "mean_ms": 55.79853299999999
+  },
+  "warm": {
+    "count": 700,
+    "min_ms": 0.455,
+    "p50_ms": 0.7454000000000001,
+    "p95_ms": 1.3343,
+    "p99_ms": 11.6859,
+    "max_ms": 15.6133,
+    "mean_ms": 1.1395958571428568
+  },
+  "pass_p50_le_60ms": true,
+  "pass_p95_lt_150ms": true,
+  "first_partial": {
+    "count": 700,
+    "min_ms": 0.0,
+    "p50_ms": 0.0,
+    "p95_ms": 1.0,
+    "p99_ms": 11.0,
+    "max_ms": 15.0,
+    "mean_ms": 0.38
+  },
+  "pass_first_partial_p95_le_budget": true,
+  "hydration": {
+    "searches": 700,
+    "partial_assets_avg": 0.0,
+    "total_assets_avg": 0.0,
+    "partial_assets_max": 0,
+    "total_assets_max": 0,
+    "rows_loaded": 0
+  },
+  "during_ingest": null,
+  "query_cache": {
+    "hits": 1000,
+    "misses": 100,
+    "insertions": 100,
+    "evictions": 0,
+    "invalidations": 0,
+    "entries": 100,
+    "capacity": 128
+  },
+  "manifest": {
+    "queries_sha256": "79b340803f04d932370b17ba04dc5a71f38e52715a42e69fb9fc5a9db5151c0c",
+    "db_bytes": 21323776,
+    "db_modified_unix_ms": 1795697230000,
+    "filter": "none",
+    "require_real": true,
+    "deterministic_fallback_allowed": false,
+    "benchmark_snapshot_db": null,
+    "benchmark_db_scope": "source_library",
+    "index_rows": {
+      "text": 43,
+      "visual": 357
+    }
+  }
+}
