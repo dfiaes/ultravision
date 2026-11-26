@@ -542,6 +542,9 @@ pub struct BenchSearchArgs {
     /// Enable the per-orchestrator query cache (benchmark default is off).
     #[arg(long)]
     pub query_cache: bool,
+    /// Retrieval workers per search; `0` keeps the runtime default (4).
+    #[arg(long, default_value_t = 0)]
+    pub channel_parallelism: usize,
     /// Query-cache entry capacity; `0` keeps the orchestrator default of 128.
     #[arg(long, default_value_t = 0, requires = "query_cache")]
     pub query_cache_capacity: usize,
@@ -1370,6 +1373,18 @@ mod tests {
             Command::Bench {
                 action: BenchCommand::Search(args),
             } => assert_eq!(args.query_cache_capacity, 256),
+            other => panic!("expected `bench search`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_search_parses_channel_parallelism() {
+        let cli =
+            parse(&["bench", "search", "--channel-parallelism", "1"]).expect("parse bench search");
+        match cli.command {
+            Command::Bench {
+                action: BenchCommand::Search(args),
+            } => assert_eq!(args.channel_parallelism, 1),
             other => panic!("expected `bench search`, got {other:?}"),
         }
     }

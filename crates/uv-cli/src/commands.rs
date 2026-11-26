@@ -2484,6 +2484,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
                 mode,
                 require_real,
                 manager_config: None,
+                channel_parallelism: args.channel_parallelism,
                 ..SearchRuntimeOptions::default()
             },
         )?;
@@ -2512,6 +2513,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
             mode,
             require_real,
             manager_config: None,
+            channel_parallelism: args.channel_parallelism,
             ..SearchRuntimeOptions::default()
         },
     )?;
@@ -2927,6 +2929,7 @@ pub fn run_bench_suite(args: &BenchSuiteArgs) -> Result<M0BenchmarkSuiteReport, 
         allow_deterministic: false,
         query_cache: false,
         query_cache_capacity: 0,
+        channel_parallelism: 0,
         first_card_ms: 50.0,
         filter: BenchFilter::None,
         during_ingest: None,

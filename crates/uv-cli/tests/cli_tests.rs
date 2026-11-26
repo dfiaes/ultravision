@@ -164,6 +164,7 @@ fn cli_subcommands_end_to_end() {
         allow_deterministic: true,
         query_cache: false,
         query_cache_capacity: 0,
+        channel_parallelism: 0,
         first_card_ms: 50.0,
         filter: BenchFilter::None,
         during_ingest: None,
