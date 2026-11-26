@@ -1,0 +1,321 @@
+name: Windows Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      offline:
+        description: "Também empacotar Offline DirectML e CUDA no runner self-hosted (exige models/ locais)"
+        required: false
+        type: boolean
+        default: false
+      smoke:
+        description: "Executar smoke-install.ps1 no runner hospedado (instala, executa e desinstala)"
+        required: false
+        type: boolean
+        default: true
+  push:
+    tags:
+      - v2.0.0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-package-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Sobrescreve rust-toolchain.toml para usar o stable também no empacotamento.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  package-online:
+    name: Online installer (hosted)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo release
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-x64-rust-stable-release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-x64-rust-stable-release-
+
+      - name: Install Rust stable components
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup component add --toolchain stable rustfmt clippy
+          rustc --version
+          cargo --version
+
+      - name: Check packaging inputs
+        run: |
+          # ultravision.iss referencia models\manifest.json sem skipifsourcedoesntexist.
+          if (-not (Test-Path -LiteralPath "models\manifest.json" -PathType Leaf)) {
+            throw "models/manifest.json is required to compile the Online installer."
+          }
+
+      - name: Ensure Inno Setup 6 (6.7.4 fallback)
+        run: |
+          $ProgressPreference = "SilentlyContinue"
+
+          $candidates = @()
+          if (${env:ProgramFiles(x86)}) {
+            $candidates += Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          }
+          if ($env:ProgramFiles) {
+            $candidates += Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe"
+          }
+          if ($env:LOCALAPPDATA) {
+            $candidates += Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
+          }
+
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            # Versão estável 6.7.4, fixada para não depender do latest do site.
+            $installer = Join-Path $env:RUNNER_TEMP "innosetup-6.7.4.exe"
+            $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
+            Write-Host "Inno Setup 6 not found; downloading $url"
+            Invoke-WebRequest -Uri $url -OutFile $installer
+            $process = Start-Process -FilePath $installer -ArgumentList @(
+              "/VERYSILENT",
+              "/SUPPRESSMSGBOXES",
+              "/NORESTART",
+              "/SP-"
+            ) -Wait -PassThru
+            if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Inno Setup 6 installation failed with exit code $($process.ExitCode)."
+            }
+            Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+          }
+
+          if (-not $iscc) {
+            $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            throw "Inno Setup 6 installed, but ISCC.exe was not found."
+          }
+          $version = (Get-Item -LiteralPath $iscc).VersionInfo.ProductVersion
+          Write-Host "Using Inno Setup compiler: $iscc ($version)"
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p uv-app -p uv-cli
+
+      # O release já foi compilado acima. -SkipTests evita testes real_* que
+      # exigem GPU/pesos; -SkipBuild evita repetir o cargo build do script.
+      - name: Build Online installer
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/build-installer.ps1 `
+            -Version 2.0.0 -Variant Online -SkipTests -SkipBuild
+          if ($LASTEXITCODE -ne 0) {
+            throw "build-installer.ps1 failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Verify artifacts
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/verify-artifacts.ps1 `
+            -DistDir dist -ExpectedVersion 2.0.0 -ExpectVariants Online -CheckGitHead
+          if ($LASTEXITCODE -ne 0) {
+            throw "verify-artifacts.ps1 failed with exit code $LASTEXITCODE."
+          }
+
+      # smoke-install.ps1 instala em diretório temporário e depende de
+      # ULTRAVISION_SMOKE=1 para o .iss pular setup-dependencies (download de
+      # modelos) e taskkill. Sem esse gancho, o passo é pulado com aviso.
+      - name: Smoke install
+        if: ${{ github.event_name == 'push' || inputs.smoke }}
+        timeout-minutes: 30
+        run: |
+          $smoke = Join-Path $PWD "installer\smoke-install.ps1"
+          if (-not (Test-Path -LiteralPath $smoke -PathType Leaf)) {
+            Write-Warning "installer/smoke-install.ps1 is not present; skipping smoke install."
+            exit 0
+          }
+
+          $iss = Join-Path $PWD "installer\ultravision.iss"
+          if (-not (Select-String -LiteralPath $iss -Pattern "ULTRAVISION_SMOKE" -Quiet)) {
+            Write-Warning "ultravision.iss does not honor ULTRAVISION_SMOKE yet; skipping smoke install to avoid model downloads."
+            exit 0
+          }
+
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($smoke, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+            throw "Cannot parse smoke-install.ps1: $($parseErrors[0].Message)"
+          }
+
+          $declared = @()
+          if ($null -ne $ast.ParamBlock) {
+            $declared = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+          }
+
+          $smokeArgs = @{}
+          if ($declared -contains "SetupPath") {
+            $smokeArgs.SetupPath = (Resolve-Path -LiteralPath "dist\UltraVision-Setup-Online.exe").Path
+          } elseif ($declared -contains "InstallerPath") {
+            $smokeArgs.InstallerPath = (Resolve-Path -LiteralPath "dist\UltraVision-Setup-Online.exe").Path
+          } elseif ($declared -contains "DistDir") {
+            $smokeArgs.DistDir = (Resolve-Path -LiteralPath "dist").Path
+          } else {
+            throw "smoke-install.ps1 must declare -SetupPath, -InstallerPath or -DistDir."
+          }
+          if ($declared -contains "Version") { $smokeArgs.Version = "2.0.0" }
+          if ($declared -contains "ExpectedVersion") { $smokeArgs.ExpectedVersion = "2.0.0" }
+          if ($declared -contains "Variant") { $smokeArgs.Variant = "Online" }
+
+          $display = ($smokeArgs.GetEnumerator() | Sort-Object Key | ForEach-Object { "-$($_.Key) '$($_.Value)'" }) -join " "
+          Write-Host "Running smoke-install.ps1 $display"
+          & $smoke @smokeArgs
+          if (-not $?) {
+            throw "smoke-install.ps1 reported failure."
+          }
+          # O wrapper pwsh do runner sai com $LASTEXITCODE; o smoke pode ter
+          # deixado o código de um comando nativo já tratado pelo script.
+          $global:LASTEXITCODE = 0
+
+      - name: Upload installers, manifest and SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultravision-2.0.0-online
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/*.exe
+            dist/*manifest*.json
+            dist/SHA256SUMS*
+
+  # Opcional e somente manual: Offline/CUDA embute models/ e o bundle CUDA,
+  # portanto não roda em runner hospedado nem em tag. O runner dedicado precisa
+  # dos pesos/runtimes locais, do Inno Setup 6 e espaço para target/ + dist/.
+  package-offline:
+    name: Offline DirectML + CUDA installers (self-hosted)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.offline == true }}
+    runs-on: [self-hosted, Windows, X64, ultravision-pack]
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # models/ é ignorado pelo Git: não pode ser removido pelo git clean.
+          clean: false
+          persist-credentials: false
+
+      # O runner persistente já mantém target/. Cachear target aqui faria o
+      # post-step enviar vários GB e competir com o cache do job hospedado.
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-x64-rust-stable-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-x64-rust-stable-registry-
+
+      - name: Install Rust stable components
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup component add --toolchain stable rustfmt clippy
+          rustc --version
+          cargo --version
+
+      - name: Check local pack prerequisites
+        run: |
+          $isccCandidates = @()
+          if (${env:ProgramFiles(x86)}) {
+            $isccCandidates += Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          }
+          if ($env:ProgramFiles) {
+            $isccCandidates += Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe"
+          }
+          if ($env:LOCALAPPDATA) {
+            $isccCandidates += Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
+          }
+          $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            throw "Install Inno Setup 6 on the ultravision-pack runner before building offline packages."
+          }
+          if (-not (Test-Path -LiteralPath "models\manifest.json" -PathType Leaf)) {
+            throw "Local models/manifest.json is required."
+          }
+          $weights = @(Get-ChildItem -Path models -Filter *.onnx -File -Recurse -ErrorAction SilentlyContinue)
+          if ($weights.Count -eq 0) {
+            throw "No local ONNX weights found under models/. Provision the complete model pack first."
+          }
+          if (-not (Test-Path -LiteralPath "models\cuda" -PathType Container)) {
+            throw "Local models/cuda bundle is required for the CUDA installer."
+          }
+          Write-Host "Using local model pack and Inno Setup 6: $iscc"
+
+      # O runner é persistente e o checkout preserva models/. Limpa apenas a
+      # saída anterior de empacotamento para não misturar artefatos entre runs.
+      - name: Clean previous dist output
+        run: |
+          if (Test-Path -LiteralPath dist) {
+            Remove-Item -LiteralPath dist -Recurse -Force
+          }
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p uv-app -p uv-cli
+
+      # Variant All gera Offline DirectML, Offline CUDA e Online. Os switches
+      # evitam testes real_* e a recompilação já realizada no passo anterior.
+      - name: Build Offline and CUDA installers
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/build-installer.ps1 `
+            -Version 2.0.0 -Variant All -SkipTests -SkipBuild
+          if ($LASTEXITCODE -ne 0) {
+            throw "build-installer.ps1 failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Verify artifacts
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/verify-artifacts.ps1 `
+            -DistDir dist -ExpectedVersion 2.0.0 -RequireAllVariants -CheckGitHead
+          if ($LASTEXITCODE -ne 0) {
+            throw "verify-artifacts.ps1 failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Upload installers, manifest and SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultravision-2.0.0-offline-cuda
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/*.exe
+            dist/*manifest*.json
+            dist/SHA256SUMS*

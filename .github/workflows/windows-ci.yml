@@ -1,0 +1,68 @@
+name: Windows CI
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Sobrescreve rust-toolchain.toml: este gate usa sempre o stable do runner.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  windows-ci:
+    name: Windows x64 / Rust stable
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # plan-check valida commits citados nas evidências e sua ancestralidade.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-x64-rust-stable-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-x64-rust-stable-
+
+      - name: Install Rust stable components
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup component add --toolchain stable rustfmt clippy
+          rustc --version
+          cargo --version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # ci-local repete fmt/clippy propositalmente e adiciona arquitetura,
+      # testes herméticos (sem real_* de GPU/pesos) e orçamento de benchmark.
+      - name: Run hermetic local gate
+        run: cargo xtask ci-local
+
+      - name: Check plan, status and evidence
+        run: cargo xtask plan-check
