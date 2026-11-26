@@ -3770,7 +3770,13 @@ pub fn run_index(args: &IndexArgs) -> Result<IndexOut, UvError> {
     let (effective_root, temp_stage) = prepare_limited_root(root, args.limit, &cancel)?;
 
     let start = Instant::now();
-    let stats = ingest_directory_into_library(&db_path, &cache_dir, &effective_root, profile)?;
+    let stats = ingest_directory_into_library_on_volume(
+        &db_path,
+        &cache_dir,
+        &effective_root,
+        root,
+        profile,
+    )?;
     let elapsed = start.elapsed();
 
     if let Some(stage_dir) = temp_stage {
@@ -4527,10 +4533,32 @@ pub(crate) fn ingest_directory_into_library(
     root: &Path,
     profile: IngestProfile,
 ) -> Result<IngestStats, UvError> {
+    ingest_directory_into_library_on_volume(db_path, cache_dir, root, root, profile)
+}
+
+/// Ingests `scan_root` but registers `volume_root` as the `root:<path>` volume.
+///
+/// `--limit` scans a temporary staged tree that mirrors the original relative layout; using the
+/// original root as the volume keeps `abs_path = volume_root/rel_path` valid after the stage is
+/// deleted and lets a later full scan match the already-indexed rows.
+pub(crate) fn ingest_directory_into_library_on_volume(
+    db_path: &Path,
+    cache_dir: &Path,
+    scan_root: &Path,
+    volume_root: &Path,
+    profile: IngestProfile,
+) -> Result<IngestStats, UvError> {
     let manager = Arc::new(OrtModelManager::from_default_models(
         ModelManagerConfig::default(),
     ));
-    ingest_directory_into_library_with_manager(db_path, cache_dir, root, profile, manager)
+    ingest_directory_into_library_with_manager_on_volume(
+        db_path,
+        cache_dir,
+        scan_root,
+        volume_root,
+        profile,
+        manager,
+    )
 }
 
 /// Ingests `root` reusing `manager` instead of building a default (fallback-prone) one.
@@ -4545,13 +4573,32 @@ pub(crate) fn ingest_directory_into_library_with_manager(
     profile: IngestProfile,
     manager: Arc<OrtModelManager>,
 ) -> Result<IngestStats, UvError> {
+    ingest_directory_into_library_with_manager_on_volume(
+        db_path, cache_dir, root, root, profile, manager,
+    )
+}
+
+pub(crate) fn ingest_directory_into_library_with_manager_on_volume(
+    db_path: &Path,
+    cache_dir: &Path,
+    scan_root: &Path,
+    volume_root: &Path,
+    profile: IngestProfile,
+    manager: Arc<OrtModelManager>,
+) -> Result<IngestStats, UvError> {
     let db = DbWriterActor::spawn(db_path, WriterConfig::default())?;
     let vec_index = Arc::new(SqliteVecIndex::open(db_path)?);
     let config = IngestConfig::with_profile(cache_dir, profile);
     let orchestrator =
         IngestOrchestrator::with_model_manager(db.clone(), vec_index, config, manager);
+    // F2.8: the app addresses assets by `root:<path>` volumes. The CLI must register the same
+    // volume instead of an OS volume, otherwise `assets.rel_path` is relative to the scan root and
+    // no consumer can rebuild the absolute path from `volume_id`/`mount_path`.
+    let volume_owned = volume_root.to_path_buf();
+    let volume_id =
+        db.write_interactive(move |conn| uv_ingest::ensure_root_volume(conn, &volume_owned))?;
     let cancel = CancelToken::new();
-    let res = orchestrator.ingest_root(root, &cancel, None);
+    let res = orchestrator.ingest_root_on_volume(scan_root, &volume_id, &cancel, None);
     let shutdown_res = db.shutdown();
     let stats = res?;
     shutdown_res?;
