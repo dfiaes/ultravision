@@ -542,6 +542,9 @@ pub struct BenchSearchArgs {
     /// Enable the per-orchestrator query cache (benchmark default is off).
     #[arg(long)]
     pub query_cache: bool,
+    /// Moments requested per search.
+    #[arg(long, default_value_t = 10)]
+    pub limit: usize,
     /// Retrieval workers per search; `0` keeps the runtime default (4).
     #[arg(long, default_value_t = 0)]
     pub channel_parallelism: usize,
