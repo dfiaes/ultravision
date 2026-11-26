@@ -2,6 +2,8 @@
 
 pub mod ablate;
 pub mod audit;
+pub mod bench_scale;
+pub mod bench_search_during_ingest;
 pub mod calibrate;
 pub mod cli;
 pub mod commands;
@@ -23,18 +25,29 @@ pub use audit::{
     EvalAuditCoverage, EvalAuditCoverageRow, EvalAuditProvenanceModes, EvalAuditReport,
     EvalAuditStage, EvalAuditStrict, EvalAuditVectors, render_eval_audit_table, run_eval_audit,
 };
+pub use bench_scale::{
+    BENCH_SCALE_MODEL_ID, BenchScaleCleanup, BenchScaleColdResult,
+    BenchScaleConcurrentScenarioResult, BenchScaleConfig, BenchScaleGitInfo, BenchScaleHardware,
+    BenchScaleManifest, BenchScaleMemory, BenchScaleMemoryReading, BenchScaleReport,
+    BenchScaleScenarioResult, BenchScaleTimings, ConcurrentIngestReport, VectorSpaceModelDimCount,
+    run_bench_scale,
+};
+pub use bench_search_during_ingest::{
+    DuringIngestReport, DuringIngestSampleCounts, DuringIngestSnapshot, DuringIngestStats,
+    DuringIngestWorker,
+};
 pub use calibrate::{
     CalibrationReport, CalibrationRun, render_calibration_table, run_eval_calibrate,
 };
 pub use cli::{
-    BenchCommand, BenchFilter, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs,
-    Cli, CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
-    DbRestoreArgs, DuplicatesArgs, EvalAblateArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs,
-    EvalCalibrateArgs, EvalCommand, EvalExplainArgs, EvalFeedbackArgs, EvalFeedbackCommand,
-    EvalFeedbackExportArgs, EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs,
-    EvalSplit, ExportJsonArgs, ImportJsonArgs, IndexAction, IndexArgs, IndexGenerationAbandonArgs,
-    IndexGenerationArgs, IndexGenerationCommand, IndexGenerationListArgs,
-    IndexGenerationPublishArgs, PeopleArgs, SearchArgs, SetupArgs,
+    BenchCommand, BenchFilter, BenchIngestArgs, BenchScaleArgs, BenchSearchArgs, BenchSuiteArgs,
+    BenchThumbsArgs, Cli, CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand,
+    DbResetArgs, DbRestoreArgs, DuplicatesArgs, EvalAblateArgs, EvalArgs, EvalAuditArgs,
+    EvalBuildArgs, EvalCalibrateArgs, EvalCommand, EvalExplainArgs, EvalFeedbackArgs,
+    EvalFeedbackCommand, EvalFeedbackExportArgs, EvalFeedbackStatsArgs, EvalFreezeArgs,
+    EvalProfile, EvalRunArgs, EvalSplit, ExportJsonArgs, ImportJsonArgs, IndexAction, IndexArgs,
+    IndexGenerationAbandonArgs, IndexGenerationArgs, IndexGenerationCommand,
+    IndexGenerationListArgs, IndexGenerationPublishArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,

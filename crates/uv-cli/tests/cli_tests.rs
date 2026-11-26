@@ -158,13 +158,19 @@ fn cli_subcommands_end_to_end() {
         warmup: 2,
         library: Some(lib_dir.clone()),
         mode: CliSearchMode::Fast,
+        require_real: false,
+        allow_deterministic: true,
         filter: BenchFilter::None,
+        during_ingest: None,
+        during_ingest_limit: 32,
         out: Some(bench_search_out.clone()),
         json: true,
     })
     .unwrap();
     assert_eq!(bs.queries_count, 2);
     assert_eq!(bs.warm.count, 12); // (8 - 2) * 2
+    assert!(!bs.manifest.require_real);
+    assert!(bs.manifest.deterministic_fallback_allowed);
     assert!(bs.cold_first_query_ms >= 0.0);
     assert!(bench_search_out.is_file());
 

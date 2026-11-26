@@ -30,7 +30,7 @@ pub enum Command {
     },
     /// Search moments in an UltraVision library.
     Search(SearchArgs),
-    /// Run performance benchmarks (ingest, search, thumbnails).
+    /// Run performance benchmarks (ingest, search, thumbnails, synthetic scale).
     Bench {
         #[command(subcommand)]
         action: BenchCommand,
@@ -291,6 +291,11 @@ pub enum BenchCommand {
     Suite(BenchSuiteArgs),
     /// Benchmark the desktop app path (JSON catalog + AppService) headlessly.
     App(BenchAppArgs),
+    /// Run the controlled synthetic scale harness (engineering complement to UV2-103).
+    ///
+    /// This measures exact SQLite kNN throughput and memory, not real-media behavior or
+    /// semantic retrieval quality.
+    Scale(BenchScaleArgs),
 }
 
 #[derive(Debug, Args)]
@@ -307,6 +312,44 @@ pub struct BenchAppArgs {
     /// Optional JSON output path.
     #[arg(long)]
     pub out: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `uv-cli bench scale`.
+///
+/// The corpus and queries are deterministic synthetic `int8` vectors. The harness exercises
+/// `SqliteVecIndex` directly and never constructs an embedding model or an inference fallback.
+#[derive(Debug, Args)]
+pub struct BenchScaleArgs {
+    /// Total synthetic assets/vectors, including vectors added by concurrent ingestion.
+    #[arg(long, default_value_t = 100_000)]
+    pub assets: usize,
+    /// Vector dimension.
+    #[arg(long, default_value_t = 256)]
+    pub dim: usize,
+    /// Number of deterministic synthetic query vectors.
+    #[arg(long, default_value_t = 20)]
+    pub queries: usize,
+    /// Total search passes; the first `warmup` passes are discarded.
+    #[arg(long, default_value_t = 5)]
+    pub repeat: usize,
+    /// Warmup passes discarded from latency statistics.
+    #[arg(long, default_value_t = 2)]
+    pub warmup: usize,
+    /// Seed for the corpus and query vectors.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Number of exact nearest neighbors requested per query.
+    #[arg(long, default_value_t = 10)]
+    pub k: usize,
+    /// Vectors written concurrently with measured searches; `0` disables that phase.
+    #[arg(long, default_value_t = 1_000)]
+    pub concurrent_assets: usize,
+    /// JSON report destination.
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+    /// Also print the full JSON report to stdout.
     #[arg(long)]
     pub json: bool,
 }
@@ -379,9 +422,21 @@ pub struct BenchSearchArgs {
     pub library: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = CliSearchMode::Fast)]
     pub mode: CliSearchMode,
+    /// Require real ONNX weights for query embeddings (the effective default).
+    #[arg(long, conflicts_with = "allow_deterministic")]
+    pub require_real: bool,
+    /// Explicitly allow the deterministic offline fallback for tests without model weights.
+    #[arg(long, conflicts_with = "require_real")]
+    pub allow_deterministic: bool,
     /// Asset filter applied to every query (`none`, `photo`, `video`, `favorite`).
     #[arg(long, value_enum, default_value_t = BenchFilter::None)]
     pub filter: BenchFilter,
+    /// Ingest real media from this directory into a temporary SQLite snapshot during measured searches.
+    #[arg(long, value_name = "DIR")]
+    pub during_ingest: Option<PathBuf>,
+    /// Maximum real media files ingested by `--during-ingest` (M0 profile).
+    #[arg(long, default_value_t = 32, requires = "during_ingest")]
+    pub during_ingest_limit: usize,
     #[arg(long)]
     pub out: Option<PathBuf>,
     #[arg(long)]
@@ -1062,5 +1117,103 @@ mod tests {
         };
         assert_eq!(m0.profile, EvalProfile::M0);
         assert_eq!(m0.profile.as_str(), "m0");
+    }
+
+    #[test]
+    fn bench_scale_parses_the_controlled_engineering_harness() {
+        let cli = parse(&[
+            "bench",
+            "scale",
+            "--assets",
+            "500000",
+            "--dim",
+            "256",
+            "--queries",
+            "20",
+            "--repeat",
+            "5",
+            "--warmup",
+            "2",
+            "--seed",
+            "7",
+            "--concurrent-assets",
+            "1000",
+            "--out",
+            "scale.json",
+            "--json",
+        ])
+        .expect("parse bench scale");
+        match cli.command {
+            Command::Bench {
+                action: BenchCommand::Scale(args),
+            } => {
+                assert_eq!(args.assets, 500_000);
+                assert_eq!(args.dim, 256);
+                assert_eq!(args.queries, 20);
+                assert_eq!(args.repeat, 5);
+                assert_eq!(args.warmup, 2);
+                assert_eq!(args.seed, 7);
+                assert_eq!(args.k, 10);
+                assert_eq!(args.concurrent_assets, 1_000);
+                assert_eq!(args.out, PathBuf::from("scale.json"));
+                assert!(args.json);
+            }
+            other => panic!("expected `bench scale`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_scale_requires_a_report_path() {
+        let error = parse(&["bench", "scale"]).expect_err("--out must be required");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn bench_search_defaults_to_effective_strict_model_provenance() {
+        let cli = parse(&["bench", "search"]).expect("parse bench search");
+        match cli.command {
+            Command::Bench {
+                action: BenchCommand::Search(args),
+            } => {
+                assert!(!args.require_real);
+                assert!(!args.allow_deterministic);
+                assert!(args.require_real || !args.allow_deterministic);
+            }
+            other => panic!("expected `bench search`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_search_rejects_real_and_deterministic_flags_together() {
+        let error = parse(&["bench", "search", "--require-real", "--allow-deterministic"])
+            .expect_err("model provenance flags must conflict");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn bench_search_parses_real_ingest_during_measured_samples() {
+        let cli = parse(&[
+            "bench",
+            "search",
+            "--library",
+            "library",
+            "--during-ingest",
+            "media",
+            "--during-ingest-limit",
+            "8",
+        ])
+        .expect("parse bench search --during-ingest");
+        match cli.command {
+            Command::Bench {
+                action: BenchCommand::Search(args),
+            } => {
+                assert_eq!(args.during_ingest, Some(PathBuf::from("media")));
+                assert_eq!(args.during_ingest_limit, 8);
+            }
+            other => panic!("expected `bench search`, got {other:?}"),
+        }
     }
 }

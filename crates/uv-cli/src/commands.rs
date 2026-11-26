@@ -30,6 +30,10 @@ use uv_search::{SearchRuntime, SearchRuntimeOptions};
 
 use crate::ablate::{render_ablation_table, run_eval_ablate};
 use crate::audit::{render_eval_audit_table, run_eval_audit};
+use crate::bench_scale::run_bench_scale;
+use crate::bench_search_during_ingest::{
+    DuringIngestReport, DuringIngestSnapshot, DuringIngestWorker,
+};
 use crate::calibrate::{render_calibration_table, run_eval_calibrate};
 use crate::cli::{
     BenchAppArgs, BenchCommand, BenchFilter, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs,
@@ -130,6 +134,14 @@ pub struct BenchSearchManifest {
     pub db_bytes: u64,
     pub db_modified_unix_ms: i64,
     pub filter: String,
+    #[serde(default)]
+    pub require_real: bool,
+    #[serde(default)]
+    pub deterministic_fallback_allowed: bool,
+    #[serde(default)]
+    pub benchmark_snapshot_db: Option<String>,
+    #[serde(default)]
+    pub benchmark_db_scope: String,
     pub index_rows: BTreeMap<String, usize>,
 }
 
@@ -138,6 +150,8 @@ pub struct BenchSearchOut {
     pub env: BuildEnvInfo,
     pub queries_path: String,
     pub library_db: String,
+    #[serde(default)]
+    pub benchmark_snapshot_db: Option<String>,
     pub mode: String,
     pub queries_count: usize,
     pub repeat: usize,
@@ -147,6 +161,8 @@ pub struct BenchSearchOut {
     pub warm: LatencySummary,
     pub pass_p50_le_60ms: bool,
     pub pass_p95_lt_150ms: bool,
+    #[serde(default)]
+    pub during_ingest: Option<DuringIngestReport>,
     pub manifest: BenchSearchManifest,
 }
 
@@ -424,6 +440,18 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                             "FAIL"
                         }
                     );
+                    if let Some(during) = &out.during_ingest {
+                        println!(
+                            "  during ingest real M0: added={} jobs_done={} sample_writes={} overlapped={} source_unchanged={} snapshot_cleanup={}",
+                            during.ingest.added,
+                            during.ingest.jobs_executed,
+                            during.during_samples.job_finished_write_events
+                                + during.during_samples.assets_ready_events,
+                            during.overlapped_with_search_samples,
+                            during.source_metadata_unchanged,
+                            during.temporary_files_removed
+                        );
+                    }
                 }
             }
             BenchCommand::Thumbs(args) => {
@@ -495,6 +523,34 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                         out.grid_frame_p50_ms,
                         out.grid_frame_p99_ms,
                         out.grid_ram_mb
+                    );
+                }
+            }
+            BenchCommand::Scale(args) => {
+                let out = run_bench_scale(&args)?;
+                if args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    let warm_all = out.warm.get("all").ok_or_else(|| {
+                        UvError::Database("missing unfiltered warm scenario".to_owned())
+                    })?;
+                    println!(
+                        "bench scale synthetic engineering: {} assets / {} vectors / {}d | warm all p50={:.2}ms p95={:.2}ms p99={:.2}ms | cold first={:.2}ms | RAM/vector={} B | VRAM/vector=0 B (no CUDA model) | concurrent={} | semantic_quality=not_measured | JSON={}",
+                        out.manifest.asset_count,
+                        out.manifest.total_vectors,
+                        out.config.dim,
+                        warm_all.latency.p50_ms,
+                        warm_all.latency.p95_ms,
+                        warm_all.latency.p99_ms,
+                        out.cold
+                            .get("all")
+                            .map_or(0.0, |cold| cold.first_query_ms_including_open),
+                        out.memory.ram_bytes_per_vector,
+                        out.concurrent_ingest.as_ref().map_or_else(
+                            || "disabled".to_owned(),
+                            |report| format!("{} vectors", report.assets)
+                        ),
+                        args.out.display()
                     );
                 }
             }
@@ -1282,6 +1338,11 @@ pub fn run_bench_ingest(args: &BenchIngestArgs) -> Result<BenchIngestOut, UvErro
     Ok(out)
 }
 
+fn bench_search_model_policy(require_real: bool, allow_deterministic: bool) -> (bool, bool) {
+    let require_real = require_real || !allow_deterministic;
+    (require_real, !require_real)
+}
+
 pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvError> {
     let queries_path = &args.queries;
     let golden_path = queries_path
@@ -1297,6 +1358,20 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     }
 
     let (db_path, _) = resolve_or_ensure_bench_library(args.library.as_deref())?;
+    let mut during_snapshot = match args.during_ingest.as_deref() {
+        Some(media_root) => Some(DuringIngestSnapshot::prepare(
+            &db_path,
+            media_root,
+            args.during_ingest_limit,
+        )?),
+        None => None,
+    };
+    let benchmark_db = during_snapshot
+        .as_ref()
+        .map_or_else(|| db_path.clone(), |snapshot| snapshot.db_path.clone());
+    let (require_real, deterministic_fallback_allowed) =
+        bench_search_model_policy(args.require_real, args.allow_deterministic);
+    let mut during_worker = None;
 
     let mode = match args.mode {
         CliSearchMode::Fast => SearchMode::Fast,
@@ -1327,10 +1402,10 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let cold_first_start = Instant::now();
     {
         let cold_runtime = SearchRuntime::open(
-            &db_path,
+            &benchmark_db,
             SearchRuntimeOptions {
                 mode,
-                require_real: false,
+                require_real,
                 manager_config: None,
             },
         )?;
@@ -1351,10 +1426,10 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
 
     // Cold pass across all benchmark queries on a fresh connection before warmup.
     let runtime = SearchRuntime::open(
-        &db_path,
+        &benchmark_db,
         SearchRuntimeOptions {
             mode,
-            require_real: false,
+            require_real,
             manager_config: None,
         },
     )?;
@@ -1379,11 +1454,20 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     }
 
     // Warm runs: `repeat` passes over the query suite, discarding first `warmup` passes.
+    // Concurrent ingest and its counters start only with the first measured pass, so cold/warmup
+    // activity cannot be used as evidence of overlap with reported warm latencies.
     let repeat = args.repeat.max(1);
     let warmup = args.warmup.min(repeat.saturating_sub(1));
     let mut warm_samples = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut tok_id = 1000_u64;
     for rep in 0..repeat {
+        if rep == warmup
+            && let Some(snapshot) = during_snapshot.as_ref()
+        {
+            let worker = DuringIngestWorker::start(snapshot, require_real)?;
+            worker.begin_samples()?;
+            during_worker = Some(worker);
+        }
         for q in &queries {
             tok_id += 1;
             let t0 = Instant::now();
@@ -1407,11 +1491,27 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
 
     let cold_pass = LatencySummary::from_samples(&cold_samples);
     let warm = LatencySummary::from_samples(&warm_samples);
+    let measured_search_calls = (repeat - warmup) * queries.len();
+    let mut during_ingest = None;
+    if let Some(worker) = during_worker.as_ref() {
+        let _ = worker.end_samples()?;
+    }
+    if let Some(worker) = during_worker {
+        during_ingest =
+            Some(worker.finish(
+                during_snapshot.as_ref().ok_or_else(|| {
+                    UvError::Database("during-ingest snapshot missing".to_owned())
+                })?,
+                warm.clone(),
+                measured_search_calls,
+            )?);
+    }
+    drop(runtime);
     let queries_sha256 = {
         let bytes = fs::read(queries_path)?;
         format!("{:x}", Sha256::digest(bytes))
     };
-    let db_meta = fs::metadata(&db_path)?;
+    let db_meta = fs::metadata(&benchmark_db)?;
     let db_modified_unix_ms = db_meta
         .modified()
         .ok()
@@ -1419,7 +1519,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0);
     let index_rows = {
-        let conn = uv_db::open_ro(&db_path)?;
+        let conn = uv_db::open_ro(&benchmark_db)?;
         let mut stmt = conn
             .prepare("SELECT space, COUNT(*) FROM vec_map GROUP BY space")
             .map_db()?;
@@ -1435,10 +1535,25 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         }
         map
     };
+    if let Some(snapshot) = during_snapshot.as_mut() {
+        snapshot.cleanup()?;
+        if let Some(report) = during_ingest.as_mut() {
+            report.temporary_files_removed = true;
+        }
+    }
+    let benchmark_snapshot_db = during_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.db_path.to_string_lossy().into_owned());
+    let benchmark_db_scope = if benchmark_snapshot_db.is_some() {
+        "temporary_snapshot_during_ingest"
+    } else {
+        "source_library"
+    };
     let out = BenchSearchOut {
         env: BuildEnvInfo::capture(),
         queries_path: queries_path.to_string_lossy().into_owned(),
         library_db: db_path.to_string_lossy().into_owned(),
+        benchmark_snapshot_db: benchmark_snapshot_db.clone(),
         mode: match args.mode {
             CliSearchMode::Fast => "fast".to_owned(),
             CliSearchMode::Deep => "deep".to_owned(),
@@ -1451,11 +1566,16 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         pass_p50_le_60ms: warm.p50_ms <= 60.0,
         pass_p95_lt_150ms: warm.p95_ms < 150.0,
         warm,
+        during_ingest,
         manifest: BenchSearchManifest {
             queries_sha256,
             db_bytes: db_meta.len(),
             db_modified_unix_ms,
             filter: args.filter.as_str().to_owned(),
+            require_real,
+            deterministic_fallback_allowed,
+            benchmark_snapshot_db,
+            benchmark_db_scope: benchmark_db_scope.to_owned(),
             index_rows,
         },
     };
@@ -1683,7 +1803,11 @@ pub fn run_bench_suite(args: &BenchSuiteArgs) -> Result<M0BenchmarkSuiteReport, 
         warmup: args.warmup,
         library: Some(suite_lib.clone()),
         mode: CliSearchMode::Fast,
+        require_real: false,
+        allow_deterministic: false,
         filter: BenchFilter::None,
+        during_ingest: None,
+        during_ingest_limit: 32,
         out: None,
         json: false,
     })?;
@@ -2171,6 +2295,14 @@ fn process_rss_mb() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bench_search_keeps_real_models_as_the_default() {
+        assert_eq!(bench_search_model_policy(false, false), (true, false));
+        assert_eq!(bench_search_model_policy(true, false), (true, false));
+        assert_eq!(bench_search_model_policy(false, true), (false, true));
+        assert_eq!(bench_search_model_policy(true, true), (true, false));
+    }
 
     #[test]
     fn eval_rel_map_resolves_duplicates_to_the_canonical() {
