@@ -24,7 +24,7 @@ use uv_ml::{
     OrtModelManager, is_heavy_gpu_role, primary_model_id_for_role,
 };
 
-use crate::orchestrator::{SearchOrchestrator, SearchOutput};
+use crate::orchestrator::{QueryCacheOutcome, QueryCacheStats, SearchOrchestrator, SearchOutput};
 
 /// Options for [`SearchRuntime::open`].
 #[derive(Clone, Debug, Default)]
@@ -164,6 +164,21 @@ impl SearchRuntime {
     /// Mutable orchestrator access for callers that sweep fusion/diversity settings.
     pub fn orchestrator_mut(&mut self) -> &mut SearchOrchestrator {
         &mut self.orchestrator
+    }
+
+    /// Cumulative query result cache diagnostics (UV2-35).
+    pub fn query_cache_stats(&self) -> QueryCacheStats {
+        self.orchestrator.query_cache_stats()
+    }
+
+    /// Outcome of the most recent query cache lookup.
+    pub fn last_query_cache_outcome(&self) -> Option<QueryCacheOutcome> {
+        self.orchestrator.last_query_cache_outcome()
+    }
+
+    /// Drops every cached search result (UV2-35).
+    pub fn invalidate_query_cache(&self) {
+        self.orchestrator.invalidate_query_cache();
     }
 
     pub fn index(&self) -> &Arc<SqliteVecIndex> {

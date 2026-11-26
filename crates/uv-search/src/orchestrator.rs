@@ -1,25 +1,26 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use rusqlite::{Connection, params, types::Value};
-use serde::Deserialize;
+use rusqlite::{Connection, params, params_from_iter, types::Value};
+use serde::{Deserialize, Serialize};
 use uv_core::{
     AppEvent, AssetFilter, AssetId, AssetKind, CancelToken, ChannelStats, EMBEDDING_SEARCH_DIM,
-    Embedder, Evidence, ModelId, Moment, PersonId, PlaceId, PlannerContext, Reranker, SceneId,
-    SearchMode, SearchRequest, SearchToken, Space, TagId, TextInput, TextRole, TsMs, UvError,
-    model_ids,
+    Embedder, Evidence, ModelId, Moment, PersonId, PlaceId, PlannerContext, QueryPlan, Reranker,
+    SceneId, SearchMode, SearchRequest, SearchToken, Space, TagId, TextInput, TextRole, TsMs,
+    UvError, model_ids,
 };
 use uv_db::{
-    AssetRepo, NewSearchImpression, PersonFaceRepo, PersonSummary, SearchRepo, SmartFolderRecord,
-    SqliteResultExt, TagAlbumRepo, now_unix_ms,
+    AssetRepo, IndexGenerationRepo, NewSearchImpression, PersonFaceRepo, PersonSummary, SearchRepo,
+    SmartFolderRecord, SpaceJournalRepo, SqliteResultExt, TagAlbumRepo, now_unix_ms,
 };
 use uv_index::{
     AssetMetadataHint, CandidateFeatures, ChannelBreakdown, ChannelHit, DiversityItem,
-    DuplicateGroup, DuplicateOptions, FusedCandidate, LinearPersonalizer, RrfChannel, RrfConfig,
-    SearchDiversityConfig, SqliteVecIndex, diversity_order, find_duplicates, fuse_rrf,
+    DuplicateGroup, DuplicateOptions, FusedCandidate, LinearPersonalizer, PersonalizerWeights,
+    RrfChannel, RrfConfig, SearchDiversityConfig, SqliteVecIndex, diversity_order, find_duplicates,
+    fuse_rrf,
 };
 use uv_ml::EmbeddingGemma2Embedder;
 
@@ -28,6 +29,15 @@ use crate::parser::{DetailedQueryPlan, DeterministicQueryPlanner};
 use crate::pipeline::{SearchChannels, SearchPipelineConfig};
 
 const DEFAULT_MOMENT_WINDOW_MS: TsMs = 5_000;
+
+/// Rows per `IN (...)` batch when hydrating per-asset/per-vector metadata (UV2-39).
+///
+/// Kept well under SQLite's default `SQLITE_MAX_VARIABLE_NUMBER` (999 on older builds) so the
+/// search path never depends on a build-time limit being raised.
+const HYDRATION_CHUNK_SIZE: usize = 500;
+
+/// Default number of fully-ranked searches kept in the query result cache (UV2-35).
+pub const DEFAULT_QUERY_CACHE_CAPACITY: usize = 64;
 
 type EmbeddedQuery = (Vec<u8>, usize, Option<Vec<f32>>);
 type CatalogMaps = (
@@ -42,7 +52,7 @@ type MomentWindowEntry = ((Option<SceneId>, Option<TsMs>), Vec<Evidence>);
 type FaceCandidate = (f32, Option<SceneId>, Option<TsMs>, PersonId, String);
 
 /// Cheap catalog fingerprint used to invalidate the planner cache (UV2-102).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 struct CatalogVersion {
     assets: i64,
     max_asset_updated_at: i64,
@@ -57,6 +67,194 @@ struct CatalogVersion {
 struct CachedCatalog {
     version: CatalogVersion,
     maps: CatalogMaps,
+}
+
+/// Result of one query-cache lookup (UV2-35).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryCacheOutcome {
+    /// The query was served from the cache; telemetry was regenerated.
+    Hit,
+    /// The query was executed and its result inserted into the cache.
+    Miss,
+    /// Caching is disabled (capacity `0`) or the key could not be serialized.
+    Bypass,
+}
+
+/// Cumulative query-cache diagnostics exposed by [`SearchOrchestrator`] (UV2-35).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub insertions: u64,
+    pub evictions: u64,
+    /// Number of times the whole cache was dropped because the catalog fingerprint, published
+    /// generation, `space_journal` watermark or personalizer weights/revision changed.
+    pub invalidations: u64,
+    pub entries: usize,
+    pub capacity: usize,
+}
+
+/// Everything a cache hit needs to answer a search without touching the index or the models.
+#[derive(Clone, Debug)]
+struct CachedSearch {
+    plan: DetailedQueryPlan,
+    moments: Vec<Moment>,
+    /// Moments emitted by `SearchPartial` (before Deep reranking/personalization).
+    partial_moments: Vec<Moment>,
+    channels: ChannelStats,
+    trace: SearchTrace,
+    effective_mode: SearchMode,
+    filters_json: Option<String>,
+}
+
+/// Snapshot that must stay stable for cached results to remain valid.
+///
+/// The personalizer is included as an explicit revision **and** as its current linear weights.
+/// Callers that mutate the personalizer out of band must still call
+/// [`SearchOrchestrator::note_personalization_changed`] (or [`SearchOrchestrator::invalidate_query_cache`]).
+#[derive(Clone, Debug, PartialEq)]
+struct QueryCacheStamp {
+    catalog: CatalogVersion,
+    generation: Option<i64>,
+    journal_id: Option<i64>,
+    personalization_revision: u64,
+    personalizer_weights: Option<PersonalizerWeights>,
+}
+
+#[derive(Default)]
+struct QueryResultCache {
+    capacity: usize,
+    stamp: Option<QueryCacheStamp>,
+    entries: HashMap<String, Arc<CachedSearch>>,
+    /// Least-recently-used key first.
+    order: VecDeque<String>,
+    hits: u64,
+    misses: u64,
+    insertions: u64,
+    evictions: u64,
+    invalidations: u64,
+    last_outcome: Option<QueryCacheOutcome>,
+}
+
+impl QueryResultCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            ..Self::default()
+        }
+    }
+
+    fn stats(&self) -> QueryCacheStats {
+        QueryCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            insertions: self.insertions,
+            evictions: self.evictions,
+            invalidations: self.invalidations,
+            entries: self.entries.len(),
+            capacity: self.capacity,
+        }
+    }
+
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn evict_to_capacity(&mut self) {
+        while self.entries.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.remove(&oldest).is_some() {
+                self.evictions += 1;
+            }
+        }
+    }
+
+    /// Drops every entry when `stamp` moved; counts one invalidation per stamp change.
+    fn sync_stamp(&mut self, stamp: &QueryCacheStamp) {
+        match self.stamp.as_ref() {
+            Some(current) if current == stamp => {}
+            Some(_) => {
+                self.clear_entries();
+                self.invalidations += 1;
+                self.stamp = Some(stamp.clone());
+            }
+            None => self.stamp = Some(stamp.clone()),
+        }
+    }
+
+    fn lookup(&mut self, key: &str, stamp: &QueryCacheStamp) -> Option<Arc<CachedSearch>> {
+        if self.capacity == 0 {
+            self.last_outcome = Some(QueryCacheOutcome::Bypass);
+            return None;
+        }
+        self.sync_stamp(stamp);
+        match self.entries.get(key).cloned() {
+            Some(entry) => {
+                self.hits += 1;
+                self.last_outcome = Some(QueryCacheOutcome::Hit);
+                if let Some(position) = self.order.iter().position(|cached| cached == key) {
+                    self.order.remove(position);
+                }
+                self.order.push_back(key.to_owned());
+                Some(entry)
+            }
+            None => {
+                self.misses += 1;
+                self.last_outcome = Some(QueryCacheOutcome::Miss);
+                None
+            }
+        }
+    }
+
+    fn insert(&mut self, key: String, entry: Arc<CachedSearch>) {
+        if self.capacity == 0 {
+            return;
+        }
+        let replaced = self.entries.contains_key(&key);
+        self.entries.insert(key.clone(), entry);
+        if let Some(position) = self.order.iter().position(|cached| cached == &key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key);
+        if !replaced {
+            self.insertions += 1;
+        }
+        self.evict_to_capacity();
+    }
+
+    fn invalidate(&mut self) {
+        if !self.entries.is_empty() || self.stamp.is_some() {
+            self.clear_entries();
+            self.invalidations += 1;
+        }
+        self.stamp = None;
+    }
+}
+
+/// Serialized cache key: normalized query, resolved plan/filters and every configuration knob that
+/// can change ranking (UV2-35). Serialization keeps float-containing configs hashable/deterministic.
+#[derive(Serialize)]
+struct QueryCacheKey<'a> {
+    normalized_query: &'a str,
+    rerank_query: &'a str,
+    mode: SearchMode,
+    filters: &'a AssetFilter,
+    query_plan: &'a QueryPlan,
+    matched_people: &'a [String],
+    matched_places: &'a [String],
+    matched_tags: &'a [String],
+    limit: usize,
+    group_into_moments: bool,
+    pipeline: SearchPipelineConfig,
+    diversity: SearchDiversityConfig,
+    rrf: &'a RrfConfig,
+    personalizer_weights: Option<PersonalizerWeights>,
+    catalog: &'a CatalogVersion,
+    generation: Option<i64>,
+    journal_id: Option<i64>,
 }
 
 /// Background telemetry jobs (UV2-102). The event row is still synchronous; the N impressions
@@ -133,6 +331,12 @@ pub struct SearchOutput {
     pub trace: SearchTrace,
     /// Effective depth after combining the request with planner hints.
     pub effective_mode: SearchMode,
+    /// Milliseconds from `SearchStarted` to the `SearchPartial` emission (UV2-38a).
+    ///
+    /// The partial is produced before the cross-encoder reranker runs, so this value measures
+    /// first-paint latency. `None` only when the search failed before a partial could be emitted;
+    /// a cached search records its own value because it replays a fresh partial event.
+    pub first_partial_ms: Option<u64>,
 }
 
 /// One asset above the custom-tag threshold, with the visual evidence behind its score (F3.4).
@@ -171,6 +375,14 @@ pub struct SearchOrchestrator {
     moment_window_ms: TsMs,
     catalog_cache: Mutex<Option<CachedCatalog>>,
     catalog_cache_loads: AtomicUsize,
+    /// Fully-ranked searches keyed by query/plan/filters/config (UV2-35).
+    ///
+    /// Entries are dropped when the catalog fingerprint, published generation, `space_journal`
+    /// watermark or personalizer change. Derivative-only changes (for example a thumbnail
+    /// regenerated for an unchanged asset row) are **not** part of the stamp; call
+    /// [`SearchOrchestrator::invalidate_query_cache`] after those, or keep the cache disabled.
+    query_cache: Mutex<QueryResultCache>,
+    personalization_revision: AtomicU64,
     telemetry_tx: Sender<TelemetryJob>,
 }
 
@@ -192,6 +404,8 @@ impl SearchOrchestrator {
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
+            query_cache: Mutex::new(QueryResultCache::new(DEFAULT_QUERY_CACHE_CAPACITY)),
+            personalization_revision: AtomicU64::new(0),
             telemetry_tx,
         }
     }
@@ -213,6 +427,8 @@ impl SearchOrchestrator {
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
+            query_cache: Mutex::new(QueryResultCache::new(DEFAULT_QUERY_CACHE_CAPACITY)),
+            personalization_revision: AtomicU64::new(0),
             telemetry_tx,
         }
     }
@@ -263,6 +479,53 @@ impl SearchOrchestrator {
         self.catalog_cache_loads.load(Ordering::Relaxed)
     }
 
+    /// Cumulative query result cache diagnostics (UV2-35).
+    pub fn query_cache_stats(&self) -> QueryCacheStats {
+        self.query_cache
+            .lock()
+            .map(|cache| cache.stats())
+            .unwrap_or_default()
+    }
+
+    /// Outcome of the most recent cache lookup (`None` before the first search).
+    pub fn last_query_cache_outcome(&self) -> Option<QueryCacheOutcome> {
+        self.query_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.last_outcome)
+    }
+
+    /// Number of fully-ranked searches the cache may retain (`0` disables it).
+    ///
+    /// Shrinking the capacity evicts the least-recently-used entries immediately.
+    pub fn set_query_cache_capacity(&mut self, capacity: usize) {
+        if let Ok(mut cache) = self.query_cache.lock() {
+            cache.capacity = capacity;
+            cache.evict_to_capacity();
+        }
+    }
+
+    /// Drops every cached search and counts one invalidation (UV2-35).
+    ///
+    /// Call after mutating the `space_journal`/catalog through a path that does not bump the
+    /// fingerprint, or after replacing the personalizer wholesale.
+    pub fn invalidate_query_cache(&self) {
+        if let Ok(mut cache) = self.query_cache.lock() {
+            cache.invalidate();
+        }
+    }
+
+    /// Marks the personalizer as changed so cached results never survive a feedback update.
+    ///
+    /// [`LinearPersonalizer::record_feedback`] changes the linear weights, which the cache already
+    /// detects. This explicit revision covers out-of-band mutations (for example loading a
+    /// persisted personalizer into the same lock) where weights may coincide numerically.
+    pub fn note_personalization_changed(&self) {
+        self.personalization_revision
+            .fetch_add(1, Ordering::Relaxed);
+        self.invalidate_query_cache();
+    }
+
     /// Blocks until every queued telemetry job has been written (tests and graceful shutdown).
     pub fn flush_telemetry(&self) {
         let (tx, rx) = mpsc::channel();
@@ -271,8 +534,14 @@ impl SearchOrchestrator {
         }
     }
 
-    /// Returns the planner catalog maps, reusing them while the catalog fingerprint is unchanged.
-    fn catalog_maps(&self, now_ms: i64) -> Result<CatalogMaps, UvError> {
+    /// Returns the planner catalog maps and the fingerprint they were loaded from.
+    ///
+    /// Maps are reused while the catalog fingerprint is unchanged (UV2-102); the fingerprint is
+    /// also part of the query cache stamp (UV2-35).
+    fn catalog_maps_with_version(
+        &self,
+        now_ms: i64,
+    ) -> Result<(CatalogMaps, CatalogVersion), UvError> {
         let version = self.index.with_conn(catalog_version)?;
         let mut cache = self
             .catalog_cache
@@ -283,17 +552,43 @@ impl SearchOrchestrator {
         {
             let mut maps = cached.maps.clone();
             maps.0.now_unix_ms = now_ms;
-            return Ok(maps);
+            return Ok((maps, version));
         }
         let maps = self
             .index
             .with_conn(|conn| load_catalog_maps(conn, now_ms))?;
         self.catalog_cache_loads.fetch_add(1, Ordering::Relaxed);
         *cache = Some(CachedCatalog {
-            version,
+            version: version.clone(),
             maps: maps.clone(),
         });
-        Ok(maps)
+        Ok((maps, version))
+    }
+
+    /// Current cache stamp: catalog, published generation, journal watermark and personalizer.
+    fn query_cache_stamp(&self, catalog: CatalogVersion) -> Result<QueryCacheStamp, UvError> {
+        let (generation, journal_id) = self.index.with_conn(|conn| {
+            Ok((
+                IndexGenerationRepo::published_generation_if_supported(conn)?,
+                SpaceJournalRepo::latest_id_if_supported(conn)?,
+            ))
+        })?;
+        let personalizer_weights = if self.pipeline_config.personalization {
+            let personalizer = self
+                .personalizer
+                .lock()
+                .map_err(|_| UvError::Other("personalizer lock poisoned".to_owned()))?;
+            Some(*personalizer.weights())
+        } else {
+            None
+        };
+        Ok(QueryCacheStamp {
+            catalog,
+            generation,
+            journal_id,
+            personalization_revision: self.personalization_revision.load(Ordering::Relaxed),
+            personalizer_weights,
+        })
     }
 
     /// Convenience synchronous wrapper returning ranked `Moment`s.
@@ -321,7 +616,8 @@ impl SearchOrchestrator {
         let now_ms = now_unix_ms();
 
         // 1. Planner catalog maps (cached by catalog fingerprint, UV2-102).
-        let (planner_ctx, people_map, place_map, tag_map) = self.catalog_maps(now_ms)?;
+        let ((planner_ctx, people_map, place_map, tag_map), catalog) =
+            self.catalog_maps_with_version(now_ms)?;
         let planner = DeterministicQueryPlanner::with_catalog_maps(people_map, place_map, tag_map);
         let detailed_plan = planner.parse_detailed(&request.query, &planner_ctx);
         let merged_filter = merge_filters(&request.filters, &detailed_plan.plan.filters);
@@ -331,6 +627,79 @@ impl SearchOrchestrator {
         };
 
         cancel.check()?;
+
+        // 1b. Query result cache (UV2-35). The plan is resolved first because relative dates and
+        // catalog entities make the effective filter part of the key. Telemetry is never cached.
+        let cache_stamp = self.query_cache_stamp(catalog.clone())?;
+        let normalized_query = normalize_ptbr(request.query.trim());
+        let cache_key = QueryCacheKey {
+            normalized_query: &normalized_query,
+            rerank_query: &request.query,
+            mode: effective_mode,
+            filters: &merged_filter,
+            query_plan: &detailed_plan.plan,
+            matched_people: &detailed_plan.matched_people_names,
+            matched_places: &detailed_plan.matched_place_names,
+            matched_tags: &detailed_plan.matched_tag_names,
+            limit,
+            group_into_moments: request.group_into_moments,
+            pipeline: self.pipeline_config,
+            diversity: self.diversity_config,
+            rrf: &self.rrf_config,
+            personalizer_weights: cache_stamp.personalizer_weights,
+            catalog: &catalog,
+            generation: cache_stamp.generation,
+            journal_id: cache_stamp.journal_id,
+        };
+        let cache_key = serde_json::to_string(&cache_key).ok();
+
+        let cached = match cache_key.as_deref() {
+            Some(key) => self
+                .query_cache
+                .lock()
+                .map_err(|_| UvError::Other("query cache lock poisoned".to_owned()))?
+                .lookup(key, &cache_stamp),
+            None => {
+                if let Ok(mut cache) = self.query_cache.lock() {
+                    cache.last_outcome = Some(QueryCacheOutcome::Bypass);
+                }
+                None
+            }
+        };
+
+        if let Some(cached) = cached {
+            let partial_ms = started.elapsed().as_millis() as u64;
+            on_event(AppEvent::SearchPartial {
+                token,
+                items: cached.partial_moments.clone(),
+            });
+            cancel.check()?;
+            let took_ms = started.elapsed().as_millis() as u64;
+            let search_event_id = self.record_telemetry(
+                request,
+                cached.filters_json.clone(),
+                cached.effective_mode,
+                &cached.moments,
+                took_ms,
+                now_ms,
+            )?;
+            on_event(AppEvent::SearchFinished {
+                token,
+                items: cached.moments.clone(),
+                took_ms,
+                channels: cached.channels,
+            });
+            return Ok(SearchOutput {
+                plan: cached.plan.clone(),
+                moments: cached.moments.clone(),
+                took_ms,
+                channels: cached.channels,
+                search_event_id,
+                trace: cached.trace.clone(),
+                effective_mode: cached.effective_mode,
+                first_partial_ms: Some(partial_ms),
+            });
+        }
 
         // 2. Embed query text (with mandatory `task: search result | query: ` prefix).
         let semantic_query = match detailed_plan.plan.semantic_text.as_deref() {
@@ -526,8 +895,11 @@ impl SearchOrchestrator {
         );
         on_event(AppEvent::SearchPartial {
             token,
-            items: partial_moments,
+            items: partial_moments.clone(),
         });
+        // UV2-38a: timestamp the partial here, i.e. before any reranker call below. Nothing may
+        // reorder the partial moments after this point without emitting a separate final event.
+        let first_partial_ms = started.elapsed().as_millis() as u64;
 
         cancel.check()?;
 
@@ -633,9 +1005,78 @@ impl SearchOrchestrator {
 
         let took_ms = started.elapsed().as_millis() as u64;
 
+        let trace = SearchTrace {
+            channel_union: trace_channel_union,
+            fused: trace_fused,
+            rerank_input: trace_rerank_input,
+            post_rerank: trace_post_rerank,
+            aggregated: trace_aggregated,
+            final_results: trace_final,
+        };
+
         // 7. Record local search telemetry. The event row stays synchronous (it returns the id);
-        // the N impressions are queued to the background worker (UV2-102).
+        // the N impressions are queued to the background worker (UV2-102). A cache hit takes this
+        // same path below, so every search gets a fresh event id and fresh impressions.
         let filters_json = serde_json::to_string(&merged_filter).ok();
+        let search_event_id = self.record_telemetry(
+            request,
+            filters_json.clone(),
+            effective_mode,
+            &moments,
+            took_ms,
+            now_ms,
+        )?;
+
+        // 7b. Cache the plan/moments/channels/trace (never the telemetry) for the next identical
+        // query (UV2-35).
+        if let Some(key) = cache_key {
+            let cached = Arc::new(CachedSearch {
+                plan: detailed_plan.clone(),
+                moments: moments.clone(),
+                partial_moments,
+                channels: stats,
+                trace: trace.clone(),
+                effective_mode,
+                filters_json,
+            });
+            if let Ok(mut cache) = self.query_cache.lock() {
+                cache.insert(key, cached);
+            }
+        }
+
+        // 8. Emit SearchFinished
+        on_event(AppEvent::SearchFinished {
+            token,
+            items: moments.clone(),
+            took_ms,
+            channels: stats,
+        });
+
+        Ok(SearchOutput {
+            plan: detailed_plan,
+            moments,
+            took_ms,
+            channels: stats,
+            search_event_id,
+            trace,
+            effective_mode,
+            first_partial_ms: Some(first_partial_ms),
+        })
+    }
+
+    /// Writes the search event and queues its impressions (UV2-102/UV2-35).
+    ///
+    /// Always creates a new `search_events` row: cached searches must remain independently
+    /// attributable in telemetry.
+    fn record_telemetry(
+        &self,
+        request: &SearchRequest,
+        filters_json: Option<String>,
+        mode: SearchMode,
+        moments: &[Moment],
+        took_ms: u64,
+        now_ms: i64,
+    ) -> Result<i64, UvError> {
         let impressions: Vec<NewSearchImpression> = moments
             .iter()
             .enumerate()
@@ -657,7 +1098,7 @@ impl SearchOrchestrator {
                 &uv_db::NewSearchEvent {
                     query: request.query.clone(),
                     filters_json,
-                    mode: effective_mode,
+                    mode,
                     planner: "deterministic".to_owned(),
                     result_count: Some(moments.len() as i32),
                     latency_ms: Some(took_ms as i64),
@@ -671,31 +1112,7 @@ impl SearchOrchestrator {
         }) {
             eprintln!("[uv-search] telemetry queue closed: {error}");
         }
-
-        // 8. Emit SearchFinished
-        on_event(AppEvent::SearchFinished {
-            token,
-            items: moments.clone(),
-            took_ms,
-            channels: stats,
-        });
-
-        Ok(SearchOutput {
-            plan: detailed_plan,
-            moments,
-            took_ms,
-            channels: stats,
-            search_event_id,
-            trace: SearchTrace {
-                channel_union: trace_channel_union,
-                fused: trace_fused,
-                rerank_input: trace_rerank_input,
-                post_rerank: trace_post_rerank,
-                aggregated: trace_aggregated,
-                final_results: trace_final,
-            },
-            effective_mode,
-        })
+        Ok(search_event_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1175,29 +1592,54 @@ fn load_filtered_asset_set(
     Ok(Some(records.into_iter().map(|r| r.id).collect()))
 }
 
+/// Loads `vec_map` metadata for `rowids` in `IN (...)` batches (UV2-39).
+///
+/// The previous implementation issued one `SELECT` per neighbor (N+1). Missing rowids are simply
+/// absent from the map, exactly like the per-row lookup that swallowed `QueryReturnedNoRows`.
 fn load_vec_map_rows(
     conn: &Connection,
     space: Space,
     rowids: &[i64],
 ) -> Result<HashMap<i64, VecRowTarget>, UvError> {
     let mut map = HashMap::with_capacity(rowids.len());
-    let mut stmt = conn
-        .prepare(
-            "SELECT asset_id, scene_id, ts_ms FROM vec_map WHERE space = ?1 AND vec_rowid = ?2",
-        )
-        .map_db()?;
-    for &rid in rowids {
-        if let Ok(row) = stmt.query_row(params![space.as_str(), rid], |r| {
-            Ok((
-                r.get::<_, AssetId>(0)?,
-                r.get::<_, Option<SceneId>>(1)?,
-                r.get::<_, Option<TsMs>>(2)?,
-            ))
-        }) {
-            map.insert(rid, row);
+    for chunk in rowids.chunks(HYDRATION_CHUNK_SIZE) {
+        // `?1` is the space; rowids start at `?2`.
+        let placeholders = bind_placeholders(chunk.len(), 2);
+        let sql = format!(
+            "SELECT vec_rowid, asset_id, scene_id, ts_ms FROM vec_map \
+             WHERE space = ?1 AND vec_rowid IN ({placeholders})"
+        );
+        let mut args: Vec<Value> = Vec::with_capacity(chunk.len() + 1);
+        args.push(Value::Text(space.as_str().to_owned()));
+        args.extend(chunk.iter().map(|rowid| Value::Integer(*rowid)));
+
+        let mut stmt = conn.prepare(&sql).map_db()?;
+        let rows = stmt
+            .query_map(params_from_iter(args), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    (
+                        row.get::<_, AssetId>(1)?,
+                        row.get::<_, Option<SceneId>>(2)?,
+                        row.get::<_, Option<TsMs>>(3)?,
+                    ),
+                ))
+            })
+            .map_db()?;
+        for row in rows {
+            let (rowid, target) = row.map_db()?;
+            map.insert(rowid, target);
         }
     }
     Ok(map)
+}
+
+/// Builds `?first, ?first+1, ...` for an `IN (...)` clause.
+fn bind_placeholders(count: usize, first: usize) -> String {
+    (0..count)
+        .map(|offset| format!("?{}", first + offset))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `asset_fts` columns that make up the asset-field lexical channel. The `caption` column is
@@ -1500,78 +1942,153 @@ fn run_face_channel(
         .collect())
 }
 
+/// Loads asset metadata, thumbnail, places and scenes for the given assets in `IN (...)` batches.
+///
+/// Replaces the per-asset N+1 (`AssetRepo::get_by_id` plus one query each for derivatives, places
+/// and scenes) without changing what is loaded (UV2-39). Assets that disappeared between
+/// candidate retrieval and hydration are skipped, exactly like the previous `get_by_id` miss.
 fn load_asset_context(
     conn: &Connection,
     asset_ids: &[AssetId],
 ) -> Result<HashMap<AssetId, AssetCtx>, UvError> {
-    let mut map = HashMap::with_capacity(asset_ids.len());
-    for &aid in asset_ids {
-        let Some(rec) = AssetRepo::get_by_id(conn, aid)? else {
-            continue;
-        };
-
-        let thumbnail: Option<String> = conn
-            .query_row(
-                "
-                SELECT rel_path FROM derivatives
-                WHERE asset_id = ?1 AND kind IN ('thumb256', 'poster', 'keyframe')
-                ORDER BY CASE kind WHEN 'thumb256' THEN 0 WHEN 'poster' THEN 1 ELSE 2 END, id ASC
-                LIMIT 1
-                ",
-                params![aid],
-                |r| r.get(0),
-            )
-            .ok();
-
-        let mut place_stmt = conn
-            .prepare(
-                "
-                SELECT pl.name FROM asset_places ap
-                JOIN places pl ON pl.id = ap.place_id
-                WHERE ap.asset_id = ?1
-                ",
-            )
-            .map_db()?;
-        let places: Vec<String> = place_stmt
-            .query_map(params![aid], |r| r.get(0))
-            .map_db()?
-            .collect::<Result<Vec<_>, _>>()
-            .map_db()?;
-
-        let mut scene_stmt = conn
-            .prepare("SELECT id, start_ms, end_ms FROM scenes WHERE asset_id = ?1")
-            .map_db()?;
-        let mut scenes = HashMap::new();
-        let scene_rows = scene_stmt
-            .query_map(params![aid], |r| {
-                Ok((
-                    r.get::<_, SceneId>(0)?,
-                    r.get::<_, TsMs>(1)?,
-                    r.get::<_, TsMs>(2)?,
-                ))
-            })
-            .map_db()?;
-        for sr in scene_rows {
-            let (sid, s_ms, e_ms) = sr.map_db()?;
-            scenes.insert(sid, (s_ms, e_ms));
+    let mut unique = Vec::with_capacity(asset_ids.len());
+    let mut seen = HashSet::with_capacity(asset_ids.len());
+    for &asset_id in asset_ids {
+        if seen.insert(asset_id) {
+            unique.push(asset_id);
         }
+    }
 
+    let mut map = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(HYDRATION_CHUNK_SIZE) {
+        hydrate_asset_chunk(conn, chunk, &mut map)?;
+    }
+    Ok(map)
+}
+
+fn hydrate_asset_chunk(
+    conn: &Connection,
+    chunk: &[AssetId],
+    map: &mut HashMap<AssetId, AssetCtx>,
+) -> Result<(), UvError> {
+    let placeholders = bind_placeholders(chunk.len(), 1);
+
+    // 1. Core asset fields used by ranking, reranking and moments.
+    let sql = format!(
+        "SELECT id, kind, file_name, note, rating, favorite, phash FROM assets \
+         WHERE id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql).map_db()?;
+    let rows = stmt
+        .query_map(params_from_iter(chunk.iter().copied()), |row| {
+            Ok((
+                row.get::<_, AssetId>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i32>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+            ))
+        })
+        .map_db()?;
+    for row in rows {
+        let (asset_id, kind, file_name, note, rating, favorite, phash) = row.map_db()?;
         map.insert(
-            aid,
+            asset_id,
             AssetCtx {
-                kind: rec.kind,
-                file_name: rec.file_name,
-                note: rec.note,
-                rating: rec.rating,
-                favorite: rec.favorite,
-                phash: rec.phash,
-                thumbnail,
-                places,
-                scenes,
+                kind: asset_kind_from_str(&kind),
+                file_name,
+                note,
+                rating,
+                favorite: favorite != 0,
+                phash,
+                thumbnail: None,
+                places: Vec::new(),
+                scenes: HashMap::new(),
             },
         );
     }
-    Ok(map)
+    drop(stmt);
+
+    // 2. Best thumbnail/poster/keyframe per asset, with the same preference order as before.
+    let sql = format!(
+        "SELECT asset_id, rel_path FROM derivatives \
+         WHERE asset_id IN ({placeholders}) \
+           AND kind IN ('thumb256', 'poster', 'keyframe') \
+         ORDER BY asset_id, \
+           CASE kind WHEN 'thumb256' THEN 0 WHEN 'poster' THEN 1 ELSE 2 END, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_db()?;
+    let rows = stmt
+        .query_map(params_from_iter(chunk.iter().copied()), |row| {
+            Ok((row.get::<_, AssetId>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_db()?;
+    for row in rows {
+        let (asset_id, rel_path) = row.map_db()?;
+        if let Some(ctx) = map.get_mut(&asset_id)
+            && ctx.thumbnail.is_none()
+        {
+            ctx.thumbnail = Some(rel_path);
+        }
+    }
+    drop(stmt);
+
+    // 3. Place names, ordered by `place_id` per asset (the previous per-asset PK scan order).
+    let sql = format!(
+        "SELECT ap.asset_id, pl.name FROM asset_places ap \
+         JOIN places pl ON pl.id = ap.place_id \
+         WHERE ap.asset_id IN ({placeholders}) \
+         ORDER BY ap.asset_id, ap.place_id"
+    );
+    let mut stmt = conn.prepare(&sql).map_db()?;
+    let rows = stmt
+        .query_map(params_from_iter(chunk.iter().copied()), |row| {
+            Ok((row.get::<_, AssetId>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_db()?;
+    for row in rows {
+        let (asset_id, name) = row.map_db()?;
+        if let Some(ctx) = map.get_mut(&asset_id) {
+            ctx.places.push(name);
+        }
+    }
+    drop(stmt);
+
+    // 4. Scene intervals used by `Moment` grouping.
+    let sql = format!(
+        "SELECT asset_id, id, start_ms, end_ms FROM scenes WHERE asset_id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql).map_db()?;
+    let rows = stmt
+        .query_map(params_from_iter(chunk.iter().copied()), |row| {
+            Ok((
+                row.get::<_, AssetId>(0)?,
+                row.get::<_, SceneId>(1)?,
+                row.get::<_, TsMs>(2)?,
+                row.get::<_, TsMs>(3)?,
+            ))
+        })
+        .map_db()?;
+    for row in rows {
+        let (asset_id, scene_id, start_ms, end_ms) = row.map_db()?;
+        if let Some(ctx) = map.get_mut(&asset_id) {
+            ctx.scenes.insert(scene_id, (start_ms, end_ms));
+        }
+    }
+
+    Ok(())
+}
+
+/// Mirrors `uv_db::AssetRepo`'s stored `assets.kind` decoding.
+fn asset_kind_from_str(kind: &str) -> AssetKind {
+    match kind {
+        "photo" => AssetKind::Photo,
+        "video" => AssetKind::Video,
+        "audio" => AssetKind::Audio,
+        _ => AssetKind::Other,
+    }
 }
 
 fn build_rerank_doc(
@@ -1896,15 +2413,191 @@ mod tests {
             Arc::new(EmbeddingGemma2Embedder::default()),
             None,
         );
-        let _ = orchestrator.catalog_maps(1_000).unwrap();
-        let _ = orchestrator.catalog_maps(2_000).unwrap();
+        let _ = orchestrator.catalog_maps_with_version(1_000).unwrap();
+        let _ = orchestrator.catalog_maps_with_version(2_000).unwrap();
         assert_eq!(orchestrator.catalog_cache_loads(), 1);
 
         index
             .with_conn(|conn| Ok(seed_test_asset(conn, "novo.jpg", Some("cache"))))
             .unwrap();
-        let _ = orchestrator.catalog_maps(3_000).unwrap();
+        let _ = orchestrator.catalog_maps_with_version(3_000).unwrap();
         assert_eq!(orchestrator.catalog_cache_loads(), 2);
+    }
+
+    fn lexical_request(query: &str) -> SearchRequest {
+        SearchRequest {
+            query: query.to_owned(),
+            ..SearchRequest::default()
+        }
+    }
+
+    fn seed_lexical_catalog(index: &SqliteVecIndex) {
+        index
+            .with_conn(|conn| {
+                seed_test_asset(conn, "girassol.jpg", Some("girassol amarelo"));
+                seed_test_asset(conn, "tulipa.jpg", Some("tulipa vermelha"));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// UV2-35: identical queries hit the cache, distinct queries miss, capacity evicts the LRU.
+    #[test]
+    fn query_cache_reports_hits_misses_and_evictions() {
+        let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+        seed_lexical_catalog(&index);
+        let mut orchestrator = SearchOrchestrator::new(
+            Arc::clone(&index),
+            Arc::new(EmbeddingGemma2Embedder::default()),
+            None,
+        );
+
+        let first = orchestrator
+            .search_sync(&lexical_request("girassol"))
+            .unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(
+            orchestrator.last_query_cache_outcome(),
+            Some(QueryCacheOutcome::Miss)
+        );
+        assert_eq!(orchestrator.query_cache_stats().misses, 1);
+
+        let second = orchestrator
+            .search_sync(&lexical_request("girassol"))
+            .unwrap();
+        assert_eq!(first, second, "a cache hit must preserve the moments");
+        assert_eq!(
+            orchestrator.last_query_cache_outcome(),
+            Some(QueryCacheOutcome::Hit)
+        );
+        let stats = orchestrator.query_cache_stats();
+        assert_eq!((stats.hits, stats.misses, stats.insertions), (1, 1, 1));
+        assert_eq!(stats.entries, 1);
+
+        // A second key with capacity 1 evicts the least-recently-used entry.
+        orchestrator.set_query_cache_capacity(1);
+        orchestrator
+            .search_sync(&lexical_request("tulipa"))
+            .unwrap();
+        let stats = orchestrator.query_cache_stats();
+        assert_eq!(stats.evictions, 1);
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.capacity, 1);
+
+        // Capacity 0 disables the cache without executing anything stale.
+        orchestrator.set_query_cache_capacity(0);
+        orchestrator
+            .search_sync(&lexical_request("tulipa"))
+            .unwrap();
+        assert_eq!(
+            orchestrator.last_query_cache_outcome(),
+            Some(QueryCacheOutcome::Bypass)
+        );
+        assert_eq!(orchestrator.query_cache_stats().entries, 0);
+    }
+
+    /// UV2-35: a catalog change invalidates every cached result.
+    #[test]
+    fn query_cache_invalidates_when_the_catalog_changes() {
+        let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+        seed_lexical_catalog(&index);
+        let orchestrator = SearchOrchestrator::new(
+            Arc::clone(&index),
+            Arc::new(EmbeddingGemma2Embedder::default()),
+            None,
+        );
+
+        orchestrator
+            .search_sync(&lexical_request("girassol"))
+            .unwrap();
+        orchestrator
+            .search_sync(&lexical_request("girassol"))
+            .unwrap();
+        assert_eq!(orchestrator.query_cache_stats().hits, 1);
+
+        index
+            .with_conn(|conn| {
+                seed_test_asset(conn, "margarida.jpg", Some("margarida branca"));
+                Ok(())
+            })
+            .unwrap();
+
+        orchestrator
+            .search_sync(&lexical_request("girassol"))
+            .unwrap();
+        let stats = orchestrator.query_cache_stats();
+        assert_eq!(stats.invalidations, 1);
+        assert_eq!(
+            orchestrator.last_query_cache_outcome(),
+            Some(QueryCacheOutcome::Miss)
+        );
+    }
+
+    /// UV2-35: personalizer feedback must not be masked by a stale cached ranking.
+    #[test]
+    fn query_cache_invalidates_on_explicit_personalization_revision() {
+        let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+        seed_lexical_catalog(&index);
+        let orchestrator = SearchOrchestrator::new(
+            Arc::clone(&index),
+            Arc::new(EmbeddingGemma2Embedder::default()),
+            None,
+        );
+
+        orchestrator
+            .search_sync(&lexical_request("girassol"))
+            .unwrap();
+        orchestrator
+            .search_sync(&lexical_request("girassol"))
+            .unwrap();
+        assert_eq!(orchestrator.query_cache_stats().hits, 1);
+
+        orchestrator.note_personalization_changed();
+        orchestrator
+            .search_sync(&lexical_request("girassol"))
+            .unwrap();
+        let stats = orchestrator.query_cache_stats();
+        assert!(stats.invalidations >= 1);
+        assert_eq!(
+            orchestrator.last_query_cache_outcome(),
+            Some(QueryCacheOutcome::Miss)
+        );
+    }
+
+    /// UV2-39: `vec_map` hydration spans multiple `IN` chunks and tolerates missing rowids.
+    #[test]
+    fn vec_map_hydration_batches_chunks_and_tolerates_missing_rowids() {
+        let index = SqliteVecIndex::in_memory().unwrap();
+        index
+            .with_conn(|conn| {
+                let even = seed_test_asset(conn, "even.jpg", None);
+                let odd = seed_test_asset(conn, "odd.jpg", None);
+                let mut stmt = conn
+                    .prepare(
+                        "INSERT INTO vec_map
+                           (space, vec_rowid, ref_kind, ref_id, asset_id, scene_id, ts_ms,
+                            model_id, dim, created_at)
+                         VALUES ('visual', ?1, 'photo', ?2, ?2, NULL, NULL, 'test', 256, 0)",
+                    )
+                    .unwrap();
+                for rowid in 0..1_200_i64 {
+                    let asset = if rowid % 2 == 0 { even } else { odd };
+                    stmt.execute(params![rowid, asset]).unwrap();
+                }
+                drop(stmt);
+
+                // Three chunks of 500; the last 50 rowids do not exist.
+                let rowids: Vec<i64> = (0..1_250).collect();
+                let map = load_vec_map_rows(conn, Space::Visual, &rowids)?;
+                assert_eq!(map.len(), 1_200);
+                assert_eq!(map.get(&0).map(|row| row.0), Some(even));
+                assert_eq!(map.get(&1).map(|row| row.0), Some(odd));
+                assert_eq!(map.get(&1_199).map(|row| row.0), Some(odd));
+                assert!(!map.contains_key(&1_200));
+                assert!(!map.contains_key(&1_249));
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

@@ -26,7 +26,7 @@ use uv_ml::{
     check_system_ocr_available, detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned,
     ensure_directml_runtime_provisioned, ensure_models_provisioned, inspect_cuda_runtime,
 };
-use uv_search::{SearchRuntime, SearchRuntimeOptions};
+use uv_search::{QueryCacheStats, SearchRuntime, SearchRuntimeOptions};
 
 use crate::ablate::{render_ablation_table, run_eval_ablate};
 use crate::audit::{render_eval_audit_table, run_eval_audit};
@@ -162,7 +162,13 @@ pub struct BenchSearchOut {
     pub pass_p50_le_60ms: bool,
     pub pass_p95_lt_150ms: bool,
     #[serde(default)]
+    pub first_partial: LatencySummary,
+    #[serde(default)]
+    pub pass_first_partial_p95_le_budget: bool,
+    #[serde(default)]
     pub during_ingest: Option<DuringIngestReport>,
+    #[serde(default)]
+    pub query_cache: Option<QueryCacheStats>,
     pub manifest: BenchSearchManifest,
 }
 
@@ -440,6 +446,29 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                             "FAIL"
                         }
                     );
+                    println!(
+                        "  first partial: p50={:.2}ms p95={:.2}ms p99={:.2}ms [p95<={:.0}ms: {}]",
+                        out.first_partial.p50_ms,
+                        out.first_partial.p95_ms,
+                        out.first_partial.p99_ms,
+                        args.first_card_ms,
+                        if out.pass_first_partial_p95_le_budget {
+                            "PASS"
+                        } else {
+                            "FAIL"
+                        }
+                    );
+                    if let Some(cache) = &out.query_cache {
+                        println!(
+                            "  query cache: hits={} misses={} insertions={} evictions={} invalidations={} capacity={}",
+                            cache.hits,
+                            cache.misses,
+                            cache.insertions,
+                            cache.evictions,
+                            cache.invalidations,
+                            cache.capacity
+                        );
+                    }
                     if let Some(during) = &out.during_ingest {
                         println!(
                             "  during ingest real M0: added={} jobs_done={} sample_writes={} overlapped={} source_unchanged={} snapshot_cleanup={}",
@@ -1425,7 +1454,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let cold_first_query_ms = cold_first_start.elapsed().as_secs_f64() * 1000.0;
 
     // Cold pass across all benchmark queries on a fresh connection before warmup.
-    let runtime = SearchRuntime::open(
+    let mut runtime = SearchRuntime::open(
         &benchmark_db,
         SearchRuntimeOptions {
             mode,
@@ -1433,6 +1462,9 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
             manager_config: None,
         },
     )?;
+    if !args.query_cache {
+        runtime.orchestrator_mut().set_query_cache_capacity(0);
+    }
     let orchestrator = runtime.orchestrator();
 
     let mut cold_samples = Vec::with_capacity(queries.len());
@@ -1459,6 +1491,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let repeat = args.repeat.max(1);
     let warmup = args.warmup.min(repeat.saturating_sub(1));
     let mut warm_samples = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut first_partial_samples = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut tok_id = 1000_u64;
     for rep in 0..repeat {
         if rep == warmup
@@ -1471,7 +1504,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         for q in &queries {
             tok_id += 1;
             let t0 = Instant::now();
-            let _ = orchestrator.search(
+            let output = orchestrator.search(
                 &SearchRequest {
                     query: q.query.clone(),
                     mode,
@@ -1485,12 +1518,16 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
             )?;
             if rep >= warmup {
                 warm_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                if let Some(first_ms) = output.first_partial_ms {
+                    first_partial_samples.push(first_ms as f64);
+                }
             }
         }
     }
 
     let cold_pass = LatencySummary::from_samples(&cold_samples);
     let warm = LatencySummary::from_samples(&warm_samples);
+    let first_partial = LatencySummary::from_samples(&first_partial_samples);
     let measured_search_calls = (repeat - warmup) * queries.len();
     let mut during_ingest = None;
     if let Some(worker) = during_worker.as_ref() {
@@ -1506,6 +1543,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
                 measured_search_calls,
             )?);
     }
+    let query_cache = Some(runtime.query_cache_stats());
     drop(runtime);
     let queries_sha256 = {
         let bytes = fs::read(queries_path)?;
@@ -1566,7 +1604,10 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         pass_p50_le_60ms: warm.p50_ms <= 60.0,
         pass_p95_lt_150ms: warm.p95_ms < 150.0,
         warm,
+        pass_first_partial_p95_le_budget: first_partial.p95_ms <= args.first_card_ms,
+        first_partial,
         during_ingest,
+        query_cache,
         manifest: BenchSearchManifest {
             queries_sha256,
             db_bytes: db_meta.len(),
@@ -1805,6 +1846,8 @@ pub fn run_bench_suite(args: &BenchSuiteArgs) -> Result<M0BenchmarkSuiteReport, 
         mode: CliSearchMode::Fast,
         require_real: false,
         allow_deterministic: false,
+        query_cache: false,
+        first_card_ms: 50.0,
         filter: BenchFilter::None,
         during_ingest: None,
         during_ingest_limit: 32,

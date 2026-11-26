@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use uv_core::{
     AppEvent, AspectRatioFilter, AspectRatioKind, AssetFilter, AssetId, AssetKind, CancelToken,
@@ -8,10 +9,11 @@ use uv_core::{
 use uv_db::{
     AssetRepo, AssetStatus, CapturedSrc, DerivativeKind, DerivativeRepo, NewAsset, NewDerivative,
     NewFace, NewOcrBlock, NewPlace, NewScene, NewTranscriptSegment, PersonFaceRepo, SceneRepo,
-    SearchRepo, TagAlbumRepo, VolumeRecord, VolumeRepo,
+    SearchRepo, SqliteResultExt, TagAlbumRepo, VolumeRecord, VolumeRepo,
 };
 use uv_index::SqliteVecIndex;
 use uv_ml::{BgeReranker, EmbeddingGemma2Embedder};
+use uv_search::orchestrator::QueryCacheOutcome;
 use uv_search::{
     DeterministicQueryPlanner, DuplicateMatchKind, DuplicateOptions, SearchOrchestrator,
     days_from_civil, normalize_ptbr, tokenize_ptbr,
@@ -1537,4 +1539,497 @@ fn adult_filter_is_opt_in_and_applies_to_persisted_scores() {
         .expect("search with explicit override");
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].asset, adult);
+}
+
+/// UV2-35: a cache hit replays plan/moments/channels/trace but always creates a new search event
+/// and fresh impressions.
+#[test]
+fn query_cache_hit_regenerates_telemetry_with_a_new_event_id() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    let asset = index
+        .with_conn(|conn| {
+            let asset = seed_asset(
+                conn,
+                "vol-cache",
+                "girassol.jpg",
+                AssetKind::Photo,
+                1000,
+                0,
+                false,
+                None,
+            );
+            AssetRepo::set_note(conn, asset, Some("girassol amarelo"), 2000)?;
+            Ok(asset)
+        })
+        .unwrap();
+
+    let req = SearchRequest {
+        query: "girassol".to_owned(),
+        ..SearchRequest::default()
+    };
+    let cancel = CancelToken::new();
+
+    let mut first_events = Vec::new();
+    let first = orchestrator
+        .search(&req, SearchToken(1), &cancel, &mut |event| {
+            first_events.push(event)
+        })
+        .expect("first search");
+
+    let mut hit_events = Vec::new();
+    let second = orchestrator
+        .search(&req, SearchToken(2), &cancel, &mut |event| {
+            hit_events.push(event)
+        })
+        .expect("cached search");
+
+    assert_eq!(
+        orchestrator.last_query_cache_outcome(),
+        Some(QueryCacheOutcome::Hit)
+    );
+    assert_ne!(
+        first.search_event_id, second.search_event_id,
+        "a cache hit must not reuse the event id"
+    );
+    assert_eq!(first.moments, second.moments);
+    assert_eq!(first.plan, second.plan);
+    assert_eq!(first.channels, second.channels);
+    assert_eq!(first.trace.channel_union, second.trace.channel_union);
+    assert_eq!(first.trace.fused, second.trace.fused);
+    assert_eq!(first.trace.rerank_input, second.trace.rerank_input);
+    assert_eq!(first.trace.post_rerank, second.trace.post_rerank);
+    assert_eq!(first.trace.aggregated, second.trace.aggregated);
+    assert_eq!(first.trace.final_results, second.trace.final_results);
+    assert_eq!(
+        second.moments.first().map(|moment| moment.asset),
+        Some(asset)
+    );
+
+    assert!(matches!(
+        hit_events.first(),
+        Some(AppEvent::SearchStarted { .. })
+    ));
+    assert!(
+        hit_events
+            .iter()
+            .any(|event| matches!(event, AppEvent::SearchPartial { .. })),
+        "a cache hit must still emit SearchPartial"
+    );
+    assert!(matches!(
+        hit_events.last(),
+        Some(AppEvent::SearchFinished { .. })
+    ));
+
+    orchestrator.flush_telemetry();
+    let (events, impressions, asset_impressions) = index
+        .with_conn(|conn| {
+            Ok((
+                conn.query_row("SELECT COUNT(*) FROM search_events", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_db()?,
+                conn.query_row("SELECT COUNT(*) FROM search_impressions", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_db()?,
+                conn.query_row(
+                    "SELECT COUNT(*) FROM search_impressions WHERE asset_id = ?1",
+                    [asset],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_db()?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(events, 2, "both searches must be logged");
+    assert_eq!(impressions, 2 * first.moments.len() as i64);
+    assert_eq!(asset_impressions, 2);
+    assert!(!first_events.is_empty());
+}
+
+/// UV2-35: publishing a new index generation invalidates every cached search.
+#[test]
+fn query_cache_invalidates_on_published_generation_change() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    index
+        .with_conn(|conn| {
+            let asset = seed_asset(
+                conn,
+                "vol-gen",
+                "girassol.jpg",
+                AssetKind::Photo,
+                1000,
+                0,
+                false,
+                None,
+            );
+            AssetRepo::set_note(conn, asset, Some("girassol amarelo"), 2000)
+        })
+        .unwrap();
+
+    let req = SearchRequest {
+        query: "girassol".to_owned(),
+        ..SearchRequest::default()
+    };
+    orchestrator.search_sync(&req).expect("first search");
+    orchestrator.search_sync(&req).expect("cached search");
+    assert_eq!(orchestrator.query_cache_stats().hits, 1);
+
+    index
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE index_generations SET state = 'retired' WHERE id = 1",
+                [],
+            )
+            .map_db()?;
+            conn.execute(
+                "INSERT INTO index_generations (id, created_at_ms, state, asset_count, vector_count)
+                 VALUES (2, 0, 'published', 0, 0)",
+                [],
+            )
+            .map_db()?;
+            conn.execute(
+                "UPDATE index_state SET published_generation = 2 WHERE id = 1",
+                [],
+            )
+            .map_db()?;
+            Ok(())
+        })
+        .unwrap();
+
+    orchestrator
+        .search_sync(&req)
+        .expect("search after publish");
+    let stats = orchestrator.query_cache_stats();
+    assert_eq!(stats.invalidations, 1, "{stats:?}");
+    assert_eq!(
+        orchestrator.last_query_cache_outcome(),
+        Some(QueryCacheOutcome::Miss)
+    );
+}
+
+/// UV2-35: enabling the cache must not change a single ranked result.
+#[test]
+fn query_cache_on_and_off_return_identical_results() {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+
+    index
+        .with_conn(|conn| {
+            for (name, note) in [
+                ("girassol.jpg", "girassol amarelo"),
+                ("tulipa.jpg", "tulipa vermelha"),
+                ("margarida.jpg", "margarida branca"),
+            ] {
+                let asset = seed_asset(
+                    conn,
+                    "vol-equiv",
+                    name,
+                    AssetKind::Photo,
+                    1000,
+                    0,
+                    false,
+                    None,
+                );
+                AssetRepo::set_note(conn, asset, Some(note), 2000)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let cached = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+    let mut uncached = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+    uncached.set_query_cache_capacity(0);
+    assert_eq!(uncached.query_cache_stats().capacity, 0);
+
+    let req = SearchRequest {
+        query: "girassol".to_owned(),
+        filters: AssetFilter::default(),
+        ..SearchRequest::default()
+    };
+    let cancel = CancelToken::new();
+
+    let first = cached
+        .search(&req, SearchToken(11), &cancel, &mut |_| {})
+        .expect("cached miss");
+    assert_eq!(
+        cached.last_query_cache_outcome(),
+        Some(QueryCacheOutcome::Miss)
+    );
+    let hit = cached
+        .search(&req, SearchToken(12), &cancel, &mut |_| {})
+        .expect("cached hit");
+    assert_eq!(
+        cached.last_query_cache_outcome(),
+        Some(QueryCacheOutcome::Hit)
+    );
+    let reference = uncached
+        .search(&req, SearchToken(13), &cancel, &mut |_| {})
+        .expect("uncached search");
+
+    let assert_same = |output: &uv_search::SearchOutput, reference: &uv_search::SearchOutput| {
+        assert_eq!(output.plan, reference.plan);
+        assert_eq!(output.moments, reference.moments);
+        assert_eq!(output.channels, reference.channels);
+        assert_eq!(output.effective_mode, reference.effective_mode);
+        assert_eq!(output.trace.channel_union, reference.trace.channel_union);
+        assert_eq!(output.trace.fused, reference.trace.fused);
+        assert_eq!(output.trace.rerank_input, reference.trace.rerank_input);
+        assert_eq!(output.trace.post_rerank, reference.trace.post_rerank);
+        assert_eq!(output.trace.aggregated, reference.trace.aggregated);
+        assert_eq!(output.trace.final_results, reference.trace.final_results);
+    };
+    assert_same(&first, &reference);
+    assert_same(&hit, &reference);
+}
+
+/// Test double for UV2-38a: fails when the orchestrator calls `rerank` before it emitted a
+/// `SearchPartial`, and records which thread both sides ran on.
+struct PartialCheckingReranker {
+    events: Arc<Mutex<Vec<AppEvent>>>,
+    partial_seen: Arc<AtomicBool>,
+    rerank_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+}
+
+impl Reranker for PartialCheckingReranker {
+    fn model_id(&self) -> ModelId {
+        ModelId("test-partial-checking-reranker")
+    }
+
+    fn rerank(
+        &self,
+        _query: &str,
+        docs: &[&str],
+        top_k: usize,
+    ) -> Result<Vec<(usize, f32)>, UvError> {
+        if let Ok(mut thread) = self.rerank_thread.lock() {
+            *thread = Some(std::thread::current().id());
+        }
+        let partial_seen = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|event| matches!(event, AppEvent::SearchPartial { .. }));
+        if !partial_seen {
+            return Err(UvError::Other(
+                "reranker ran before SearchPartial was emitted".to_owned(),
+            ));
+        }
+        self.partial_seen.store(true, AtomicOrdering::Relaxed);
+        Ok(docs
+            .iter()
+            .enumerate()
+            .take(top_k)
+            .map(|(idx, _)| (idx, 0.5))
+            .collect())
+    }
+}
+
+fn seed_textual_assets(count: usize, volume: &str) -> Arc<SqliteVecIndex> {
+    let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
+    index
+        .with_conn(|conn| {
+            for idx in 0..count {
+                let asset = seed_asset(
+                    conn,
+                    volume,
+                    &format!("girassol_{idx}.jpg"),
+                    AssetKind::Photo,
+                    1000 + idx as i64,
+                    0,
+                    false,
+                    None,
+                );
+                AssetRepo::set_note(conn, asset, Some(&format!("girassol amarelo {idx}")), 2000)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    index
+}
+
+/// UV2-38a: the first partial must reach the event sink before the cross-encoder runs, on the same
+/// thread that drives the search.
+#[test]
+fn partial_is_emitted_before_rerank() {
+    let index = seed_textual_assets(3, "vol-partial-order");
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_threads = Arc::new(Mutex::new(Vec::new()));
+    let partial_seen = Arc::new(AtomicBool::new(false));
+    let rerank_thread = Arc::new(Mutex::new(None));
+    let reranker = Arc::new(PartialCheckingReranker {
+        events: Arc::clone(&events),
+        partial_seen: Arc::clone(&partial_seen),
+        rerank_thread: Arc::clone(&rerank_thread),
+    });
+    let orchestrator =
+        SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), Some(reranker));
+
+    let out = orchestrator
+        .search(
+            &SearchRequest {
+                query: "girassol".to_owned(),
+                mode: SearchMode::Deep,
+                ..SearchRequest::default()
+            },
+            SearchToken(38),
+            &CancelToken::new(),
+            &mut |event| {
+                if let Ok(mut threads) = sink_threads.lock() {
+                    threads.push(std::thread::current().id());
+                }
+                if let Ok(mut events) = events.lock() {
+                    events.push(event);
+                }
+            },
+        )
+        .expect("deep search must succeed: a rerank-before-partial call returns Err");
+
+    assert!(
+        partial_seen.load(AtomicOrdering::Relaxed),
+        "the reranker must have observed SearchPartial before scoring"
+    );
+    assert!(
+        out.channels.reranked > 0,
+        "the test needs the cross-encoder to actually run"
+    );
+    assert!(out.first_partial_ms.is_some());
+
+    let events = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let partial_at = events
+        .iter()
+        .position(|event| matches!(event, AppEvent::SearchPartial { .. }))
+        .expect("SearchPartial must be emitted");
+    let finished_at = events
+        .iter()
+        .position(|event| matches!(event, AppEvent::SearchFinished { .. }))
+        .expect("SearchFinished must be emitted");
+    assert!(
+        partial_at < finished_at,
+        "partial must precede finished: {events:?}"
+    );
+
+    let main_thread = std::thread::current().id();
+    let sink_threads = sink_threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        sink_threads.iter().all(|thread| *thread == main_thread),
+        "events must stay on the calling thread: {sink_threads:?}"
+    );
+    assert_eq!(
+        *rerank_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        Some(main_thread),
+        "the reranker must run on the same thread as the event sink"
+    );
+}
+
+/// UV2-38a: the partial is bounded by the requested limit even when the fused candidate set is
+/// larger and diversity is enabled.
+#[test]
+fn partial_has_at_most_limit_moments() {
+    let index = seed_textual_assets(8, "vol-partial-limit");
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    let limit = 2;
+    let mut partial_items = None;
+    let out = orchestrator
+        .search(
+            &SearchRequest {
+                query: "girassol".to_owned(),
+                limit,
+                group_into_moments: true,
+                ..SearchRequest::default()
+            },
+            SearchToken(39),
+            &CancelToken::new(),
+            &mut |event| {
+                if let AppEvent::SearchPartial { items, .. } = event {
+                    partial_items = Some(items);
+                }
+            },
+        )
+        .expect("search");
+
+    let partial = partial_items.expect("SearchPartial must be emitted");
+    assert!(
+        !partial.is_empty(),
+        "partial should carry the fused candidates"
+    );
+    assert!(
+        partial.len() <= limit,
+        "partial must respect the limit: got {} for limit {limit}",
+        partial.len()
+    );
+    assert!(
+        out.moments.len() <= limit,
+        "final results must also respect the limit"
+    );
+}
+
+/// UV2-38a: `first_partial_ms` is recorded for both a miss and a cache hit, and it is never larger
+/// than the total `took_ms`.
+#[test]
+fn first_partial_ms_is_recorded_and_before_finished() {
+    let index = seed_textual_assets(3, "vol-partial-timing");
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+    let req = SearchRequest {
+        query: "girassol".to_owned(),
+        ..SearchRequest::default()
+    };
+    let cancel = CancelToken::new();
+
+    for (token, expected_outcome) in [(40, QueryCacheOutcome::Miss), (41, QueryCacheOutcome::Hit)] {
+        let mut events = Vec::new();
+        let out = orchestrator
+            .search(&req, SearchToken(token), &cancel, &mut |event| {
+                events.push(event)
+            })
+            .expect("search");
+        assert_eq!(
+            orchestrator.last_query_cache_outcome(),
+            Some(expected_outcome)
+        );
+
+        let first_partial_ms = out
+            .first_partial_ms
+            .unwrap_or_else(|| panic!("first_partial_ms missing for {expected_outcome:?}"));
+        assert!(
+            first_partial_ms <= out.took_ms,
+            "first partial ({first_partial_ms}ms) must be measured before finished ({}ms)",
+            out.took_ms
+        );
+
+        let partial_at = events
+            .iter()
+            .position(|event| matches!(event, AppEvent::SearchPartial { .. }))
+            .expect("SearchPartial must be emitted");
+        let finished_at = events
+            .iter()
+            .position(|event| matches!(event, AppEvent::SearchFinished { .. }))
+            .expect("SearchFinished must be emitted");
+        assert!(partial_at < finished_at);
+        assert!(matches!(
+            events.first(),
+            Some(AppEvent::SearchStarted { .. })
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(AppEvent::SearchFinished { .. })
+        ));
+    }
 }

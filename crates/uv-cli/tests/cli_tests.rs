@@ -160,6 +160,8 @@ fn cli_subcommands_end_to_end() {
         mode: CliSearchMode::Fast,
         require_real: false,
         allow_deterministic: true,
+        query_cache: false,
+        first_card_ms: 50.0,
         filter: BenchFilter::None,
         during_ingest: None,
         during_ingest_limit: 32,
@@ -169,8 +171,12 @@ fn cli_subcommands_end_to_end() {
     .unwrap();
     assert_eq!(bs.queries_count, 2);
     assert_eq!(bs.warm.count, 12); // (8 - 2) * 2
+    assert_eq!(bs.first_partial.count, 12);
     assert!(!bs.manifest.require_real);
     assert!(bs.manifest.deterministic_fallback_allowed);
+    let cache = bs.query_cache.expect("query cache diagnostics");
+    assert_eq!(cache.capacity, 0, "bench search disables cache by default");
+    assert_eq!(cache.hits, 0);
     assert!(bs.cold_first_query_ms >= 0.0);
     assert!(bench_search_out.is_file());
 

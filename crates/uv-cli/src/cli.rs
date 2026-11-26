@@ -428,6 +428,12 @@ pub struct BenchSearchArgs {
     /// Explicitly allow the deterministic offline fallback for tests without model weights.
     #[arg(long, conflicts_with = "require_real")]
     pub allow_deterministic: bool,
+    /// Enable the per-orchestrator query cache (benchmark default is off).
+    #[arg(long)]
+    pub query_cache: bool,
+    /// Budget for the warm first-partial p95, in milliseconds.
+    #[arg(long, default_value_t = 50.0)]
+    pub first_card_ms: f64,
     /// Asset filter applied to every query (`none`, `photo`, `video`, `favorite`).
     #[arg(long, value_enum, default_value_t = BenchFilter::None)]
     pub filter: BenchFilter,
@@ -1180,6 +1186,8 @@ mod tests {
             } => {
                 assert!(!args.require_real);
                 assert!(!args.allow_deterministic);
+                assert!(!args.query_cache);
+                assert_eq!(args.first_card_ms, 50.0);
                 assert!(args.require_real || !args.allow_deterministic);
             }
             other => panic!("expected `bench search`, got {other:?}"),
@@ -1191,6 +1199,17 @@ mod tests {
         let error = parse(&["bench", "search", "--require-real", "--allow-deterministic"])
             .expect_err("model provenance flags must conflict");
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn bench_search_parses_query_cache() {
+        let cli = parse(&["bench", "search", "--query-cache"]).expect("parse bench search");
+        match cli.command {
+            Command::Bench {
+                action: BenchCommand::Search(args),
+            } => assert!(args.query_cache),
+            other => panic!("expected `bench search`, got {other:?}"),
+        }
     }
 
     #[test]

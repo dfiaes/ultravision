@@ -103,6 +103,8 @@ fn bench_search_ingests_real_media_only_into_a_temporary_snapshot() {
         mode: CliSearchMode::Fast,
         require_real: false,
         allow_deterministic: true,
+        query_cache: false,
+        first_card_ms: 50.0,
         filter: BenchFilter::None,
         during_ingest: Some(during_media),
         during_ingest_limit: 4,
@@ -122,6 +124,7 @@ fn bench_search_ingests_real_media_only_into_a_temporary_snapshot() {
     assert_eq!(during.ingest.scanned, 4);
     assert!(during.ingest.added > 0);
     assert_eq!(during.search_samples, 8);
+    assert_eq!(out.first_partial.count, 8);
     assert_eq!(during.sample_window_search_calls, 8);
     assert_eq!(during.sample_window, "measured_warm_search_passes");
     let measured_write = during.during_samples.assets_added > 0
@@ -167,6 +170,12 @@ fn bench_search_ingests_real_media_only_into_a_temporary_snapshot() {
     );
     assert!(!out.manifest.require_real);
     assert!(out.manifest.deterministic_fallback_allowed);
+    let cache = out.query_cache.expect("query cache diagnostics");
+    assert_eq!(
+        cache.capacity, 0,
+        "during-ingest bench must exercise retrieval"
+    );
+    assert_eq!(cache.hits, 0);
 
     let decoded: uv_cli::BenchSearchOut =
         serde_json::from_str(&fs::read_to_string(out_path).unwrap()).unwrap();
