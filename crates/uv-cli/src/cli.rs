@@ -1,7 +1,10 @@
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use uv_core::Space;
+use uv_core::{DateRange, Space};
+use uv_search::days_from_civil;
 
 use crate::reindex::IndexReindexArgs;
 
@@ -394,7 +397,8 @@ pub struct SearchArgs {
 pub enum BenchCommand {
     /// Benchmark full photo ingestion (Criterion D3: <= 10 min for 1,000 photos).
     Ingest(BenchIngestArgs),
-    /// Benchmark cold and warm search latency (Criterion D4: p50 <= 60ms, p95 < 150ms).
+    /// Benchmark cold and warm search latency (Criterion D4 defaults: p50 <= 60 ms, p95 < 150 ms;
+    /// override with `--p50-ms` and `--p95-ms`).
     Search(BenchSearchArgs),
     /// Benchmark thumbnail generation and content-addressed cache throughput.
     Thumbs(BenchThumbsArgs),
@@ -501,24 +505,161 @@ pub struct BenchIngestArgs {
     pub json: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+/// Lowest capture year accepted by [`BenchFilter::Date`].
+pub const BENCH_FILTER_MIN_YEAR: i32 = 1900;
+/// Highest capture year accepted by [`BenchFilter::Date`].
+pub const BENCH_FILTER_MAX_YEAR: i32 = 2100;
+
+const MILLIS_PER_DAY: i64 = 86_400_000;
+
+/// Asset filter accepted by `bench search --filter`.
+///
+/// Values are `none`, `photo`, `video`, `favorite`, `date:YYYY..YYYY`, `date:YYYY..` and
+/// `date:..YYYY`. The date form is an inclusive range over UTC capture years and is applied to
+/// `assets.captured_at`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BenchFilter {
     #[default]
     None,
     Photo,
     Video,
     Favorite,
+    /// Inclusive capture-year range; `None` leaves that side open.
+    Date {
+        start_year: Option<i32>,
+        end_year: Option<i32>,
+    },
 }
 
 impl BenchFilter {
-    pub fn as_str(self) -> &'static str {
+    /// Inclusive UTC millisecond bounds for [`Self::Date`].
+    ///
+    /// Returns `Ok(None)` for the non-date variants and an actionable message when the year
+    /// bounds are invalid. The end bound is the last millisecond of `end_year`.
+    pub fn date_range_ms(self) -> Result<Option<DateRange>, String> {
+        let Self::Date {
+            start_year,
+            end_year,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let start_year = start_year.map(validate_bench_year).transpose()?;
+        let end_year = end_year.map(validate_bench_year).transpose()?;
+        if start_year.is_none() && end_year.is_none() {
+            return Err(
+                "date filter needs at least one year bound (`date:YYYY..YYYY`, `date:YYYY..` or \
+                 `date:..YYYY`)"
+                    .to_owned(),
+            );
+        }
+        if let (Some(start), Some(end)) = (start_year, end_year)
+            && start > end
+        {
+            return Err(format!(
+                "date filter start year {start} is greater than end year {end}"
+            ));
+        }
+        let start_ms = start_year.map(|year| days_from_civil(year, 1, 1) * MILLIS_PER_DAY);
+        let end_ms = end_year.map(|year| days_from_civil(year + 1, 1, 1) * MILLIS_PER_DAY - 1);
+        Ok(Some(DateRange { start_ms, end_ms }))
+    }
+}
+
+impl fmt::Display for BenchFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::None => "none",
-            Self::Photo => "photo",
-            Self::Video => "video",
-            Self::Favorite => "favorite",
+            Self::None => f.write_str("none"),
+            Self::Photo => f.write_str("photo"),
+            Self::Video => f.write_str("video"),
+            Self::Favorite => f.write_str("favorite"),
+            Self::Date {
+                start_year,
+                end_year,
+            } => {
+                f.write_str("date:")?;
+                if let Some(year) = start_year {
+                    write!(f, "{year}")?;
+                }
+                f.write_str("..")?;
+                if let Some(year) = end_year {
+                    write!(f, "{year}")?;
+                }
+                Ok(())
+            }
         }
     }
+}
+
+impl FromStr for BenchFilter {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim();
+        match value.split_once(':') {
+            Some((head, bounds)) if head.eq_ignore_ascii_case("date") => {
+                parse_bench_date_filter(value, bounds)
+            }
+            _ => match value.to_ascii_lowercase().as_str() {
+                "none" => Ok(Self::None),
+                "photo" => Ok(Self::Photo),
+                "video" => Ok(Self::Video),
+                "favorite" => Ok(Self::Favorite),
+                _ => Err(format!(
+                    "invalid --filter `{value}`: expected none, photo, video, favorite, \
+                     date:YYYY..YYYY, date:YYYY.. or date:..YYYY"
+                )),
+            },
+        }
+    }
+}
+
+fn validate_bench_year(year: i32) -> Result<i32, String> {
+    if (BENCH_FILTER_MIN_YEAR..=BENCH_FILTER_MAX_YEAR).contains(&year) {
+        Ok(year)
+    } else {
+        Err(format!(
+            "date filter year {year} is outside the supported range \
+             {BENCH_FILTER_MIN_YEAR}..={BENCH_FILTER_MAX_YEAR}"
+        ))
+    }
+}
+
+fn parse_bench_date_filter(input: &str, bounds: &str) -> Result<BenchFilter, String> {
+    let Some((start, end)) = bounds.split_once("..") else {
+        return Err(format!(
+            "invalid --filter `{input}`: expected date:YYYY..YYYY, date:YYYY.. or date:..YYYY"
+        ));
+    };
+    let filter = BenchFilter::Date {
+        start_year: parse_bench_year_bound(input, start)?,
+        end_year: parse_bench_year_bound(input, end)?,
+    };
+    // Reuse the conversion validation (open range, year bounds, start <= end).
+    filter.date_range_ms()?;
+    Ok(filter)
+}
+
+fn parse_bench_year_bound(input: &str, bound: &str) -> Result<Option<i32>, String> {
+    let bound = bound.trim();
+    if bound.is_empty() {
+        return Ok(None);
+    }
+    if !bound.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!(
+            "invalid --filter `{input}`: year `{bound}` must be a 4-digit number between \
+             {BENCH_FILTER_MIN_YEAR} and {BENCH_FILTER_MAX_YEAR}"
+        ));
+    }
+    let year = bound.parse::<i32>().map_err(|_| {
+        format!(
+            "invalid --filter `{input}`: year `{bound}` must be a 4-digit number between \
+             {BENCH_FILTER_MIN_YEAR} and {BENCH_FILTER_MAX_YEAR}"
+        )
+    })?;
+    validate_bench_year(year)
+        .map(Some)
+        .map_err(|message| format!("invalid --filter `{input}`: {message}"))
 }
 
 #[derive(Debug, Args)]
@@ -554,6 +695,12 @@ pub struct BenchSearchArgs {
     /// Budget for the warm first-partial p95, in milliseconds.
     #[arg(long, default_value_t = 50.0)]
     pub first_card_ms: f64,
+    /// Budget for the warm p50, in milliseconds; evaluated into `pass_p50_le_60ms`.
+    #[arg(long, default_value_t = 60.0)]
+    pub p50_ms: f64,
+    /// Budget for the warm p95, in milliseconds; evaluated into `pass_p95_lt_150ms`.
+    #[arg(long, default_value_t = 150.0)]
+    pub p95_ms: f64,
     /// Use the published ANN (HNSW) index and report its query counters.
     ///
     /// Fails with an `ann build` hint when the ANN index is missing or stale for the current
@@ -561,8 +708,13 @@ pub struct BenchSearchArgs {
     /// snapshot does not carry the `<library>/ann` store.
     #[arg(long, conflicts_with = "during_ingest")]
     pub ann: bool,
-    /// Asset filter applied to every query (`none`, `photo`, `video`, `favorite`).
-    #[arg(long, value_enum, default_value_t = BenchFilter::None)]
+    /// Asset filter applied to every query: `none`, `photo`, `video`, `favorite`, or an
+    /// inclusive UTC capture-year range `date:YYYY..YYYY` / `date:YYYY..` / `date:..YYYY`.
+    #[arg(
+        long,
+        default_value = "none",
+        value_name = "none|photo|video|favorite|date:YYYY..YYYY"
+    )]
     pub filter: BenchFilter,
     /// Ingest real media from this directory into a temporary SQLite snapshot during measured searches.
     #[arg(long, value_name = "DIR")]
@@ -1001,6 +1153,17 @@ mod tests {
                 ..
             } => args,
             other => panic!("expected `eval audit`, got {other:?}"),
+        }
+    }
+
+    fn bench_search_args(extra: &[&str]) -> BenchSearchArgs {
+        let mut argv = vec!["bench", "search"];
+        argv.extend_from_slice(extra);
+        match parse(&argv).expect("parse bench search").command {
+            Command::Bench {
+                action: BenchCommand::Search(args),
+            } => args,
+            other => panic!("expected `bench search`, got {other:?}"),
         }
     }
 
@@ -1545,5 +1708,135 @@ mod tests {
             }
             other => panic!("expected `ann check`, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bench_search_keeps_the_legacy_filter_values() {
+        for (value, expected) in [
+            ("none", BenchFilter::None),
+            ("photo", BenchFilter::Photo),
+            ("video", BenchFilter::Video),
+            ("favorite", BenchFilter::Favorite),
+        ] {
+            let args = bench_search_args(&["--filter", value]);
+            assert_eq!(args.filter, expected, "--filter {value}");
+            assert_eq!(args.filter.to_string(), value);
+        }
+        assert_eq!(bench_search_args(&[]).filter, BenchFilter::None);
+    }
+
+    #[test]
+    fn bench_search_parses_date_filter_ranges() {
+        let closed = bench_search_args(&["--filter", "date:2020..2025"]);
+        assert_eq!(
+            closed.filter,
+            BenchFilter::Date {
+                start_year: Some(2020),
+                end_year: Some(2025),
+            }
+        );
+        assert_eq!(closed.filter.to_string(), "date:2020..2025");
+        let range = closed
+            .filter
+            .date_range_ms()
+            .expect("valid date filter")
+            .expect("date filter present");
+        assert_eq!(
+            range.start_ms,
+            Some(days_from_civil(2020, 1, 1) * MILLIS_PER_DAY)
+        );
+        assert_eq!(
+            range.end_ms,
+            Some(days_from_civil(2026, 1, 1) * MILLIS_PER_DAY - 1)
+        );
+
+        let open_end = bench_search_args(&["--filter", "date:2020.."]);
+        assert_eq!(
+            open_end.filter,
+            BenchFilter::Date {
+                start_year: Some(2020),
+                end_year: None,
+            }
+        );
+        let range = open_end.filter.date_range_ms().unwrap().unwrap();
+        assert_eq!(
+            range.start_ms,
+            Some(days_from_civil(2020, 1, 1) * MILLIS_PER_DAY)
+        );
+        assert_eq!(range.end_ms, None);
+
+        let open_start = bench_search_args(&["--filter", "date:..2025"]);
+        assert_eq!(
+            open_start.filter,
+            BenchFilter::Date {
+                start_year: None,
+                end_year: Some(2025),
+            }
+        );
+        let range = open_start.filter.date_range_ms().unwrap().unwrap();
+        assert_eq!(range.start_ms, None);
+        assert_eq!(
+            range.end_ms,
+            Some(days_from_civil(2026, 1, 1) * MILLIS_PER_DAY - 1)
+        );
+
+        assert_eq!(
+            bench_search_args(&["--filter", "date:2020..2020"]).filter,
+            BenchFilter::Date {
+                start_year: Some(2020),
+                end_year: Some(2020),
+            }
+        );
+    }
+
+    #[test]
+    fn bench_search_rejects_invalid_date_filters() {
+        for value in [
+            "date:20x0..2025",
+            "date:2025..2020",
+            "date:..",
+            "date:2020",
+            "date2020..2025",
+            "date:1899..2025",
+            "date:2020..2101",
+            "date:2020...2025",
+        ] {
+            let error = parse(&["bench", "search", "--filter", value])
+                .expect_err(&format!("--filter {value} must be rejected"));
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "--filter {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_search_parses_custom_latency_budgets() {
+        let defaults = bench_search_args(&[]);
+        assert_eq!(defaults.p50_ms, 60.0);
+        assert_eq!(defaults.p95_ms, 150.0);
+
+        let custom = bench_search_args(&["--p50-ms", "40", "--p95-ms", "250"]);
+        assert_eq!(custom.p50_ms, 40.0);
+        assert_eq!(custom.p95_ms, 250.0);
+
+        let combined = bench_search_args(&[
+            "--filter",
+            "date:2020..2025",
+            "--p50-ms",
+            "60",
+            "--p95-ms",
+            "120",
+        ]);
+        assert_eq!(
+            combined.filter,
+            BenchFilter::Date {
+                start_year: Some(2020),
+                end_year: Some(2025),
+            }
+        );
+        assert_eq!(combined.p50_ms, 60.0);
+        assert_eq!(combined.p95_ms, 120.0);
     }
 }

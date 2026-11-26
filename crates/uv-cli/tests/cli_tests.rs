@@ -167,6 +167,8 @@ fn cli_subcommands_end_to_end() {
         limit: 10,
         channel_parallelism: 0,
         first_card_ms: 50.0,
+        p50_ms: 60.0,
+        p95_ms: 150.0,
         filter: BenchFilter::None,
         during_ingest: None,
         during_ingest_limit: 32,

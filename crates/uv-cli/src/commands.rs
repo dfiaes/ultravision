@@ -139,6 +139,12 @@ pub struct BenchSearchManifest {
     pub db_bytes: u64,
     pub db_modified_unix_ms: i64,
     pub filter: String,
+    /// Warm p50 budget that `pass_p50_le_60ms` is evaluated against (default 60 ms).
+    #[serde(default = "default_p50_budget_ms")]
+    pub p50_budget_ms: f64,
+    /// Warm p95 budget that `pass_p95_lt_150ms` is evaluated against (default 150 ms).
+    #[serde(default = "default_p95_budget_ms")]
+    pub p95_budget_ms: f64,
     #[serde(default)]
     pub require_real: bool,
     #[serde(default)]
@@ -148,6 +154,14 @@ pub struct BenchSearchManifest {
     #[serde(default)]
     pub benchmark_db_scope: String,
     pub index_rows: BTreeMap<String, usize>,
+}
+
+fn default_p50_budget_ms() -> f64 {
+    60.0
+}
+
+fn default_p95_budget_ms() -> f64 {
+    150.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -237,7 +251,9 @@ pub struct BenchSearchOut {
     pub cold_first_query_ms: f64,
     pub cold_pass: LatencySummary,
     pub warm: LatencySummary,
+    /// `warm.p50_ms <= manifest.p50_budget_ms` (the field name predates configurable budgets).
     pub pass_p50_le_60ms: bool,
+    /// `warm.p95_ms < manifest.p95_budget_ms` (the field name predates configurable budgets).
     pub pass_p95_lt_150ms: bool,
     #[serde(default)]
     pub first_partial: LatencySummary,
@@ -725,7 +741,7 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     );
                 } else {
                     println!(
-                        "bench search ({} queries x {} reps, {} warmup discarded): cold_first={:.2}ms | warm p50={:.2}ms p95={:.2}ms p99={:.2}ms [p50<=60ms: {}, p95<150ms: {}]",
+                        "bench search ({} queries x {} reps, {} warmup discarded): cold_first={:.2}ms | warm p50={:.2}ms p95={:.2}ms p99={:.2}ms [p50<={}ms: {}, p95<{}ms: {}]",
                         out.queries_count,
                         out.repeat,
                         out.warmup,
@@ -733,7 +749,9 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                         out.warm.p50_ms,
                         out.warm.p95_ms,
                         out.warm.p99_ms,
+                        out.manifest.p50_budget_ms,
                         if out.pass_p50_le_60ms { "PASS" } else { "FAIL" },
+                        out.manifest.p95_budget_ms,
                         if out.pass_p95_lt_150ms {
                             "PASS"
                         } else {
@@ -2476,7 +2494,36 @@ fn bench_search_model_policy(require_real: bool, allow_deterministic: bool) -> (
     (require_real, !require_real)
 }
 
+/// Converts the CLI [`BenchFilter`] into a core [`AssetFilter`].
+///
+/// Public so the conversion (notably the inclusive UTC `date:` year range mapped onto
+/// `assets.captured_at`) can be unit tested without opening a library.
+pub fn bench_asset_filter(filter: &BenchFilter) -> Result<AssetFilter, UvError> {
+    let mut asset_filter = AssetFilter::default();
+    match filter {
+        BenchFilter::None => {}
+        BenchFilter::Photo => asset_filter.kinds = Some(vec![AssetKind::Photo]),
+        BenchFilter::Video => asset_filter.kinds = Some(vec![AssetKind::Video]),
+        BenchFilter::Favorite => asset_filter.favorite_only = true,
+        BenchFilter::Date { .. } => {
+            asset_filter.date = filter.date_range_ms().map_err(UvError::InvalidInput)?;
+        }
+    }
+    Ok(asset_filter)
+}
+
+fn bench_budget_ms(flag: &str, value: f64) -> Result<f64, UvError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(UvError::InvalidInput(format!(
+            "--{flag} must be a positive finite number of milliseconds, got {value}"
+        )));
+    }
+    Ok(value)
+}
+
 pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvError> {
+    let p50_budget_ms = bench_budget_ms("p50-ms", args.p50_ms)?;
+    let p95_budget_ms = bench_budget_ms("p95-ms", args.p95_ms)?;
     let queries_path = &args.queries;
     let golden_path = queries_path
         .parent()
@@ -2510,21 +2557,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         CliSearchMode::Fast => SearchMode::Fast,
         CliSearchMode::Deep => SearchMode::Deep,
     };
-    let bench_filter = match args.filter {
-        BenchFilter::None => AssetFilter::default(),
-        BenchFilter::Photo => AssetFilter {
-            kinds: Some(vec![AssetKind::Photo]),
-            ..AssetFilter::default()
-        },
-        BenchFilter::Video => AssetFilter {
-            kinds: Some(vec![AssetKind::Video]),
-            ..AssetFilter::default()
-        },
-        BenchFilter::Favorite => AssetFilter {
-            favorite_only: true,
-            ..AssetFilter::default()
-        },
-    };
+    let bench_filter = bench_asset_filter(&args.filter)?;
     let cancel = CancelToken::new();
 
     // Cold single first query including fresh `SqliteVecIndex::open` + first embedding/query run.
@@ -2756,8 +2789,8 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         limit: args.limit,
         cold_first_query_ms,
         cold_pass,
-        pass_p50_le_60ms: warm.p50_ms <= 60.0,
-        pass_p95_lt_150ms: warm.p95_ms < 150.0,
+        pass_p50_le_60ms: warm.p50_ms <= p50_budget_ms,
+        pass_p95_lt_150ms: warm.p95_ms < p95_budget_ms,
         warm,
         pass_first_partial_p95_le_budget: first_partial.p95_ms <= args.first_card_ms,
         first_partial,
@@ -2770,7 +2803,9 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
             queries_sha256,
             db_bytes: db_meta.len(),
             db_modified_unix_ms,
-            filter: args.filter.as_str().to_owned(),
+            filter: args.filter.to_string(),
+            p50_budget_ms,
+            p95_budget_ms,
             require_real,
             deterministic_fallback_allowed,
             benchmark_snapshot_db,
@@ -3010,6 +3045,8 @@ pub fn run_bench_suite(args: &BenchSuiteArgs) -> Result<M0BenchmarkSuiteReport, 
         query_cache_capacity: 0,
         channel_parallelism: 0,
         first_card_ms: 50.0,
+        p50_ms: 60.0,
+        p95_ms: 150.0,
         filter: BenchFilter::None,
         during_ingest: None,
         during_ingest_limit: 32,
@@ -3508,6 +3545,110 @@ mod tests {
         assert_eq!(bench_search_model_policy(true, false), (true, false));
         assert_eq!(bench_search_model_policy(false, true), (false, true));
         assert_eq!(bench_search_model_policy(true, true), (true, false));
+    }
+
+    #[test]
+    fn bench_asset_filter_maps_the_legacy_values() {
+        assert_eq!(
+            bench_asset_filter(&BenchFilter::None).unwrap(),
+            AssetFilter::default()
+        );
+        assert_eq!(
+            bench_asset_filter(&BenchFilter::Photo).unwrap().kinds,
+            Some(vec![AssetKind::Photo])
+        );
+        assert_eq!(
+            bench_asset_filter(&BenchFilter::Video).unwrap().kinds,
+            Some(vec![AssetKind::Video])
+        );
+        assert!(
+            bench_asset_filter(&BenchFilter::Favorite)
+                .unwrap()
+                .favorite_only
+        );
+    }
+
+    #[test]
+    fn bench_asset_filter_converts_date_years_to_inclusive_utc_bounds() {
+        let millis_per_day = 86_400_000;
+        let filter = bench_asset_filter(&BenchFilter::Date {
+            start_year: Some(2020),
+            end_year: Some(2025),
+        })
+        .expect("date filter");
+        let date = filter.date.expect("AssetFilter.date");
+        assert_eq!(
+            date.start_ms,
+            Some(uv_search::days_from_civil(2020, 1, 1) * millis_per_day)
+        );
+        assert_eq!(
+            date.end_ms,
+            Some(uv_search::days_from_civil(2026, 1, 1) * millis_per_day - 1),
+            "the end bound is the last millisecond of the end year"
+        );
+
+        let open_start = bench_asset_filter(&BenchFilter::Date {
+            start_year: None,
+            end_year: Some(2025),
+        })
+        .expect("open-start date filter");
+        let date = open_start.date.expect("AssetFilter.date");
+        assert_eq!(date.start_ms, None);
+        assert_eq!(
+            date.end_ms,
+            Some(uv_search::days_from_civil(2026, 1, 1) * millis_per_day - 1)
+        );
+
+        let open_end = bench_asset_filter(&BenchFilter::Date {
+            start_year: Some(2020),
+            end_year: None,
+        })
+        .expect("open-end date filter");
+        let date = open_end.date.expect("AssetFilter.date");
+        assert_eq!(
+            date.start_ms,
+            Some(uv_search::days_from_civil(2020, 1, 1) * millis_per_day)
+        );
+        assert_eq!(date.end_ms, None);
+    }
+
+    #[test]
+    fn bench_asset_filter_rejects_invalid_date_ranges() {
+        for filter in [
+            BenchFilter::Date {
+                start_year: Some(2025),
+                end_year: Some(2020),
+            },
+            BenchFilter::Date {
+                start_year: None,
+                end_year: None,
+            },
+            BenchFilter::Date {
+                start_year: Some(1899),
+                end_year: Some(2025),
+            },
+            BenchFilter::Date {
+                start_year: Some(2020),
+                end_year: Some(2101),
+            },
+        ] {
+            let error = bench_asset_filter(&filter).expect_err("invalid date range must fail");
+            assert!(
+                matches!(error, UvError::InvalidInput(_)),
+                "{filter}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_budget_rejects_non_positive_or_non_finite_values() {
+        assert_eq!(bench_budget_ms("p50-ms", 60.0).unwrap(), 60.0);
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                bench_budget_ms("p50-ms", value).is_err(),
+                "{value} must be rejected"
+            );
+        }
     }
 
     #[test]

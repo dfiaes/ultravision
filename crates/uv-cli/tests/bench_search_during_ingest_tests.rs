@@ -108,6 +108,8 @@ fn bench_search_ingests_real_media_only_into_a_temporary_snapshot() {
         limit: 10,
         channel_parallelism: 0,
         first_card_ms: 50.0,
+        p50_ms: 60.0,
+        p95_ms: 150.0,
         filter: BenchFilter::None,
         during_ingest: Some(during_media),
         during_ingest_limit: 4,
