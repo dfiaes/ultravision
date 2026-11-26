@@ -1,5 +1,9 @@
 ; UltraVision Windows Installer (Inno Setup 6)
 ; Ref: docs/ultravision-m0-spec.md (Critério D8 / Tarefa S-02)
+; Escopo pessoal Windows (ADR-006): AppId fixo para upgrade, sem Authenticode.
+; ULTRAVISION_SMOKE=1 (definido por smoke-install.ps1) pula setup-dependencies,
+; o taskkill e as entradas [Icons], para que um /DIR temporario nao grave em
+; %LOCALAPPDATA%\UltraVision nem crie/remova atalhos reais.
 
 #define MyAppName "UltraVision"
 #ifndef MyAppVersion
@@ -84,30 +88,47 @@ Source: "setup-dependencies.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Type: filesandordirs; Name: "{app}\models"
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Check: NotSmokeTest
+Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"; Check: NotSmokeTest
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Check: NotSmokeTest
 
 [Run]
 #if BundleModels == "1"
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\setup-dependencies.ps1"" -AppDir ""{app}"" -InstallMode offline"; StatusMsg: "Configurando dependências (FFmpeg, OCR e Modelos de IA)..."; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\setup-dependencies.ps1"" -AppDir ""{app}"" -InstallMode offline"; StatusMsg: "Configurando dependências (FFmpeg, OCR e Modelos de IA)..."; Flags: runhidden waituntilterminated; Check: NotSmokeTest
 #else
   #if UseLatestHf == "1"
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\setup-dependencies.ps1"" -AppDir ""{app}"" -InstallMode online -LatestHf"; StatusMsg: "Baixando modelos de IA mais recentes do Hugging Face (pode levar alguns minutos)..."; Flags: waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\setup-dependencies.ps1"" -AppDir ""{app}"" -InstallMode online -LatestHf"; StatusMsg: "Baixando modelos de IA mais recentes do Hugging Face (pode levar alguns minutos)..."; Flags: waituntilterminated; Check: NotSmokeTest
   #else
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\setup-dependencies.ps1"" -AppDir ""{app}"" -InstallMode online"; StatusMsg: "Baixando modelos de IA do Hugging Face (pode levar alguns minutos)..."; Flags: waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\setup-dependencies.ps1"" -AppDir ""{app}"" -InstallMode online"; StatusMsg: "Baixando modelos de IA do Hugging Face (pode levar alguns minutos)..."; Flags: waituntilterminated; Check: NotSmokeTest
   #endif
 #endif
-Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar UltraVision agora"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar UltraVision agora"; Flags: nowait postinstall skipifsilent; Check: NotSmokeTest
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\models"
 
 [Code]
+function IsSmokeTest(): Boolean;
+begin
+  Result := GetEnv('ULTRAVISION_SMOKE') = '1';
+end;
+
+function NotSmokeTest(): Boolean;
+begin
+  Result := not IsSmokeTest();
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
+  // Smoke test instala em /DIR temporario: nao matar processos do usuario.
+  if IsSmokeTest() then
+  begin
+    Result := '';
+    Exit;
+  end;
+
   // Ensure older versions without matching Restart Manager / mutex hooks are cleanly stopped before replacing binaries.
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM uv-app.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM uv-cli.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
