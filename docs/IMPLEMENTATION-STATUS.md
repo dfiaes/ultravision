@@ -21,8 +21,10 @@ O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local
 
 ## UltraVision 2.0 — medição em andamento
 
+- **UV2-104 — FEITO:** schema 10 com gerações (`0009`) e tombstones append-only (`0010`), delta replay no publish, busca isolada por geração e `index reindex --vectors-only` retomável. A geração publicada anterior continua ativa até o swap; artefatos não vetoriais não são reconstruídos por esse comando. Evidência: [`plano/progresso/2.0/evidence/UV2-104.md`](plano/progresso/2.0/evidence/UV2-104.md).
+- **UV2-103 — PARCIAL:** fixture real com 50 fotos de 12,17–16,78 MP e 10 vídeos; harness sintético controlado para 50k/100k/500k e busca com ingestão concorrente em snapshot SQLite implementados. Ainda faltam executar a matriz completa, biblioteca real 100k/500k, HEIC e Fast/Deep/perfis. Evidência: [`plano/progresso/2.0/evidence/UV2-103.md`](plano/progresso/2.0/evidence/UV2-103.md).
 - **UV2-107 — PARCIAL:** `eval ablate` executa oito variantes sobre um snapshot SQLite do mesmo índice, sem reingerir mídia. A execução real em `dev`/Full manteve 880 vetores e fingerprint idênticos; `default_deep` reproduziu 41/41 top-10 do baseline. Faltam classes humanas anotadas nas consultas para a tabela por classe. Evidência: [`plano/progresso/2.0/evidence/UV2-107.md`](plano/progresso/2.0/evidence/UV2-107.md).
-- **Gate hermético:** `cargo xtask ci-local` passou no commit `9ea9142`; o `ci` completo mais recente continua registrado em `4d976a3`.
+- **Gate hermético:** `cargo xtask ci-local` passou no commit `9ea9142`; o `ci` completo mais recente continua registrado em `4d976a3`. A rodada UV2-103/104 será revalidada após as correções de atomicidade e resumibilidade.
 
 ## Fase 0 — concluída (19/19)
 
@@ -42,8 +44,9 @@ seguem no arquivo grande. F1.2–F1.4, F1.7 (parcial), F1.10 e F1.11 continuam p
 
 SQLite é a fonte de verdade do catálogo (`library.json` virou export/backup), com:
 
-- migrações 0002–0008 (`asset_stage_status`, `asset_tags.model_id`, legenda no FTS, `preview_unavailable`,
-  `locked_person`, `adult_score`, `person_merges`, `asset_duplicates`, `eval_feedback`), `schema_version=8`;
+- migrações 0002–0010 (`asset_stage_status`, `asset_tags.model_id`, legenda no FTS, `preview_unavailable`,
+  `locked_person`, `adult_score`, `person_merges`, `asset_duplicates`, `eval_feedback`, gerações de índice
+  e tombstones), `schema_version=10`;
 - importador `library.json` → `library.db` idempotente (IA legada como `legacy_unverified`, fora do FTS/ranking);
 - `CatalogDbStore` com load/save, round-trip de cenas/OCR/transcrição e metadados de OCR;
 - grade keyset (sem `OFFSET`) com “Carregar mais” e `paged_assets`;

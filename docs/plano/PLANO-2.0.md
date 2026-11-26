@@ -4,7 +4,7 @@
 > **Data:** 2026-11-18
 > **Branch:** `ultravision-opencode`
 > **Baseline:** v1.0.10 · schema 8 · index format 1
-> **Alvo:** v2.0.0 · schema 9 · index format 2 · config 2
+> **Alvo:** v2.0.0 · schema 10 · index format 2 · config 2
 > **Hardware de referência:** Dell G15 (Ryzen 7 5800H, 32 GB, RTX 3060 Laptop 6 GB) e MacBook Pro M3 Max 48 GB
 > **Substitui:** `docs/plano/PLANO.md` como fonte de verdade para a 2.0.0. O plano antigo permanece como registro histórico e seus itens pendentes são absorvidos na §9.
 
@@ -340,7 +340,7 @@ A 2.0.0 é uma re-fundação, não um rewrite. O que quebra:
 
 1. **IDs de modelo:** `embed.embeddinggemma2.*` → `siglip2-base-224.*`. Exige **reindexação completa** de vetores.
 2. **Index format 2:** ANN persistida + matriz f16. Índices antigos são descartados e reconstruídos.
-3. **Schema 9:** novas tabelas/colunas para `ann_state`, `caption_pt`, `search_features`, `space_journal`; FTS reconstruído com stemming.
+3. **Schema 10:** gerações de índice (`0009`) e journal append-only de tombstones (`0010`); `ann_state`, `caption_pt` e `search_features` continuam sob o mesmo owner. FTS é reconstruído com stemming quando essa mudança entrar.
 4. **Config 2:** `search.v2`, `ann.enabled`, `ltr.enabled`, `captions.ptbr`, `space.enabled`, `provider.strict`.
 5. **Canal de áudio desativado** por padrão até CLAP real.
 6. **`StrictManifest` obrigatório** em produção, eval e bench; fallback determinístico só com `--allow-deterministic` explícito.
@@ -350,16 +350,16 @@ A 2.0.0 é uma re-fundação, não um rewrite. O que quebra:
 
 ```powershell
 uv-cli db backup --library "$env:LOCALAPPDATA\UltraVision\libraries\default"
-uv-cli db migrate --to 9 --backup --report migrate-2.0.json
+uv-cli db migrate --to 10 --backup --report migrate-2.0.json
 uv-cli db check --library ... --integrity
-uv-cli index reindex --library ... --resume --report reindex-2.0.json
+uv-cli index reindex --library ... --root <MÍDIA> --vectors-only --resume --out reindex-2.0.json
 ```
 
 - A migração é **one-way** com backup automático e verificação de integridade.
 - `uv-cli db restore --backup <path>` é o rollback oficial.
 - Reindexação é retomável e mostra progresso por estágio.
 - Nenhuma migração roda sem backup bem-sucedido.
-- **Dono único do schema 9:** a migração `0009` é propriedade de UV2-104. UV2-13, UV2-93, ANN e FTS não criam migrações paralelas; adicionam colunas/tabelas via o mesmo owner para evitar conflito.
+- **Dono único do schema 10:** as migrações `0009` (gerações) e `0010` (tombstones) são propriedade de UV2-104. UV2-13, UV2-93, ANN e FTS não criam migrações paralelas; adicionam colunas/tabelas via o mesmo owner para evitar conflito. `0009` é checksum-locked e nunca deve ser editada.
 - **Gerações de índice:** a busca lê uma geração publicada (base imutável + delta). Durante ingestão/reindexação, a geração anterior continua ativa; o swap DB + ANN é atômico e só ocorre com integridade verificada. Se o swap não for possível, a busca é bloqueada explicitamente — nunca meio-indexada.
 - **Backup antes da primeira migração real:** `db backup`, `db check --integrity` e restore de 10k são pré-requisito de G0/G4, não trabalho de WS-4 no fim.
 - **ANN no backup:** a ANN é reconstruível; o backup guarda DB + config + manifesto e marca a ANN como derivada. O restore valida a geração e reconstrói se necessário.
@@ -497,7 +497,9 @@ uv-cli eval compare --baseline baseline-g1.json --candidate baseline-g2.json --p
 | UV2-101 | Remover teto de 100k e perda de pós-filtro | conjunto filtrado sem cap silencioso; FTS/estruturado não aplica filtro depois de `order/limit` | fixtures com >100k e filtros de 0,1%/1%/10% não perdem resultado | `evidence/UV2-101.md` |
 | UV2-102 | Planner cache + telemetria assíncrona | mapas de pessoas/locais/tags carregados uma vez por geração; telemetria fora do caminho crítico | sem leitura de todos os mapas por consulta; p95 sem escrita síncrona | `evidence/UV2-102.md` |
 | UV2-103 | Benchmarks reais + run manifest | mídia real (12–48 MP, HEIC, vídeos), filtros 0,1/1/10%, cold/warm, ingestão concorrente, p50/p95/p99, RAM/VRAM por vetor | relatório com run manifest; Fast/Deep/perfis em arquivos distintos | `evidence/UV2-103.md` |
-| UV2-104 | Gerações de índice e reindex atômico | base imutável + delta; publicação por geração; schema 9 único; backup/restore antes da migração | reindex interrompido não corrompe; busca lê geração anterior até swap; restore de 10k íntegro | `evidence/UV2-104.md` |
+| UV2-104 | Gerações de índice e reindex atômico | base imutável + delta; publicação por geração; schemas 9/10 sob um único owner; tombstones; reindex vetorial retomável; backup/restore antes da migração | reindex interrompido não corrompe; busca lê geração anterior até swap; restore de 10k íntegro | `evidence/UV2-104.md` |
+
+> **Limite de medição:** `bench scale` é um harness sintético controlado para orçamento de engenharia e complementa UV2-103; não substitui mídia real, HEIC, qualidade semântica nem o orçamento de G2. UV2-103 só fecha com a matriz real Fast/Deep/perfis e biblioteca real na escala declarada.
 
 #### WS-2B — ANN, cache e latência
 
@@ -570,7 +572,7 @@ uv-cli bench ingest --root fixtures/videos-100 --min-fast 10 --min-full 2
 
 ```powershell
 powershell -File installer/verify-signature.ps1 -Path dist\UltraVision-Setup.exe
-uv-cli db migrate --to 9 --backup --fixture fixtures/db-10k
+uv-cli db migrate --to 10 --backup --fixture fixtures/db-10k
 uv-cli db restore --backup <auto> && uv-cli db check --integrity
 ```
 
@@ -666,7 +668,7 @@ cargo xtask plan-check
 | UV2-90 | Rerank decisivo | o score do cross-encoder passa a **ordenar** os candidatos reranqueados; o bônus aditivo `score * 0.25` sai do caminho | `eval compare` deep × fast no validation: nDCG@10 ≥ +3 pp **ou** decisão documentada de não adotar; nenhuma classe piora > 1 pp; teste prova que o score BGE define a ordem; p95 Deep ≤ 250 ms | `evidence/UV2-90.md` |
 | UV2-91 | Evidência com orçamento e ordem por relevância | `build_rerank_doc` ordena trechos por sobreposição com a consulta e trunca **por canal** dentro de 512 tokens, em vez de cortar o fim do documento | fixture de vídeo com 32 keyframes: o trecho que casa com a consulta entra no orçamento; nDCG não cai; relatório de tokens por canal anexado | `evidence/UV2-91.md` |
 | UV2-92 | Fronteira qualidade × throughput | subcomando `eval frontier` + `docs/benchmarks/rerank-frontier.md`: {top-20, 50, 100} × {texto completo, resumo 150 tokens, embedding única como scorer separado} × itens/s | tabela com nDCG@10 e IC 95% pareado por configuração; regras da §3.5 aplicadas; índice congelado; comando reproduzível | `evidence/UV2-92.md` |
-| UV2-93 | Representação compacta do item (condicional a UV2-92) | resumo de 150 tokens **ou** embedding única por asset, escolhido em UV2-92, gerado na ingestão, com hash de proveniência; coluna no schema 9 via owner UV2-104 | ≥ 8× itens/s em modo throughput opt-in com perda dentro da §3.5 (1 pp/2× default; até 2 pp/8× com IC e ADR); reindexação idempotente; descarte com evidência/ADR | `evidence/UV2-93.md` |
+| UV2-93 | Representação compacta do item (condicional a UV2-92) | resumo de 150 tokens **ou** embedding única por asset, escolhido em UV2-92, gerado na ingestão, com hash de proveniência; coluna no schema 10 via owner UV2-104 | ≥ 8× itens/s em modo throughput opt-in com perda dentro da §3.5 (1 pp/2× default; até 2 pp/8× com IC e ADR); reindexação idempotente; descarte com evidência/ADR | `evidence/UV2-93.md` |
 | UV2-94 | Batching por comprimento | `score_batch_onnx` ordena por tokens antes do batch e restaura a ordem de saída | scores idênticos (ε ≤ 1e-6) ao batch atual; ≥ 1,5× itens/s; p95 do Deep não piora | `evidence/UV2-94.md` |
 
 > **Embedding única não é drop-in do BGE.** Ela entra como um scorer/modelo diferente, com treino/avaliação próprios; o BGE continua sendo o reranker textual padrão até a fronteira provar o contrário.
@@ -798,7 +800,7 @@ Uma tarefa só é `feito` quando **todos** os itens abaixo forem verdadeiros:
 | D44 | Métricas convencionais e qrels humanos obrigatórios em G1/G2; `ai_prelabel` é auxiliar | `Recall@10` truncado, MRR@100 disfarçado de MRR e rótulo de IA não são evidência de qualidade |
 | D45 | Candidate recall medido por estágio (união, pré-fusão, rerank, pós-MMR, final) | medir em `out.moments` confunde ranking com retrieval e esconde o gargalo real |
 | D46 | Corrigir o caminho exato antes de ANN | filtro vazio desviava da matriz residente; cap de 100k e pós-filtro perdiam resultados |
-| D47 | Gerações de índice + backup/restore antes do schema 9 | reindexação e ANN não podem deixar a biblioteca meio-indexada nem impedir rollback |
+| D47 | Gerações de índice + backup/restore antes da migração de gerações/tombstones | reindexação e ANN não podem deixar a biblioteca meio-indexada nem impedir rollback |
 | D48 | Licença de pesos InsightFace não é MIT; reconciliar antes de distribuir | `buffalo_l` é pesquisa não comercial e o nome `ArcFace R100` não bate com o pacote oficial |
 | D49 | Deep visual/temporal é condicional e separado do BGE textual | consulta puramente visual não é resolvida por cross-encoder de texto; só entra com classe de erro medida |
 | D50 | Negativas exigem abstenção calibrada | top-k que sempre retorna resultado torna a meta de ≤5% de FPR inexequível |
@@ -911,7 +913,7 @@ A cada 3 meses:
 6. Corrigir o fast path do filtro vazio, o cap de 100k e o pós-filtro (UV2-100/101).
 7. Colocar planner cache e telemetria fora do caminho crítico (UV2-102).
 8. Medir o caminho exato com mídia real, filtros, cold/warm e ingestão concorrente (UV2-103).
-9. Implementar gerações de índice + backup/restore antes de qualquer schema 9 (UV2-104).
+9. Implementar gerações de índice + backup/restore antes da migração de gerações/tombstones (UV2-104).
 10. Só então fechar G0 (A+B) e iniciar cobertura/G1. **Não iniciar ANN nem WS-8 neste ciclo.**
 
 ---
@@ -933,7 +935,7 @@ A cada 3 meses:
 - Não usar pré-rótulo de IA como qrels de gate.
 - Não tratar embedding única como substituto drop-in do BGE.
 - Não distribuir `buffalo_l` sem resolver a licença dos pesos.
-- Não criar uma segunda migração 0009; o owner é UV2-104.
+- Não editar `0009` nem criar migração paralela fora do owner UV2-104; `0010` é a evolução checksum-locked do mesmo schema.
 - Não fechar gate sem evidência, revisor e run manifest.
 - Não aceitar "ficou melhor" sem `eval compare` com IC.
 
@@ -975,7 +977,7 @@ uv-cli bench search --library <500k> --p95-ms 120
 uv-cli bench ingest --root fixtures/photos-1k --min-fast 25 --min-full 5
 
 uv-cli db backup --library <lib>
-uv-cli db migrate --to 9 --backup --report migrate-2.0.json
+uv-cli db migrate --to 10 --backup --report migrate-2.0.json
 uv-cli db check --integrity
 uv-cli db restore --backup <auto>
 

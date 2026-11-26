@@ -36,7 +36,7 @@
 | UV2-101 — Cap de 100k e pós-filtro | `FEITO` | [`evidence/UV2-101.md`](evidence/UV2-101.md) | Sem cap; FTS filtra antes do limite; teste de asset permitido abaixo do top-N |
 | UV2-102 — Planner cache + telemetria | `FEITO` | [`evidence/UV2-102.md`](evidence/UV2-102.md) | Cache por fingerprint; impressões assíncronas; evento ainda síncrono para manter o ID |
 | UV2-103 — Benchmarks reais + run manifest | `PARCIAL` | [`evidence/UV2-103.md`](evidence/UV2-103.md) | Filtros e manifest prontos; 200 assets medidos; faltam 100k/500k, HEIC/12–48 MP e ingestão concorrente |
-| UV2-104 — Gerações de índice e reindex | `FEITO` | [`evidence/UV2-104.md`](evidence/UV2-104.md) | Schema 9 `0009`, registry/ponteiro, swap atômico com **delta replay**, manifesto verificado, CLI `index generation`, restore 10k; tombstones/reindex completo/ANN ficam como follow-ups |
+| UV2-104 — Gerações de índice e reindex | `FEITO` | [`evidence/UV2-104.md`](evidence/UV2-104.md) | Schema 10 (`0009` + `0010`), registry/ponteiro, swap atômico com **delta replay**, tombstones, manifesto verificado, CLI `index generation` e `index reindex --vectors-only`, restore 10k; reindex de artefatos não vetoriais e ANN seguem como follow-ups |
 | UV2-105 — Licenças e orçamento | `FEITO` | [`evidence/UV2-105.md`](evidence/UV2-105.md) | Pesos de rosto como `LicenseRef-InsightFace-NonCommercial`, teste impede regressão; full instalado medido 2.151,98 MB, meta revista para ≤ 2,2 GB (ADR-005) com 1,8 GB como comprimido; redistribuição ainda bloqueada |
 | UV2-106 — Deep visual/temporal | `PENDENTE` | — | Condicional a UV2-107; não é pré-requisito de G2 |
 | UV2-107 — Ablações por estágio | `PARCIAL` | [`evidence/UV2-107.md`](evidence/UV2-107.md) | `eval ablate` com oito variantes e índice congelado; 41/41 top-10 Deep idênticos ao baseline; falta classe anotada nas consultas |
@@ -51,7 +51,7 @@
 | UV2-90 — Rerank decisivo | `PENDENTE` | — | Remove o bônus `score * 0.25`; ganho medido com IC ou decisão documentada de não adotar |
 | UV2-91 — Evidência com orçamento e ordem | `PENDENTE` | — | Depende de UV2-90; `build_rerank_doc` + corte por canal |
 | UV2-92 — Fronteira qualidade × throughput | `PENDENTE` | — | Depende de UV2-06 + UV2-07 + UV2-95..99 + UV2-91; cria `eval frontier` |
-| UV2-93 — Representação compacta (condicional) | `PENDENTE` | — | Só entra se UV2-92 mostrar ganho; resumo 150 ou embedding única; schema 9 via UV2-104 |
+| UV2-93 — Representação compacta (condicional) | `PENDENTE` | — | Só entra se UV2-92 mostrar ganho; resumo 150 ou embedding única; schema 10 via UV2-104 |
 | UV2-94 — Batching por comprimento | `PENDENTE` | — | Depende de UV2-92, não de UV2-93; não bloqueia G2; ε ≤ 1e-6 |
 
 ## Decisão estratégica — medir antes de ranquear (2026-11-18)
@@ -86,7 +86,7 @@
 - `cargo xtask ci` → **All checks passed** no HEAD `4d976a3` (inclui testes `real_*` de GPU, paridade CPU×CUDA, paridade app×eval real e suítes de app/CLI).
 - UV2-03 → proveniência do Deep agora é tomada antes e depois do laço de consultas (`merge_provenance`), senão a evicção ociosa removia `embed_vision` de execuções longas e o audit falhava.
 - Paridade com pesos reais (`bba0e65`, `9a1f1a5`): CPU×CUDA com texto cos 0,999272 e BGE na mesma ordem (Δsigmoid máx. 0,024920); app×eval no mesmo banco retorna o mesmo top-10, com `embed_text` ONNX/CUDA não compacto.
-- UV2-104 → gerações de índice no schema 9 (`0009`): registry+ponteiro, busca só na publicada, swap atômico com **delta replay** das escritas que chegam durante o build, manifesto verificado e CLI `index generation list|publish|abandon`. Testes: 35 em `uv-db` (inclui restore 10k) e 42 em `uv-index` (build interrompido, leitores concorrentes, banco legado).
+- UV2-104 → gerações de índice no schema 10 (`0009` + `0010`): registry+ponteiro, busca só na publicada, swap atômico com **delta replay**, tombstones persistentes, manifesto verificado e CLI `index generation list|publish|abandon` + `index reindex --vectors-only`. Testes cobrem build interrompido, leitores concorrentes, banco legado, restore 10k, 10k inserções/remoções e reindex vetorial.
 - UV2-104 → `cargo xtask ci` verde na rodada de fechamento (delta replay + CLI): HEAD `4d976a3`.
 - UV2-107 → `eval ablate` real em dev/Full: oito variantes sobre o mesmo snapshot, 880 vetores e fingerprint inalterado; `default_deep` reproduz 41/41 top-10 do baseline. Lexical Fast nDCG 0,5017 vs default Fast 0,4611; personalização off 0,1798; Deep default 0,5301; sem agregação temporal cand@100 0,9275 vs 0,8796. A tabela por classe fica bloqueada em `unclassified`.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
@@ -103,7 +103,7 @@
 - **Qualidade do candidate recall:** no Full/Deep, união 0,822 → final 0,872; falta o conjunto v2, qrels completos e o lockbox.
 - **Ablações por classe:** UV2-107 mediu as variantes, mas `queries.jsonl` não tem classe anotada; `by_class` contém somente `unclassified` e não pode decidir se visual pura/região/vídeo longo justifica UV2-106.
 - **Caminho exato:** filtro vazio desvia da matriz residente; cap de 100k e pós-filtro podem perder resultados.
-- **Gerações de índice:** o delta replay cobre escritas que chegam durante o build; **tombstones** para remoções intencionais/troca de modelo, `index reindex` com re-embedding e swap de ANN (`ann_state`) seguem pendentes.
+- **Gerações de índice:** o delta replay cobre escritas que chegam durante o build; tombstones e `index reindex --vectors-only` estão implementados. Reindex de artefatos compartilhados não vetoriais e swap de ANN (`ann_state`) seguem pendentes.
 - **ANN/LTR:** não medidos; não são a prioridade até G0-B/G1.
 - **Licença:** `buffalo_l`/ArcFace estão marcados como `LicenseRef-InsightFace-NonCommercial`; a redistribuição continua bloqueada até decisão de produto.
 - **Proveniência de sessão versus índice:** os vetores ainda usam namespace `embed.embeddinggemma2.*`; rename/reindex é UV2-13.
@@ -112,7 +112,7 @@
 
 1. UV2-97/98/99 + classes de UV2-107 (dados): adjudicação/guideline/dupla anotação, consultas de validation/lockbox, negativas classificadas com limiar de abstenção e classe anotada por consulta. UV2-95/96 estão feitos; UV2-107 tem harness/medição prontos.
 2. Fechar G0-A com revisor e `cargo xtask ci` no commit de fechamento; UV2-03/05 e as paridades CPU×CUDA/app×eval já estão feitos.
-3. UV2-103 (dados): 100k/500k, HEIC/12–48 MP e ingestão concorrente. UV2-100/101/102/104 estão feitos; tombstones, `index reindex` com re-embedding e ANN ficam como follow-ups.
+3. UV2-103 (dados): biblioteca real 100k/500k, HEIC/12–48 MP e matriz Fast/Deep/perfis. A fixture real de 60 mídias e os harnesses sintético/concorrente estão prontos; falta executar e anexar a matriz completa. Tombstones e reindex vetorial de UV2-104 estão feitos; ANN segue como follow-up.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
 5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.
 6. Só então WS-8 (90 → 91 → 92 → 93 → 94) e ANN de produção.

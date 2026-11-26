@@ -1,0 +1,41 @@
+{
+  "assets": 60,
+  "foreign_key_violations": 0,
+  "integrity_check": "ok",
+  "library.db-shm_bytes": 32768,
+  "library.db-shm_sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb",
+  "library.db-wal_bytes": 0,
+  "library.db-wal_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "library.db_bytes": 1343488,
+  "library.db_sha256": "1adbf162ab8b97742585dc6c68cb0594f81871781cc7fe64a23af1c059ea8dc9",
+  "library_db": "C:\\Users\\denis\\AppData\\Local\\Temp\\opencode\\UV2-103-real-media-library\\library.db",
+  "photos": 50,
+  "published_generation": 1,
+  "schema_version": 9,
+  "vectors_by_space": {
+    "audio": 10,
+    "text": 10,
+    "visual": 99
+  },
+  "vectors_by_space_model_dim": [
+    {
+      "count": 10,
+      "dim": 256,
+      "model_id": "embed.embeddinggemma2.audio@1.0@fp16",
+      "space": "audio"
+    },
+    {
+      "count": 10,
+      "dim": 256,
+      "model_id": "embed.embeddinggemma2.text@1.0@fp16",
+      "space": "text"
+    },
+    {
+      "count": 99,
+      "dim": 256,
+      "model_id": "embed.embeddinggemma2.vision@1.0@fp16",
+      "space": "visual"
+    }
+  ],
+  "videos": 10
+}

@@ -161,7 +161,7 @@ uv-cli bench ingest --root fixtures/videos-100 --min-fast 10 --min-full 2
 
 ```powershell
 powershell -File installer/verify-signature.ps1 -Path dist\UltraVision-Setup.exe
-uv-cli db migrate --to 9 --backup --fixture fixtures/db-10k
+uv-cli db migrate --to 10 --backup --fixture fixtures/db-10k
 uv-cli db check --integrity
 uv-cli db restore --backup <auto>
 ```
@@ -170,7 +170,7 @@ uv-cli db restore --backup <auto>
 
 - [ ] Assinatura `Valid` no app e no instalador.
 - [ ] Online ≤ 35 MB; core ≤ 700 MB; full ≤ 2,2 GB instalado / ≤ 1,8 GB comprimido **demonstrado** (ADR-005; instalado vs comprimido declarado).
-- [ ] Migração 8→9 com backup, `integrity_check` ok e restore testado; geração de índice publicada atomicamente.
+- [ ] Migração 8→10 com backup, `integrity_check` ok e restore testado; geração de índice publicada atomicamente.
 - [ ] UV2-105: licenças reconciliadas (`buffalo_l`/ArcFace não são MIT); nome/hash/origem conferem; nenhum peso não comercial distribuído sem decisão explícita.
 - [ ] Auto-update 1.0.10 → 2.0.0 e rollback testados.
 

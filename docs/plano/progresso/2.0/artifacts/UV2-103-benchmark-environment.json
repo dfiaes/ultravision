@@ -1,0 +1,54 @@
+{
+  "benchmark_policy": {
+    "deterministic_fallback_allowed": false,
+    "real_search_requires_real_models": true,
+    "synthetic_scale_is_engineering_complement_not_real_media_acceptance": true
+  },
+  "captured_date": "2026-11-26",
+  "hardware": {
+    "cores": 8,
+    "cpu": "AMD Ryzen 7 5800H with Radeon Graphics",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "gpu_driver": "621.40",
+    "gpu_memory_mib": 6144,
+    "manufacturer": "Dell Inc.",
+    "model": "Dell G15 5515",
+    "ram_bytes": 33663741952,
+    "threads": 16
+  },
+  "os": {
+    "architecture": "64 bits",
+    "caption": "Microsoft Windows 11 Pro",
+    "version": "10.0.26300"
+  },
+  "real_media_fixture": {
+    "heic_count": 0,
+    "manifest_path": "C:\\Users\\denis\\AppData\\Local\\Temp\\opencode\\UV2-103-real-media\\manifest.json",
+    "manifest_sha256": "c7e8b09d3b7d7cac09253e7c9b2d39f5a029d12186211fd34e40913de56843ec",
+    "note": "Real source media; no HEIC/HEIF/AVIF available in the source library.",
+    "photo_bytes": 86416264,
+    "photo_count": 50,
+    "photo_megapixels_max": 16.777216,
+    "photo_megapixels_min": 12.1716,
+    "root": "C:\\Users\\denis\\AppData\\Local\\Temp\\opencode\\UV2-103-real-media",
+    "video_bytes": 23781786,
+    "video_count": 10
+  },
+  "source_library": {
+    "assets": 60,
+    "foreign_key_violations": 0,
+    "integrity_check": "ok",
+    "path": "C:\\Users\\denis\\AppData\\Local\\Temp\\opencode\\UV2-103-real-media-library\\library.db",
+    "schema_version": 9,
+    "vectors": 119,
+    "vectors_by_space": {
+      "audio": 10,
+      "text": 10,
+      "visual": 99
+    }
+  },
+  "toolchain": {
+    "host": "x86_64-pc-windows-msvc",
+    "rustc": "1.100.0 (0ef1bc386 2026-11-09)"
+  }
+}
