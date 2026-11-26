@@ -2485,7 +2485,6 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
                 require_real,
                 manager_config: None,
                 channel_parallelism: args.channel_parallelism,
-                ..SearchRuntimeOptions::default()
             },
         )?;
         if args.ann {
@@ -2514,7 +2513,6 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
             require_real,
             manager_config: None,
             channel_parallelism: args.channel_parallelism,
-            ..SearchRuntimeOptions::default()
         },
     )?;
     if !args.query_cache {
