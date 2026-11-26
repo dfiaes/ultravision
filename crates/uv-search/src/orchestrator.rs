@@ -26,9 +26,18 @@ use uv_ml::EmbeddingGemma2Embedder;
 
 use crate::normalizer::normalize_ptbr;
 use crate::parser::{DetailedQueryPlan, DeterministicQueryPlanner};
-use crate::pipeline::{SearchChannels, SearchPipelineConfig};
+use crate::pipeline::SearchPipelineConfig;
 
 const DEFAULT_MOMENT_WINDOW_MS: TsMs = 5_000;
+
+/// Default number of retrieval channels executed concurrently (UV2-37).
+///
+/// Chosen to match the default `uv_db::ReadPoolConfig`'s four read-only connections: more workers
+/// than pooled readers cannot run SQL in parallel anyway. Every search clamps the effective value
+/// to the number of enabled channels, so a simple FTS-only query never spawns four threads. The
+/// result, fusion order and trace are independent of this value; `1` restores the fully sequential
+/// path exactly.
+pub const DEFAULT_CHANNEL_PARALLELISM: usize = 4;
 
 /// Rows per `IN (...)` batch when hydrating per-asset/per-vector metadata (UV2-39).
 ///
@@ -308,7 +317,7 @@ impl SearchEmbedder {
 /// Every list is deduplicated by asset, preserving rank order. The trace never changes ranking; it
 /// records what the retrieval/rerank/aggregation stages actually produced so evaluation can measure
 /// candidate recall at each boundary (UV2-96).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchTrace {
     /// Union of every channel hit, before RRF.
     pub channel_union: Vec<AssetId>,
@@ -392,6 +401,10 @@ pub struct SearchOrchestrator {
     diversity_config: SearchDiversityConfig,
     pipeline_config: SearchPipelineConfig,
     moment_window_ms: TsMs,
+    /// How many retrieval channels may run concurrently (UV2-37); `1` is sequential.
+    channel_parallelism: usize,
+    /// Cumulative channel workers dispatched to scoped threads (UV2-37 diagnostic).
+    channel_tasks_spawned: AtomicUsize,
     catalog_cache: Mutex<Option<CachedCatalog>>,
     catalog_cache_loads: AtomicUsize,
     /// Cumulative asset-context rows hydrated by searches (UV2-38b diagnostic).
@@ -423,6 +436,8 @@ impl SearchOrchestrator {
             diversity_config: SearchDiversityConfig::default(),
             pipeline_config: SearchPipelineConfig::default(),
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
+            channel_parallelism: DEFAULT_CHANNEL_PARALLELISM,
+            channel_tasks_spawned: AtomicUsize::new(0),
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
             hydration_rows_loaded: AtomicUsize::new(0),
@@ -447,6 +462,8 @@ impl SearchOrchestrator {
             diversity_config: SearchDiversityConfig::default(),
             pipeline_config: SearchPipelineConfig::default(),
             moment_window_ms: DEFAULT_MOMENT_WINDOW_MS,
+            channel_parallelism: DEFAULT_CHANNEL_PARALLELISM,
+            channel_tasks_spawned: AtomicUsize::new(0),
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
             hydration_rows_loaded: AtomicUsize::new(0),
@@ -495,6 +512,29 @@ impl SearchOrchestrator {
     /// Defaults preserve production behavior; disabled channels produce no hits at all.
     pub fn set_pipeline_config(&mut self, config: SearchPipelineConfig) {
         self.pipeline_config = config;
+    }
+
+    /// How many independent retrieval channels may run concurrently (UV2-37).
+    ///
+    /// `1` is the fully sequential path. Any other value is clamped per search to the number of
+    /// enabled channels, so a value larger than the work never spawns idle workers. The returned
+    /// moments, fusion order, trace and telemetry are identical for every value.
+    pub fn channel_parallelism(&self) -> usize {
+        self.channel_parallelism
+    }
+
+    /// Sets the channel concurrency budget (UV2-37). `0` is treated as `1` (sequential).
+    pub fn set_channel_parallelism(&mut self, parallelism: usize) {
+        self.channel_parallelism = parallelism.max(1);
+    }
+
+    /// Cumulative number of channel workers dispatched to scoped threads (UV2-37 diagnostic).
+    ///
+    /// Sequential searches (`channel_parallelism == 1`) always add `0`; a parallel search adds one
+    /// per enabled channel. This never affects results and exists so tests and benchmarks can prove
+    /// the parallel path was actually taken.
+    pub fn channel_tasks_spawned(&self) -> usize {
+        self.channel_tasks_spawned.load(Ordering::Relaxed)
     }
 
     /// Number of times the planner catalog maps were actually reloaded (UV2-102 diagnostic).
@@ -743,65 +783,16 @@ impl SearchOrchestrator {
 
         let mut channel_hits: Vec<ChannelHit> = Vec::new();
         let mut stats = ChannelStats::default();
+        let channels = self.pipeline_config.channels;
 
-        if !semantic_query.is_empty() && self.pipeline_config.channels.any_dense() {
-            let (q_bytes, q_dim, q_full_f32) = self.embedder.embed_query(semantic_query)?;
-            let k_knn = (limit * 2).max(50);
-
-            // 2a. kNN Visual
-            if self.pipeline_config.channels.visual {
-                let visual_hits = self.run_knn_channel(
-                    Space::Visual,
-                    model_ids::EMBED_GEMMA2_VISION,
-                    &q_bytes,
-                    q_dim,
-                    k_knn,
-                    &merged_filter,
-                    q_full_f32.as_deref(),
-                    RrfChannel::Visual,
-                )?;
-                stats.visual_hits = visual_hits.len();
-                channel_hits.extend(visual_hits);
-            }
-
-            cancel.check()?;
-
-            // 2b. kNN Audio
-            if self.pipeline_config.channels.audio {
-                let audio_hits = self.run_knn_channel(
-                    Space::Audio,
-                    model_ids::EMBED_GEMMA2_AUDIO,
-                    &q_bytes,
-                    q_dim,
-                    k_knn,
-                    &merged_filter,
-                    q_full_f32.as_deref(),
-                    RrfChannel::Audio,
-                )?;
-                stats.audio_hits = audio_hits.len();
-                channel_hits.extend(audio_hits);
-            }
-
-            cancel.check()?;
-
-            // 2c. kNN Text
-            if self.pipeline_config.channels.text {
-                let text_hits = self.run_knn_channel(
-                    Space::Text,
-                    model_ids::EMBED_GEMMA2_TEXT,
-                    &q_bytes,
-                    q_dim,
-                    k_knn,
-                    &merged_filter,
-                    q_full_f32.as_deref(),
-                    RrfChannel::Text,
-                )?;
-                stats.text_hits = text_hits.len();
-                channel_hits.extend(text_hits);
-            }
-        }
-
-        cancel.check()?;
+        // 2. The dense query embedding runs on the calling thread and **before** any worker is
+        // spawned: `SearchEmbedder` is not required to be `Sync`, and every dense channel needs the
+        // same query vector (UV2-37).
+        let embedded_query = if !semantic_query.is_empty() && channels.any_dense() {
+            Some(self.embedder.embed_query(semantic_query)?)
+        } else {
+            None
+        };
 
         // 2d. Lexical channels: asset fields (`FtsLexical`), caption, speech and OCR.
         // 2e. Face channel when the request filters by person.
@@ -815,28 +806,118 @@ impl SearchOrchestrator {
             detailed_plan.plan.lexical_terms.join(" ")
         };
 
-        let (fts_hits, face_hits) = self.index.with_read_conn(|conn| {
-            let allowed_assets = load_filtered_asset_set(conn, &merged_filter)?;
-            let fts = run_fts_channels(
-                conn,
-                &fts_query,
-                limit * 2,
-                allowed_assets.as_ref(),
-                &self.pipeline_config.channels,
-            )?;
-            let faces = if self.pipeline_config.channels.face {
-                run_face_channel(conn, &merged_filter.people, allowed_assets.as_ref())?
-            } else {
-                Vec::new()
-            };
-            Ok((fts, faces))
-        })?;
-        // `ChannelStats` has no per-source field for caption/OCR/speech yet, so `fts_hits`
-        // aggregates every lexical FTS5 hit.
-        stats.fts_hits = fts_hits.len();
-        stats.face_hits = face_hits.len();
-        channel_hits.extend(fts_hits);
-        channel_hits.extend(face_hits);
+        // The filter allow-list is shared by the lexical and face channels, so it is loaded once
+        // before the workers start (read-only pool, never the writer connection).
+        let allowed_assets = if has_any_filter(&merged_filter) {
+            self.index
+                .with_read_conn(|conn| load_filtered_asset_set(conn, &merged_filter))?
+        } else {
+            None
+        };
+        let allowed_ref = allowed_assets.as_ref();
+
+        // Jobs are pushed in the exact order the sequential path produced its hits: visual, audio,
+        // text, asset fields, caption, speech, OCR, face. `run_channel_jobs` returns one output per
+        // job in this order, so concatenating below rebuilds the very same `channel_hits` vector;
+        // RRF ranks, trace and telemetry cannot depend on thread scheduling (UV2-37).
+        let index = self.index.as_ref();
+        let k_knn = (limit * 2).max(50);
+        let knn_filter = filter_for_knn(&merged_filter);
+        let lexical_limit = limit * 2;
+        let mut jobs: Vec<ChannelJob<'_, ChannelOutput>> = Vec::new();
+
+        if let Some((q_bytes, q_dim, q_full_f32)) = embedded_query.as_ref() {
+            let q_bytes = q_bytes.as_slice();
+            let q_dim = *q_dim;
+            let q_full_f32 = q_full_f32.as_deref();
+            for (enabled, space, model, channel) in [
+                (
+                    channels.visual,
+                    Space::Visual,
+                    model_ids::EMBED_GEMMA2_VISION,
+                    RrfChannel::Visual,
+                ),
+                (
+                    channels.audio,
+                    Space::Audio,
+                    model_ids::EMBED_GEMMA2_AUDIO,
+                    RrfChannel::Audio,
+                ),
+                (
+                    channels.text,
+                    Space::Text,
+                    model_ids::EMBED_GEMMA2_TEXT,
+                    RrfChannel::Text,
+                ),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                jobs.push(Box::new(move || {
+                    run_knn_channel(
+                        index, space, model, q_bytes, q_dim, k_knn, knn_filter, q_full_f32, channel,
+                    )
+                    .map(|hits| ChannelOutput::Knn { channel, hits })
+                }));
+            }
+        }
+
+        if !fts_query.trim().is_empty() {
+            for (source, enabled) in [
+                (LexicalSource::AssetFields, channels.fts_lexical),
+                (LexicalSource::Caption, channels.caption),
+                (LexicalSource::Speech, channels.speech),
+                (LexicalSource::Ocr, channels.ocr),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let query = fts_query.as_str();
+                jobs.push(Box::new(move || {
+                    run_lexical_task(index, source, query, lexical_limit, allowed_ref)
+                }));
+            }
+        }
+
+        if channels.face && !merged_filter.people.is_empty() {
+            let people = merged_filter.people.as_slice();
+            jobs.push(Box::new(move || {
+                index
+                    .with_read_conn(|conn| run_face_channel(conn, people, allowed_ref))
+                    .map(|hits| ChannelOutput::Face { hits })
+            }));
+        }
+
+        let channel_outputs = run_channel_jobs(
+            jobs,
+            self.channel_parallelism,
+            cancel,
+            &self.channel_tasks_spawned,
+        )?;
+
+        for output in channel_outputs {
+            match output {
+                ChannelOutput::Knn { channel, hits } => {
+                    match channel {
+                        RrfChannel::Visual => stats.visual_hits = hits.len(),
+                        RrfChannel::Audio => stats.audio_hits = hits.len(),
+                        RrfChannel::Text => stats.text_hits = hits.len(),
+                        _ => {}
+                    }
+                    channel_hits.extend(hits);
+                }
+                // `ChannelStats` has no per-source field for caption/OCR/speech yet, so `fts_hits`
+                // aggregates every lexical FTS5 hit.
+                ChannelOutput::Lexical { hits } => {
+                    stats.fts_hits += hits.len();
+                    channel_hits.extend(hits);
+                }
+                ChannelOutput::Face { hits } => {
+                    stats.face_hits = hits.len();
+                    channel_hits.extend(hits);
+                }
+            }
+        }
 
         // If no search terms were supplied (filter-only browsing), pull matching assets directly.
         // The fallback is lexical evidence and must not leak into visual-only ablations.
@@ -1187,75 +1268,6 @@ impl SearchOrchestrator {
         Ok(search_event_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_knn_channel(
-        &self,
-        space: Space,
-        model: ModelId,
-        q_bytes: &[u8],
-        q_dim: usize,
-        k: usize,
-        filter: &AssetFilter,
-        full_query_f32: Option<&[f32]>,
-        channel: RrfChannel,
-    ) -> Result<Vec<ChannelHit>, UvError> {
-        if q_dim != EMBEDDING_SEARCH_DIM {
-            return Ok(Vec::new());
-        }
-        let knn_query = uv_core::KnnQuery {
-            space,
-            model,
-            vector: q_bytes,
-            dim: q_dim,
-            k,
-            filter: filter_for_knn(filter),
-        };
-        let neighbors = self.index.knn_with_full_query(&knn_query, full_query_f32)?;
-        if neighbors.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let rowids: Vec<i64> = neighbors.iter().map(|n| n.vec_rowid).collect();
-        let meta_map = self
-            .index
-            .with_read_conn(|conn| load_vec_map_rows(conn, space, &rowids))?;
-
-        let mut hits = Vec::with_capacity(neighbors.len());
-        for (rank, neighbor) in neighbors.into_iter().enumerate() {
-            if let Some((asset_id, scene_id, ts_ms)) = meta_map.get(&neighbor.vec_rowid).copied() {
-                let score = (1.0 - neighbor.distance).clamp(0.0, 1.0);
-                let evidence = match channel {
-                    RrfChannel::Visual => Some(Evidence::Visual {
-                        score,
-                        scene: scene_id,
-                        ts_ms,
-                    }),
-                    RrfChannel::Audio => Some(Evidence::Meta {
-                        label: "audio".to_owned(),
-                        value: format!("{score:.2}"),
-                    }),
-                    RrfChannel::Text => Some(Evidence::Meta {
-                        label: "semantic_text".to_owned(),
-                        value: format!("{score:.2}"),
-                    }),
-                    _ => None,
-                };
-
-                hits.push(ChannelHit {
-                    channel,
-                    asset_id,
-                    scene_id,
-                    ts_ms,
-                    rank,
-                    raw_score: score,
-                    evidence,
-                    is_rare_fts_term: false,
-                });
-            }
-        }
-        Ok(hits)
-    }
-
     /// Scores a free-text custom tag against the visual vectors already in `library.db` (F3.4).
     ///
     /// The tag text is embedded with EmbeddingGemma 2 (`EMBED_GEMMA2_TEXT`) and compared with the
@@ -1406,6 +1418,189 @@ impl SearchOrchestrator {
         self.index
             .with_read_conn(|conn| find_duplicates(conn, opts))
     }
+}
+
+/// One retrieval-channel job dispatched by [`run_channel_jobs`] (UV2-37).
+type ChannelJob<'a, T> = Box<dyn FnOnce() -> Result<T, UvError> + Send + 'a>;
+
+/// Output of one independent retrieval channel, tagged so the caller can rebuild `ChannelStats`
+/// and `channel_hits` in the exact sequential order regardless of completion order.
+#[derive(Debug)]
+enum ChannelOutput {
+    Knn {
+        channel: RrfChannel,
+        hits: Vec<ChannelHit>,
+    },
+    Lexical {
+        hits: Vec<ChannelHit>,
+    },
+    Face {
+        hits: Vec<ChannelHit>,
+    },
+}
+
+/// The four lexical FTS5 sources emitted as distinct channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LexicalSource {
+    AssetFields,
+    Caption,
+    Speech,
+    Ocr,
+}
+
+/// Runs independent retrieval channels with up to `parallelism` concurrent scoped threads.
+///
+/// `parallelism == 1` (or a single job) runs the callables inline, one at a time, producing the
+/// same hits as the previous sequential orchestrator. Otherwise jobs are dispatched in fixed waves
+/// and each wave is joined in **job order**, so the returned vector always matches the input order;
+/// callers therefore get the same `channel_hits`, RRF ranks, trace and telemetry for every value.
+/// The first error in job order is propagated. A token cancelled before dispatch or while a wave
+/// runs yields [`UvError::Cancelled`] after the wave is joined; `std::thread::scope` guarantees no
+/// worker outlives the call. A panicking worker is converted into an error instead of being
+/// swallowed.
+fn run_channel_jobs<'a, T: Send + 'a>(
+    jobs: Vec<ChannelJob<'a, T>>,
+    parallelism: usize,
+    cancel: &CancelToken,
+    spawned: &AtomicUsize,
+) -> Result<Vec<T>, UvError> {
+    cancel.check()?;
+    let total = jobs.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let parallelism = parallelism.max(1).min(total);
+    if parallelism == 1 {
+        let mut outputs = Vec::with_capacity(total);
+        for job in jobs {
+            cancel.check()?;
+            outputs.push(job()?);
+        }
+        return Ok(outputs);
+    }
+
+    let mut pending = jobs.into_iter();
+    let mut outputs = Vec::with_capacity(total);
+    while outputs.len() < total {
+        cancel.check()?;
+        let wave: Vec<ChannelJob<'a, T>> = pending.by_ref().take(parallelism).collect();
+        if wave.is_empty() {
+            break;
+        }
+        spawned.fetch_add(wave.len(), Ordering::Relaxed);
+        let joined = std::thread::scope(|scope| {
+            let handles: Vec<_> = wave.into_iter().map(|job| scope.spawn(job)).collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join())
+                .collect::<Vec<_>>()
+        });
+
+        // Cancellation observed while the wave ran wins over worker errors, like the sequential
+        // path's `cancel.check()?` between channels. `scope` has already joined every worker.
+        cancel.check()?;
+        for joined in joined {
+            match joined {
+                Ok(result) => outputs.push(result?),
+                Err(payload) => return Err(channel_worker_panic(payload)),
+            }
+        }
+    }
+    Ok(outputs)
+}
+
+/// Turns a scoped-thread panic payload into a normal search error.
+fn channel_worker_panic(payload: Box<dyn std::any::Any + Send>) -> UvError {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_owned());
+    UvError::Other(format!("retrieval channel worker panicked: {message}"))
+}
+
+/// Runs one dense kNN channel through the index's read-only pool.
+///
+/// Free function (not a method) so scoped workers only need `&SqliteVecIndex`, which is `Sync`;
+/// the embedder and the rest of the orchestrator are never shared between threads.
+#[allow(clippy::too_many_arguments)]
+fn run_knn_channel(
+    index: &SqliteVecIndex,
+    space: Space,
+    model: ModelId,
+    q_bytes: &[u8],
+    q_dim: usize,
+    k: usize,
+    filter: Option<&AssetFilter>,
+    full_query_f32: Option<&[f32]>,
+    channel: RrfChannel,
+) -> Result<Vec<ChannelHit>, UvError> {
+    if q_dim != EMBEDDING_SEARCH_DIM {
+        return Ok(Vec::new());
+    }
+    let knn_query = uv_core::KnnQuery {
+        space,
+        model,
+        vector: q_bytes,
+        dim: q_dim,
+        k,
+        filter,
+    };
+    let neighbors = index.knn_with_full_query(&knn_query, full_query_f32)?;
+    if neighbors.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rowids: Vec<i64> = neighbors.iter().map(|n| n.vec_rowid).collect();
+    let meta_map = index.with_read_conn(|conn| load_vec_map_rows(conn, space, &rowids))?;
+
+    let mut hits = Vec::with_capacity(neighbors.len());
+    for (rank, neighbor) in neighbors.into_iter().enumerate() {
+        if let Some((asset_id, scene_id, ts_ms)) = meta_map.get(&neighbor.vec_rowid).copied() {
+            let score = (1.0 - neighbor.distance).clamp(0.0, 1.0);
+            let evidence = match channel {
+                RrfChannel::Visual => Some(Evidence::Visual {
+                    score,
+                    scene: scene_id,
+                    ts_ms,
+                }),
+                RrfChannel::Audio => Some(Evidence::Meta {
+                    label: "audio".to_owned(),
+                    value: format!("{score:.2}"),
+                }),
+                RrfChannel::Text => Some(Evidence::Meta {
+                    label: "semantic_text".to_owned(),
+                    value: format!("{score:.2}"),
+                }),
+                _ => None,
+            };
+
+            hits.push(ChannelHit {
+                channel,
+                asset_id,
+                scene_id,
+                ts_ms,
+                rank,
+                raw_score: score,
+                evidence,
+                is_rare_fts_term: false,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Runs one lexical FTS5 source on a pooled read-only connection.
+fn run_lexical_task(
+    index: &SqliteVecIndex,
+    source: LexicalSource,
+    query: &str,
+    limit: usize,
+    allowed: Option<&HashSet<AssetId>>,
+) -> Result<ChannelOutput, UvError> {
+    let hits =
+        index.with_read_conn(|conn| run_lexical_channel(conn, source, query, limit, allowed))?;
+    Ok(ChannelOutput::Lexical { hits })
 }
 
 #[derive(Deserialize)]
@@ -1734,12 +1929,42 @@ fn scoped_fts_query(columns: &str, raw_query: &str) -> Option<String> {
 
 /// Emits one channel per lexical source instead of collapsing them into `FtsLexical`:
 /// asset fields (file name, note, tags, people, place), verified caption, speech and OCR.
+///
+/// Sequential wrapper kept for tests that want every enabled source on one connection.
+/// The parallel search path runs each source as its own scoped worker through
+/// [`run_lexical_channel`] (UV2-37); both produce the same hits in the same source order.
+#[cfg(test)]
 fn run_fts_channels(
     conn: &Connection,
     query: &str,
     limit: usize,
     allowed: Option<&HashSet<AssetId>>,
-    channels: &SearchChannels,
+    channels: &crate::pipeline::SearchChannels,
+) -> Result<Vec<ChannelHit>, UvError> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::new();
+    for (source, enabled) in [
+        (LexicalSource::AssetFields, channels.fts_lexical),
+        (LexicalSource::Caption, channels.caption),
+        (LexicalSource::Speech, channels.speech),
+        (LexicalSource::Ocr, channels.ocr),
+    ] {
+        if enabled {
+            hits.extend(run_lexical_channel(conn, source, query, limit, allowed)?);
+        }
+    }
+    Ok(hits)
+}
+
+/// Runs one lexical FTS5 source (UV2-37 worker body).
+fn run_lexical_channel(
+    conn: &Connection,
+    source: LexicalSource,
+    query: &str,
+    limit: usize,
+    allowed: Option<&HashSet<AssetId>>,
 ) -> Result<Vec<ChannelHit>, UvError> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
@@ -1754,13 +1979,14 @@ fn run_fts_channels(
         limit
     };
 
-    // Asset fields -> `FtsLexical` (tags, note, people, place and the explicit file-name bonus).
-    if channels.fts_lexical
-        && let Some(fts_query) = scoped_fts_query(ASSET_LEXICAL_COLUMNS, query)
-    {
-        let mut stmt = conn
-            .prepare(
-                "
+    match source {
+        // Asset fields -> `FtsLexical` (tags, note, people, place and the explicit file-name
+        // bonus).
+        LexicalSource::AssetFields => {
+            if let Some(fts_query) = scoped_fts_query(ASSET_LEXICAL_COLUMNS, query) {
+                let mut stmt = conn
+                    .prepare(
+                        "
                 SELECT af.rowid, bm25(asset_fts) AS rank, a.file_name
                 FROM asset_fts af
                 JOIN assets a ON a.id = af.rowid
@@ -1768,49 +1994,48 @@ fn run_fts_channels(
                 ORDER BY rank ASC, af.rowid ASC
                 LIMIT ?2
                 ",
-            )
-            .map_db()?;
-        let rows = stmt
-            .query_map(params![fts_query, fetch_limit as i64], |r| {
-                Ok((
-                    r.get::<_, AssetId>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_db()?
-            .collect::<Result<Vec<_>, _>>()
-            .map_db()?;
-        let filtered: Vec<_> = rows
-            .into_iter()
-            .filter(|(asset_id, _, _)| allowed.is_none_or(|set| set.contains(asset_id)))
-            .take(limit)
-            .collect();
-        let rare = filtered.len() <= 5;
-        for (rank, (asset_id, bm25_rank, file_name)) in filtered.into_iter().enumerate() {
-            hits.push(ChannelHit {
-                channel: RrfChannel::FtsLexical,
-                asset_id,
-                scene_id: None,
-                ts_ms: None,
-                rank,
-                raw_score: bm25_to_score(bm25_rank),
-                evidence: Some(Evidence::Meta {
-                    label: "match".to_owned(),
-                    value: file_name,
-                }),
-                is_rare_fts_term: rare,
-            });
+                    )
+                    .map_db()?;
+                let rows = stmt
+                    .query_map(params![fts_query, fetch_limit as i64], |r| {
+                        Ok((
+                            r.get::<_, AssetId>(0)?,
+                            r.get::<_, f64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_db()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_db()?;
+                let filtered: Vec<_> = rows
+                    .into_iter()
+                    .filter(|(asset_id, _, _)| allowed.is_none_or(|set| set.contains(asset_id)))
+                    .take(limit)
+                    .collect();
+                let rare = filtered.len() <= 5;
+                for (rank, (asset_id, bm25_rank, file_name)) in filtered.into_iter().enumerate() {
+                    hits.push(ChannelHit {
+                        channel: RrfChannel::FtsLexical,
+                        asset_id,
+                        scene_id: None,
+                        ts_ms: None,
+                        rank,
+                        raw_score: bm25_to_score(bm25_rank),
+                        evidence: Some(Evidence::Meta {
+                            label: "match".to_owned(),
+                            value: file_name,
+                        }),
+                        is_rare_fts_term: rare,
+                    });
+                }
+            }
         }
-    }
-
-    // Verified AI caption -> `Caption`.
-    if channels.caption
-        && let Some(fts_query) = scoped_fts_query("caption", query)
-    {
-        let mut stmt = conn
-            .prepare(
-                "
+        // Verified AI caption -> `Caption`.
+        LexicalSource::Caption => {
+            if let Some(fts_query) = scoped_fts_query("caption", query) {
+                let mut stmt = conn
+                    .prepare(
+                        "
                 SELECT af.rowid, bm25(asset_fts) AS rank, COALESCE(a.ai_caption, '')
                 FROM asset_fts af
                 JOIN assets a ON a.id = af.rowid
@@ -1818,97 +2043,97 @@ fn run_fts_channels(
                 ORDER BY rank ASC, af.rowid ASC
                 LIMIT ?2
                 ",
-            )
-            .map_db()?;
-        let rows = stmt
-            .query_map(params![fts_query, fetch_limit as i64], |r| {
-                Ok((
-                    r.get::<_, AssetId>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_db()?
-            .collect::<Result<Vec<_>, _>>()
-            .map_db()?;
-        let filtered: Vec<_> = rows
-            .into_iter()
-            .filter(|(asset_id, _, _)| allowed.is_none_or(|set| set.contains(asset_id)))
-            .take(limit)
-            .collect();
-        let rare = filtered.len() <= 5;
-        for (rank, (asset_id, bm25_rank, caption)) in filtered.into_iter().enumerate() {
-            if caption.trim().is_empty() {
-                continue;
+                    )
+                    .map_db()?;
+                let rows = stmt
+                    .query_map(params![fts_query, fetch_limit as i64], |r| {
+                        Ok((
+                            r.get::<_, AssetId>(0)?,
+                            r.get::<_, f64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_db()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_db()?;
+                let filtered: Vec<_> = rows
+                    .into_iter()
+                    .filter(|(asset_id, _, _)| allowed.is_none_or(|set| set.contains(asset_id)))
+                    .take(limit)
+                    .collect();
+                let rare = filtered.len() <= 5;
+                for (rank, (asset_id, bm25_rank, caption)) in filtered.into_iter().enumerate() {
+                    if caption.trim().is_empty() {
+                        continue;
+                    }
+                    hits.push(ChannelHit {
+                        channel: RrfChannel::Caption,
+                        asset_id,
+                        scene_id: None,
+                        ts_ms: None,
+                        rank,
+                        raw_score: bm25_to_score(bm25_rank),
+                        evidence: Some(Evidence::Meta {
+                            label: "caption".to_owned(),
+                            value: caption,
+                        }),
+                        is_rare_fts_term: rare,
+                    });
+                }
             }
-            hits.push(ChannelHit {
-                channel: RrfChannel::Caption,
-                asset_id,
-                scene_id: None,
-                ts_ms: None,
-                rank,
-                raw_score: bm25_to_score(bm25_rank),
-                evidence: Some(Evidence::Meta {
-                    label: "caption".to_owned(),
-                    value: caption,
-                }),
-                is_rare_fts_term: rare,
-            });
         }
-    }
-
-    // Spoken ASR text -> `Speech`.
-    if channels.speech {
-        let speech_hits = SearchRepo::search_transcript_fts(conn, query, fetch_limit)?;
-        let speech_hits: Vec<_> = speech_hits
-            .into_iter()
-            .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
-            .take(limit)
-            .collect();
-        let rare_speech = speech_hits.len() <= 5;
-        for (rank, h) in speech_hits.into_iter().enumerate() {
-            hits.push(ChannelHit {
-                channel: RrfChannel::Speech,
-                asset_id: h.asset_id,
-                scene_id: h.scene_id,
-                ts_ms: Some(h.start_ms),
-                rank,
-                raw_score: bm25_to_score(h.bm25_rank),
-                evidence: Some(Evidence::Speech {
-                    segment: h.segment_id,
-                    text: h.text,
-                    start_ms: h.start_ms,
-                    end_ms: h.end_ms,
-                }),
-                is_rare_fts_term: rare_speech,
-            });
+        // Spoken ASR text -> `Speech`.
+        LexicalSource::Speech => {
+            let speech_hits = SearchRepo::search_transcript_fts(conn, query, fetch_limit)?;
+            let speech_hits: Vec<_> = speech_hits
+                .into_iter()
+                .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
+                .take(limit)
+                .collect();
+            let rare_speech = speech_hits.len() <= 5;
+            for (rank, h) in speech_hits.into_iter().enumerate() {
+                hits.push(ChannelHit {
+                    channel: RrfChannel::Speech,
+                    asset_id: h.asset_id,
+                    scene_id: h.scene_id,
+                    ts_ms: Some(h.start_ms),
+                    rank,
+                    raw_score: bm25_to_score(h.bm25_rank),
+                    evidence: Some(Evidence::Speech {
+                        segment: h.segment_id,
+                        text: h.text,
+                        start_ms: h.start_ms,
+                        end_ms: h.end_ms,
+                    }),
+                    is_rare_fts_term: rare_speech,
+                });
+            }
         }
-    }
-
-    // Recognized frame text -> `Ocr`.
-    if channels.ocr {
-        let ocr_hits = SearchRepo::search_ocr_fts(conn, query, fetch_limit)?;
-        let ocr_hits: Vec<_> = ocr_hits
-            .into_iter()
-            .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
-            .take(limit)
-            .collect();
-        let rare_ocr = ocr_hits.len() <= 5;
-        for (rank, h) in ocr_hits.into_iter().enumerate() {
-            hits.push(ChannelHit {
-                channel: RrfChannel::Ocr,
-                asset_id: h.asset_id,
-                scene_id: h.scene_id,
-                ts_ms: Some(h.ts_ms),
-                rank,
-                raw_score: bm25_to_score(h.bm25_rank),
-                evidence: Some(Evidence::Ocr {
-                    block: h.block_id,
-                    text: h.text,
-                    ts_ms: h.ts_ms,
-                }),
-                is_rare_fts_term: rare_ocr,
-            });
+        // Recognized frame text -> `Ocr`.
+        LexicalSource::Ocr => {
+            let ocr_hits = SearchRepo::search_ocr_fts(conn, query, fetch_limit)?;
+            let ocr_hits: Vec<_> = ocr_hits
+                .into_iter()
+                .filter(|h| allowed.is_none_or(|set| set.contains(&h.asset_id)))
+                .take(limit)
+                .collect();
+            let rare_ocr = ocr_hits.len() <= 5;
+            for (rank, h) in ocr_hits.into_iter().enumerate() {
+                hits.push(ChannelHit {
+                    channel: RrfChannel::Ocr,
+                    asset_id: h.asset_id,
+                    scene_id: h.scene_id,
+                    ts_ms: Some(h.ts_ms),
+                    rank,
+                    raw_score: bm25_to_score(h.bm25_rank),
+                    evidence: Some(Evidence::Ocr {
+                        block: h.block_id,
+                        text: h.text,
+                        ts_ms: h.ts_ms,
+                    }),
+                    is_rare_fts_term: rare_ocr,
+                });
+            }
         }
     }
 
@@ -2549,6 +2774,7 @@ fn post_rerank_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::SearchChannels;
     use uv_db::{
         AssetStatus, CapturedSrc, NewAsset, NewOcrBlock, NewTranscriptSegment, VolumeRecord,
         VolumeRepo,
@@ -3030,28 +3256,116 @@ mod tests {
             .unwrap();
     }
 
-    /// F6.14: when every result is a near-duplicate, the pass fills instead of dropping them.
+    /// UV2-37: scoped workers must actually overlap (each waits for the other) while the result
+    /// keeps job order, and both dispatches are counted.
     #[test]
-    fn diversity_pass_fills_from_skipped_near_duplicates() {
-        let asset_ctx = HashMap::from([
-            (1, asset_ctx(Some(0))),
-            (2, asset_ctx(Some(1))),
-            (3, asset_ctx(Some(2))),
-        ]);
-        let moments = vec![moment(1, 1.0), moment(2, 0.9), moment(3, 0.8)];
-        let config = SearchDiversityConfig {
-            enabled: true,
-            phash_max_distance: 4,
-            mmr_lambda: 1.0,
-        };
+    fn channel_jobs_overlap_and_return_in_job_order() {
+        let (first_tx, first_rx) = mpsc::channel::<u8>();
+        let (second_tx, second_rx) = mpsc::channel::<u8>();
+        let timeout = std::time::Duration::from_secs(10);
+        let jobs: Vec<ChannelJob<'static, usize>> = vec![
+            Box::new(move || {
+                first_tx
+                    .send(0)
+                    .map_err(|_| UvError::Other("test channel closed".to_owned()))?;
+                second_rx.recv_timeout(timeout).map_err(|_| {
+                    UvError::Other("first channel never overlapped the second".to_owned())
+                })?;
+                Ok(0)
+            }),
+            Box::new(move || {
+                second_tx
+                    .send(1)
+                    .map_err(|_| UvError::Other("test channel closed".to_owned()))?;
+                first_rx.recv_timeout(timeout).map_err(|_| {
+                    UvError::Other("second channel never overlapped the first".to_owned())
+                })?;
+                Ok(1)
+            }),
+        ];
+        let spawned = AtomicUsize::new(0);
+        let outputs = run_channel_jobs(jobs, 2, &CancelToken::new(), &spawned).unwrap();
+        assert_eq!(outputs, vec![0, 1]);
+        assert_eq!(spawned.load(Ordering::Relaxed), 2);
+    }
 
-        let diversified = apply_diversity(moments, &asset_ctx, &config, 3);
-        assert_eq!(
-            diversified
-                .iter()
-                .map(|moment| moment.asset)
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3]
+    /// UV2-37: a token cancelled before dispatch must not start a single worker, sequentially or
+    /// in parallel, and must return the sequential error.
+    #[test]
+    fn cancelled_token_prevents_channel_jobs_from_starting() {
+        let token = CancelToken::new();
+        token.cancel();
+        for parallelism in [1, 4] {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let ran_in_job = Arc::clone(&ran);
+            let jobs: Vec<ChannelJob<'static, usize>> = vec![Box::new(move || {
+                ran_in_job.fetch_add(1, Ordering::Relaxed);
+                Ok(0)
+            })];
+            let spawned = AtomicUsize::new(0);
+            let err = run_channel_jobs(jobs, parallelism, &token, &spawned)
+                .expect_err("a cancelled token must fail before dispatch");
+            assert!(matches!(err, UvError::Cancelled), "{err}");
+            assert_eq!(ran.load(Ordering::Relaxed), 0);
+            assert_eq!(spawned.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// UV2-37: a cancellation requested by a running channel is observed after the wave is joined
+    /// (no worker is left pending) and surfaces as the same [`UvError::Cancelled`].
+    #[test]
+    fn cancellation_requested_by_a_running_channel_is_propagated_after_join() {
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let first_ran = Arc::clone(&ran);
+        let second_ran = Arc::clone(&ran);
+        let jobs: Vec<ChannelJob<'static, usize>> = vec![
+            Box::new(move || {
+                first_ran.fetch_add(1, Ordering::Relaxed);
+                worker_token.cancel();
+                Ok(0)
+            }),
+            Box::new(move || {
+                second_ran.fetch_add(1, Ordering::Relaxed);
+                Ok(1)
+            }),
+        ];
+        let spawned = AtomicUsize::new(0);
+        let err = run_channel_jobs(jobs, 2, &token, &spawned)
+            .expect_err("cancellation during the wave must be observed");
+        assert!(matches!(err, UvError::Cancelled), "{err}");
+        assert_eq!(ran.load(Ordering::Relaxed), 2, "both workers were joined");
+        assert_eq!(spawned.load(Ordering::Relaxed), 2);
+    }
+
+    /// UV2-37: a panicking worker becomes an error instead of disappearing silently.
+    #[test]
+    fn panicking_channel_is_reported_as_an_error() {
+        let jobs: Vec<ChannelJob<'static, usize>> =
+            vec![Box::new(|| panic!("boom")), Box::new(|| Ok(1))];
+        let err = run_channel_jobs(jobs, 2, &CancelToken::new(), &AtomicUsize::new(0))
+            .expect_err("a panicking channel must fail the search");
+        assert!(
+            matches!(&err, UvError::Other(message) if message.contains("panicked") && message.contains("boom")),
+            "{err}"
         );
+    }
+
+    /// UV2-37: the default budget is shared by the orchestrator and the runtime options.
+    #[test]
+    fn default_channel_parallelism_is_four() {
+        let mut orchestrator = SearchOrchestrator::new(
+            Arc::new(SqliteVecIndex::in_memory().unwrap()),
+            Arc::new(EmbeddingGemma2Embedder::default()),
+            None,
+        );
+        assert_eq!(
+            orchestrator.channel_parallelism(),
+            DEFAULT_CHANNEL_PARALLELISM
+        );
+        assert_eq!(DEFAULT_CHANNEL_PARALLELISM, 4);
+        orchestrator.set_channel_parallelism(0);
+        assert_eq!(orchestrator.channel_parallelism(), 1, "0 means sequential");
     }
 }

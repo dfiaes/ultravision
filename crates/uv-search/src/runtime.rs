@@ -24,10 +24,13 @@ use uv_ml::{
     OrtModelManager, is_heavy_gpu_role, primary_model_id_for_role,
 };
 
-use crate::orchestrator::{QueryCacheOutcome, QueryCacheStats, SearchOrchestrator, SearchOutput};
+use crate::orchestrator::{
+    DEFAULT_CHANNEL_PARALLELISM, QueryCacheOutcome, QueryCacheStats, SearchOrchestrator,
+    SearchOutput,
+};
 
 /// Options for [`SearchRuntime::open`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SearchRuntimeOptions {
     /// Depth used by the orchestrator (also decides whether `Rerank` is required).
     pub mode: SearchMode,
@@ -39,6 +42,23 @@ pub struct SearchRuntimeOptions {
     /// Manager configuration; `None` uses [`ModelManagerConfig::default`] with the workspace
     /// `models/` directory resolved by [`OrtModelManager::from_default_models`].
     pub manager_config: Option<ModelManagerConfig>,
+    /// How many independent retrieval channels the orchestrator may run concurrently (UV2-37).
+    ///
+    /// Defaults to [`DEFAULT_CHANNEL_PARALLELISM`] (4), clamped per search to the number of enabled
+    /// channels. `1` is the fully sequential path. The result, fusion order, trace and telemetry
+    /// are identical for every value.
+    pub channel_parallelism: usize,
+}
+
+impl Default for SearchRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            mode: SearchMode::default(),
+            require_real: false,
+            manager_config: None,
+            channel_parallelism: DEFAULT_CHANNEL_PARALLELISM,
+        }
+    }
 }
 
 /// Model manager + index + embedder + orchestrator assembled once and reused by every caller.
@@ -72,18 +92,42 @@ impl SearchRuntime {
             config.load_policy = ModelLoadPolicy::StrictManifest;
         }
         let manager = Arc::new(OrtModelManager::from_default_models(config));
-        Self::from_manager(db_path, manager, options.mode, options.require_real)
+        Self::from_manager_with(
+            db_path,
+            manager,
+            options.mode,
+            options.require_real,
+            options.channel_parallelism,
+        )
     }
 
     /// Builds a runtime around an existing manager (already configured by the caller).
     ///
     /// Deep mode gets a real [`BgeReranker`] bound to the same manager, so `--mode deep` never
-    /// cross-scores in the deterministic space.
+    /// cross-scores in the deterministic space. Callers that need a non-default channel
+    /// concurrency budget use [`SearchRuntime::open`] with [`SearchRuntimeOptions`] or
+    /// [`SearchRuntime::set_channel_parallelism`] afterwards.
     pub fn from_manager(
         db_path: &Path,
         manager: Arc<OrtModelManager>,
         mode: SearchMode,
         require_real: bool,
+    ) -> Result<Self, UvError> {
+        Self::from_manager_with(
+            db_path,
+            manager,
+            mode,
+            require_real,
+            DEFAULT_CHANNEL_PARALLELISM,
+        )
+    }
+
+    fn from_manager_with(
+        db_path: &Path,
+        manager: Arc<OrtModelManager>,
+        mode: SearchMode,
+        require_real: bool,
+        channel_parallelism: usize,
     ) -> Result<Self, UvError> {
         if !db_path.is_file() {
             return Err(UvError::InvalidInput(format!(
@@ -92,7 +136,7 @@ impl SearchRuntime {
             )));
         }
         let index = Arc::new(SqliteVecIndex::open(db_path)?);
-        Self::build(index, manager, mode, require_real)
+        Self::build(index, manager, mode, require_real, channel_parallelism)
     }
 
     /// Builds a runtime from already constructed parts (used by the desktop app, which owns the
@@ -124,14 +168,16 @@ impl SearchRuntime {
         manager: Arc<OrtModelManager>,
         mode: SearchMode,
         require_real: bool,
+        channel_parallelism: usize,
     ) -> Result<Self, UvError> {
         let embedder = Arc::new(EmbeddingGemma2Embedder::new(Arc::clone(&manager)));
         let reranker: Option<Arc<dyn Reranker>> = match mode {
             SearchMode::Deep => Some(Arc::new(BgeReranker::new(Arc::clone(&manager)))),
             SearchMode::Fast => None,
         };
-        let orchestrator =
+        let mut orchestrator =
             SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), reranker);
+        orchestrator.set_channel_parallelism(channel_parallelism);
         let runtime = Self {
             manager,
             index,
@@ -169,6 +215,16 @@ impl SearchRuntime {
     /// Cumulative query result cache diagnostics (UV2-35).
     pub fn query_cache_stats(&self) -> QueryCacheStats {
         self.orchestrator.query_cache_stats()
+    }
+
+    /// Channel concurrency budget used by the orchestrator (UV2-37).
+    pub fn channel_parallelism(&self) -> usize {
+        self.orchestrator.channel_parallelism()
+    }
+
+    /// Changes the channel concurrency budget; `1` is sequential (UV2-37).
+    pub fn set_channel_parallelism(&mut self, parallelism: usize) {
+        self.orchestrator.set_channel_parallelism(parallelism);
     }
 
     /// Outcome of the most recent query cache lookup.
@@ -337,6 +393,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    /// UV2-37: the runtime options carry the default channel budget.
+    #[test]
+    fn runtime_options_default_to_the_shared_channel_parallelism() {
+        let options = SearchRuntimeOptions::default();
+        assert_eq!(options.channel_parallelism, DEFAULT_CHANNEL_PARALLELISM);
+        assert_eq!(options.channel_parallelism, 4);
     }
 
     #[test]

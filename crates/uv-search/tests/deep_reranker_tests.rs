@@ -78,6 +78,7 @@ fn real_deep_runtime_reranks_with_the_bge_onnx_session() {
                 load_policy: ModelLoadPolicy::StrictManifest,
                 ..ModelManagerConfig::default()
             }),
+            ..SearchRuntimeOptions::default()
         },
     )
     .expect("deep runtime must verify real text/vision/rerank roles");
