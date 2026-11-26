@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use uv_core::{
@@ -21,10 +22,10 @@ use uv_core::{
 };
 use uv_db::{
     AssetDuplicateRepo, AssetRecord, AssetRepo, AssetStatus, CapturedSrc, DbHandle, DerivativeKind,
-    DerivativeRepo, FrameReason, FrameRepo, JobRecord, NewAsset, NewDerivative, NewFace, NewFrame,
-    NewJob, NewOcrBlock, NewScene, NewTranscriptSegment, NewTranscriptWord, PersonFaceRepo,
-    SceneRepo, SearchRepo, StageStatusRecord, StageStatusRepo, TagAlbumRepo, VolumeRecord,
-    VolumeRepo, now_unix_ms,
+    DerivativeRepo, FrameReason, FrameRepo, IndexGenerationRepo, JobRecord, JobRepo, NewAsset,
+    NewDerivative, NewFace, NewFrame, NewJob, NewOcrBlock, NewScene, NewTranscriptSegment,
+    NewTranscriptWord, PersonFaceRepo, SceneRepo, SearchRepo, StageStatusRecord, StageStatusRepo,
+    TagAlbumRepo, VolumeRecord, VolumeRepo, now_unix_ms, with_savepoint,
 };
 use uv_index::SqliteVecIndex;
 use uv_media::{
@@ -226,6 +227,8 @@ pub struct IngestOrchestrator {
     db: DbHandle,
     vec_index: Arc<SqliteVecIndex>,
     config: IngestConfig,
+    /// Explicit building generation for vector writes; `None` writes to the published generation.
+    target_generation: Option<i64>,
     worker_id: String,
     probe: DefaultMediaProbe,
     thumb: DefaultThumbnailer,
@@ -245,6 +248,16 @@ pub struct IngestOrchestrator {
 }
 
 impl IngestOrchestrator {
+    /// Job kinds owned by a generation-scoped vector rebuild.
+    ///
+    /// Maintenance, OCR/ASR, captions, tags and face detection are deliberately absent: their
+    /// artifacts are shared across index generations and must not be touched by a vectors-only run.
+    pub const VECTOR_JOB_KINDS: [&'static str; 3] = [
+        job_kinds::EMBED_VISUAL,
+        job_kinds::EMBED_AUDIO,
+        job_kinds::EMBED_TEXT,
+    ];
+
     /// Creates an orchestrator backed by `db` and `vec_index` with a default model manager.
     pub fn new(db: DbHandle, vec_index: Arc<SqliteVecIndex>, config: IngestConfig) -> Self {
         let manager = Arc::new(uv_ml::OrtModelManager::from_default_models(
@@ -270,6 +283,7 @@ impl IngestOrchestrator {
             db,
             vec_index,
             config,
+            target_generation: None,
             worker_id: "uv-ingest-worker-1".to_owned(),
             probe: DefaultMediaProbe::new(),
             thumb: DefaultThumbnailer::new(),
@@ -287,6 +301,21 @@ impl IngestOrchestrator {
         }
     }
 
+    /// Selects an explicit building generation for every vector write made by this orchestrator.
+    ///
+    /// `None` preserves incremental ingest behavior: vectors are written to the currently published
+    /// generation. This method does not start, publish, or abandon a generation; the caller owns that
+    /// lifecycle.
+    pub fn with_target_generation(mut self, target_generation: Option<i64>) -> Self {
+        self.target_generation = target_generation;
+        self
+    }
+
+    /// Explicit vector-write generation, or `None` for the published-generation default.
+    pub fn target_generation(&self) -> Option<i64> {
+        self.target_generation
+    }
+
     pub fn db(&self) -> &DbHandle {
         &self.db
     }
@@ -297,6 +326,13 @@ impl IngestOrchestrator {
 
     pub fn config(&self) -> &IngestConfig {
         &self.config
+    }
+
+    /// Routes every ingest upsert through the same explicit generation selection.
+    fn upsert_vectors(&self, items: &[(&VectorItem, Option<&[f32]>)]) -> Result<(), UvError> {
+        self.vec_index
+            .upsert_with_full_blobs_in_generation(self.target_generation, items)?;
+        Ok(())
     }
 
     /// Requeues any `running` jobs whose worker lease expired prior to `now_unix_ms()`.
@@ -904,11 +940,65 @@ impl IngestOrchestrator {
         progress: Option<&dyn ProgressSink>,
         stats: &mut IngestStats,
     ) -> Result<(), UvError> {
+        self.drain_queue_internal(root, known_paths, None, cancel, progress, stats)
+    }
+
+    /// Drains only the selected vector jobs of `asset_ids` (UV2-104 vectors-only rebuild).
+    ///
+    /// Unlike [`Self::drain_queue_for_root`], this never leases library-wide maintenance or
+    /// non-vector stages, even when they are queued for the same assets. `job_kinds` must be a
+    /// non-empty subset of [`Self::VECTOR_JOB_KINDS`]; an empty asset selection is a successful
+    /// no-op. The caller is responsible for restarting orphaned leases with
+    /// [`Self::requeue_vector_artifacts`] before draining.
+    ///
+    /// A successful return proves that no `queued` or `running` job remains in the requested
+    /// asset/kind scope. Jobs outside that scope are neither executed nor required to be quiescent.
+    #[allow(clippy::too_many_arguments)] // API explícita intencional para o CLI vectors-only.
+    pub fn drain_vector_queue_for_assets(
+        &self,
+        root: &Path,
+        known_paths: &HashMap<AssetId, PathBuf>,
+        asset_ids: &[AssetId],
+        job_kinds: &[&str],
+        cancel: &CancelToken,
+        progress: Option<&dyn ProgressSink>,
+        stats: &mut IngestStats,
+    ) -> Result<(), UvError> {
+        let scope = DrainScope::for_vector_jobs(asset_ids, job_kinds)?;
+        self.drain_queue_internal(root, known_paths, Some(scope), cancel, progress, stats)
+    }
+
+    /// Validates that no `queued` or `running` vector job remains in the selected scope.
+    ///
+    /// `job_kinds` must be a subset of [`Self::VECTOR_JOB_KINDS`]. Terminal jobs (`done`, `failed`,
+    /// `skipped`, `cancelled`) and jobs outside `asset_ids` do not fail this postcondition.
+    pub fn verify_vector_scope_drained(
+        &self,
+        asset_ids: &[AssetId],
+        job_kinds: &[&str],
+    ) -> Result<(), UvError> {
+        let scope = DrainScope::for_vector_jobs(asset_ids, job_kinds)?;
+        self.ensure_vector_scope_drained(&scope)
+    }
+
+    fn drain_queue_internal(
+        &self,
+        root: &Path,
+        known_paths: &HashMap<AssetId, PathBuf>,
+        scope: Option<DrainScope>,
+        cancel: &CancelToken,
+        progress: Option<&dyn ProgressSink>,
+        stats: &mut IngestStats,
+    ) -> Result<(), UvError> {
         cancel.check()?;
         let window = self.config.inflight_window();
         let max_heavy = self.config.heavy_inflight_window();
+        let total_hint = scope
+            .as_ref()
+            .map_or_else(|| known_paths.len(), |scope| scope.asset_ids.len())
+            .max(1);
         let mut drain = DrainState {
-            total_hint: known_paths.len().max(1),
+            total_hint,
             ..DrainState::default()
         };
         let mut in_flight_assets: HashSet<AssetId> = HashSet::new();
@@ -921,7 +1011,7 @@ impl IngestOrchestrator {
         let work = JobWorkQueue::new();
         let (report_tx, report_rx) = mpsc::channel::<JobReport>();
 
-        std::thread::scope(|scope| {
+        std::thread::scope(|thread_scope| {
             for _ in 0..window {
                 let worker = DrainWorker {
                     orchestrator: self,
@@ -930,7 +1020,7 @@ impl IngestOrchestrator {
                     work: &work,
                     reports: report_tx.clone(),
                 };
-                scope.spawn(move || worker.run());
+                thread_scope.spawn(move || worker.run());
             }
             drop(report_tx);
 
@@ -949,6 +1039,7 @@ impl IngestOrchestrator {
                     match self.lease_scheduled_job(
                         root,
                         known_paths,
+                        scope.as_ref(),
                         &in_flight_assets,
                         allow_maintenance,
                         allow_heavy,
@@ -1017,6 +1108,9 @@ impl IngestOrchestrator {
         if drain.cancelled {
             return Err(UvError::Cancelled);
         }
+        if let Some(scope) = scope.as_ref() {
+            self.ensure_vector_scope_drained(scope)?;
+        }
         Ok(())
     }
 
@@ -1025,10 +1119,12 @@ impl IngestOrchestrator {
     /// Returns `Ok(None)` when no class has an eligible job: either the queue is empty or every
     /// remaining job belongs to an asset that is already in flight (the caller then waits for a
     /// completion instead of spinning).
+    #[allow(clippy::too_many_arguments)] // O escopo explícito preserva o scheduler existente.
     fn lease_scheduled_job(
         &self,
         root: &Path,
         known_paths: &HashMap<AssetId, PathBuf>,
+        scope: Option<&DrainScope>,
         in_flight_assets: &HashSet<AssetId>,
         allow_maintenance: bool,
         allow_heavy: bool,
@@ -1046,13 +1142,19 @@ impl IngestOrchestrator {
                 if class == StageClass::Heavy && !allow_heavy {
                     continue;
                 }
-                let now_ms = now_unix_ms();
-                let worker = self.worker_id.clone();
-                let lease_ms = self.config.lease_ms;
-                let excluded = excluded.clone();
-                let job = self.db.write_bulk(move |conn| {
-                    JobQueue::lease_next_in_class(conn, &worker, class, &excluded, now_ms, lease_ms)
-                })?;
+                let job = if let Some(scope) = scope {
+                    self.lease_next_vector_job_in_class(scope, class, &excluded)?
+                } else {
+                    let now_ms = now_unix_ms();
+                    let worker = self.worker_id.clone();
+                    let lease_ms = self.config.lease_ms;
+                    let excluded = excluded.clone();
+                    self.db.write_bulk(move |conn| {
+                        JobQueue::lease_next_in_class(
+                            conn, &worker, class, &excluded, now_ms, lease_ms,
+                        )
+                    })?
+                };
                 if let Some(job) = job {
                     leased = Some((class, job));
                     break;
@@ -1116,6 +1218,172 @@ impl IngestOrchestrator {
                 abs_path: Some(abs_path),
             }));
         }
+    }
+
+    /// Leases one vector job without consulting or blocking on non-vector stages.
+    ///
+    /// The regular scheduler postpones a video's visual embedding while scene/keyframe jobs are
+    /// active. A vectors-only rebuild deliberately consumes the already published frames/scenes,
+    /// so those excluded jobs must not become dependencies of this scoped drain.
+    fn lease_next_vector_job_in_class(
+        &self,
+        scope: &DrainScope,
+        class: StageClass,
+        excluded_assets: &[AssetId],
+    ) -> Result<Option<JobRecord>, UvError> {
+        let kinds: Vec<String> = scope
+            .job_kinds
+            .iter()
+            .filter(|kind| StageClass::of(kind.as_str()) == class)
+            .cloned()
+            .collect();
+        if kinds.is_empty() || scope.asset_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let now_ms = now_unix_ms();
+        let worker = self.worker_id.clone();
+        let lease_ms = self.config.lease_ms;
+        let asset_ids = scope.asset_ids.clone();
+        let excluded = excluded_assets.to_vec();
+        self.db.write_bulk(move |conn| {
+            with_savepoint(conn, "vector_job_lease", || {
+                // Chunk the asset filter to stay below SQLite's host-parameter limit on large
+                // libraries. Each chunk contributes its best row; the comparison below preserves
+                // one global stage/priority/id ordering across chunks.
+                let mut best: Option<(i32, i64, i64)> = None;
+                for asset_chunk in asset_ids.chunks(400) {
+                    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+                    let kind_placeholders = kinds
+                        .iter()
+                        .map(|kind| {
+                            args.push(rusqlite::types::Value::Text((*kind).to_owned()));
+                            format!("?{}", args.len())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let asset_placeholders = asset_chunk
+                        .iter()
+                        .map(|asset_id| {
+                            args.push(rusqlite::types::Value::Integer(*asset_id));
+                            format!("?{}", args.len())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let excluded_filter = if excluded.is_empty() {
+                        String::new()
+                    } else {
+                        let placeholders = excluded
+                            .iter()
+                            .map(|asset_id| {
+                                args.push(rusqlite::types::Value::Integer(*asset_id));
+                                format!("?{}", args.len())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("AND asset_id NOT IN ({placeholders})")
+                    };
+                    let sql = format!(
+                        "SELECT id,
+                                CASE kind
+                                  WHEN '{EMBED_VISUAL}' THEN 0
+                                  WHEN '{EMBED_AUDIO}' THEN 1
+                                  WHEN '{EMBED_TEXT}' THEN 2
+                                  ELSE 3
+                                END AS kind_rank,
+                                priority
+                         FROM jobs
+                         WHERE state = 'queued'
+                           AND kind IN ({kind_placeholders})
+                           AND asset_id IN ({asset_placeholders})
+                           {excluded_filter}
+                         ORDER BY kind_rank ASC, priority ASC, id ASC
+                         LIMIT 1",
+                        EMBED_VISUAL = job_kinds::EMBED_VISUAL,
+                        EMBED_AUDIO = job_kinds::EMBED_AUDIO,
+                        EMBED_TEXT = job_kinds::EMBED_TEXT,
+                    );
+                    let row: Option<(i64, i32, i64)> = conn
+                        .query_row(&sql, rusqlite::params_from_iter(args), |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
+                        .optional()
+                        .map_err(|e| UvError::Database(e.to_string()))?;
+                    let Some((job_id, kind_rank, priority)) = row else {
+                        continue;
+                    };
+                    let candidate = (kind_rank, priority, job_id);
+                    if best.is_none_or(|current| candidate < current) {
+                        best = Some(candidate);
+                    }
+                }
+
+                let Some((_, _, job_id)) = best else {
+                    return Ok(None);
+                };
+                let updated = conn
+                    .execute(
+                        "UPDATE jobs
+                         SET state = 'running', worker = ?2, lease_until = ?3,
+                             started_at = COALESCE(started_at, ?4)
+                         WHERE id = ?1 AND state = 'queued'",
+                        rusqlite::params![job_id, worker, now_ms + lease_ms, now_ms],
+                    )
+                    .map_err(|e| UvError::Database(e.to_string()))?;
+                if updated == 0 {
+                    return Ok(None);
+                }
+                JobRepo::get(conn, job_id)
+            })
+        })
+    }
+
+    /// Verifies the postcondition of a successful vectors-only drain.
+    fn ensure_vector_scope_drained(&self, scope: &DrainScope) -> Result<(), UvError> {
+        if scope.asset_ids.is_empty() || scope.job_kinds.is_empty() {
+            return Ok(());
+        }
+        let conn = self.db.read_conn()?;
+        let mut remaining = 0_i64;
+        for asset_chunk in scope.asset_ids.chunks(400) {
+            let mut args: Vec<rusqlite::types::Value> = scope
+                .job_kinds
+                .iter()
+                .cloned()
+                .map(rusqlite::types::Value::Text)
+                .collect();
+            let kind_placeholders = (1..=scope.job_kinds.len())
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let asset_placeholders = asset_chunk
+                .iter()
+                .map(|asset_id| {
+                    args.push(rusqlite::types::Value::Integer(*asset_id));
+                    format!("?{}", args.len())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let count: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM jobs
+                         WHERE state IN ('queued', 'running')
+                           AND kind IN ({kind_placeholders})
+                           AND asset_id IN ({asset_placeholders})"
+                    ),
+                    rusqlite::params_from_iter(args),
+                    |row| row.get(0),
+                )
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            remaining += count;
+        }
+        if remaining != 0 {
+            return Err(UvError::Database(format!(
+                "vector drain left {remaining} queued/running job(s) in the selected asset/kind scope"
+            )));
+        }
+        Ok(())
     }
 
     /// Executes one leased asset job and persists its final state (F4.1).
@@ -1536,13 +1804,123 @@ impl IngestOrchestrator {
         )
     }
 
+    /// Requeues only visual/audio/text embedding jobs for an explicit target generation.
+    ///
+    /// Unlike [`Self::requeue_asset_artifacts`], this never invalidates the asset's non-vector
+    /// artifacts: OCR, transcripts, faces, scenes, frames, and derivatives are left untouched. Only
+    /// the vector spaces owned by the selected embedding jobs are cleared, and only in
+    /// `target_generation`; published-generation vectors remain available to search.
+    ///
+    /// Embedding job rows are reset in place and missing ones are enqueued with the same
+    /// `(kind, input_key)` identity, so repeated requeue/drain cycles do not duplicate jobs or
+    /// generation vectors. `running`/leased embedding rows are restarted too, which recovers an
+    /// interrupted vectors-only rebuild without touching another asset or a non-vector job. The
+    /// caller owns draining the queue and the generation lifecycle.
+    pub fn requeue_vector_artifacts(&self, asset: &AssetRecord) -> Result<usize, UvError> {
+        let Some(generation) = self.target_generation else {
+            return Err(UvError::InvalidInput(
+                "embedding requeue requires an explicit target generation".to_owned(),
+            ));
+        };
+        self.vec_index
+            .with_conn(|conn| IndexGenerationRepo::ensure_building(conn, generation))?;
+
+        let stages: Vec<(&'static str, i32)> = stage_kinds(asset.kind, self.config.profile)
+            .iter()
+            .copied()
+            .filter(|(kind, _)| {
+                matches!(
+                    *kind,
+                    job_kinds::EMBED_VISUAL | job_kinds::EMBED_AUDIO | job_kinds::EMBED_TEXT
+                )
+            })
+            .collect();
+        for (kind, _) in &stages {
+            let space = match *kind {
+                job_kinds::EMBED_VISUAL => Space::Visual,
+                job_kinds::EMBED_AUDIO => Space::Audio,
+                job_kinds::EMBED_TEXT => Space::Text,
+                _ => continue,
+            };
+            self.delete_vectors_in_target_generation(asset.id, Some(space))?;
+        }
+
+        let asset_id = asset.id;
+        let job_kinds: Vec<&'static str> = stages.iter().map(|(kind, _)| *kind).collect();
+        self.db.write_bulk(move |conn| {
+            for kind in &job_kinds {
+                conn.execute(
+                    "UPDATE jobs
+                     SET state = 'queued', attempts = 0, worker = NULL, lease_until = NULL,
+                         error = NULL, result_json = NULL, started_at = NULL, finished_at = NULL
+                     WHERE asset_id = ?1 AND kind = ?2
+                       AND state IN ('queued', 'running', 'done', 'failed', 'skipped', 'cancelled')",
+                    rusqlite::params![asset_id, *kind],
+                )
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            }
+            Ok(())
+        })?;
+
+        let content_hash = asset.content_hash.clone().unwrap_or_default();
+        self.enqueue_stage_kinds_for_asset(
+            asset.id,
+            &asset.volume_id,
+            &content_hash,
+            &stages,
+            StagePriority::REINDEX,
+        )
+    }
+
+    /// Requeues/recover only vector jobs for the selected asset ids.
+    ///
+    /// This is the batch form of [`Self::requeue_vector_artifacts`] for CLI-style rebuilds: asset
+    /// metadata is loaded from the database, duplicate ids are ignored, and `running`/leased vector
+    /// jobs are restarted in place. Non-vector jobs and every unselected asset remain untouched.
+    /// Returns the number of selected vector stages queued across all assets.
+    pub fn requeue_vector_artifacts_for_assets(
+        &self,
+        asset_ids: &[AssetId],
+    ) -> Result<usize, UvError> {
+        let Some(generation) = self.target_generation else {
+            return Err(UvError::InvalidInput(
+                "embedding requeue requires an explicit target generation".to_owned(),
+            ));
+        };
+        self.vec_index
+            .with_conn(|conn| IndexGenerationRepo::ensure_building(conn, generation))?;
+
+        let mut ids = asset_ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut assets = Vec::with_capacity(ids.len());
+        {
+            let conn = self.db.read_conn()?;
+            for id in ids {
+                let asset = AssetRepo::get_by_id(&conn, id)?.ok_or_else(|| {
+                    UvError::InvalidInput(format!("vector requeue asset {id} not found"))
+                })?;
+                assets.push(asset);
+            }
+        }
+        let mut queued = 0_usize;
+        for asset in &assets {
+            queued += self.requeue_vector_artifacts(asset)?;
+        }
+        Ok(queued)
+    }
+
     /// F3.10: runs one batch quality reindex over `assets`.
     ///
     /// Each asset is invalidated and re-queued independently, so one broken file never aborts the
     /// batch. The queue is then drained once for the whole selection, with per-job failures
     /// collected in the report. Faces the user pinned (`locked_person`) are snapshotted before
     /// their rows are dropped and re-attached afterwards by bbox, so "rostos fixados" survive a
-    /// reindex even when the detector misses the face on the new pass.
+    /// full reindex even when the detector misses the face on the new pass.
+    ///
+    /// With an explicit [`Self::target_generation`], this is instead a vectors-only rebuild:
+    /// shared OCR/transcript/faces/scenes/FTS artifacts are preserved, pinned faces are not
+    /// snapshotted or restored, and post-reindex library organization is not run.
     pub fn reindex_assets(
         &self,
         assets: &[AssetRecord],
@@ -1556,6 +1934,7 @@ impl IngestOrchestrator {
             ..ReindexBatchStats::default()
         };
         let total = assets.len() as u64;
+        let vectors_only = self.target_generation.is_some();
         let mut path_map: HashMap<AssetId, PathBuf> = HashMap::new();
         let mut locked_faces: HashMap<AssetId, Vec<LockedFaceSnapshot>> = HashMap::new();
         let mut requeued: Vec<AssetRecord> = Vec::new();
@@ -1581,16 +1960,23 @@ impl IngestOrchestrator {
                 stats.assets_skipped += 1;
                 continue;
             }
-            match self.snapshot_locked_faces(asset.id) {
-                Ok(faces) if !faces.is_empty() => {
-                    locked_faces.insert(asset.id, faces);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, asset = asset.id, "failed to snapshot pinned faces");
+            if !vectors_only {
+                match self.snapshot_locked_faces(asset.id) {
+                    Ok(faces) if !faces.is_empty() => {
+                        locked_faces.insert(asset.id, faces);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, asset = asset.id, "failed to snapshot pinned faces");
+                    }
                 }
             }
-            match self.requeue_asset_artifacts(asset) {
+            let requeue = if vectors_only {
+                self.requeue_vector_artifacts(asset)
+            } else {
+                self.requeue_asset_artifacts(asset)
+            };
+            match requeue {
                 Ok(_) => {
                     path_map.insert(asset.id, abs_path);
                     requeued.push(asset.clone());
@@ -1607,8 +1993,21 @@ impl IngestOrchestrator {
 
         if !stats.cancelled && !path_map.is_empty() {
             let mut ingest = IngestStats::default();
-            match self.drain_queue_for_root(Path::new(""), &path_map, cancel, progress, &mut ingest)
-            {
+            let asset_ids: Vec<AssetId> = path_map.keys().copied().collect();
+            let drain_result = if vectors_only {
+                self.drain_vector_queue_for_assets(
+                    Path::new(""),
+                    &path_map,
+                    &asset_ids,
+                    &Self::VECTOR_JOB_KINDS,
+                    cancel,
+                    progress,
+                    &mut ingest,
+                )
+            } else {
+                self.drain_queue_for_root(Path::new(""), &path_map, cancel, progress, &mut ingest)
+            };
+            match drain_result {
                 Ok(()) => {}
                 Err(UvError::Cancelled) => stats.cancelled = true,
                 Err(err) => {
@@ -1630,7 +2029,7 @@ impl IngestOrchestrator {
                 .count();
         }
 
-        if !stats.cancelled {
+        if !stats.cancelled && !vectors_only {
             for (asset_id, faces) in &locked_faces {
                 if let Err(err) = self.restore_locked_faces(*asset_id, faces) {
                     tracing::warn!(error = %err, asset = asset_id, "failed to restore pinned faces");
@@ -1859,7 +2258,7 @@ impl IngestOrchestrator {
                         ts_ms: None,
                     };
                     let refs: Vec<(&VectorItem, Option<&[f32]>)> = vec![(&item, None)];
-                    self.vec_index.upsert_with_full_blobs(&refs)?;
+                    self.upsert_vectors(&refs)?;
                 }
                 self.db
                     .write_bulk(move |conn| AssetRepo::refresh_fts(conn, asset_id))?;
@@ -2887,7 +3286,7 @@ impl IngestOrchestrator {
         }
         let refs: Vec<(&uv_core::VectorItem, Option<&[f32]>)> =
             items.iter().map(|i| (i, None)).collect();
-        self.vec_index.upsert_with_full_blobs(&refs)?;
+        self.upsert_vectors(&refs)?;
         Ok(face_ids.len())
     }
 
@@ -2978,12 +3377,88 @@ impl IngestOrchestrator {
             .map(|_| ())
     }
 
+    /// Deletes only this orchestrator's target-generation vectors for an asset, optionally in one
+    /// space. Published-generation rows stay untouched while a building generation is filled.
+    fn delete_vectors_in_target_generation(
+        &self,
+        asset_id: AssetId,
+        space: Option<Space>,
+    ) -> Result<(), UvError> {
+        let Some(generation) = self.target_generation else {
+            return Err(UvError::InvalidInput(
+                "target generation is required for generation-scoped deletion".to_owned(),
+            ));
+        };
+        self.vec_index.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            // Validate before the first delete: a published/retired target must never be mutated.
+            IndexGenerationRepo::ensure_building(&tx, generation)?;
+
+            let mut filter = String::from("asset_id = ?1");
+            let mut params = vec![rusqlite::types::Value::Integer(asset_id)];
+            if let Some(space) = space {
+                params.push(rusqlite::types::Value::Text(space.as_str().to_owned()));
+                filter.push_str(&format!(" AND space = ?{}", params.len()));
+            }
+            params.push(rusqlite::types::Value::Integer(generation));
+            filter.push_str(&format!(" AND generation = ?{}", params.len()));
+
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT space, vec_rowid FROM vec_map WHERE {filter}"
+                ))
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            let rows: Vec<(String, i64)> = stmt
+                .query_map(rusqlite::params_from_iter(params.iter().cloned()), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .map_err(|e| UvError::Database(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            drop(stmt);
+
+            for (space_key, rowid) in rows {
+                let table = match space_key.as_str() {
+                    "visual" => "vec_visual",
+                    "audio" => "vec_audio",
+                    "text" => "vec_text",
+                    "face" => "vec_face",
+                    _ => continue,
+                };
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE rowid = ?1"),
+                    rusqlite::params![rowid],
+                )
+                .map_err(|e| UvError::Database(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM vec_full_blobs WHERE space = ?1 AND vec_rowid = ?2",
+                    rusqlite::params![space_key, rowid],
+                )
+                .map_err(|e| UvError::Database(e.to_string()))?;
+            }
+            tx.execute(
+                &format!("DELETE FROM vec_map WHERE {filter}"),
+                rusqlite::params_from_iter(params),
+            )
+            .map_err(|e| UvError::Database(e.to_string()))?;
+            tx.commit().map_err(|e| UvError::Database(e.to_string()))?;
+            Ok(())
+        })
+    }
+
     /// Deletes the vectors of one space for `asset_id` before a stage rewrites them (F4.7).
     ///
     /// A job re-executed after a crash must not append a second copy of its vectors: each
     /// embedding stage owns its space for the asset, so clearing that space first makes the stage
     /// idempotent. The matrix cache is invalidated by the following upsert.
     fn clear_space_vectors(&self, asset_id: AssetId, space: Space) -> Result<(), UvError> {
+        if self.target_generation.is_some() {
+            return self.delete_vectors_in_target_generation(asset_id, Some(space));
+        }
         let table = match space {
             Space::Visual => "vec_visual",
             Space::Audio => "vec_audio",
@@ -3044,8 +3519,7 @@ impl IngestOrchestrator {
                     None,
                     None,
                 )?;
-                self.vec_index
-                    .upsert_with_full_blobs(&[(&item, Some(&full))])?;
+                self.upsert_vectors(&[(&item, Some(&full))])?;
                 stats.embeddings_computed += 1;
                 Ok(JobOutcome::Done)
             }
@@ -3071,8 +3545,7 @@ impl IngestOrchestrator {
                             None,
                             Some(0),
                         )?;
-                        self.vec_index
-                            .upsert_with_full_blobs(&[(&item, Some(&full))])?;
+                        self.upsert_vectors(&[(&item, Some(&full))])?;
                         stats.embeddings_computed += 1;
                     }
                     return Ok(JobOutcome::Done);
@@ -3132,7 +3605,7 @@ impl IngestOrchestrator {
                 }
                 let refs: Vec<(&uv_core::VectorItem, Option<&[f32]>)> =
                     owned.iter().map(|(i, f)| (i, Some(f.as_slice()))).collect();
-                self.vec_index.upsert_with_full_blobs(&refs)?;
+                self.upsert_vectors(&refs)?;
                 stats.embeddings_computed += owned.len();
                 Ok(JobOutcome::Done)
             }
@@ -3168,8 +3641,7 @@ impl IngestOrchestrator {
             None,
             Some(0),
         )?;
-        self.vec_index
-            .upsert_with_full_blobs(&[(&item, Some(&full))])?;
+        self.upsert_vectors(&[(&item, Some(&full))])?;
         stats.embeddings_computed += 1;
         Ok(JobOutcome::Done)
     }
@@ -3224,8 +3696,7 @@ impl IngestOrchestrator {
             None,
             None,
         )?;
-        self.vec_index
-            .upsert_with_full_blobs(&[(&item, Some(&full))])?;
+        self.upsert_vectors(&[(&item, Some(&full))])?;
         stats.embeddings_computed += 1;
         Ok(JobOutcome::Done)
     }
@@ -3529,9 +4000,24 @@ impl IngestOrchestrator {
         content_hash: &[u8],
         priority: StagePriority,
     ) -> Result<usize, UvError> {
-        let now_ms = now_unix_ms();
-        let stages = stage_kinds(kind, self.config.profile);
+        self.enqueue_stage_kinds_for_asset(
+            asset_id,
+            volume_id,
+            content_hash,
+            stage_kinds(kind, self.config.profile),
+            priority,
+        )
+    }
 
+    fn enqueue_stage_kinds_for_asset(
+        &self,
+        asset_id: AssetId,
+        volume_id: &str,
+        content_hash: &[u8],
+        stages: &[(&'static str, i32)],
+        priority: StagePriority,
+    ) -> Result<usize, UvError> {
+        let now_ms = now_unix_ms();
         let chash_owned = content_hash.to_vec();
         let vol_owned = volume_id.to_owned();
         let model_tag = self.config.model_version_tag.clone();
@@ -3685,7 +4171,11 @@ impl IngestOrchestrator {
 
     fn invalidate_asset_artifacts(&self, asset_id: AssetId) -> Result<(), UvError> {
         let now_ms = now_unix_ms();
-        self.vec_index.delete_asset(asset_id)?;
+        if self.target_generation.is_some() {
+            self.delete_vectors_in_target_generation(asset_id, None)?;
+        } else {
+            self.vec_index.delete_asset(asset_id)?;
+        }
         self.db.write_bulk(move |conn| {
             conn.execute(
                 "DELETE FROM transcript_fts WHERE rowid IN (SELECT id FROM transcript_segments WHERE asset_id = ?1)",
@@ -3852,6 +4342,39 @@ impl IngestOrchestrator {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| UvError::Database(e.to_string()))?;
         Ok(rows)
+    }
+}
+
+/// Explicit asset/kind boundary of a vectors-only drain.
+struct DrainScope {
+    asset_ids: Vec<AssetId>,
+    job_kinds: Vec<String>,
+}
+
+impl DrainScope {
+    fn for_vector_jobs(asset_ids: &[AssetId], job_kinds: &[&str]) -> Result<Self, UvError> {
+        if job_kinds.is_empty() {
+            return Err(UvError::InvalidInput(
+                "vector drain requires at least one vector job kind".to_owned(),
+            ));
+        }
+        for kind in job_kinds {
+            if !IngestOrchestrator::VECTOR_JOB_KINDS.contains(kind) {
+                return Err(UvError::InvalidInput(format!(
+                    "job kind {kind} is not allowed in a vector-only drain"
+                )));
+            }
+        }
+        let mut asset_ids = asset_ids.to_vec();
+        asset_ids.sort_unstable();
+        asset_ids.dedup();
+        let mut job_kinds: Vec<String> = job_kinds.iter().map(|kind| (*kind).to_owned()).collect();
+        job_kinds.sort_unstable();
+        job_kinds.dedup();
+        Ok(Self {
+            asset_ids,
+            job_kinds,
+        })
     }
 }
 

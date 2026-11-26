@@ -11,6 +11,7 @@ pub mod fixtures;
 pub mod import_json;
 pub mod library_ops;
 pub mod metrics;
+pub mod reindex;
 pub mod report;
 
 pub use ablate::{
@@ -67,6 +68,7 @@ pub use library_ops::{
 pub use metrics::{
     EvalSummary, LatencySummary, QueryEvalResult, RankingMetrics, score_query_ranking,
 };
+pub use reindex::{IndexReindexArgs, IndexReindexOut, IndexReindexStatsOut, run_index_reindex};
 pub use report::{
     BuildEnvInfo, M0BenchmarkSuiteReport, render_eval_markdown, render_suite_markdown,
     write_json_pretty,

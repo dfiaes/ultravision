@@ -48,6 +48,7 @@ use crate::library_ops::{
     run_index_generation_abandon, run_index_generation_list, run_index_generation_publish,
 };
 use crate::metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
+use crate::reindex::run_index_reindex;
 use crate::report::{
     BuildEnvInfo, M0BenchmarkSuiteReport, render_eval_markdown, render_suite_markdown,
     write_json_pretty,
@@ -306,6 +307,22 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                 match action {
                     IndexAction::Generation(generation) => {
                         run_index_generation_cli(generation)?;
+                    }
+                    IndexAction::Reindex(reindex_args) => {
+                        let out = run_index_reindex(&reindex_args)?;
+                        if reindex_args.json {
+                            print_json_pretty(&out)?;
+                        } else {
+                            println!(
+                                "index reindex vectors-only: generation {} -> {} (resumed={}, vectors={}, embeddings={}, elapsed={}ms)",
+                                out.previous_generation,
+                                out.published_generation,
+                                out.resumed,
+                                out.target_vector_count,
+                                out.stats.embeddings_computed,
+                                out.elapsed_ms
+                            );
+                        }
                     }
                 }
             } else {

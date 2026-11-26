@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::reindex::IndexReindexArgs;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "uv-cli",
@@ -150,6 +152,15 @@ pub enum CliProfile {
     Full,
 }
 
+impl CliProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::M0 => "m0",
+            Self::Full => "full",
+        }
+    }
+}
+
 /// Ingest profile used to rebuild the throwaway library of `eval run`/`eval calibrate`.
 ///
 /// The product ships with [`Self::Full`], so evaluation defaults to it; [`Self::M0`] stays as an
@@ -191,6 +202,8 @@ pub struct IndexArgs {
 pub enum IndexAction {
     /// Inspect, publish or abandon index generations (UV2-104).
     Generation(IndexGenerationArgs),
+    /// Re-embed vectors into a new generation; currently supports `--vectors-only`.
+    Reindex(IndexReindexArgs),
 }
 
 #[derive(Debug, Args)]
@@ -801,6 +814,51 @@ mod tests {
             } => args,
             other => panic!("expected `eval audit`, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn index_reindex_parses_vectors_only_and_resume() {
+        let cli = parse(&[
+            "index",
+            "reindex",
+            "--library",
+            "lib",
+            "--root",
+            "media",
+            "--vectors-only",
+            "--resume",
+        ])
+        .expect("parse index reindex");
+        match cli.command {
+            Command::Index {
+                action: Some(IndexAction::Reindex(args)),
+                ..
+            } => {
+                assert_eq!(args.library, PathBuf::from("lib"));
+                assert!(args.vectors_only);
+                assert!(args.resume);
+                assert!(!args.require_real);
+                assert!(!args.allow_deterministic);
+            }
+            other => panic!("expected `index reindex`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn index_reindex_rejects_real_and_deterministic_flags_together() {
+        let error = parse(&[
+            "index",
+            "reindex",
+            "--library",
+            "lib",
+            "--root",
+            "media",
+            "--vectors-only",
+            "--require-real",
+            "--allow-deterministic",
+        ])
+        .expect_err("model provenance flags must conflict");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
