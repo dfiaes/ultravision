@@ -44,6 +44,7 @@ hex = "0.4"
 blake3 = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+usearch = "2.26.6"
 half = "2"
 image = "0.25"
 fast_image_resize = "5"

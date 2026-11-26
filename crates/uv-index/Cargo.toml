@@ -10,5 +10,6 @@ half.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 tracing.workspace = true
+usearch.workspace = true
 uv-core.workspace = true
 uv-db.workspace = true
