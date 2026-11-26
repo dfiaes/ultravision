@@ -335,6 +335,11 @@ fn space_dry_run_does_not_touch_media_bytes_or_mtime() {
     assert!(report_path.is_file(), "dry-run must write only the report");
     assert!(!journal_path.exists(), "dry-run must not create a journal");
     assert_eq!(media_entries(&fixture.media), 2);
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(written["mode"], "dry_run");
+    assert_eq!(written["items"][0]["status"], "planned");
+    assert_eq!(written["report"]["groups"][0]["extra_copies"], 1);
 
     for (path, (bytes, mtime)) in [
         (&fixture.canonical, &before[0]),

@@ -2507,7 +2507,18 @@ fn build_space_report(db_path: &Path, library: &Path) -> Result<SpaceReportOut, 
 
     // Reuse the canonical duplicate detector (uv-index) and keep only exact-hash groups: a
     // hardlink is only safe when both paths have the same bytes, never for a near-duplicate.
-    let duplicate_groups = find_duplicates(&conn, &DuplicateOptions::default())?;
+    // A library without any repeated hash skips the detector entirely (its near-duplicate pass is
+    // quadratic and cannot produce an exact group).
+    let mut seen_hashes = HashSet::new();
+    let has_exact_candidates = rows
+        .iter()
+        .filter_map(|row| row.content_hash)
+        .any(|hash| !seen_hashes.insert(hash));
+    let duplicate_groups = if has_exact_candidates {
+        find_duplicates(&conn, &DuplicateOptions::default())?
+    } else {
+        Vec::new()
+    };
     let mut groups = Vec::new();
     let mut risks = Vec::new();
 
