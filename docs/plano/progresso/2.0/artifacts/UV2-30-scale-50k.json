@@ -1,0 +1,386 @@
+{
+  "schema_version": 2,
+  "run_id": "uv-scale-1795689232925-62508-0",
+  "started_at_unix_ms": 1795689232925,
+  "finished_at_unix_ms": 1795689265441,
+  "benchmark_kind": "synthetic_controlled_scale",
+  "dataset_source": "synthetic_controlled_int8",
+  "query_source": "synthetic_exact",
+  "measurement_scope": "engineering_scale_only",
+  "real_media": false,
+  "semantic_quality_measured": false,
+  "search_path": "unfiltered=SqliteVecIndex::knn_matrix;filtered=SqliteVecIndex::knn",
+  "git": {
+    "commit": "0662aa487f20597ac7910fbe5649026797ba0c24",
+    "dirty": false,
+    "git_available": true
+  },
+  "hardware": {
+    "os": "windows",
+    "arch": "x86_64",
+    "build_profile": "release",
+    "logical_cpus": 16,
+    "cpu": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+    "nvidia_gpu_present": true,
+    "gpu_name": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "gpu_capacity_mb": 6144,
+    "gpu_driver_version": "621.40",
+    "gpu_detail": "NVIDIA GeForce RTX 3060 Laptop GPU (6144 MiB, driver 621.40)"
+  },
+  "config": {
+    "assets": 50000,
+    "initial_assets": 49000,
+    "concurrent_assets": 1000,
+    "dim": 256,
+    "queries": 20,
+    "repeat": 5,
+    "warmup": 2,
+    "measured_repeat": 3,
+    "seed": 42,
+    "k": 10,
+    "selectivity_percent": [
+      0.0,
+      0.1,
+      1.0,
+      10.0
+    ]
+  },
+  "manifest": {
+    "db_bytes": 39378944,
+    "wal_bytes": 0,
+    "total_db_bytes": 39378944,
+    "journal_mode": "wal",
+    "schema_version": 10,
+    "integrity_ok": true,
+    "foreign_keys_ok": true,
+    "asset_count": 50000,
+    "total_vectors": 50000,
+    "vector_payload_bytes": 12800000,
+    "vectors_by_space": {
+      "audio": 0,
+      "face": 0,
+      "text": 0,
+      "visual": 50000
+    },
+    "vectors_by_space_model_dim": [
+      {
+        "space": "visual",
+        "model_id": "bench.synthetic.visual@1.0@int8",
+        "dim": 256,
+        "dtype": "int8",
+        "vector_count": 50000,
+        "payload_bytes": 12800000
+      }
+    ],
+    "model_id": "bench.synthetic.visual@1.0@int8",
+    "dtype": "int8",
+    "corpus_sha256": "53d7fcd8701b561e0f606147d368131761d1fb0050c78dd62c43b497cb5d517e",
+    "queries_sha256": "378512b021e7516edb190cbe20c19d49d7a0859807db31cb032c7a2c162b0487",
+    "hash_algorithm": "sha256",
+    "query_source_asset_ids": [
+      2450,
+      4900,
+      7350,
+      9800,
+      12250,
+      14700,
+      17150,
+      19600,
+      22050,
+      24500,
+      26950,
+      29400,
+      31850,
+      34300,
+      36750,
+      39200,
+      41650,
+      44100,
+      46550,
+      49000
+    ],
+    "cold_matrix_cache_loads": 1,
+    "warm_matrix_cache_loads": 1,
+    "concurrent_matrix_cache_loads": 60,
+    "cold_definition": "fresh_read_connection_per_scenario_os_cache_not_purged",
+    "warm_definition": "same_read_connection_after_discarded_warmup_passes",
+    "concurrent_definition": "writer_batch_and_knn_released_together_by_barrier_matrix_invalidated_after_each_batch"
+  },
+  "timings": {
+    "generation_ms": 1318.7972000000002,
+    "query_generation_ms": 0.028900000000000002,
+    "cold_search_ms": 1821.6062,
+    "warm_matrix_load_ms": 131.5229,
+    "warm_search_ms": 8394.9184,
+    "concurrent_search_ms": 19883.3674,
+    "concurrent_ingest_write_ms": 471.2013,
+    "db_verification_ms": 292.1298,
+    "total_ms": 32516.120000000003
+  },
+  "cold": {
+    "0.1%": {
+      "search_path": "SqliteVecIndex::knn/filtered_sqlite_row_scan_exact_cosine",
+      "index_open_ms": 1.5330000000000001,
+      "matrix_load_ms": 0.00009999999999999999,
+      "matrix_resident_bytes": 0,
+      "matrix_cache_loads": 0,
+      "first_query_ms_including_open": 19.0383,
+      "candidate_count": 49,
+      "actual_selectivity_percent": 0.1,
+      "latency": {
+        "count": 20,
+        "min_ms": 14.0007,
+        "p50_ms": 14.574200000000001,
+        "p95_ms": 15.351,
+        "p99_ms": 17.5052,
+        "max_ms": 17.5052,
+        "mean_ms": 14.702335000000001
+      }
+    },
+    "1%": {
+      "search_path": "SqliteVecIndex::knn/filtered_sqlite_row_scan_exact_cosine",
+      "index_open_ms": 1.4269,
+      "matrix_load_ms": 0.0,
+      "matrix_resident_bytes": 0,
+      "matrix_cache_loads": 0,
+      "first_query_ms_including_open": 17.3752,
+      "candidate_count": 490,
+      "actual_selectivity_percent": 1.0,
+      "latency": {
+        "count": 20,
+        "min_ms": 14.7414,
+        "p50_ms": 15.909800000000002,
+        "p95_ms": 23.3512,
+        "p99_ms": 23.7668,
+        "max_ms": 23.7668,
+        "mean_ms": 17.17112
+      }
+    },
+    "10%": {
+      "search_path": "SqliteVecIndex::knn/filtered_sqlite_row_scan_exact_cosine",
+      "index_open_ms": 1.8034,
+      "matrix_load_ms": 0.00009999999999999999,
+      "matrix_resident_bytes": 0,
+      "matrix_cache_loads": 0,
+      "first_query_ms_including_open": 33.627,
+      "candidate_count": 4900,
+      "actual_selectivity_percent": 10.0,
+      "latency": {
+        "count": 20,
+        "min_ms": 18.5431,
+        "p50_ms": 23.0518,
+        "p95_ms": 31.8235,
+        "p99_ms": 31.973000000000003,
+        "max_ms": 31.973000000000003,
+        "mean_ms": 24.612685000000003
+      }
+    },
+    "all": {
+      "search_path": "SqliteVecIndex::knn_matrix/resident_fp16_matrix_exact_cosine",
+      "index_open_ms": 1.803,
+      "matrix_load_ms": 138.8436,
+      "matrix_resident_bytes": 26068175,
+      "matrix_cache_loads": 1,
+      "first_query_ms_including_open": 162.7126,
+      "candidate_count": 49000,
+      "actual_selectivity_percent": 100.0,
+      "latency": {
+        "count": 20,
+        "min_ms": 20.317700000000002,
+        "p50_ms": 22.0701,
+        "p95_ms": 32.7611,
+        "p99_ms": 33.5146,
+        "max_ms": 33.5146,
+        "mean_ms": 23.77124
+      }
+    }
+  },
+  "warm": {
+    "0.1%": {
+      "target_percent": 0.1,
+      "filter": "captured_at_range",
+      "search_path": "SqliteVecIndex::knn/filtered_sqlite_row_scan_exact_cosine",
+      "matrix_resident": false,
+      "matrix_resident_bytes": 0,
+      "candidate_count": 49,
+      "actual_selectivity_percent": 0.1,
+      "latency": {
+        "count": 60,
+        "min_ms": 14.420499999999999,
+        "p50_ms": 15.5842,
+        "p95_ms": 25.508,
+        "p99_ms": 26.0588,
+        "max_ms": 26.0588,
+        "mean_ms": 17.212631666666663
+      }
+    },
+    "1%": {
+      "target_percent": 1.0,
+      "filter": "captured_at_range",
+      "search_path": "SqliteVecIndex::knn/filtered_sqlite_row_scan_exact_cosine",
+      "matrix_resident": false,
+      "matrix_resident_bytes": 0,
+      "candidate_count": 490,
+      "actual_selectivity_percent": 1.0,
+      "latency": {
+        "count": 60,
+        "min_ms": 15.0173,
+        "p50_ms": 19.602,
+        "p95_ms": 28.7468,
+        "p99_ms": 29.5715,
+        "max_ms": 29.5715,
+        "mean_ms": 20.79245833333333
+      }
+    },
+    "10%": {
+      "target_percent": 10.0,
+      "filter": "captured_at_range",
+      "search_path": "SqliteVecIndex::knn/filtered_sqlite_row_scan_exact_cosine",
+      "matrix_resident": false,
+      "matrix_resident_bytes": 0,
+      "candidate_count": 4900,
+      "actual_selectivity_percent": 10.0,
+      "latency": {
+        "count": 60,
+        "min_ms": 19.059,
+        "p50_ms": 20.4423,
+        "p95_ms": 33.6567,
+        "p99_ms": 39.730799999999995,
+        "max_ms": 39.730799999999995,
+        "mean_ms": 22.63710166666667
+      }
+    },
+    "all": {
+      "target_percent": 0.0,
+      "filter": "none",
+      "search_path": "SqliteVecIndex::knn_matrix/resident_fp16_matrix_exact_cosine",
+      "matrix_resident": true,
+      "matrix_resident_bytes": 26068175,
+      "candidate_count": 49000,
+      "actual_selectivity_percent": 100.0,
+      "latency": {
+        "count": 60,
+        "min_ms": 20.9225,
+        "p50_ms": 22.031100000000002,
+        "p95_ms": 24.7636,
+        "p99_ms": 26.7093,
+        "max_ms": 26.7093,
+        "mean_ms": 22.279215
+      }
+    }
+  },
+  "concurrent_ingest": {
+    "assets": 1000,
+    "batches": 240,
+    "min_batch_size": 4,
+    "max_batch_size": 5,
+    "overlap_wall_ms": 16326.470000000001,
+    "write_ms": 471.2013,
+    "search_calls": 400,
+    "measured_samples": 240,
+    "measured_samples_with_concurrent_write": 240,
+    "scenarios": {
+      "0.1%": {
+        "target_percent": 0.1,
+        "filter": "captured_at_range",
+        "search_path": "SqliteVecIndex::knn/filtered_sqlite_row_scan_exact_cosine",
+        "candidate_count_before": 50,
+        "candidate_count_after": 50,
+        "actual_selectivity_before_percent": 0.10204081632653061,
+        "actual_selectivity_after_percent": 0.1,
+        "latency": {
+          "count": 60,
+          "min_ms": 21.6974,
+          "p50_ms": 23.9845,
+          "p95_ms": 34.785999999999994,
+          "p99_ms": 36.8835,
+          "max_ms": 36.8835,
+          "mean_ms": 25.505023333333327
+        }
+      },
+      "1%": {
+        "target_percent": 1.0,
+        "filter": "captured_at_range",
+        "search_path": "SqliteVecIndex::knn/filtered_sqlite_row_scan_exact_cosine",
+        "candidate_count_before": 500,
+        "candidate_count_after": 500,
+        "actual_selectivity_before_percent": 1.0204081632653061,
+        "actual_selectivity_after_percent": 1.0,
+        "latency": {
+          "count": 60,
+          "min_ms": 18.6797,
+          "p50_ms": 24.4249,
+          "p95_ms": 33.920199999999994,
+          "p99_ms": 37.2831,
+          "max_ms": 37.2831,
+          "mean_ms": 25.524440000000006
+        }
+      },
+      "10%": {
+        "target_percent": 10.0,
+        "filter": "captured_at_range",
+        "search_path": "SqliteVecIndex::knn/filtered_sqlite_row_scan_exact_cosine",
+        "candidate_count_before": 5000,
+        "candidate_count_after": 5000,
+        "actual_selectivity_before_percent": 10.204081632653061,
+        "actual_selectivity_after_percent": 10.0,
+        "latency": {
+          "count": 60,
+          "min_ms": 25.733999999999998,
+          "p50_ms": 34.4246,
+          "p95_ms": 47.9193,
+          "p99_ms": 50.5859,
+          "max_ms": 50.5859,
+          "mean_ms": 36.34134000000001
+        }
+      },
+      "all": {
+        "target_percent": 0.0,
+        "filter": "none",
+        "search_path": "SqliteVecIndex::knn_matrix/resident_fp16_matrix_exact_cosine",
+        "candidate_count_before": 49000,
+        "candidate_count_after": 50000,
+        "actual_selectivity_before_percent": 100.0,
+        "actual_selectivity_after_percent": 100.0,
+        "latency": {
+          "count": 60,
+          "min_ms": 22.892300000000002,
+          "p50_ms": 182.76899999999998,
+          "p95_ms": 220.3527,
+          "p99_ms": 230.0074,
+          "max_ms": 230.0074,
+          "mean_ms": 183.56671333333333
+        }
+      }
+    }
+  },
+  "memory": {
+    "total_vectors": 50000,
+    "rss_before": {
+      "bytes": 6373376,
+      "available": true,
+      "source": "tasklist"
+    },
+    "rss_after_initial_generation": {
+      "bytes": 23252992,
+      "available": true,
+      "source": "tasklist"
+    },
+    "rss_after_search": {
+      "bytes": 25432064,
+      "available": true,
+      "source": "tasklist"
+    },
+    "ram_bytes_per_vector": 508,
+    "ram_positive_delta_bytes_per_vector": 381,
+    "ram_measurement": "process_rss_after_search_div_total_vectors",
+    "vram_before_bytes": 0,
+    "vram_after_search_bytes": 0,
+    "vram_peak_bytes": 0,
+    "vram_bytes_per_vector": 0,
+    "vram_reason": "no_cuda_model_loaded_synthetic_cpu_exact_knn"
+  },
+  "cleanup": {
+    "temporary_files_removed": true
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "assets": 50,
+  "fk_violations": 0,
+  "integrity": "ok",
+  "path": "C:\\Users\\denis\\AppData\\Local\\Temp\\opencode\\UV2-104-real-photo-reindex-library\\library.db",
+  "photos": 50,
+  "schema_version": 9,
+  "sha256": "698130a4fa173b30827fba620c5a10d6613dab845b47ee2ef938f5afbd0ed78c",
+  "vectors": 50,
+  "vectors_by_space": {
+    "visual": 50
+  },
+  "videos": 0
+}

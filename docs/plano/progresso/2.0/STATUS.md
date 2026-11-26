@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
-> **Atualizado:** 2026-11-25
-> **HEAD:** `9ea9142` (UV2-107) + docs
+> **Atualizado:** 2026-11-26
+> **HEAD:** `0662aa4` (schema 10 + UV2-103/104/30) + docs de evidência
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -35,8 +35,9 @@
 | UV2-100 — Fast path exato | `FEITO` | [`evidence/UV2-100.md`](evidence/UV2-100.md) | Filtro vazio usa matriz; A/B 200 assets sem regressão; escala em UV2-103 |
 | UV2-101 — Cap de 100k e pós-filtro | `FEITO` | [`evidence/UV2-101.md`](evidence/UV2-101.md) | Sem cap; FTS filtra antes do limite; teste de asset permitido abaixo do top-N |
 | UV2-102 — Planner cache + telemetria | `FEITO` | [`evidence/UV2-102.md`](evidence/UV2-102.md) | Cache por fingerprint; impressões assíncronas; evento ainda síncrono para manter o ID |
-| UV2-103 — Benchmarks reais + run manifest | `PARCIAL` | [`evidence/UV2-103.md`](evidence/UV2-103.md) | Filtros e manifest prontos; 200 assets medidos; faltam 100k/500k, HEIC/12–48 MP e ingestão concorrente |
-| UV2-104 — Gerações de índice e reindex | `FEITO` | [`evidence/UV2-104.md`](evidence/UV2-104.md) | Schema 10 (`0009` + `0010`), registry/ponteiro, swap atômico com **delta replay**, tombstones, manifesto verificado, CLI `index generation` e `index reindex --vectors-only`, restore 10k; reindex de artefatos não vetoriais e ANN seguem como follow-ups |
+| UV2-30 — Benchmark de escala 50k/100k/500k | `FEITO` | [`evidence/UV2-30.md`](evidence/UV2-30.md) | Sintético: warm p95 24,76/65,72/293,48 ms; concorrência expõe recarga da matriz (p95 220/378/1.796 ms); ANN necessária |
+| UV2-103 — Benchmarks reais + run manifest | `PARCIAL` | [`evidence/UV2-103.md`](evidence/UV2-103.md) | 50 fotos reais 12,17–16,78 MP, 32 na ingestão concorrente, p95 warm 100,67 ms; faltam 100k/500k reais, HEIC/12–48 MP, filtros finos e Fast/Deep/perfis |
+| UV2-104 — Gerações de índice e reindex | `FEITO` | [`evidence/UV2-104.md`](evidence/UV2-104.md) | Schema 10, tombstones, swap atômico/delta replay, `index reindex --vectors-only` real em 50 fotos (150 embeddings, 14 tabelas não vetoriais intactas), restore 10k; artefatos não vetoriais completos e ANN seguem como follow-ups |
 | UV2-105 — Licenças e orçamento | `FEITO` | [`evidence/UV2-105.md`](evidence/UV2-105.md) | Pesos de rosto como `LicenseRef-InsightFace-NonCommercial`, teste impede regressão; full instalado medido 2.151,98 MB, meta revista para ≤ 2,2 GB (ADR-005) com 1,8 GB como comprimido; redistribuição ainda bloqueada |
 | UV2-106 — Deep visual/temporal | `PENDENTE` | — | Condicional a UV2-107; não é pré-requisito de G2 |
 | UV2-107 — Ablações por estágio | `PARCIAL` | [`evidence/UV2-107.md`](evidence/UV2-107.md) | `eval ablate` com oito variantes e índice congelado; 41/41 top-10 Deep idênticos ao baseline; falta classe anotada nas consultas |
@@ -78,7 +79,9 @@
 - UV2-100 → filtro vazio não vai ao kNN; A/B em 200 assets: warm p50 67,03 → 68,36 ms, p95 80,51 → 81,66 ms (sem regressão; ganho de escala é UV2-103).
 - UV2-101 → conjunto filtrado sem cap de 100k; FTS/caption/speech/OCR filtram antes de truncar; teste de regressão cobre asset permitido abaixo do top-N.
 - UV2-102 → planner cache por fingerprint e impressões em background; evento de busca continua síncrono. Bench 200 assets sem ganho mensurável (warm p50 68,63 / p95 84,43 ms).
-- UV2-103 → `bench search` com filtros e run manifest; 200 assets: warm p95 87,26 ms (`none`), 80,58 (`photo`), 105,48 (`video`), 72,57 (`favorite`). Escala real ainda pendente.
+- UV2-103 → `bench search` com filtros e run manifest; 200 assets: warm p95 87,26 ms (`none`), 80,58 (`photo`), 105,48 (`video`), 72,57 (`favorite`). Medição real nova: 50 fotos de 12,17–16,78 MP, 100 consultas ×10 passes, Fast strict, warm p95 **100,67 ms**; 32 fotos novas durante a janela medida, overlap comprovado, 0 falhas, origem e WAL intactos e snapshot removido.
+- UV2-30 → `bench scale` sintético no HEAD `0662aa4`: 50k/100k/500k, warm p95 **24,76/65,72/293,48 ms**; sob escrita concorrente, p95 do caminho sem filtro **220,35/377,90/1.796,39 ms**. O caminho exato já perde o orçamento de G2 em 100k; ANN não pode ser adiada por falsa aprovação.
+- UV2-104 → reindex vetorial real em 50 fotos: geração 1→2, 150 embeddings, 0 falhas, 0 jobs pendentes, 100 vetores na geração publicada, schema 10 e verificação de 14 tabelas não vetoriais inalteradas.
 - UV2-03 → teste dedicado em `uv-search`: Fast não cross-scoreia e Deep registra o BGE q8; o `real_` prova pontuação ONNX (relevante 0,4016 vs irrelevante 1,62e-5, abaixo do piso determinístico 0,0998).
 - UV2-03 → `eval run --split dev --mode deep --require-real --profile full` exit 0 (41 consultas): **Recall@10 0,4143**, norm 0,5389, **Success@10 1,0**, MRR@10 0,7042, nDCG@10 0,5301, **judged@10 0,5075**, cand@100 0,8719; `rerank` = BGE q8 CUDA/fp32/onnx, não compacto; `eval audit` Full → **onnx=6 deterministic=0 compact=0**; stage recall união 0,822 → fused 0,924 → **rerank_input 0,796** → aggregated 0,942 → final 0,872.
 - UV2-03 → mesmo comando em M0/Deep (artefato separado): Recall@10 0,0718, judged@10 0,11, cand@100 0,5666; `onnx=5 deterministic=0 compact=0`. A diferença Full×M0 mostra que caption/OCR/faces são o que sustenta o retrieval, não o reranker.
@@ -102,9 +105,9 @@
 - **Rerank input:** 0,207 (M0) e 0,796 (Full) contra fused 0,924. O BGE não recupera o que o documento de rerank omite; a correção é UV2-90/91, não o modelo.
 - **Qualidade do candidate recall:** no Full/Deep, união 0,822 → final 0,872; falta o conjunto v2, qrels completos e o lockbox.
 - **Ablações por classe:** UV2-107 mediu as variantes, mas `queries.jsonl` não tem classe anotada; `by_class` contém somente `unclassified` e não pode decidir se visual pura/região/vídeo longo justifica UV2-106.
-- **Caminho exato:** filtro vazio desvia da matriz residente; cap de 100k e pós-filtro podem perder resultados.
-- **Gerações de índice:** o delta replay cobre escritas que chegam durante o build; tombstones e `index reindex --vectors-only` estão implementados. Reindex de artefatos compartilhados não vetoriais e swap de ANN (`ann_state`) seguem pendentes.
-- **ANN/LTR:** não medidos; não são a prioridade até G0-B/G1.
+- **Caminho exato:** as correções de filtro/cap/pós-filtro estão provadas, mas o benchmark sintético mostrou p95 65,72 ms em 100k e 293,48 ms em 500k no caminho sem filtro; o orçamento de G2 não é cumprido sem ANN/cache e caminho filtrado melhor.
+- **Gerações de índice:** o delta replay cobre escritas que chegam durante o build; tombstones e `index reindex --vectors-only` estão implementados e medidos em mídia real. Reindex de artefatos compartilhados não vetoriais, áudio (modelo ausente no pack) e swap de ANN (`ann_state`) seguem pendentes.
+- **ANN/LTR:** não implementados. O benchmark sintético de UV2-30 mostra que ANN/cache são necessários para G2, mas o recall ANN ≥ 0,98, o cache e o LTR continuam não medidos.
 - **Licença:** `buffalo_l`/ArcFace estão marcados como `LicenseRef-InsightFace-NonCommercial`; a redistribuição continua bloqueada até decisão de produto.
 - **Proveniência de sessão versus índice:** os vetores ainda usam namespace `embed.embeddinggemma2.*`; rename/reindex é UV2-13.
 
@@ -112,7 +115,7 @@
 
 1. UV2-97/98/99 + classes de UV2-107 (dados): adjudicação/guideline/dupla anotação, consultas de validation/lockbox, negativas classificadas com limiar de abstenção e classe anotada por consulta. UV2-95/96 estão feitos; UV2-107 tem harness/medição prontos.
 2. Fechar G0-A com revisor e `cargo xtask ci` no commit de fechamento; UV2-03/05 e as paridades CPU×CUDA/app×eval já estão feitos.
-3. UV2-103 (dados): biblioteca real 100k/500k, HEIC/12–48 MP e matriz Fast/Deep/perfis. A fixture real de 60 mídias e os harnesses sintético/concorrente estão prontos; falta executar e anexar a matriz completa. Tombstones e reindex vetorial de UV2-104 estão feitos; ANN segue como follow-up.
+3. UV2-103 (dados): biblioteca real 100k/500k, HEIC/12–48 MP e matriz Fast/Deep/perfis. A fixture real de 60 mídias, a busca concorrente em 50 fotos e os benchmarks sintéticos 50k/100k/500k foram executados; tombstones e reindex vetorial de UV2-104 estão feitos. ANN é necessária pelos números e segue como próxima onda.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
 5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.
 6. Só então WS-8 (90 → 91 → 92 → 93 → 94) e ANN de produção.

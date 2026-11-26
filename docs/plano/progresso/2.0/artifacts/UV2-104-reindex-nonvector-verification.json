@@ -1,0 +1,23 @@
+{
+  "assets_note": "assets compared without updated_at; only updated_at changed, as expected for vector stage writes",
+  "control_db": "C:\\Users\\denis\\AppData\\Local\\Temp\\opencode\\UV2-104-real-photo-control-library\\library.db",
+  "differences": {},
+  "nonvector_unchanged": true,
+  "reindexed_db": "C:\\Users\\denis\\AppData\\Local\\Temp\\opencode\\UV2-104-real-photo-reindex-library\\library.db",
+  "tables_compared": [
+    "assets",
+    "asset_tags",
+    "people",
+    "faces",
+    "scenes",
+    "ocr_blocks",
+    "ocr_fts",
+    "transcript_segments",
+    "transcript_words",
+    "transcript_fts",
+    "derivatives",
+    "asset_duplicates",
+    "asset_stage_status",
+    "asset_fts"
+  ]
+}

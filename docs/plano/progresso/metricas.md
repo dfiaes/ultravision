@@ -127,3 +127,54 @@ Leituras: lexical isolado supera o default Fast em 4,06 pp de nDCG; personaliza�
 28,13 pp; Deep default ganha 6,90 pp sobre Fast; agregação temporal off preserva o top-10 e eleva
 candidate recall@100 em 4,79 pp. Os tempos são sequenciais/warm, não orçamento de G2. As consultas
 não têm classe anotada (`unclassified`), portanto UV2-107 segue `PARCIAL` e não decide UV2-106.
+
+## UltraVision 2.0 — escala sintética e mídia real (2026-11-26)
+
+Hardware: Dell G15 5515 (Ryzen 7 5800H, 32 GB, RTX 3060 Laptop 6 GB, driver 621.40), Windows 11
+10.0.26300, Rust 1.100.0. Execução no HEAD `0662aa4`, árvore limpa. Números sintéticos **não** são
+mídia real nem qualidade semântica.
+
+### `bench scale` — caminho exato
+
+Comandos:
+`.\target\release\uv-cli.exe bench scale --assets <50k|100k|500k> --dim 256 --queries 20 --repeat 5 --warmup 2 --seed 42 --concurrent-assets 1000 --out ...`
+
+| Escala | Vetores | warm p50 | warm p95 | warm p99 | cold first | 10% p95 | concorrente 100% p95 | RAM/vetor |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 50k | 50.000 | 22,03 ms | 24,76 ms | 26,71 ms | 162,71 ms | 33,66 ms | 220,35 ms | 508 B |
+| 100k | 100.000 | 46,80 ms | 65,72 ms | 67,61 ms | 390,12 ms | 57,83 ms | 377,90 ms | 103 B |
+| 500k | 500.000 | 232,73 ms | 293,48 ms | 311,18 ms | 1.755,05 ms | 269,36 ms | 1.796,39 ms | 26 B |
+
+Leitura: o caminho exato sem filtro já excede o orçamento de G2 em 100k (65,72 > 40 ms) e em 500k
+(293,48 > 120 ms). A escrita concorrente invalida/recarrega a matriz e leva o p95 sem filtro a
+377,90 ms em 100k e 1.796,39 ms em 500k; os cenários filtrados usam scan SQL e não pagam a recarga.
+VRAM é 0 B porque o harness não carrega modelo CUDA. Artefatos e escopo completo em
+[`2.0/evidence/UV2-30.md`](2.0/evidence/UV2-30.md).
+
+### `bench search --during-ingest` — mídia real
+
+Fixture: 50 fotos reais de 12,17–16,78 MP; biblioteca em geração 2 após reindex vetorial Full strict
+(50 vetores visuais + 50 de texto). 100 consultas, 10 passes, 2 warmups, Fast, `--require-real`.
+
+| Métrica | Resultado |
+|---|---:|
+| cold first (com carga de modelos) | 2.899,69 ms |
+| cold pass p50 / p95 / p99 | 64,73 / 71,80 / 80,33 ms |
+| warm p50 / p95 / p99 (800 amostras) | 77,95 / 100,67 / 109,10 ms |
+| ingestão concorrente | 32 fotos, 32 assets, 32 embeddings, 64 derivativos, 192 jobs, 0 falhas |
+| overlap na janela warm | true (deltas de assets/vetores/derivativos/jobs) |
+| origem | DB+WAL bytes/mtime/SHA-256 inalterados |
+| snapshot | temporário, removido |
+
+Isto mede 50 fotos, não 100k/500k; não há HEIC, 12–48 MP completo, Deep ou matriz por perfil.
+Artefatos e critérios em [`2.0/evidence/UV2-103.md`](2.0/evidence/UV2-103.md).
+
+### Reindex vetorial real
+
+Cópia da fixture com 50 fotos: `index reindex --vectors-only --profile full --require-real`
+publicou a geração 2 com 100 vetores (50 visuais + 50 texto), 150 embeddings computados, 0 falhas e
+0 jobs pendentes em 31,1 s. A geração 1 aposentada permaneceu intacta; 14 tabelas não vetoriais
+ficaram inalteradas (assets sem `updated_at`, tags, pessoas, faces, cenas, OCR/FTS, transcrição/FTS,
+derivativos, duplicatas, stage status não-embedding e FTS de assets). O pack instalado não tem modelo
+de embedding de áudio, então os 10 vídeos ficaram fora desse reindex. Detalhes em
+[`2.0/evidence/UV2-104.md`](2.0/evidence/UV2-104.md).
