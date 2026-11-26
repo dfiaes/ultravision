@@ -161,6 +161,11 @@ pub struct NewSearchImpression {
     pub feedback: Option<String>,
 }
 
+const INSERT_SEARCH_IMPRESSION_SQL: &str = "
+    INSERT INTO search_impressions (event_id, asset_id, ts_ms, rank, score, channel, clicked, dwell_ms, feedback)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+";
+
 pub struct SearchRepo;
 
 impl SearchRepo {
@@ -873,7 +878,75 @@ impl SearchRepo {
         )
     }
 
+    /// Grava um evento e todas as suas impressões atomicamente, retornando o `search_event_id`.
+    ///
+    /// As impressões devem usar `event_id: 0` como marcador de ausência; o ID gerado para o evento
+    /// é associado automaticamente. Os rankings devem ser não negativos e estritamente crescentes
+    /// na ordem do lote. Consulta vazia e lote sem impressões são rejeitados.
+    ///
+    /// Em autocommit, uma transação imediata cobre todas as inserções. Dentro de uma transação
+    /// externa, a operação entra em um savepoint e o chamador continua responsável pelo commit.
+    pub fn log_search_event_with_impressions(
+        conn: &Connection,
+        evt: &NewSearchEvent,
+        impressions: &[NewSearchImpression],
+    ) -> Result<i64, UvError> {
+        if evt.query.trim().is_empty() {
+            return Err(UvError::InvalidInput(
+                "a consulta do evento de busca não pode ser vazia".to_owned(),
+            ));
+        }
+        if impressions.is_empty() {
+            return Err(UvError::InvalidInput(
+                "o lote de impressões não pode ser vazio".to_owned(),
+            ));
+        }
+        for (index, imp) in impressions.iter().enumerate() {
+            if imp.event_id != 0 {
+                return Err(UvError::InvalidInput(format!(
+                    "a impressão {index} já possui event_id {}; use 0 para ausência",
+                    imp.event_id
+                )));
+            }
+            if imp.rank < 0 {
+                return Err(UvError::InvalidInput(format!(
+                    "o ranking da impressão {index} não pode ser negativo"
+                )));
+            }
+        }
+        for pair in impressions.windows(2) {
+            if pair[0].rank >= pair[1].rank {
+                return Err(UvError::InvalidInput(format!(
+                    "os rankings das impressões devem ser estritamente crescentes: {} seguido de {}",
+                    pair[0].rank, pair[1].rank
+                )));
+            }
+        }
+
+        let write_batch = || {
+            let event_id = Self::insert_search_event(conn, evt)?;
+            let mut stmt = conn.prepare(INSERT_SEARCH_IMPRESSION_SQL).map_db()?;
+            for imp in impressions {
+                Self::execute_search_impression(&mut stmt, imp, event_id)?;
+            }
+            Ok(event_id)
+        };
+
+        if conn.is_autocommit() {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_db()?;
+            let event_id = write_batch()?;
+            tx.commit().map_db()?;
+            Ok(event_id)
+        } else {
+            with_savepoint(conn, "search_event_with_impressions", write_batch)
+        }
+    }
+
     pub fn log_search_event(conn: &Connection, evt: &NewSearchEvent) -> Result<i64, UvError> {
+        Self::insert_search_event(conn, evt)
+    }
+
+    fn insert_search_event(conn: &Connection, evt: &NewSearchEvent) -> Result<i64, UvError> {
         let mode_s = match evt.mode {
             SearchMode::Fast => "fast",
             SearchMode::Deep => "deep",
@@ -898,25 +971,29 @@ impl SearchRepo {
     }
 
     pub fn log_impression(conn: &Connection, imp: &NewSearchImpression) -> Result<i64, UvError> {
-        conn.execute(
-            "
-            INSERT INTO search_impressions (event_id, asset_id, ts_ms, rank, score, channel, clicked, dwell_ms, feedback)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ",
-            params![
-                imp.event_id,
-                imp.asset_id,
-                imp.ts_ms,
-                imp.rank,
-                imp.score,
-                imp.channel,
-                i64::from(imp.clicked),
-                imp.dwell_ms,
-                imp.feedback,
-            ],
-        )
-        .map_db()?;
+        let mut stmt = conn.prepare(INSERT_SEARCH_IMPRESSION_SQL).map_db()?;
+        Self::execute_search_impression(&mut stmt, imp, imp.event_id)?;
         Ok(conn.last_insert_rowid())
+    }
+
+    fn execute_search_impression(
+        stmt: &mut rusqlite::Statement<'_>,
+        imp: &NewSearchImpression,
+        event_id: i64,
+    ) -> Result<(), UvError> {
+        stmt.execute(params![
+            event_id,
+            imp.asset_id,
+            imp.ts_ms,
+            imp.rank,
+            imp.score,
+            imp.channel,
+            i64::from(imp.clicked),
+            imp.dwell_ms,
+            imp.feedback,
+        ])
+        .map_db()?;
+        Ok(())
     }
 
     pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, UvError> {
