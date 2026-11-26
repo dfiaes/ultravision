@@ -3,9 +3,9 @@
     "os": "windows",
     "arch": "x86_64",
     "build_profile": "dev",
-    "git_commit": "93db237",
+    "git_commit": "5f6df7c",
     "rust_edition": "2024",
-    "timestamp_unix_ms": 1795705358975
+    "timestamp_unix_ms": 1795709813983
   },
   "queries_path": "fixtures\\queries.jsonl",
   "library_db": "E:\\avaliacao-uv\\.eval\\test\\library.db",
@@ -15,35 +15,35 @@
   "repeat": 10,
   "warmup": 3,
   "limit": 100,
-  "cold_first_query_ms": 4292.0731,
+  "cold_first_query_ms": 7844.2156,
   "cold_pass": {
     "count": 100,
-    "min_ms": 100.5257,
-    "p50_ms": 123.523,
-    "p95_ms": 158.7074,
-    "p99_ms": 170.48340000000002,
-    "max_ms": 1288.3112999999998,
-    "mean_ms": 137.40220599999998
+    "min_ms": 69.8936,
+    "p50_ms": 85.0935,
+    "p95_ms": 95.85770000000001,
+    "p99_ms": 118.4373,
+    "max_ms": 142.43880000000001,
+    "mean_ms": 86.50756
   },
   "warm": {
     "count": 700,
-    "min_ms": 95.00540000000001,
-    "p50_ms": 122.4156,
-    "p95_ms": 156.31400000000002,
-    "p99_ms": 180.2706,
-    "max_ms": 215.44920000000002,
-    "mean_ms": 125.89254514285717
+    "min_ms": 64.6657,
+    "p50_ms": 82.3084,
+    "p95_ms": 95.2776,
+    "p99_ms": 109.0606,
+    "max_ms": 130.2593,
+    "mean_ms": 83.25907957142867
   },
   "pass_p50_le_60ms": false,
-  "pass_p95_lt_150ms": false,
+  "pass_p95_lt_150ms": true,
   "first_partial": {
     "count": 700,
-    "min_ms": 82.0,
-    "p50_ms": 106.0,
-    "p95_ms": 139.0,
-    "p99_ms": 160.0,
-    "max_ms": 200.0,
-    "mean_ms": 109.91285714285715
+    "min_ms": 64.0,
+    "p50_ms": 81.0,
+    "p95_ms": 94.0,
+    "p99_ms": 108.0,
+    "max_ms": 129.0,
+    "mean_ms": 82.14428571428572
   },
   "pass_first_partial_p95_le_budget": false,
   "hydration": {
@@ -57,10 +57,11 @@
     "rows_loaded": 87857
   },
   "timings": {
-    "query_embed_ms_avg": 70.00428571428571,
-    "retrieval_ms_avg": 8.614285714285714,
-    "hydration_ms_avg": 1.19,
-    "rerank_ms_avg": 0.0
+    "query_embed_ms_avg": 68.45,
+    "retrieval_ms_avg": 8.414285714285715,
+    "hydration_ms_avg": 1.0871428571428572,
+    "rerank_ms_avg": 0.0,
+    "aggregation_ms_avg": 0.2814285714285714
   },
   "during_ingest": null,
   "query_cache": {
@@ -75,9 +76,11 @@
   "ann": null,
   "manifest": {
     "queries_sha256": "79b340803f04d932370b17ba04dc5a71f38e52715a42e69fb9fc5a9db5151c0c",
-    "db_bytes": 34209792,
-    "db_modified_unix_ms": 1795705360000,
+    "db_bytes": 42164224,
+    "db_modified_unix_ms": 1795709814000,
     "filter": "none",
+    "p50_budget_ms": 60.0,
+    "p95_budget_ms": 150.0,
     "require_real": true,
     "deterministic_fallback_allowed": false,
     "benchmark_snapshot_db": null,

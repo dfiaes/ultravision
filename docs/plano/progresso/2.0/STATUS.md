@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-26
-> **HEAD:** `6d5c5d9` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
+> **HEAD:** `a0b8094` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -56,8 +56,8 @@
 | UV2-35 — Cache de consulta | `FEITO` | [`evidence/UV2-35.md`](evidence/UV2-35.md) | 200 assets: off p95 84,33 ms / on p95 **1,33 ms** (1000 hits/100 misses); invalidação por catálogo/geração/journal/personalização; novo event id por hit |
 | UV2-36 — Conexões de leitura | `FEITO` | [`evidence/UV2-36.md`](evidence/UV2-36.md) | `ReadPool` + adoção no `SqliteVecIndex`/orquestrador; busca concorrente a 32 fotos com p95 91,97 ms e overlap; telemetria no writer (36c follow-up) |
 | UV2-37 — Canais paralelos | `PARCIAL` | [`evidence/UV2-37.md`](evidence/UV2-37.md) | Canais em `std::thread::scope` sobre o pool, paridade 1×4 de resultado/trace/telemetria; em 200 assets ganho dentro do ruído (p95 90,91 vs 92,78 ms); falta 100k |
-| UV2-38 — Streaming de resultados | `PARCIAL` | [`evidence/UV2-38.md`](evidence/UV2-38.md) | Parcial antes do rerank + head-first (10 vs 64 assets no bench concorrente); timings: embed 65,4 ms, retrieval 6,6, hydrate 0,8; p95 99,5 ms (10) / 156,3 ms (100); < 50 ms em 100k não provado |
-| UV2-39 — Hidratação em lote | `PARCIAL` | [`evidence/UV2-39.md`](evidence/UV2-39.md) | Contador de statements: 9 consultas para 125 assets (0,07/resultado) e 13 para 62 no limit 10; p95 com 100 resultados sobe por agregação de momentos, não SQL |
+| UV2-38 — Streaming de resultados | `PARCIAL` | [`evidence/UV2-38.md`](evidence/UV2-38.md) | Parcial antes do rerank + head-first (10 vs 64 assets no bench concorrente); timings: embed 61,8 ms, retrieval 6,6, hydrate 0,9, aggregate 0,0; p95 85,7 ms (10) / 95,3 ms (100); < 50 ms em 100k não provado |
+| UV2-39 — Hidratação em lote | `FEITO` | [`evidence/UV2-39.md`](evidence/UV2-39.md) | Contador de statements: 9 consultas para 125 assets (0,07/resultado) e 13 para 62; p95 com 100 resultados caiu a 95,3 ms após remover reagregação/diversidade O(n²) |
 
 
 ## Fila de ranqueamento por evidência (WS-8, onda 2)
@@ -116,7 +116,7 @@
 - UV2-34 → `bench search --ann` em 200 assets: p95 **84,75 ms** vs **90,91 ms** no exato, 1400/1400 consultas servidas e 0 fallbacks; `index reindex --vectors-only --ann` publica a ANN da nova geração.
 - UV2-37 → canais paralelos (4) com paridade total de resultado/trace/telemetria contra 1; em 200 assets p95 90,91 vs 92,78 ms (ruído), ganho a medir em 100k.
 - UV2-36 → `ReadPool` adotado por `SqliteVecIndex`/orquestrador (matriz, catálogo, canais, hidratação); 7 testes novos provam paridade e 4 leitores durante 120 inserts. Bench com 50 fotos reais e 32 fotos ingeridas na janela medida: overlap=true, warm p95 **91,97 ms** (UV2-103 antes do pool: 100,67 ms).
-- UV2-38/39 → parcial emitido antes do rerank, head-first hidrata `partial_assets` 10 em média contra `total_assets` 63,9 no bench concorrente; timings por estágio em 200 assets: **embed 65,4 ms**, retrieval 6,6 ms, hydrate 0,8 ms (limit 10) e 70/8,6/1,2 ms (limit 100). Hidratação usa 9 statements para 125 assets (0,07 por resultado); primeiro parcial p95 98 ms (10) / 139 ms (100), budget de 50 ms dominado pelo embedding.
+- UV2-38/39 → parcial emitido antes do rerank, head-first hidrata `partial_assets` 10 em média contra `total_assets` 63,9 no bench concorrente; timings por estágio em 200 assets: **embed 61,8 ms**, retrieval 6,6 ms, hydrate 0,9 ms, aggregate 0,0 (limit 10) e 68,5/8,4/1,1/0,3 ms (limit 100). Hidratação usa 9 statements para 125 assets (0,07 por resultado); primeiro parcial p95 85 ms (10) / 94 ms (100), budget de 50 ms dominado pelo embedding. A agregação de 100 resultados caiu de 156,3 para **95,3 ms** de p95 após reuso do parcial e diversidade incremental.
 - `cargo xtask ci` → **All checks passed** em `8d11151`; `cargo clippy --workspace --all-targets -- -D warnings` verde em `e14af53`.
 
 ## O que NÃO foi provado
@@ -159,5 +159,6 @@
 - O app Deep não reranqueava no caminho DB; corrigido com `from_parts(..., Some(BgeReranker), manager)`.
 - `run_search`/`run_bench_search`/`run_eval` legado usam `require_real:false` por compatibilidade hermética; a política explícita fica para UV2-01/G0.
 - `plan-check` v2 (UV2-108) valida dependências, dono, commit×HEAD, artefatos e ADR; IDs de 2–3 dígitos continuam aceitos.
+
 
 

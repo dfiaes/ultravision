@@ -206,8 +206,8 @@ Progresso detalhado e evidências em [`plano/progresso/2.0/STATUS.md`](plano/pro
 | Cache de consulta (UV2-35) | fechado no escopo medido | 200 assets: p95 84,33 → 1,33 ms no hit; 1000 hits/100 misses |
 | ReadPool (UV2-36) | adotado no runtime; telemetria no writer | 4 leitores + ingestão; p95 concorrente 91,97 ms |
 | Canais paralelos (UV2-37) | mecanismo pronto, ganho não medido em escala | paridade 1×4; ruído em 200 assets |
-| Streaming/head-first (UV2-38) | parcial limitado e antes do rerank | embed 65,4 ms de 73,2; p95 98 ms (10) / 139 ms (100) |
-| Hidratação em lote (UV2-39) | sem N+1, contador de statements | 9 consultas para 125 assets (0,07/resultado) |
+| Streaming/head-first (UV2-38) | parcial limitado e antes do rerank | embed 61,8 ms de 71,9; p95 85,7 ms (10) / 94,0 ms (100) |
+| Hidratação em lote (UV2-39) | sem N+1, contador de statements | 9 consultas para 125 assets (0,07/resultado); p95 95,3 ms em 100 |
 
 G2 continua `BLOQUEADO`: faltam biblioteca real 100k/500k, filtros finos/fan-out de vídeo,
 tie-break de recall estrito e revisores. O primeiro card não cumpre 50 ms neste host porque o
