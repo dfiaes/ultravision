@@ -13,8 +13,8 @@ use uv_core::{
     bytes_to_i8_vec, cosine_similarity_f32, truncate_and_l2_normalize,
 };
 use uv_db::{
-    IndexGenerationRepo, NewVectorEntry, SearchRepo, SpaceJournalRepo, SqliteResultExt,
-    VectorTombstoneFilter, now_unix_ms, open_in_memory, open_rw,
+    IndexGenerationRepo, NewVectorEntry, ReadPool, ReadPoolConfig, SearchRepo, SpaceJournalRepo,
+    SqliteResultExt, VectorTombstoneFilter, now_unix_ms, open_in_memory, open_rw,
 };
 
 /// Vector index backed by SQLite (`vec_*`, `vec_map`, and `vec_full_blobs`).
@@ -67,8 +67,21 @@ use uv_db::{
 /// `query.dim` components before the cosine, exactly like [`crate::matrix`]'s `scan_top_k`.
 /// A `256d` `i8` query (`embed_query`) therefore scores the app's `f32[768]` rows without
 /// waiting for the `fp16` matrix to be resident. Rows with `dim < query.dim` are ignored.
+///
+/// # Concurrent readers (UV2-36b)
+///
+/// A file-backed index also owns a small read-only [`ReadPool`] ([`ReadPoolConfig::default`]: 4
+/// connections, 5 s checkout timeout). Pure reads (matrix load, kNN candidate/full-blob load) go
+/// through [`SqliteVecIndex::with_read_conn`], so a search never queues behind another reader on
+/// the single writer connection. Writes, generation/journal snapshots and `stats` keep using the
+/// original `conn`; the matrix load still resolves rows and both invalidation stamps from one
+/// SQLite read transaction, so a pooled reader cannot mix snapshots. `new`, `in_memory` and any
+/// caller-owned `Connection` keep `read_pool == None` and fall back to the mutexed connection.
 pub struct SqliteVecIndex {
     conn: Arc<Mutex<Connection>>,
+    /// Pool of reusable read-only connections; `None` for `:memory:`/caller-owned connections,
+    /// where a separate reader could not see the same database.
+    read_pool: Option<Arc<ReadPool>>,
     matrices: Mutex<MatrixCache>,
     /// Published generation and journal watermark of the resident matrices (`None` = legacy/no
     /// journal entries). Both stamps are captured together so cache validation cannot mix them.
@@ -88,6 +101,114 @@ struct MatrixLoad {
     snapshot: MatrixSnapshot,
 }
 
+/// Rows plus invalidation stamps read from one SQLite snapshot by [`read_matrix_rows`].
+struct MatrixRows {
+    snapshot: MatrixSnapshot,
+    target: Option<(String, usize)>,
+    rows: Vec<StoredMatrixRow>,
+}
+
+/// Reads the dominant `(model_id, dim)` pair of `space` and its rows inside a single read
+/// transaction, together with the generation and journal stamps.
+///
+/// The transaction is never held across the decode loop: [`SqliteVecIndex::load_matrix_from_db`]
+/// drops the connection as soon as this returns.
+fn read_matrix_rows(conn: &Connection, space: Space) -> Result<MatrixRows, UvError> {
+    let table = vec_table(space);
+    let tx = conn.unchecked_transaction().map_db()?;
+
+    // Resolve the rows and both invalidation stamps from the same SQLite snapshot. The generation
+    // pointer alone is insufficient: a delete can change the journal watermark without publishing
+    // a new generation.
+    let snapshot = matrix_snapshot(&tx)?;
+    let generation = snapshot.generation;
+    let mut target_sql = String::from(
+        "
+        SELECT m.model_id, COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) AS elem_dim
+        FROM vec_map m
+        LEFT JOIN vec_full_blobs f
+          ON f.space = m.space AND f.vec_rowid = m.vec_rowid
+        WHERE m.space = ?1
+        ",
+    );
+    let mut target_args: Vec<Value> = vec![Value::Text(space.as_str().to_owned())];
+    if let Some(generation) = generation {
+        target_args.push(Value::Integer(generation));
+        target_sql.push_str(&format!(" AND m.generation = ?{}", target_args.len()));
+    }
+    if let Some(predicate) = tombstone_predicate(&tx, "m")? {
+        target_sql.push_str(&format!(" AND {predicate}"));
+    }
+    target_sql.push_str(
+        " GROUP BY m.model_id, elem_dim
+          ORDER BY COUNT(*) DESC, m.model_id ASC, elem_dim DESC
+          LIMIT 1",
+    );
+
+    let target: Option<(String, usize)> = tx
+        .query_row(&target_sql, rusqlite::params_from_iter(target_args), |r| {
+            let model: String = r.get(0)?;
+            let dim: i64 = r.get(1)?;
+            Ok((model, usize::try_from(dim.max(0)).unwrap_or(usize::MAX)))
+        })
+        .optional()
+        .map_db()?;
+
+    let Some((model_id, dim)) = target else {
+        return Ok(MatrixRows {
+            snapshot,
+            target: None,
+            rows: Vec::new(),
+        });
+    };
+
+    let rows: Vec<StoredMatrixRow> = {
+        let mut sql = format!(
+            "
+            SELECT m.vec_rowid, m.asset_id, m.dim, v.embedding, f.embedding_f16
+            FROM vec_map m
+            JOIN {table} v ON v.rowid = m.vec_rowid
+            LEFT JOIN vec_full_blobs f
+              ON f.space = m.space AND f.vec_rowid = m.vec_rowid
+            WHERE m.space = ?1 AND m.model_id = ?2
+            "
+        );
+        let mut args: Vec<Value> = vec![
+            Value::Text(space.as_str().to_owned()),
+            Value::Text(model_id.clone()),
+        ];
+        if let Some(generation) = generation {
+            args.push(Value::Integer(generation));
+            sql.push_str(&format!(" AND m.generation = ?{}", args.len()));
+        }
+        if let Some(predicate) = tombstone_predicate(&tx, "m")? {
+            sql.push_str(&format!(" AND {predicate}"));
+        }
+        sql.push_str(" ORDER BY m.vec_rowid");
+
+        let mut stmt = tx.prepare(&sql).map_db()?;
+        stmt.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok(StoredMatrixRow {
+                vec_rowid: r.get(0)?,
+                asset_id: r.get(1)?,
+                dim: r.get(2)?,
+                embedding: r.get(3)?,
+                full_blob: r.get(4)?,
+            })
+        })
+        .map_db()?
+        .collect::<Result<Vec<_>, _>>()
+        .map_db()?
+    };
+    drop(tx);
+
+    Ok(MatrixRows {
+        snapshot,
+        target: Some((model_id, dim)),
+        rows,
+    })
+}
+
 impl SqliteVecIndex {
     pub fn new(conn: Connection) -> Self {
         Self::with_matrix_budget(conn, DEFAULT_MATRIX_BUDGET_BYTES)
@@ -98,6 +219,7 @@ impl SqliteVecIndex {
         let ann = AnnState::new(library_root_for(&conn));
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_pool: None,
             matrices: Mutex::new(MatrixCache::new(budget_bytes)),
             matrix_snapshot: Mutex::new(MatrixSnapshot {
                 generation: None,
@@ -107,9 +229,26 @@ impl SqliteVecIndex {
         }
     }
 
+    /// Opens a file-backed index together with its read-only pool ([`ReadPoolConfig::default`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, UvError> {
-        let conn = open_rw(path.as_ref())?;
-        Ok(Self::new(conn))
+        Self::open_with_read_pool(path, ReadPoolConfig::default())
+    }
+
+    /// Opens a file-backed index whose read-only pool uses `pool_config`.
+    ///
+    /// The pool is opened after `open_rw`, so the schema exists (migrations ran) and WAL is active
+    /// before the first reader connects. Use [`SqliteVecIndex::in_memory`] (or
+    /// [`SqliteVecIndex::new`] on a caller-owned connection) for databases a pool cannot share.
+    pub fn open_with_read_pool(
+        path: impl AsRef<Path>,
+        pool_config: ReadPoolConfig,
+    ) -> Result<Self, UvError> {
+        let path = path.as_ref();
+        let conn = open_rw(path)?;
+        let read_pool = Arc::new(ReadPool::open(path, pool_config)?);
+        let mut index = Self::new(conn);
+        index.read_pool = Some(read_pool);
+        Ok(index)
     }
 
     pub fn in_memory() -> Result<Self, UvError> {
@@ -118,6 +257,9 @@ impl SqliteVecIndex {
     }
 
     /// Provides scoped access to the underlying `rusqlite::Connection` for integration with `uv-db`.
+    ///
+    /// This is the write/single-connection path: it serializes every caller on the index mutex.
+    /// Prefer [`SqliteVecIndex::with_read_conn`] for pure reads.
     pub fn with_conn<R>(
         &self,
         f: impl FnOnce(&Connection) -> Result<R, UvError>,
@@ -127,6 +269,28 @@ impl SqliteVecIndex {
             .lock()
             .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
         f(&guard)
+    }
+
+    /// Runs a pure read on a pooled read-only connection when the index owns one.
+    ///
+    /// File-backed indexes ([`SqliteVecIndex::open`]) check out a connection from their
+    /// [`ReadPool`], so concurrent searches do not serialize on the writer connection. Indexes built
+    /// from `:memory:` or a caller-owned `Connection` have no pool and fall back to
+    /// [`SqliteVecIndex::with_conn`]. Pool exhaustion is reported as `UvError::Database` after the
+    /// pool's checkout timeout, never as a panic.
+    pub fn with_read_conn<R>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<R, UvError>,
+    ) -> Result<R, UvError> {
+        match &self.read_pool {
+            Some(pool) => pool.with_conn(f),
+            None => self.with_conn(f),
+        }
+    }
+
+    /// Read-only pool, when this index was opened from a database file.
+    pub fn read_pool(&self) -> Option<&Arc<ReadPool>> {
+        self.read_pool.as_ref()
     }
 
     fn matrices(&self) -> Result<std::sync::MutexGuard<'_, MatrixCache>, UvError> {
@@ -212,14 +376,12 @@ impl SqliteVecIndex {
     }
 
     fn current_matrix_snapshot(&self) -> Result<MatrixSnapshot, UvError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
-        let tx = guard.unchecked_transaction().map_db()?;
-        let snapshot = matrix_snapshot(&tx)?;
-        tx.commit().map_db()?;
-        Ok(snapshot)
+        self.with_read_conn(|conn| {
+            let tx = conn.unchecked_transaction().map_db()?;
+            let snapshot = matrix_snapshot(&tx)?;
+            tx.commit().map_db()?;
+            Ok(snapshot)
+        })
     }
 
     /// kNN over the contiguous `fp16` matrix of `space`: cosine similarity, linear scan,
@@ -295,50 +457,16 @@ impl SqliteVecIndex {
 
     /// Reads the dominant `(model_id, dim)` pair of the **published** generation of `space` and
     /// materializes its rows. Building/retired generations are never read.
+    ///
+    /// The SQL runs on a pooled read-only connection (UV2-36b) and is released before the decode
+    /// loop. Rows and both invalidation stamps still come from one read transaction, so the
+    /// snapshot/read race protection of [`SqliteVecIndex::finish_matrix_load`] is unchanged.
     fn load_matrix_from_db(&self, space: Space) -> Result<MatrixLoad, UvError> {
-        let table = vec_table(space);
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
-        let tx = guard.unchecked_transaction().map_db()?;
-
-        // Resolve the rows and both invalidation stamps from the same SQLite snapshot. The
-        // generation pointer alone is insufficient: a delete can change the journal watermark
-        // without publishing a new generation.
-        let snapshot = matrix_snapshot(&tx)?;
-        let generation = snapshot.generation;
-        let mut target_sql = String::from(
-            "
-            SELECT m.model_id, COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) AS elem_dim
-            FROM vec_map m
-            LEFT JOIN vec_full_blobs f
-              ON f.space = m.space AND f.vec_rowid = m.vec_rowid
-            WHERE m.space = ?1
-            ",
-        );
-        let mut target_args: Vec<Value> = vec![Value::Text(space.as_str().to_owned())];
-        if let Some(generation) = generation {
-            target_args.push(Value::Integer(generation));
-            target_sql.push_str(&format!(" AND m.generation = ?{}", target_args.len()));
-        }
-        if let Some(predicate) = tombstone_predicate(&tx, "m")? {
-            target_sql.push_str(&format!(" AND {predicate}"));
-        }
-        target_sql.push_str(
-            " GROUP BY m.model_id, elem_dim
-              ORDER BY COUNT(*) DESC, m.model_id ASC, elem_dim DESC
-              LIMIT 1",
-        );
-
-        let target: Option<(String, usize)> = tx
-            .query_row(&target_sql, rusqlite::params_from_iter(target_args), |r| {
-                let model: String = r.get(0)?;
-                let dim: i64 = r.get(1)?;
-                Ok((model, usize::try_from(dim.max(0)).unwrap_or(usize::MAX)))
-            })
-            .optional()
-            .map_db()?;
+        let MatrixRows {
+            snapshot,
+            target,
+            rows,
+        } = self.with_read_conn(|conn| read_matrix_rows(conn, space))?;
 
         let Some((model_id, dim)) = target else {
             return Ok(MatrixLoad {
@@ -346,47 +474,6 @@ impl SqliteVecIndex {
                 snapshot,
             });
         };
-
-        let rows: Vec<StoredMatrixRow> = {
-            let mut sql = format!(
-                "
-                SELECT m.vec_rowid, m.asset_id, m.dim, v.embedding, f.embedding_f16
-                FROM vec_map m
-                JOIN {table} v ON v.rowid = m.vec_rowid
-                LEFT JOIN vec_full_blobs f
-                  ON f.space = m.space AND f.vec_rowid = m.vec_rowid
-                WHERE m.space = ?1 AND m.model_id = ?2
-                "
-            );
-            let mut args: Vec<Value> = vec![
-                Value::Text(space.as_str().to_owned()),
-                Value::Text(model_id.clone()),
-            ];
-            if let Some(generation) = generation {
-                args.push(Value::Integer(generation));
-                sql.push_str(&format!(" AND m.generation = ?{}", args.len()));
-            }
-            if let Some(predicate) = tombstone_predicate(&tx, "m")? {
-                sql.push_str(&format!(" AND {predicate}"));
-            }
-            sql.push_str(" ORDER BY m.vec_rowid");
-
-            let mut stmt = tx.prepare(&sql).map_db()?;
-            stmt.query_map(rusqlite::params_from_iter(args), |r| {
-                Ok(StoredMatrixRow {
-                    vec_rowid: r.get(0)?,
-                    asset_id: r.get(1)?,
-                    dim: r.get(2)?,
-                    embedding: r.get(3)?,
-                    full_blob: r.get(4)?,
-                })
-            })
-            .map_db()?
-            .collect::<Result<Vec<_>, _>>()
-            .map_db()?
-        };
-        drop(tx);
-        drop(guard);
 
         let mut data = Vec::new();
         let mut row_ids = Vec::with_capacity(rows.len());
@@ -621,13 +708,12 @@ impl SqliteVecIndex {
             return self.knn_from_matrix(&matrix, q, full_query_f32);
         }
 
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| UvError::Database("SqliteVecIndex mutex poisoned".to_owned()))?;
-
-        let generation = IndexGenerationRepo::published_generation_if_supported(&guard)?;
-        let candidates = load_filtered_candidates(&guard, q, generation)?;
+        // Pure read path (UV2-36b): the generation, candidates and Stage-2 blobs are read from
+        // pooled read-only connections, so the scoring never holds the index's writer connection.
+        let candidates = self.with_read_conn(|conn| {
+            let generation = IndexGenerationRepo::published_generation_if_supported(conn)?;
+            load_filtered_candidates(conn, q, generation)
+        })?;
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -684,7 +770,8 @@ impl SqliteVecIndex {
 
         // Stage 2: automatic Matryoshka refinement via point-lookup in `vec_full_blobs` (`fp16[768]`).
         if q.space != Space::Face && !stage1.is_empty() {
-            let full_blobs = load_full_blobs_for_candidates(&guard, q.space, &stage1)?;
+            let full_blobs =
+                self.with_read_conn(|conn| load_full_blobs_for_candidates(conn, q.space, &stage1))?;
             if !full_blobs.is_empty() {
                 // Comparison window: the caller's full query when there is one (`768d`), else
                 // the search query's own `q.dim`. The `fp16[768]` candidate is truncated to that

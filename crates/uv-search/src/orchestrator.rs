@@ -574,7 +574,7 @@ impl SearchOrchestrator {
         &self,
         now_ms: i64,
     ) -> Result<(CatalogMaps, CatalogVersion), UvError> {
-        let version = self.index.with_conn(catalog_version)?;
+        let version = self.index.with_read_conn(catalog_version)?;
         let mut cache = self
             .catalog_cache
             .lock()
@@ -588,7 +588,7 @@ impl SearchOrchestrator {
         }
         let maps = self
             .index
-            .with_conn(|conn| load_catalog_maps(conn, now_ms))?;
+            .with_read_conn(|conn| load_catalog_maps(conn, now_ms))?;
         self.catalog_cache_loads.fetch_add(1, Ordering::Relaxed);
         *cache = Some(CachedCatalog {
             version: version.clone(),
@@ -599,7 +599,7 @@ impl SearchOrchestrator {
 
     /// Current cache stamp: catalog, published generation, journal watermark and personalizer.
     fn query_cache_stamp(&self, catalog: CatalogVersion) -> Result<QueryCacheStamp, UvError> {
-        let (generation, journal_id) = self.index.with_conn(|conn| {
+        let (generation, journal_id) = self.index.with_read_conn(|conn| {
             Ok((
                 IndexGenerationRepo::published_generation_if_supported(conn)?,
                 SpaceJournalRepo::latest_id_if_supported(conn)?,
@@ -815,7 +815,7 @@ impl SearchOrchestrator {
             detailed_plan.plan.lexical_terms.join(" ")
         };
 
-        let (fts_hits, face_hits) = self.index.with_conn(|conn| {
+        let (fts_hits, face_hits) = self.index.with_read_conn(|conn| {
             let allowed_assets = load_filtered_asset_set(conn, &merged_filter)?;
             let fts = run_fts_channels(
                 conn,
@@ -846,7 +846,7 @@ impl SearchOrchestrator {
         {
             let filter_assets = self
                 .index
-                .with_conn(|conn| AssetRepo::list_filtered(conn, &merged_filter, limit, 0))?;
+                .with_read_conn(|conn| AssetRepo::list_filtered(conn, &merged_filter, limit, 0))?;
             for (rank, rec) in filter_assets.into_iter().enumerate() {
                 channel_hits.push(ChannelHit {
                     channel: RrfChannel::FtsLexical,
@@ -881,7 +881,7 @@ impl SearchOrchestrator {
         };
         let meta_hints = self
             .index
-            .with_conn(|conn| load_asset_priors(conn, &candidate_ids))?;
+            .with_read_conn(|conn| load_asset_priors(conn, &candidate_ids))?;
 
         let mut rrf_cfg = self.rrf_config.clone();
         self.pipeline_config.apply_to_rrf(&mut rrf_cfg);
@@ -908,9 +908,9 @@ impl SearchOrchestrator {
         // `limit` covers the common case; diversity extends the head to the `limit * 4` over-fetch
         // only when the first page cannot fill `limit` distinct assets.
         let mut head_len = limit.min(fused.len());
-        let mut head_ctx = self
-            .index
-            .with_conn(|conn| load_asset_context(conn, &fused_asset_ids(&fused[..head_len])))?;
+        let mut head_ctx = self.index.with_read_conn(|conn| {
+            load_asset_context(conn, &fused_asset_ids(&fused[..head_len]))
+        })?;
         let mut partial_moments = build_partial_moments(
             &fused[..head_len],
             &channel_hits,
@@ -926,7 +926,7 @@ impl SearchOrchestrator {
                 partial_moments.iter().map(|moment| moment.asset).collect();
             if distinct_assets.len() < limit {
                 let extended_len = moment_cap.min(fused.len());
-                let extra = self.index.with_conn(|conn| {
+                let extra = self.index.with_read_conn(|conn| {
                     load_asset_context(conn, &fused_asset_ids(&fused[head_len..extended_len]))
                 })?;
                 head_ctx.extend(extra);
@@ -962,9 +962,9 @@ impl SearchOrchestrator {
         // all-at-once path, so the final result and trace are unchanged.
         let mut asset_ctx = head_ctx;
         if head_len < fused.len() {
-            let rest = self
-                .index
-                .with_conn(|conn| load_asset_context(conn, &fused_asset_ids(&fused[head_len..])))?;
+            let rest = self.index.with_read_conn(|conn| {
+                load_asset_context(conn, &fused_asset_ids(&fused[head_len..]))
+            })?;
             self.hydration_rows_loaded
                 .fetch_add(rest.len(), Ordering::Relaxed);
             asset_ctx.extend(rest);
@@ -1218,7 +1218,7 @@ impl SearchOrchestrator {
         let rowids: Vec<i64> = neighbors.iter().map(|n| n.vec_rowid).collect();
         let meta_map = self
             .index
-            .with_conn(|conn| load_vec_map_rows(conn, space, &rowids))?;
+            .with_read_conn(|conn| load_vec_map_rows(conn, space, &rowids))?;
 
         let mut hits = Vec::with_capacity(neighbors.len());
         for (rank, neighbor) in neighbors.into_iter().enumerate() {
@@ -1285,7 +1285,7 @@ impl SearchOrchestrator {
 
         // The UI needs to distinguish "no visual vectors at all" (indexing/model issue) from
         // "nothing crossed the threshold" (adjustable by the user).
-        let vector_count = self.index.with_conn(|conn| {
+        let vector_count = self.index.with_read_conn(|conn| {
             SearchRepo::count_live_vectors(
                 conn,
                 Space::Visual,
@@ -1324,7 +1324,7 @@ impl SearchOrchestrator {
         let rowids: Vec<i64> = neighbors.iter().map(|n| n.vec_rowid).collect();
         let meta_map = self
             .index
-            .with_conn(|conn| load_vec_map_rows(conn, Space::Visual, &rowids))?;
+            .with_read_conn(|conn| load_vec_map_rows(conn, Space::Visual, &rowids))?;
 
         // Scene keyframes can produce several rows per asset; keep the best-scoring one.
         let mut best: HashMap<AssetId, CustomTagHit> = HashMap::new();
@@ -1368,7 +1368,7 @@ impl SearchOrchestrator {
 
     /// Lists all configured smart folders ordered by name.
     pub fn list_smart_folders(&self) -> Result<Vec<SmartFolderRecord>, UvError> {
-        self.index.with_conn(TagAlbumRepo::list_smart_folders)
+        self.index.with_read_conn(TagAlbumRepo::list_smart_folders)
     }
 
     /// Evaluates a persisted `smart_folders` entry by ID, parsing its `query_json` into a
@@ -1380,7 +1380,7 @@ impl SearchOrchestrator {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(AppEvent),
     ) -> Result<SearchOutput, UvError> {
-        let query_json: String = self.index.with_conn(|conn| {
+        let query_json: String = self.index.with_read_conn(|conn| {
             conn.query_row(
                 "SELECT query_json FROM smart_folders WHERE id = ?1",
                 params![smart_folder_id],
@@ -1395,7 +1395,7 @@ impl SearchOrchestrator {
     /// Lists people along with face counts, asset counts, and cover asset IDs.
     pub fn list_people(&self, include_hidden: bool) -> Result<Vec<PersonSummary>, UvError> {
         self.index
-            .with_conn(|conn| PersonFaceRepo::list_people_with_counts(conn, include_hidden))
+            .with_read_conn(|conn| PersonFaceRepo::list_people_with_counts(conn, include_hidden))
     }
 
     /// Lists exact (`content_hash`) and near (`phash` / `vec_visual`) duplicate asset groups.
@@ -1403,7 +1403,8 @@ impl SearchOrchestrator {
         &self,
         opts: &DuplicateOptions,
     ) -> Result<Vec<DuplicateGroup>, UvError> {
-        self.index.with_conn(|conn| find_duplicates(conn, opts))
+        self.index
+            .with_read_conn(|conn| find_duplicates(conn, opts))
     }
 }
 
