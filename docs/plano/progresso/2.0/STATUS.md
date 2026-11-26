@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-26
-> **HEAD:** `a0b8094` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
+> **HEAD:** `7ff9995` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -159,6 +159,7 @@
 - O app Deep não reranqueava no caminho DB; corrigido com `from_parts(..., Some(BgeReranker), manager)`.
 - `run_search`/`run_bench_search`/`run_eval` legado usam `require_real:false` por compatibilidade hermética; a política explícita fica para UV2-01/G0.
 - `plan-check` v2 (UV2-108) valida dependências, dono, commit×HEAD, artefatos e ADR; IDs de 2–3 dígitos continuam aceitos.
+
 
 
 
