@@ -250,3 +250,18 @@ Mesma biblioteca, 100 consultas × 10, 3 warmups, Fast, pesos reais.
 O paralelismo 4×1 ficou dentro do ruído (±3%) em 200 assets; o ganho real dos canais precisa de
 100k. Evidências em [`2.0/evidence/UV2-34.md`](2.0/evidence/UV2-34.md) e
 [`2.0/evidence/UV2-37.md`](2.0/evidence/UV2-37.md).
+
+### Decomposição do primeiro card e statements de hidratação — 200 assets
+
+Médias por busca, 700 amostras, Fast, pesos reais.
+
+| Página | embed | retrieval | hydrate | rerank | statements de hidratação | warm p50 / p95 | 1º parcial p95 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 65,4 ms | 6,6 ms | 0,8 ms | 0,0 ms | 13 (parcial 9) | 73,20 / 99,52 ms | 98 ms |
+| 100 | 70,0 ms | 8,6 ms | 1,2 ms | 0,0 ms | 9 (parcial 9) | 122,42 / 156,31 ms | 139 ms |
+
+O embedding da consulta domina (~90% do primeiro card). A hidratação custa 9 statements para 125
+assets (0,07 por resultado) e não cresce com o número de resultados; o p95 de 100 resultados sobe
+pela agregação de momentos. Evidências em
+[`2.0/evidence/UV2-38.md`](2.0/evidence/UV2-38.md) e
+[`2.0/evidence/UV2-39.md`](2.0/evidence/UV2-39.md).
