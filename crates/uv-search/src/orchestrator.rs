@@ -2873,12 +2873,12 @@ fn spawn_telemetry_worker(index: Arc<SqliteVecIndex>) -> Sender<TelemetryJob> {
                         event_id,
                         impressions,
                     } => {
+                        if impressions.is_empty() {
+                            continue;
+                        }
                         let result = index.with_conn(|conn| {
-                            for mut impression in impressions {
-                                impression.event_id = event_id;
-                                SearchRepo::log_impression(conn, &impression)?;
-                            }
-                            Ok(())
+                            SearchRepo::log_impressions_for_event(conn, event_id, &impressions)
+                                .map(|_| ())
                         });
                         if let Err(error) = result {
                             eprintln!("[uv-search] telemetry write failed: {error}");

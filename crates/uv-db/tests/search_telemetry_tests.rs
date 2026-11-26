@@ -244,3 +244,40 @@ fn failed_batch_inside_outer_transaction_preserves_outer_writes() {
         .expect("outer event remains");
     assert_eq!(stored_query, "consulta externa");
 }
+
+#[test]
+fn impressions_batch_for_existing_event_is_atomic() {
+    let (conn, asset_id) = setup();
+    let event_id = SearchRepo::log_search_event(&conn, &event("praia")).expect("event");
+    let impressions = (0..50)
+        .map(|rank| impression(asset_id, rank))
+        .collect::<Vec<_>>();
+
+    let written =
+        SearchRepo::log_impressions_for_event(&conn, event_id, &impressions).expect("batch");
+    assert_eq!(written, 50);
+    assert_eq!(count(&conn, "search_impressions"), 50);
+    assert_eq!(stored_impressions(&conn, event_id).len(), 50);
+
+    let mut out_of_order = impressions.clone();
+    out_of_order.push(impression(asset_id, 10));
+    let failed = SearchRepo::log_impressions_for_event(&conn, event_id, &out_of_order);
+    assert!(matches!(failed, Err(UvError::InvalidInput(_))));
+    assert_eq!(count(&conn, "search_impressions"), 50, "no partial write");
+}
+
+#[test]
+fn impressions_batch_rejects_unknown_event_and_foreign_event_ids() {
+    let (conn, asset_id) = setup();
+    let event_id = SearchRepo::log_search_event(&conn, &event("praia")).expect("event");
+
+    let mut foreign = impression(asset_id, 0);
+    foreign.event_id = event_id + 1;
+    let mismatched = SearchRepo::log_impressions_for_event(&conn, event_id, &[foreign]);
+    assert!(matches!(mismatched, Err(UvError::InvalidInput(_))));
+
+    let missing =
+        SearchRepo::log_impressions_for_event(&conn, event_id + 99, &[impression(asset_id, 0)]);
+    assert!(matches!(missing, Err(UvError::Database(_))));
+    assert_eq!(count(&conn, "search_impressions"), 0);
+}

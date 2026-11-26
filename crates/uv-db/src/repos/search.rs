@@ -946,6 +946,65 @@ impl SearchRepo {
         Self::insert_search_event(conn, evt)
     }
 
+    /// Grava várias impressões de um evento já existente numa única transação.
+    ///
+    /// Mantém o worker de telemetria fora de N commits: o evento pode ser criado
+    /// sincronicamente (para devolver o id à busca) e as impressões chegam depois em lote.
+    pub fn log_impressions_for_event(
+        conn: &Connection,
+        event_id: i64,
+        impressions: &[NewSearchImpression],
+    ) -> Result<usize, UvError> {
+        if event_id <= 0 {
+            return Err(UvError::InvalidInput(format!(
+                "event_id deve ser positivo, recebido {event_id}"
+            )));
+        }
+        if impressions.is_empty() {
+            return Err(UvError::InvalidInput(
+                "o lote de impressões não pode ser vazio".to_owned(),
+            ));
+        }
+        for (index, imp) in impressions.iter().enumerate() {
+            if imp.event_id != 0 && imp.event_id != event_id {
+                return Err(UvError::InvalidInput(format!(
+                    "a impressão {index} aponta para o evento {}, esperado {event_id}",
+                    imp.event_id
+                )));
+            }
+            if imp.rank < 0 {
+                return Err(UvError::InvalidInput(format!(
+                    "o ranking da impressão {index} não pode ser negativo"
+                )));
+            }
+        }
+        for pair in impressions.windows(2) {
+            if pair[0].rank >= pair[1].rank {
+                return Err(UvError::InvalidInput(format!(
+                    "os rankings das impressões devem ser estritamente crescentes: {} seguido de {}",
+                    pair[0].rank, pair[1].rank
+                )));
+            }
+        }
+
+        let write_batch = || {
+            let mut stmt = conn.prepare(INSERT_SEARCH_IMPRESSION_SQL).map_db()?;
+            for imp in impressions {
+                Self::execute_search_impression(&mut stmt, imp, event_id)?;
+            }
+            Ok(impressions.len())
+        };
+
+        if conn.is_autocommit() {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_db()?;
+            let written = write_batch()?;
+            tx.commit().map_db()?;
+            Ok(written)
+        } else {
+            with_savepoint(conn, "search_impressions_batch", write_batch)
+        }
+    }
+
     fn insert_search_event(conn: &Connection, evt: &NewSearchEvent) -> Result<i64, UvError> {
         let mode_s = match evt.mode {
             SearchMode::Fast => "fast",
