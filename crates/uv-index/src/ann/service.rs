@@ -48,6 +48,20 @@ use super::{AnnConfig, AnnHit, AnnIndex, AnnNamespace, AnnStore, AnnVector, Hnsw
 use crate::f16::decode_f16_bytes;
 use crate::vec_index::{bytes_to_f32_vec, decode_query_f32, tombstone_predicate, vec_table};
 
+/// SQL predicate (with `?4` = element dimension) for a row the exact path can score.
+///
+/// Storage may keep a shorter Matryoshka element (`m.dim`) plus a longer f16 full blob; the exact
+/// path truncates either one to the query dimension, so a full blob at least as long as the target
+/// dimension is a valid candidate even when `m.dim` is smaller.
+const EXACT_CANDIDATE_SQL: &str = "(f.embedding_f16 IS NOT NULL AND LENGTH(f.embedding_f16) >= ?4 * 2) \
+     OR (f.embedding_f16 IS NULL AND m.dim >= ?4)";
+
+/// SQL predicate (with `?4` = element dimension) for membership in one ANN namespace.
+///
+/// HNSW namespaces hold exactly one dimension, so a row belongs only when its effective element
+/// dimension (full blob length, else `m.dim`) equals it.
+const ANN_MEMBER_SQL: &str = "COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) = ?4";
+
 /// Final state of one [`crate::SqliteVecIndex::rebuild_ann_index`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnnBuildStatus {
@@ -469,7 +483,7 @@ impl crate::SqliteVecIndex {
         };
 
         let dim = index.dim();
-        if dim == 0 || dim != q.dim {
+        if dim == 0 || dim != ann_query_dim(q, full_query_f32) {
             self.ann.record(|stats| stats.dim_mismatch += 1);
             return Ok(None);
         }
@@ -653,8 +667,7 @@ fn load_ann_build_rows(
         LEFT JOIN vec_full_blobs f
           ON f.space = m.space AND f.vec_rowid = m.vec_rowid
         WHERE m.space = ?1 AND m.model_id = ?2 AND m.generation = ?3
-          AND m.dim >= ?4
-          AND COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) = ?4
+          AND {ANN_MEMBER_SQL}
         "
     );
     if let Some(predicate) = tombstone_predicate(conn, "m")? {
@@ -707,6 +720,14 @@ fn decode_ann_vector(dim: usize, raw: &[u8], full_blob: Option<&[u8]>) -> Option
     }
 }
 
+/// Dimension the ANN scores at: the full Matryoshka query when present, else the truncated one.
+fn ann_query_dim(q: &KnnQuery<'_>, full_query_f32: Option<&[f32]>) -> usize {
+    match full_query_f32 {
+        Some(full) if !full.is_empty() => full.len(),
+        _ => q.dim,
+    }
+}
+
 fn ann_query_vector(
     q: &KnnQuery<'_>,
     full_query_f32: Option<&[f32]>,
@@ -735,7 +756,7 @@ fn ann_candidate_counts(
         "m.space = ?1".to_owned(),
         "m.model_id = ?2".to_owned(),
         "m.generation = ?3".to_owned(),
-        "m.dim >= ?4".to_owned(),
+        format!("({EXACT_CANDIDATE_SQL})"),
     ];
     if let Some(predicate) = tombstone_predicate(conn, "m")? {
         clauses.push(predicate);
@@ -744,7 +765,7 @@ fn ann_candidate_counts(
         "
         SELECT COUNT(*),
                COALESCE(SUM(CASE
-                 WHEN COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) = ?4 THEN 1
+                 WHEN {ANN_MEMBER_SQL} THEN 1
                  ELSE 0
                END), 0)
         FROM vec_map m
@@ -788,8 +809,7 @@ fn ann_filtered_candidate_count(
         "m.space = ?1".to_owned(),
         "m.model_id = ?2".to_owned(),
         "m.generation = ?3".to_owned(),
-        "m.dim >= ?4".to_owned(),
-        "COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) = ?4".to_owned(),
+        ANN_MEMBER_SQL.to_owned(),
     ];
     if let Some(predicate) = tombstone_predicate(conn, "m")? {
         clauses.push(predicate);
@@ -835,8 +855,7 @@ fn validate_ann_hits(
         "m.space = ?1".to_owned(),
         "m.model_id = ?2".to_owned(),
         "m.generation = ?3".to_owned(),
-        "m.dim >= ?4".to_owned(),
-        "COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) = ?4".to_owned(),
+        ANN_MEMBER_SQL.to_owned(),
     ];
     if let Some(predicate) = tombstone_predicate(conn, "m")? {
         clauses.push(predicate);

@@ -614,3 +614,80 @@ fn failed_rebuild_keeps_the_previous_ann_generation_published() {
     assert_eq!(as_set(&served), as_set(&exact));
     assert_eq!(index.ann_query_stats().served, 1);
 }
+
+#[test]
+fn full_blob_longer_than_the_element_dim_builds_at_the_full_dimension() {
+    const ELEMENT_DIM: usize = 32;
+    const FULL_DIM: usize = 96;
+    const N: usize = 80;
+    const K: usize = 8;
+
+    let tmp = TempDbDir::new("full_blob_dim");
+    let index = SqliteVecIndex::open(tmp.db_path()).unwrap();
+    index
+        .with_conn(|conn| {
+            seed_assets(conn, N);
+            Ok(())
+        })
+        .unwrap();
+
+    let model = model_ids::EMBED_GEMMA2_VISION;
+    let full = clustered(N, FULL_DIM, 6, 0xabab_1234);
+    let paired: Vec<(VectorItem, Option<Vec<f32>>)> = full
+        .iter()
+        .enumerate()
+        .map(|(offset, values)| {
+            let element = values[..ELEMENT_DIM].to_vec();
+            (
+                item(Space::Visual, model, offset as i64 + 1, &element),
+                Some(values.clone()),
+            )
+        })
+        .collect();
+    let refs: Vec<(&VectorItem, Option<&[f32]>)> = paired
+        .iter()
+        .map(|(item, full)| (item, full.as_deref()))
+        .collect();
+    index.upsert_with_full_blobs(&refs).unwrap();
+
+    // The stored Matryoshka element is shorter than the f16 full blob, exactly like the real
+    // library (vec_map.dim = 256, full blob = 768). The ANN MUST follow the full dimension.
+    let report = index.rebuild_ann_index(Space::Visual, model).unwrap();
+    assert_eq!(report.status, AnnBuildStatus::Published);
+    assert_eq!(report.dim, FULL_DIM);
+    assert_eq!(report.vectors, N);
+    assert_eq!(report.skipped, 0);
+
+    let mut query_bytes = full[5].clone();
+    normalize(&mut query_bytes);
+    let element_query = quantized(&query_bytes[..ELEMENT_DIM]);
+    let query = KnnQuery {
+        space: Space::Visual,
+        model,
+        vector: &element_query,
+        dim: ELEMENT_DIM,
+        k: K,
+        filter: None,
+    };
+    index.set_ann_enabled(false);
+    let exact: Vec<i64> = index
+        .knn_with_full_query(&query, Some(&query_bytes))
+        .unwrap()
+        .into_iter()
+        .map(|neighbor| neighbor.vec_rowid)
+        .collect();
+    index.set_ann_enabled(true);
+    index.reset_ann_query_stats();
+    let ann: Vec<i64> = index
+        .knn_with_full_query(&query, Some(&query_bytes))
+        .unwrap()
+        .into_iter()
+        .map(|neighbor| neighbor.vec_rowid)
+        .collect();
+
+    assert_eq!(as_set(&ann), as_set(&exact));
+    assert_eq!(ann[0], exact[0], "the self vector must rank first");
+    let stats = index.ann_query_stats();
+    assert_eq!(stats.served, 1, "full-blob corpus must be served by ANN");
+    assert_eq!(stats.fallbacks(), 0);
+}
