@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use uv_core::Space;
 
 use crate::reindex::IndexReindexArgs;
 
@@ -48,6 +49,11 @@ pub enum Command {
     },
     /// Provision and verify AI models, library DB/cache, FFmpeg, and system OCR.
     Setup(SetupArgs),
+    /// Build and verify the persistent ANN (HNSW) index (G2).
+    Ann {
+        #[command(subcommand)]
+        action: AnnCommand,
+    },
     /// List exact and near-duplicate media groups in an UltraVision library.
     Duplicates(DuplicatesArgs),
     /// List detected people and face/asset counts in an UltraVision library.
@@ -255,6 +261,89 @@ pub struct IndexGenerationAbandonArgs {
     #[arg(long, value_name = "PATH")]
     pub library: PathBuf,
     /// Print the report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Embedding space of the `ann` subcommands.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum AnnSpace {
+    #[default]
+    Visual,
+    Audio,
+    Text,
+    Face,
+}
+
+impl AnnSpace {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Visual => "visual",
+            Self::Audio => "audio",
+            Self::Text => "text",
+            Self::Face => "face",
+        }
+    }
+
+    pub const fn to_space(self) -> Space {
+        match self {
+            Self::Visual => Space::Visual,
+            Self::Audio => Space::Audio,
+            Self::Text => Space::Text,
+            Self::Face => Space::Face,
+        }
+    }
+}
+
+/// Subcommands that build and validate the opt-in ANN (HNSW) index (G2).
+#[derive(Debug, Subcommand)]
+pub enum AnnCommand {
+    /// Build and publish the ANN generation matching the published SQLite generation.
+    Build(AnnBuildArgs),
+    /// Measure ANN recall@k against the exact path on deterministic real-vector queries.
+    Check(AnnCheckArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AnnBuildArgs {
+    /// Library directory or `library.db` file.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Embedding space to build.
+    #[arg(long, value_enum)]
+    pub space: AnnSpace,
+    /// Model id; defaults to the dominant model published for the space.
+    #[arg(long, value_name = "ID")]
+    pub model: Option<String>,
+    /// Print the build report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AnnCheckArgs {
+    /// Library directory or `library.db` file.
+    #[arg(long, value_name = "PATH")]
+    pub library: PathBuf,
+    /// Embedding space whose published ANN index is checked.
+    #[arg(long, value_enum)]
+    pub space: AnnSpace,
+    /// Model id; defaults to the dominant model published for the space.
+    #[arg(long, value_name = "ID")]
+    pub model: Option<String>,
+    /// Minimum recall@k required for exit status 0.
+    #[arg(long, default_value_t = 0.98)]
+    pub recall: f64,
+    /// Neighbours compared per query.
+    #[arg(long, default_value_t = 10)]
+    pub k: usize,
+    /// Number of deterministic queries sampled from real published vectors.
+    #[arg(long, default_value_t = 50)]
+    pub queries: usize,
+    /// Seed of the deterministic query sample.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Print the check report as JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -1254,6 +1343,100 @@ mod tests {
                 assert_eq!(args.during_ingest_limit, 8);
             }
             other => panic!("expected `bench search`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ann_build_parses_space_model_and_json() {
+        let cli = parse(&[
+            "ann",
+            "build",
+            "--library",
+            "lib",
+            "--space",
+            "visual",
+            "--model",
+            "embed.test.visual@1.0@fp16",
+            "--json",
+        ])
+        .expect("parse ann build");
+        match cli.command {
+            Command::Ann {
+                action: AnnCommand::Build(args),
+            } => {
+                assert_eq!(args.library, PathBuf::from("lib"));
+                assert_eq!(args.space, AnnSpace::Visual);
+                assert_eq!(args.space.as_str(), "visual");
+                assert_eq!(args.space.to_space(), Space::Visual);
+                assert_eq!(args.model.as_deref(), Some("embed.test.visual@1.0@fp16"));
+                assert!(args.json);
+            }
+            other => panic!("expected `ann build`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ann_build_requires_a_space() {
+        let error = parse(&["ann", "build", "--library", "lib"]).expect_err("--space is required");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn ann_check_defaults_to_the_g2_recall_floor() {
+        let cli = parse(&["ann", "check", "--library", "lib", "--space", "text"])
+            .expect("parse ann check");
+        match cli.command {
+            Command::Ann {
+                action: AnnCommand::Check(args),
+            } => {
+                assert_eq!(args.library, PathBuf::from("lib"));
+                assert_eq!(args.space, AnnSpace::Text);
+                assert_eq!(args.space.to_space(), Space::Text);
+                assert!(args.model.is_none());
+                assert_eq!(args.recall, 0.98);
+                assert_eq!(args.k, 10);
+                assert_eq!(args.queries, 50);
+                assert_eq!(args.seed, 42);
+                assert!(!args.json);
+            }
+            other => panic!("expected `ann check`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ann_check_parses_an_explicit_budget() {
+        let cli = parse(&[
+            "ann",
+            "check",
+            "--library",
+            "lib",
+            "--space",
+            "visual",
+            "--recall",
+            "0.9",
+            "--k",
+            "5",
+            "--queries",
+            "20",
+            "--seed",
+            "7",
+            "--json",
+        ])
+        .expect("parse ann check");
+        match cli.command {
+            Command::Ann {
+                action: AnnCommand::Check(args),
+            } => {
+                assert_eq!(args.recall, 0.9);
+                assert_eq!(args.k, 5);
+                assert_eq!(args.queries, 20);
+                assert_eq!(args.seed, 7);
+                assert!(args.json);
+            }
+            other => panic!("expected `ann check`, got {other:?}"),
         }
     }
 }

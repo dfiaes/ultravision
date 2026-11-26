@@ -5,17 +5,21 @@ use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uv_core::{
-    AssetFilter, AssetId, AssetKind, CancelToken, Evidence, RgbaImage, SearchMode, SearchRequest,
-    SearchToken, ThumbRequest, ThumbVariant, UvError,
+    AssetFilter, AssetId, AssetKind, CancelToken, Evidence, ModelId, RgbaImage, SearchMode,
+    SearchRequest, SearchToken, Space, ThumbRequest, ThumbVariant, UvError,
 };
 use uv_db::{
-    AssetDuplicateRepo, DbWriterActor, PersonFaceRepo, PersonSummary, SqliteResultExt,
-    WriterConfig, db_check, open_rw,
+    AssetDuplicateRepo, DbWriterActor, IndexGenerationRepo, PersonFaceRepo, PersonSummary,
+    SqliteResultExt, WriterConfig, db_check, open_rw,
 };
-use uv_index::{DuplicateGroup, DuplicateOptions, SqliteVecIndex, find_duplicates};
+use uv_index::{
+    AnnBuildReport, AnnBuildStatus, AnnQueryStats, DuplicateGroup, DuplicateOptions,
+    SqliteVecIndex, decode_f16_bytes, find_duplicates,
+};
 use uv_ingest::{
     FaceClusterOptions, IngestConfig, IngestOrchestrator, IngestProfile, IngestStats,
     cluster_faces, scan_directory,
@@ -36,10 +40,11 @@ use crate::bench_search_during_ingest::{
 };
 use crate::calibrate::{render_calibration_table, run_eval_calibrate};
 use crate::cli::{
-    BenchAppArgs, BenchCommand, BenchFilter, BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs,
-    BenchThumbsArgs, Cli, CliProfile, CliSearchMode, Command, DbCheckArgs, DbCommand,
-    DuplicatesArgs, EvalArgs, EvalCommand, EvalFeedbackCommand, IndexAction, IndexArgs,
-    IndexGenerationArgs, IndexGenerationCommand, PeopleArgs, SearchArgs, SetupArgs,
+    AnnBuildArgs, AnnCheckArgs, AnnCommand, BenchAppArgs, BenchCommand, BenchFilter,
+    BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli, CliProfile,
+    CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs, EvalCommand,
+    EvalFeedbackCommand, IndexAction, IndexArgs, IndexGenerationArgs, IndexGenerationCommand,
+    PeopleArgs, SearchArgs, SetupArgs,
 };
 use crate::eval_set::{run_eval_build, run_eval_explain, run_eval_freeze, run_eval_set};
 use crate::feedback::{run_eval_feedback_export, run_eval_feedback_stats};
@@ -281,6 +286,78 @@ pub struct PeopleOut {
     pub people: Vec<PersonSummary>,
 }
 
+/// Report of `uv-cli ann build`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnBuildOut {
+    pub library_db: String,
+    pub space: String,
+    pub model: String,
+    pub status: String,
+    pub published: bool,
+    pub generation: Option<i64>,
+    pub dim: usize,
+    pub vectors: usize,
+    pub skipped: usize,
+    pub ann_dir: Option<String>,
+}
+
+/// Observable ANN counters copied from [`AnnQueryStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnQueryStatsOut {
+    pub queries: u64,
+    pub served: u64,
+    pub fallbacks: u64,
+    pub no_library_root: u64,
+    pub no_generation: u64,
+    pub no_published_index: u64,
+    pub generation_mismatch: u64,
+    pub corpus_mismatch: u64,
+    pub dim_mismatch: u64,
+    pub backend_error: u64,
+    pub insufficient: u64,
+}
+
+impl From<AnnQueryStats> for AnnQueryStatsOut {
+    fn from(stats: AnnQueryStats) -> Self {
+        Self {
+            queries: stats.queries,
+            served: stats.served,
+            fallbacks: stats.fallbacks(),
+            no_library_root: stats.no_library_root,
+            no_generation: stats.no_generation,
+            no_published_index: stats.no_published_index,
+            generation_mismatch: stats.generation_mismatch,
+            corpus_mismatch: stats.corpus_mismatch,
+            dim_mismatch: stats.dim_mismatch,
+            backend_error: stats.backend_error,
+            insufficient: stats.insufficient,
+        }
+    }
+}
+
+/// Report of `uv-cli ann check`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnnCheckOut {
+    pub library_db: String,
+    pub space: String,
+    pub model: String,
+    pub sqlite_generation: i64,
+    pub ann_generation: i64,
+    pub dim: usize,
+    pub k: usize,
+    /// Queries actually executed (at most the requested `--queries`).
+    pub queries: usize,
+    pub requested_queries: usize,
+    pub seed: u64,
+    pub recall: f64,
+    pub required_recall: f64,
+    pub matched: usize,
+    pub compared: usize,
+    pub stats: AnnQueryStatsOut,
+    pub passed: bool,
+    pub failure: Option<String>,
+}
+
 pub fn run_cli(cli: Cli) -> Result<(), UvError> {
     match cli.command {
         Command::Db { action } => match action {
@@ -402,6 +479,66 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                 }
             }
         }
+        Command::Ann { action } => match action {
+            AnnCommand::Build(args) => {
+                let out = run_ann_build(&args)?;
+                if args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    println!(
+                        "ann build {} (model {}): status={} generation={} dim={} vectors={} skipped={} dir={}",
+                        out.space,
+                        out.model,
+                        out.status,
+                        option_id(out.generation),
+                        out.dim,
+                        out.vectors,
+                        out.skipped,
+                        out.ann_dir.as_deref().unwrap_or("-")
+                    );
+                }
+                if !out.published {
+                    return Err(UvError::Other(format!(
+                        "ann build {} for model {} returned status {}: no ANN generation is \
+                         searchable; confirm the library has published vectors for this \
+                         space/model and publish the SQLite index generation first",
+                        out.space, out.model, out.status
+                    )));
+                }
+            }
+            AnnCommand::Check(args) => {
+                let out = run_ann_check(&args)?;
+                if args.json {
+                    print_json_pretty(&out)?;
+                } else {
+                    println!(
+                        "ann check {} (model {}): recall@{}={:.4} ({}/{} matches, {} queries) | \
+                         sqlite_generation={} ann_generation={} | served={} fallbacks={} \
+                         [recall>={:.2}: {}]",
+                        out.space,
+                        out.model,
+                        out.k,
+                        out.recall,
+                        out.matched,
+                        out.compared,
+                        out.queries,
+                        out.sqlite_generation,
+                        out.ann_generation,
+                        out.stats.served,
+                        out.stats.fallbacks,
+                        out.required_recall,
+                        if out.passed { "PASS" } else { "FAIL" }
+                    );
+                }
+                if !out.passed {
+                    return Err(UvError::Other(format!(
+                        "ann check {} failed: {}",
+                        out.space,
+                        out.failure.as_deref().unwrap_or("unknown reason")
+                    )));
+                }
+            }
+        },
         Command::Search(args) => {
             let out = run_search(&args)?;
             if args.json {
@@ -1095,6 +1232,559 @@ fn print_index_generation_action(
 
 fn option_id(value: Option<i64>) -> String {
     value.map_or_else(|| "-".to_owned(), |id| id.to_string())
+}
+
+/// Builds the ANN generation that matches the published SQLite generation.
+pub fn run_ann_build(args: &AnnBuildArgs) -> Result<AnnBuildOut, UvError> {
+    let db_path = ann_library_db(&args.library)?;
+    let space = args.space.to_space();
+    let index = SqliteVecIndex::open(&db_path)?;
+    let model = resolve_ann_model(&index, space, args.model.as_deref())?;
+    let report = index.rebuild_ann_index(space, model)?;
+    Ok(AnnBuildOut::from_report(&db_path, &report))
+}
+
+/// Compares the ANN path with the exact path over deterministic real-vector queries.
+pub fn run_ann_check(args: &AnnCheckArgs) -> Result<AnnCheckOut, UvError> {
+    if args.k == 0 {
+        return Err(UvError::InvalidInput(
+            "ann check requires --k greater than zero".to_owned(),
+        ));
+    }
+    if args.queries == 0 {
+        return Err(UvError::InvalidInput(
+            "ann check requires --queries greater than zero".to_owned(),
+        ));
+    }
+    if !args.recall.is_finite() || args.recall < 0.0 {
+        return Err(UvError::InvalidInput(
+            "ann check --recall must be a finite, non-negative number".to_owned(),
+        ));
+    }
+
+    let db_path = ann_library_db(&args.library)?;
+    let space = args.space.to_space();
+    let index = SqliteVecIndex::open(&db_path)?;
+    let model = resolve_ann_model(&index, space, args.model.as_deref())?;
+
+    let sqlite_generation = index
+        .with_conn(IndexGenerationRepo::published_generation_if_supported)?
+        .ok_or_else(|| {
+            UvError::Other(
+                "the library has no published SQLite index generation; index media first"
+                    .to_owned(),
+            )
+        })?;
+    let Some(ann_generation) = index.ann_published_generation(space, model)? else {
+        return Err(ann_not_published_error(
+            space,
+            model,
+            sqlite_generation,
+            &db_path,
+        ));
+    };
+    if ann_generation != sqlite_generation {
+        return Err(UvError::Other(format!(
+            "the published ANN index is generation {ann_generation} but SQLite is at generation \
+             {sqlite_generation}; run `uv-cli ann build --library {} --space {} --model {}`",
+            db_path.display(),
+            space.as_str(),
+            model
+        )));
+    }
+
+    let (dim, vectors) = index.with_conn(|conn| {
+        let dim = ann_dominant_dim(conn, space, model, sqlite_generation)?.ok_or_else(|| {
+            UvError::Other(format!(
+                "no published {} vectors were found for model {} in generation {sqlite_generation}",
+                space.as_str(),
+                model
+            ))
+        })?;
+        let vectors = ann_sample_query_vectors(
+            conn,
+            space,
+            model,
+            sqlite_generation,
+            dim,
+            args.queries,
+            args.seed,
+        )?;
+        Ok((dim, vectors))
+    })?;
+    if vectors.is_empty() {
+        return Err(UvError::Other(format!(
+            "the published {} generation has no decodable vectors for model {}",
+            space.as_str(),
+            model
+        )));
+    }
+    let queries = vectors.len();
+
+    // The default model is the dominant matrix model, so warm the resident matrix once: the
+    // exact leg then scans memory instead of decoding every BLOB from SQLite 50 times.
+    if args.model.is_none() {
+        let _ = index.load_matrix(space)?;
+    }
+
+    // ANN first for every query, then the untouched exact path. `set_ann_enabled(false)`
+    // guarantees the comparison runs through the old matrix/row-scan code.
+    index.reset_ann_query_stats();
+    index.set_ann_enabled(true);
+    let mut matched = 0_usize;
+    let mut compared = 0_usize;
+    for vector in &vectors {
+        let bytes = ann_query_f32_bytes(vector);
+        let query = uv_core::KnnQuery {
+            space,
+            model,
+            vector: &bytes,
+            dim,
+            k: args.k,
+            filter: None,
+        };
+        let approximate = index.knn_with_full_query(&query, None)?;
+        index.set_ann_enabled(false);
+        let exact = index.knn_with_full_query(&query, None)?;
+        index.set_ann_enabled(true);
+
+        let expected = args.k.min(exact.len());
+        if expected == 0 {
+            continue;
+        }
+        let exact_keys: HashSet<i64> = exact
+            .iter()
+            .take(expected)
+            .map(|neighbor| neighbor.vec_rowid)
+            .collect();
+        let approximate_keys: HashSet<i64> = approximate
+            .iter()
+            .take(args.k)
+            .map(|neighbor| neighbor.vec_rowid)
+            .collect();
+        matched += exact_keys
+            .iter()
+            .filter(|vec_rowid| approximate_keys.contains(vec_rowid))
+            .count();
+        compared += expected;
+    }
+    let stats = index.ann_query_stats();
+    let recall = if compared == 0 {
+        0.0
+    } else {
+        matched as f64 / compared as f64
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+    if stats.served == 0 {
+        failures.push(format!(
+            "the ANN path was not served for any query (fallbacks: {})",
+            stats.fallbacks()
+        ));
+    }
+    if compared == 0 {
+        failures.push("the exact path returned no neighbours to compare".to_owned());
+    } else if recall < args.recall {
+        failures.push(format!(
+            "recall@{} {:.4} is below the required {:.4}",
+            args.k, recall, args.recall
+        ));
+    }
+    let failure = (!failures.is_empty()).then(|| failures.join("; "));
+
+    Ok(AnnCheckOut {
+        library_db: db_path.to_string_lossy().into_owned(),
+        space: space.as_str().to_owned(),
+        model: model.as_str().to_owned(),
+        sqlite_generation,
+        ann_generation,
+        dim,
+        k: args.k,
+        queries,
+        requested_queries: args.queries,
+        seed: args.seed,
+        recall,
+        required_recall: args.recall,
+        matched,
+        compared,
+        stats: stats.into(),
+        passed: failure.is_none(),
+        failure,
+    })
+}
+
+impl AnnBuildOut {
+    fn from_report(library_db: &Path, report: &AnnBuildReport) -> Self {
+        Self {
+            library_db: library_db.to_string_lossy().into_owned(),
+            space: report.space.as_str().to_owned(),
+            model: report.model.as_str().to_owned(),
+            status: ann_build_status_str(report.status).to_owned(),
+            published: report.is_published(),
+            generation: report.generation,
+            dim: report.dim,
+            vectors: report.vectors,
+            skipped: report.skipped,
+            ann_dir: report
+                .ann_dir
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+fn ann_build_status_str(status: AnnBuildStatus) -> &'static str {
+    match status {
+        AnnBuildStatus::Published => "published",
+        AnnBuildStatus::AlreadyPublished => "already_published",
+        AnnBuildStatus::SkippedNoLibraryRoot => "skipped_no_library_root",
+        AnnBuildStatus::SkippedNoPublishedGeneration => "skipped_no_published_generation",
+        AnnBuildStatus::SkippedEmptyCorpus => "skipped_empty_corpus",
+        AnnBuildStatus::SkippedGenerationChanged => "skipped_generation_changed",
+    }
+}
+
+/// Resolves `--library` to an existing, absolute `library.db`.
+///
+/// `:memory:` is rejected up front: the ANN store lives next to the database file.
+fn ann_library_db(library: &Path) -> Result<PathBuf, UvError> {
+    let raw = library.to_string_lossy();
+    if raw == ":memory:" || raw.starts_with("file::memory:") {
+        return Err(UvError::InvalidInput(
+            "ANN commands require a file-backed library: an in-memory database has no \
+             `<library>/ann` directory"
+                .to_owned(),
+        ));
+    }
+    let (db_path, _) = resolve_library_paths(library);
+    if !db_path.exists() {
+        return Err(UvError::InvalidInput(format!(
+            "library database not found: {}",
+            db_path.display()
+        )));
+    }
+    let db_path = if db_path.is_absolute() {
+        db_path
+    } else {
+        std::env::current_dir()?.join(db_path)
+    };
+    Ok(db_path)
+}
+
+fn ann_not_published_error(
+    space: Space,
+    model: ModelId,
+    sqlite_generation: i64,
+    db_path: &Path,
+) -> UvError {
+    UvError::Other(format!(
+        "no ANN index is published for {} model {} (SQLite generation {sqlite_generation}); \
+         run `uv-cli ann build --library {} --space {} --model {}`",
+        space.as_str(),
+        model,
+        db_path.display(),
+        space.as_str(),
+        model
+    ))
+}
+
+/// Resolves `--model`, defaulting to the dominant model of the published generation.
+fn resolve_ann_model(
+    index: &SqliteVecIndex,
+    space: Space,
+    model: Option<&str>,
+) -> Result<ModelId, UvError> {
+    if let Some(raw) = model {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(UvError::InvalidInput(
+                "ann --model must not be empty".to_owned(),
+            ));
+        }
+        return Ok(ann_model_id(raw));
+    }
+    let Some(generation) =
+        index.with_conn(IndexGenerationRepo::published_generation_if_supported)?
+    else {
+        return Err(UvError::Other(
+            "the library has no published SQLite index generation; index media first".to_owned(),
+        ));
+    };
+    let dominant = index.with_conn(|conn| ann_dominant_model(conn, space, generation))?;
+    let Some(model) = dominant else {
+        return Err(UvError::Other(format!(
+            "no published {} vectors were found in generation {generation}; pass --model or \
+             index media first",
+            space.as_str()
+        )));
+    };
+    Ok(ann_model_id(&model))
+}
+
+/// Interns a CLI model string for the short-lived process.
+///
+/// [`ModelId`] borrows a `&'static str`; leaking one string per invocation is bounded and keeps
+/// the ANN cache key stable for the whole command.
+fn ann_model_id(raw: &str) -> ModelId {
+    let interned: &'static str = Box::leak(raw.to_owned().into_boxed_str());
+    ModelId::new(interned)
+}
+
+/// Dominant `model_id` of `(space, generation)`, mirroring the matrix load rule.
+fn ann_dominant_model(
+    conn: &Connection,
+    space: Space,
+    generation: i64,
+) -> Result<Option<String>, UvError> {
+    let mut sql = String::from(
+        "
+        SELECT COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) AS elem_dim, m.model_id
+        FROM vec_map m
+        LEFT JOIN vec_full_blobs f
+          ON f.space = m.space AND f.vec_rowid = m.vec_rowid
+        WHERE m.space = ?1 AND m.generation = ?2
+        ",
+    );
+    if let Some(predicate) = ann_tombstone_predicate(conn, "m")? {
+        sql.push_str(&format!(" AND {predicate}"));
+    }
+    sql.push_str(
+        " GROUP BY m.model_id, elem_dim
+          ORDER BY COUNT(*) DESC, m.model_id ASC, elem_dim DESC
+          LIMIT 1",
+    );
+    conn.query_row(&sql, rusqlite::params![space.as_str(), generation], |row| {
+        row.get(1)
+    })
+    .optional()
+    .map_db()
+}
+
+/// Dominant element dimension of `(space, model)`, mirroring `rebuild_ann_index`.
+fn ann_dominant_dim(
+    conn: &Connection,
+    space: Space,
+    model: ModelId,
+    generation: i64,
+) -> Result<Option<usize>, UvError> {
+    let mut sql = String::from(
+        "
+        SELECT COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) AS elem_dim
+        FROM vec_map m
+        LEFT JOIN vec_full_blobs f
+          ON f.space = m.space AND f.vec_rowid = m.vec_rowid
+        WHERE m.space = ?1 AND m.model_id = ?2 AND m.generation = ?3
+        ",
+    );
+    if let Some(predicate) = ann_tombstone_predicate(conn, "m")? {
+        sql.push_str(&format!(" AND {predicate}"));
+    }
+    sql.push_str(
+        " GROUP BY elem_dim
+          ORDER BY COUNT(*) DESC, elem_dim DESC
+          LIMIT 1",
+    );
+    let dim: Option<i64> = conn
+        .query_row(
+            &sql,
+            rusqlite::params![space.as_str(), model.as_str(), generation],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_db()?;
+    Ok(dim
+        .and_then(|dim| usize::try_from(dim).ok())
+        .filter(|dim| *dim > 0))
+}
+
+/// Samples real published vectors at deterministic row offsets.
+fn ann_sample_query_vectors(
+    conn: &Connection,
+    space: Space,
+    model: ModelId,
+    generation: i64,
+    dim: usize,
+    count: usize,
+    seed: u64,
+) -> Result<Vec<Vec<f32>>, UvError> {
+    let table = ann_vec_table(space);
+    let mut base = format!(
+        "
+        FROM vec_map m
+        JOIN {table} v ON v.rowid = m.vec_rowid
+        LEFT JOIN vec_full_blobs f
+          ON f.space = m.space AND f.vec_rowid = m.vec_rowid
+        WHERE m.space = ?1 AND m.model_id = ?2 AND m.generation = ?3
+          AND m.dim >= ?4
+          AND COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) = ?4
+        "
+    );
+    if let Some(predicate) = ann_tombstone_predicate(conn, "m")? {
+        base.push_str(&format!(" AND {predicate}"));
+    }
+
+    let count_sql = format!("SELECT COUNT(*) {base}");
+    let total: i64 = conn
+        .query_row(
+            &count_sql,
+            rusqlite::params![space.as_str(), model.as_str(), generation, dim as i64],
+            |row| row.get(0),
+        )
+        .map_db()?;
+    let total = usize::try_from(total.max(0)).unwrap_or(usize::MAX);
+    let offsets = ann_sample_offsets(total, count, seed);
+
+    let row_sql = format!(
+        "SELECT m.vec_rowid, v.embedding, f.embedding_f16 {base} ORDER BY m.vec_rowid LIMIT 1 OFFSET ?5"
+    );
+    let mut stmt = conn.prepare(&row_sql).map_db()?;
+    let mut vectors = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        let row = stmt
+            .query_row(
+                rusqlite::params![
+                    space.as_str(),
+                    model.as_str(),
+                    generation,
+                    dim as i64,
+                    offset as i64
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_db()?;
+        let Some((_vec_rowid, raw, full)) = row else {
+            continue;
+        };
+        if let Some(vector) = decode_ann_query_vector(dim, &raw, full.as_deref()) {
+            vectors.push(vector);
+        }
+    }
+    Ok(vectors)
+}
+
+/// Deterministic sample without replacement (partial Fisher-Yates over an implicit array).
+fn ann_sample_offsets(total: usize, count: usize, seed: u64) -> Vec<usize> {
+    let take = count.min(total);
+    if take == 0 {
+        return Vec::new();
+    }
+    if take == total {
+        return (0..total).collect();
+    }
+    let mut swapped: HashMap<usize, usize> = HashMap::with_capacity(take);
+    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut offsets = Vec::with_capacity(take);
+    for index in 0..take {
+        state = ann_splitmix64(state);
+        let pick = index + (state % (total - index) as u64) as usize;
+        let current = *swapped.get(&index).unwrap_or(&index);
+        let picked = *swapped.get(&pick).unwrap_or(&pick);
+        swapped.insert(index, picked);
+        swapped.insert(pick, current);
+        offsets.push(picked);
+    }
+    offsets.sort_unstable();
+    offsets
+}
+
+fn ann_splitmix64(state: u64) -> u64 {
+    let mut value = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn ann_query_f32_bytes(vector: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vector.len() * 4);
+    for value in vector {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+/// Decodes one stored vector to `f32`, mirroring the ANN build layouts.
+fn decode_ann_query_vector(dim: usize, raw: &[u8], full: Option<&[u8]>) -> Option<Vec<f32>> {
+    if dim == 0 {
+        return None;
+    }
+    if let Some(blob) = full {
+        if blob.len() != dim * 2 {
+            return None;
+        }
+        return Some(decode_f16_bytes(blob));
+    }
+    if raw.len() == dim * 4 {
+        decode_ann_f32(raw)
+    } else if raw.len() == dim * 2 {
+        Some(decode_f16_bytes(raw))
+    } else if raw.len() == dim {
+        Some(
+            uv_core::bytes_to_i8_vec(raw)
+                .into_iter()
+                .map(f32::from)
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
+fn decode_ann_f32(raw: &[u8]) -> Option<Vec<f32>> {
+    let (chunks, remainder) = raw.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let values: Vec<f32> = chunks
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+    values
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(values)
+}
+
+/// SQL predicate shared with the index: hides rows deleted after their creation.
+fn ann_tombstone_predicate(conn: &Connection, alias: &str) -> Result<Option<String>, UvError> {
+    let present: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space_journal'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_db()?;
+    if !present {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "NOT EXISTS (
+           SELECT 1 FROM space_journal j
+           WHERE j.operation = 'delete'
+             AND j.space = {alias}.space AND j.model_id = {alias}.model_id
+             AND j.asset_id = {alias}.asset_id AND j.ref_kind = {alias}.ref_kind
+             AND j.ref_id IS {alias}.ref_id AND j.scene_id IS {alias}.scene_id
+             AND j.frame_id IS {alias}.frame_id AND j.ts_ms IS {alias}.ts_ms
+             AND j.deleted_at_ms >= {alias}.created_at
+         )"
+    )))
+}
+
+fn ann_vec_table(space: Space) -> &'static str {
+    match space {
+        Space::Visual => "vec_visual",
+        Space::Audio => "vec_audio",
+        Space::Text => "vec_text",
+        Space::Face => "vec_face",
+    }
 }
 
 pub fn run_db_check(args: &DbCheckArgs) -> Result<DbCheckOut, UvError> {
