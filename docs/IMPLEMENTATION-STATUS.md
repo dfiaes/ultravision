@@ -195,6 +195,23 @@ calibração (F6.20/F6.22).
 - Duplicata de vídeo: a cópia reaproveita artefatos, mas a busca **vetorial** devolve a canônica;
   o FTS/caption/tags podem devolver a cópia. Promoção quando a canônica desaparece e resolução de
   grupo na UI ficam em F6.22.
+
+## 2.0 — onda de latência (2026-11-26)
+
+Progresso detalhado e evidências em [`plano/progresso/2.0/STATUS.md`](plano/progresso/2.0/STATUS.md).
+
+| Frente | Estado | Números |
+|---|---|---|
+| ANN HNSW persistente (UV2-31..34) | integrada opt-in; 100k/500k reais pendentes | 200 assets 768d: k-th-distance 1,0000; `--ann` p95 84,75 vs 90,91 ms |
+| Cache de consulta (UV2-35) | fechado no escopo medido | 200 assets: p95 84,33 → 1,33 ms no hit; 1000 hits/100 misses |
+| ReadPool (UV2-36) | adotado no runtime; telemetria no writer | 4 leitores + ingestão; p95 concorrente 91,97 ms |
+| Canais paralelos (UV2-37) | mecanismo pronto, ganho não medido em escala | paridade 1×4; ruído em 200 assets |
+| Streaming/head-first (UV2-38) | parcial limitado e antes do rerank | embed 65,4 ms de 73,2; p95 98 ms (10) / 139 ms (100) |
+| Hidratação em lote (UV2-39) | sem N+1, contador de statements | 9 consultas para 125 assets (0,07/resultado) |
+
+G2 continua `BLOQUEADO`: faltam biblioteca real 100k/500k, filtros finos/fan-out de vídeo,
+tie-break de recall estrito e revisores. O primeiro card não cumpre 50 ms neste host porque o
+embedding da consulta (~65–70 ms) domina.
 - A primeira calibração F6.14 ainda é limitada pela cobertura de rótulos (só pares do draft) e pela
   dominância de frames de vídeo; não promover `w.visual=0.6` a default antes de F6.20/F6.22.
 - Instaladores v1.x são **não assinados** (D22): o SmartScreen pode avisar.

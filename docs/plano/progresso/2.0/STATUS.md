@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-26
-> **HEAD:** `1a84f63` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
+> **HEAD:** `6d5c5d9` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -132,6 +132,7 @@
 - **Ablações por classe:** UV2-107 mediu as variantes, mas `queries.jsonl` não tem classe anotada; `by_class` contém somente `unclassified` e não pode decidir se visual pura/região/vídeo longo justifica UV2-106.
 - **Caminho exato:** as correções de filtro/cap/pós-filtro estão provadas, mas o benchmark sintético mostrou p95 65,72 ms em 100k e 293,48 ms em 500k no caminho sem filtro; o orçamento de G2 não é cumprido sem ANN/cache e caminho filtrado melhor.
 - **Gerações de índice:** o delta replay cobre escritas que chegam durante o build; tombstones e `index reindex --vectors-only` estão implementados e medidos em mídia real. Reindex de artefatos compartilhados não vetoriais, áudio (modelo ausente no pack) e swap de ANN (`ann_state`) seguem pendentes.
+- **Filtro de data real:** o `bench search --filter date:YYYY..YYYY` existe e tem teste de integração, mas a biblioteca real de 200 assets tem `captured_at` nulo em 100% das linhas; nenhuma medição real de data/filtros finos foi feita.
 - **ANN/LTR:** a ANN existe, está integrada (opt-in), tem `ann build`/`ann check` e mede k-th-distance 1,0000 em 200 assets reais 768d; o recall estrito é ambíguo em rajadas quase idênticas (0,546) e ainda faltam 100k/500k, filtros finos e fan-out de vídeo. LTR não foi implementado.
 - **Latência de primeiro card:** o parcial chega antes do rerank, mas p95 de 90 ms com ingestão ativa (50 fotos reais, pesos reais) e 83 ms em 200 assets está acima do orçamento de 50 ms; o gargalo medido é o embedding da consulta, não a hidratação. Falta a decomposição em 100k.
 - **Conexões de leitura:** o `ReadPool` está adotado na matriz, catálogo, canais e hidratação, com busca concorrente à ingestão provada; a telemetria ainda escreve pela conexão do ator (UV2-36c).
@@ -158,4 +159,5 @@
 - O app Deep não reranqueava no caminho DB; corrigido com `from_parts(..., Some(BgeReranker), manager)`.
 - `run_search`/`run_bench_search`/`run_eval` legado usam `require_real:false` por compatibilidade hermética; a política explícita fica para UV2-01/G0.
 - `plan-check` v2 (UV2-108) valida dependências, dono, commit×HEAD, artefatos e ADR; IDs de 2–3 dígitos continuam aceitos.
+
 
