@@ -147,9 +147,11 @@ function Get-InstalledPayloadBytes {
     }
 
     $files = @($payload | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Sort-Object -Unique)
-    $sum = ($files | Measure-Object -Property Length -Sum).Sum
-    if ($null -eq $sum) { return [long]0 }
-    return [long]$sum
+    [long]$sum = 0
+    foreach ($file in $files) {
+        $sum += (Get-Item -LiteralPath $file).Length
+    }
+    return $sum
 }
 
 function Write-Utf8File {
