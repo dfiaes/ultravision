@@ -141,7 +141,7 @@ uv-cli eval frontier --set E:\avaliacao-uv --split validation --k 20,50,100 --re
 
 > UV2-94 (batching por comprimento) é otimização de throughput, não critério de G2; entra depois do gate se o p95 Deep estiver no limite.
 
-**Estado em 2026-11-26 (`cf249d9`):** ANN HNSW persistente com recall sintético 1,0000 (10k 64d clustered; 500 vetores × 2 spaces no caminho integrado) e fallback exato observável; cache LRU derruba o p95 de 200 assets de 84,33 ms para 1,33 ms no hit; `ReadPool` pronto mas ainda não adotado pela busca; primeiro parcial p95 de 83 ms em 200 assets (orçamento de 50 ms não cumprido; embedding da consulta domina). O gate continua `BLOQUEADO`: falta mídia real 100k/500k, recall 768d com filtros/fan-out, `ann check` e revisores.
+**Estado em 2026-11-26 (`e14af53`):** ANN HNSW persistente com `ann build`/`ann check`; na biblioteca real de 200 assets (768d), 100 consultas com `served=100 fallbacks=0` deram k-th-distance **1,0000** e recall estrito 0,546 (rajadas quase idênticas tornam o top-10 exato ambíguo); texto 1,0000. Cache LRU derruba o p95 de 200 assets de 84,33 ms para 1,33 ms no hit; `ReadPool` adotado e busca concorrente a 32 fotos com p95 91,97 ms; primeiro parcial p95 de 90 ms com ingestão ativa (orçamento de 50 ms não cumprido; embedding da consulta domina). O gate continua `BLOQUEADO`: falta 100k/500k reais, filtros/fan-out, tie-break de produto para recall estrito e revisores.
 
 ## G3 — Throughput
 

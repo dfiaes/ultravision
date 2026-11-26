@@ -203,3 +203,36 @@ Primeiro parcial: cache off p50/p95 71,00/83,00 ms; cache on p50/p95 0,00/1,00 m
 caminho sem cache: parcial 40 assets em média (máx. 40), total 62 (máx. 78). O orçamento de 50 ms em
 100k não está provado; em 200 assets o embedding da consulta domina. Artefatos em
 [`2.0/evidence/UV2-35.md`](2.0/evidence/UV2-35.md) e [`2.0/evidence/UV2-38.md`](2.0/evidence/UV2-38.md).
+
+### ANN real — 200 assets, 768d
+
+`uv-cli ann build` + `ann check` em `E:\avaliacao-uv\.eval\test` (357 vetores visuais, 43 de texto,
+geração 1). Consultas = vetores reais amostrados de forma determinística.
+
+| Espaço | Modelo | dim | k | Consultas | served/fallbacks | Estrito | k-th distance |
+|---|---|---:|---:|---:|---|---:|---:|
+| visual | `embed.embeddinggemma2.vision@1.0@fp16` | 768 | 10 | 100 | 100/0 | 0,5460 | **1,0000** |
+| text | `embed.embeddinggemma2.text@1.0@fp16` | 768 | 5 | 20 | 20/0 | **1,0000** | **1,0000** |
+
+O estrito visual é baixo porque a biblioteca tem rajadas de imagens quase idênticas (4–5 vetores
+com o mesmo score f16); o top-10 exato escolhe um subconjunto arbitrário dos empates. A ANN não
+devolve k-ésimo pior que o exato (ε=0,001) em 100% das consultas. Evidência e artefato em
+[`2.0/evidence/UV2-34.md`](2.0/evidence/UV2-34.md).
+
+### Busca durante ingestão com `ReadPool`
+
+50 fotos reais, 100 consultas, 10 passes, 2 warmups, Fast, `--require-real`, 32 fotos ingeridas na
+janela medida (mesmo harness de UV2-103).
+
+| Métrica | Antes do pool (UV2-103) | Com pool (`3fe9b9b`) |
+|---|---:|---:|
+| warm p50 | 77,95 ms | 70,16 ms |
+| warm p95 | 100,67 ms | **91,97 ms** |
+| warm p99 | 109,10 ms | 104,04 ms |
+| overlap na janela | true | true |
+| hidratação parcial / total | — | 10 / 63,9 assets |
+| primeiro parcial p50 / p95 | — | 69 / 90 ms |
+
+Comparação entre rodadas, não A/B no mesmo commit; a prova determinística é o teste de busca
+durante 130 inserts com `checkouts > 0`. Evidência em
+[`2.0/evidence/UV2-36.md`](2.0/evidence/UV2-36.md).

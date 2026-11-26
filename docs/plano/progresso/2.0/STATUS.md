@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-26
-> **HEAD:** `cf249d9` (ANN integrada + cache/head-first) + docs de evidência
+> **HEAD:** `e14af53` (ANN 768d + check tie-aware + ReadPool no runtime) + docs de evidência
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -52,11 +52,11 @@
 | UV2-31 — `AnnIndex` trait | `FEITO` | [`evidence/UV2-31.md`](evidence/UV2-31.md) | Trait + usearch com fallback exato explícito (`mode`/`fallback_reason`); 70 testes em `uv-index` |
 | UV2-32 — HNSW persistente | `FEITO` | [`evidence/UV2-32.md`](evidence/UV2-32.md) | `<library>/ann/<space>/<model>/g<generation>/`, publish atômico, reopen sem perda, M=32/efC=200/efS=64 |
 | UV2-33 — Upsert/delete/tombstone | `FEITO` | [`evidence/UV2-33.md`](evidence/UV2-33.md) | 10k inserts + 10k deletes; tombstone append-only com reparo no reopen e compactação no rebuild |
-| UV2-34 — Recall gate | `PARCIAL` | [`evidence/UV2-34.md`](evidence/UV2-34.md) | recall@10 1,0000 em 10k 64d clustered; integrado com mesmos `vec_rowid` e filtro; falta mídia real 768d e `ann check` |
+| UV2-34 — Recall gate | `PARCIAL` | [`evidence/UV2-34.md`](evidence/UV2-34.md) | `ann check` real em 200 assets/357 vetores 768d: k-th-distance **1,0000** (estrito 0,546 por rajadas quase idênticas), 100 fallbacks=0; text 1,0000; falta 100k/500k e fan-out de vídeo |
 | UV2-35 — Cache de consulta | `FEITO` | [`evidence/UV2-35.md`](evidence/UV2-35.md) | 200 assets: off p95 84,33 ms / on p95 **1,33 ms** (1000 hits/100 misses); invalidação por catálogo/geração/journal/personalização; novo event id por hit |
-| UV2-36 — Conexões de leitura | `PARCIAL` | [`evidence/UV2-36.md`](evidence/UV2-36.md) | `ReadPool` bounded read-only + `DbHandle::read_pool()` com 12 testes; busca ainda lê pela conexão do ator (36b/36c pendentes) |
-| UV2-37 — Canais paralelos | `PENDENTE` | — | Depende de 36b (pool adotado no runtime) e de ANN no caminho de busca |
-| UV2-38 — Streaming de resultados | `PARCIAL` | [`evidence/UV2-38.md`](evidence/UV2-38.md) | Parcial antes do rerank + head-first (`partial_assets` 40 vs `total` 62); p95 83 ms em 200 assets, embedding da consulta domina; < 50 ms em 100k não provado |
+| UV2-36 — Conexões de leitura | `FEITO` | [`evidence/UV2-36.md`](evidence/UV2-36.md) | `ReadPool` + adoção no `SqliteVecIndex`/orquestrador; busca concorrente a 32 fotos com p95 91,97 ms e overlap; telemetria no writer (36c follow-up) |
+| UV2-37 — Canais paralelos | `PENDENTE` | — | Pool adotado (36b); falta paralelizar os canais e medir p95 |
+| UV2-38 — Streaming de resultados | `PARCIAL` | [`evidence/UV2-38.md`](evidence/UV2-38.md) | Parcial antes do rerank + head-first (10 vs 64 assets no bench concorrente); p95 90 ms com ingestão, embedding da consulta domina; < 50 ms em 100k não provado |
 | UV2-39 — Hidratação em lote | `PARCIAL` | [`evidence/UV2-39.md`](evidence/UV2-39.md) | `IN (...)` de 500 para vetores e contexto; 301 → 4 consultas por página de 100 (analítico); falta contador de statements |
 
 
@@ -111,10 +111,11 @@
 - UV2-107 → `eval ablate` real em dev/Full: oito variantes sobre o mesmo snapshot, 880 vetores e fingerprint inalterado; `default_deep` reproduz 41/41 top-10 do baseline. Lexical Fast nDCG 0,5017 vs default Fast 0,4611; personalização off 0,1798; Deep default 0,5301; sem agregação temporal cand@100 0,9275 vs 0,8796. A tabela por classe fica bloqueada em `unclassified`.
 - Nenhum `EmbeddingGemma2Embedder::default()`/`BgeReranker::default()` em `crates/uv-cli/src` ou `crates/uv-search/src`.
 - UV2-31..34 → ANN HNSW persistente atrás de `AnnIndex`, com publicação por geração em `<library>/ann/` e tombstones; recall@10 **1,0000** em 10k vetores 64d clustered e mesmos `vec_rowid` do exato em 500 vetores × 2 spaces. O caminho de busca usa ANN só com `set_ann_enabled(true)`, valida geração/dimensão/corpus e cai no exato com motivo contado (`AnnQueryStats`).
+- UV2-34 → `ann build`/`ann check` na biblioteca real de 200 assets (357 visuais 768d + 43 texto): build visual/text `published` (dim 768), check visual 100 consultas `served=100 fallbacks=0`, k-th-distance **1,0000** e estrito 0,546 (rajadas quase idênticas tornam o top-10 exato ambíguo); texto k=5, 20 consultas, **1,0000** estrito.
 - UV2-35 → cache LRU por consulta/plano/geração/filtros: 200 assets, 100 consultas ×10, cache **off** p95 84,33 ms → **on** p95 **1,33 ms** (p50 0,74 ms), 1000 hits/100 misses e 0 evictions com capacidade 128; hits emitem novo `search_event_id` e impressões novas.
-- UV2-38/39 → parcial emitido antes do rerank, head-first hidrata `partial_assets` 40 em média contra `total_assets` 62; em 200 assets o primeiro parcial fica em p95 **83 ms** (embedding da consulta ~70 ms), e no hit do cache p95 **1 ms**.
-- UV2-36 → `ReadPool` read-only bounded (default 4 conexões, 8 MiB de cache/conexão, `query_only=ON`, timeout via `Condvar`) com 12 testes, incluindo 2 leitores durante 120 inserts do ator.
-- `cargo xtask ci-local` → **All hermetic checks passed** em `19938c4`; `cargo clippy --workspace --all-targets -- -D warnings` verde em `cf249d9` após ANN + head-first.
+- UV2-36 → `ReadPool` adotado por `SqliteVecIndex`/orquestrador (matriz, catálogo, canais, hidratação); 7 testes novos provam paridade e 4 leitores durante 120 inserts. Bench com 50 fotos reais e 32 fotos ingeridas na janela medida: overlap=true, warm p95 **91,97 ms** (UV2-103 antes do pool: 100,67 ms).
+- UV2-38/39 → parcial emitido antes do rerank, head-first hidrata `partial_assets` 10 em média contra `total_assets` 63,9 no bench concorrente; primeiro parcial p95 **90 ms** com ingestão ativa e **1 ms** no hit do cache.
+- `cargo xtask ci` → **All checks passed** em `8d11151`; `cargo clippy --workspace --all-targets -- -D warnings` verde em `e14af53`.
 
 ## O que NÃO foi provado
 
@@ -129,9 +130,9 @@
 - **Ablações por classe:** UV2-107 mediu as variantes, mas `queries.jsonl` não tem classe anotada; `by_class` contém somente `unclassified` e não pode decidir se visual pura/região/vídeo longo justifica UV2-106.
 - **Caminho exato:** as correções de filtro/cap/pós-filtro estão provadas, mas o benchmark sintético mostrou p95 65,72 ms em 100k e 293,48 ms em 500k no caminho sem filtro; o orçamento de G2 não é cumprido sem ANN/cache e caminho filtrado melhor.
 - **Gerações de índice:** o delta replay cobre escritas que chegam durante o build; tombstones e `index reindex --vectors-only` estão implementados e medidos em mídia real. Reindex de artefatos compartilhados não vetoriais, áudio (modelo ausente no pack) e swap de ANN (`ann_state`) seguem pendentes.
-- **ANN/LTR:** a ANN existe e está integrada (opt-in) com recall sintético ≥ 0,98 e fallback exato observável, mas o recall em mídia real 768d, com filtros finos e fan-out de vídeo, não foi medido; `uv-cli ann check` ainda não existe. LTR não foi implementado.
-- **Latência de primeiro card:** o parcial chega antes do rerank, mas p95 de 83 ms em 200 assets (peso real, CUDA) está acima do orçamento de 50 ms; o gargalo medido é o embedding da consulta, não a hidratação. Falta a decomposição em 100k.
-- **Conexões de leitura:** o `ReadPool` está pronto e testado, mas o caminho de busca ainda usa a conexão única do ator; "busca não bloqueia ingestão" segue sem prova até UV2-36b.
+- **ANN/LTR:** a ANN existe, está integrada (opt-in), tem `ann build`/`ann check` e mede k-th-distance 1,0000 em 200 assets reais 768d; o recall estrito é ambíguo em rajadas quase idênticas (0,546) e ainda faltam 100k/500k, filtros finos e fan-out de vídeo. LTR não foi implementado.
+- **Latência de primeiro card:** o parcial chega antes do rerank, mas p95 de 90 ms com ingestão ativa (50 fotos reais, pesos reais) e 83 ms em 200 assets está acima do orçamento de 50 ms; o gargalo medido é o embedding da consulta, não a hidratação. Falta a decomposição em 100k.
+- **Conexões de leitura:** o `ReadPool` está adotado na matriz, catálogo, canais e hidratação, com busca concorrente à ingestão provada; a telemetria ainda escreve pela conexão do ator (UV2-36c).
 - **Hidratação:** os lotes `IN (...)` reduzem consultas por página (301 → 4 para 100 resultados, analítico), mas não há contador de statements por busca para provar o critério do plano.
 - **Licença:** `buffalo_l`/ArcFace estão marcados como `LicenseRef-InsightFace-NonCommercial`; a redistribuição continua bloqueada até decisão de produto.
 - **Proveniência de sessão versus índice:** os vetores ainda usam namespace `embed.embeddinggemma2.*`; rename/reindex é UV2-13.
@@ -143,8 +144,8 @@
 3. UV2-103 (dados): biblioteca real 100k/500k, HEIC/12–48 MP e matriz Fast/Deep/perfis. A fixture real de 60 mídias, a busca concorrente em 50 fotos e os benchmarks sintéticos 50k/100k/500k foram executados; tombstones e reindex vetorial de UV2-104 estão feitos. ANN integrada e cache medido; falta o recall real 768d e o primeiro card em 100k.
 4. Fechar G0 (A+B) com evidência e revisor; **não** fechar com 11 consultas.
 5. G1: cobertura Full por elegibilidade, PT-BR/FTS, query understanding e agregação.
-6. UV2-36b/36c: adotar o `ReadPool` no runtime de busca e tirar a telemetria do caminho; depois UV2-37 (canais paralelos com o pool) e UV2-39 (contador de statements).
-7. UV2-31..34 de produção: `uv-cli ann check`, build/publicação da ANN no reindex e medição de recall/filtros em mídia real; `AnnQueryStats` deve aparecer no run manifest.
+6. UV2-36c: tirar a telemetria do caminho do ator; depois UV2-37 (canais paralelos com o pool) e UV2-39 (contador de statements).
+7. UV2-31..34 de produção: build/publicação da ANN no reindex, `AnnQueryStats` no run manifest, recall estrito com tie-break de produto e medição 100k/500k com filtros reais e vídeo.
 8. Só então WS-8 (90 → 91 → 92 → 93 → 94) e LTR.
 
 ## Achados da auditoria que viraram requisito
