@@ -12,8 +12,8 @@
 | G1 — Fundação de qualidade | 1 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split validation --profile full --gate recall_at_10=0.55,ndcg_at_10=0.45` | — |
 | G2 — Qualidade e latência | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli eval run --split test --profile full --gate recall_at_10=0.75,ndcg_at_10=0.65` | [UV2-31](evidence/UV2-31.md) · [UV2-32](evidence/UV2-32.md) · [UV2-33](evidence/UV2-33.md) · [UV2-34](evidence/UV2-34.md) · [UV2-35](evidence/UV2-35.md) · [UV2-36](evidence/UV2-36.md) · [UV2-37](evidence/UV2-37.md) · [UV2-38](evidence/UV2-38.md) · [UV2-39](evidence/UV2-39.md) |
 | G3 — Throughput | 2 | `BLOQUEADO` | — | — | — | — | `uv-cli bench ingest --min-fast 25 --min-full 5` | — |
-| G4 — Pacote Windows pessoal | 2 | `EM ANDAMENTO` | — | — | — | pendente | `installer/build-installer.ps1 -Version 2.0.0 -Variant All` + `installer/verify-artifacts.ps1` + migração/restore | [UV2-105](evidence/UV2-105.md) · [ADR-006](../../adr/ADR-006-personal-windows-v2-scope.md) |
-| G5 — macOS | 3 | `FORA DE ESCOPO` | 2026-11-26 | — | proprietário | — | ADR-006: V2 Windows pessoal, sem distribuição | [ADR-006](../../adr/ADR-006-personal-windows-v2-scope.md) |
+| G4 — Pacote Windows pessoal | 2 | `EM ANDAMENTO` | — | — | — | pendente | `installer/build-installer.ps1 -Version 2.0.0 -Variant All` + `installer/verify-artifacts.ps1` + migração/restore | [UV2-105](evidence/UV2-105.md) · [ADR-006](../../../adr/ADR-006-personal-windows-v2-scope.md) |
+| G5 — macOS | 3 | `FORA DE ESCOPO` | 2026-11-26 | — | proprietário | — | ADR-006: V2 Windows pessoal, sem distribuição | [G5 fora de escopo](evidence/G5-out-of-scope.md) |
 | G6 — Liberar espaço | 3 | `BLOQUEADO` | — | — | — | — | `space apply --dry-run && space undo` | — |
 | G7 — Anti-drift | 4 | `BLOQUEADO` | — | — | — | — | `cargo xtask arch-check && cargo xtask plan-check` | [UV2-108](evidence/UV2-108.md) |
 

@@ -2,7 +2,7 @@
 
 > **Atualizado:** 2026-11-26
 > **HEAD:** `7ff9995` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
-> **Escopo do release:** V2 Windows pessoal, sem distribuição/comercialização. G4 exige pacote instalável, hashes e smoke test, não assinatura; G5/macOS está fora de escopo. Decisão: [`ADR-006`](../../adr/ADR-006-personal-windows-v2-scope.md).
+> **Escopo do release:** V2 Windows pessoal, sem distribuição/comercialização. G4 exige pacote instalável, hashes e smoke test, não assinatura; G5/macOS está fora de escopo. Decisão: [`ADR-006`](../../../adr/ADR-006-personal-windows-v2-scope.md).
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
