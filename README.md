@@ -3,9 +3,19 @@
 Aplicativo desktop local-first, privado e rápido em Rust para catalogar, organizar e buscar fotos, vídeos e áudios **in-place**, sem mover nem alterar os arquivos originais.
 
 > **Branch de trabalho:** `ultravision-opencode`
-> **Plano mestre:** [`docs/plano/PLANO.md`](docs/plano/PLANO.md)
+> **Plano mestre:** [`docs/plano/PLANO-2.0.md`](docs/plano/PLANO-2.0.md) · [PLANO 1.x (histórico)](docs/plano/PLANO.md)
 > **Progresso por fase:** [`docs/plano/progresso/`](docs/plano/progresso/)
 > **Estado da implementação:** [`docs/IMPLEMENTATION-STATUS.md`](docs/IMPLEMENTATION-STATUS.md)
+
+## UltraVision 2.0 — Windows pessoal
+
+A versão **2.0.0** é um pacote **pessoal, local e sem distribuição** para Windows x64, conforme o [ADR-006](docs/adr/ADR-006-personal-windows-v2-scope.md). Uso restrito à máquina do proprietário; **não redistribua** o instalador nem os pesos de modelo.
+
+- **Instalação:** `dist\UltraVision-Setup.exe` (Inno Setup 6), com binários em `%LOCALAPPDATA%\Programs\UltraVision` e dados em `%LOCALAPPDATA%\UltraVision`.
+- **Build local:** `.\installer\build-installer.ps1 -Version 2.0.0 -Variant All`.
+- **Sem assinatura:** o instalador não tem Authenticode (D22/ADR-006); o SmartScreen pode avisar. Não há auto-update público nem suporte a macOS nesta entrega.
+- **Release e verificação:** [`docs/RELEASE-WINDOWS-PERSONAL.md`](docs/RELEASE-WINDOWS-PERSONAL.md).
+- **Uso no dia a dia:** [`docs/USAGE-LOCAL.md`](docs/USAGE-LOCAL.md).
 
 ## Estado atual (2026-11-17)
 
@@ -74,6 +84,8 @@ O workspace usa `edition = "2024"` e separa domínio puro, persistência, mídia
 
 ## Instaladores (Inno Setup 6)
 
+> Os números abaixo são históricos da linha 1.x. Para o pacote **2.0.0**, use [`docs/RELEASE-WINDOWS-PERSONAL.md`](docs/RELEASE-WINDOWS-PERSONAL.md).
+
 O script [`installer/build-installer.ps1`](installer/build-installer.ps1) gera as variantes em `dist/`, preservando `%LOCALAPPDATA%\UltraVision`:
 
 ```powershell
@@ -125,6 +137,8 @@ cargo run -p uv-cli -- bench app --library "%LOCALAPPDATA%\UltraVision\libraries
 - [`docs/plano/progresso/README.md`](docs/plano/progresso/README.md) — status por fase.
 - [`docs/plano/progresso/metricas.md`](docs/plano/progresso/metricas.md) — medições.
 - [`docs/IMPLEMENTATION-STATUS.md`](docs/IMPLEMENTATION-STATUS.md) — tarefas feitas/pendentes e commits.
+- [`docs/RELEASE-WINDOWS-PERSONAL.md`](docs/RELEASE-WINDOWS-PERSONAL.md) — build, verificação, instalação, upgrade e rollback do pacote 2.0.0.
+- [`docs/USAGE-LOCAL.md`](docs/USAGE-LOCAL.md) — setup, indexação, busca, ANN, backup/restore e diagnóstico no uso local.
 - [`docs/avaliacao-proativa-e-feedback.md`](docs/avaliacao-proativa-e-feedback.md) — F6.20 (feedback no inspetor).
 - [`docs/duplicatas-video-finetuning-adulto.md`](docs/duplicatas-video-finetuning-adulto.md) — duplicata de vídeo, fine-tuning e NudeNet (F6.19/F6.21/F6.22).
 - [`docs/adr/`](docs/adr/) — decisões arquiteturais.
