@@ -365,6 +365,14 @@ fn check_gates_doc<E: PlanEnvironment>(entries: &[GateEntry], env: &E, errors: &
                     ));
                 }
             }
+            "FORA DE ESCOPO" => {
+                if links.is_empty() {
+                    errors.push(format!(
+                        "GATES.md:{}: gate {} is FORA DE ESCOPO but has no ADR/evidence link",
+                        entry.line, entry.gate
+                    ));
+                }
+            }
             "BLOQUEADO" | "FAIL" | "FALHOU" => {}
             other => errors.push(format!(
                 "GATES.md:{}: gate {} has unknown status `{other}`",
