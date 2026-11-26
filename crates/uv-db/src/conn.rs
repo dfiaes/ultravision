@@ -134,7 +134,11 @@ fn apply_migration(
     name: &str,
     sql: &str,
 ) -> Result<(), UvError> {
-    let checksum = sha256_hex(sql);
+    // The checksum must not depend on Git's line-ending checkout policy. Hash LF-normalized SQL
+    // and also accept the legacy CRLF checksum written by older Windows builds.
+    let normalized = sql.replace("\r\n", "\n");
+    let checksum = sha256_hex(&normalized);
+    let legacy_crlf_checksum = sha256_hex(&normalized.replace('\n', "\r\n"));
     let existing: Option<String> = conn
         .query_row(
             "SELECT checksum FROM schema_migrations WHERE version = ?1",
@@ -145,7 +149,7 @@ fn apply_migration(
         .map_db()?;
 
     match existing {
-        Some(found) if found == checksum => return Ok(()),
+        Some(found) if found == checksum || found == legacy_crlf_checksum => return Ok(()),
         Some(found) => {
             return Err(UvError::Database(format!(
                 "migration v{version} checksum mismatch: expected {checksum}, found {found}"

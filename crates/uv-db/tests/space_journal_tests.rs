@@ -90,10 +90,30 @@ fn migration_0010_is_idempotent_and_keeps_0009_checksum_locked() {
         .unwrap();
     let expected_0009 = format!(
         "{:x}",
-        Sha256::digest(include_str!("../migrations/0009_index_generations.sql").as_bytes())
+        Sha256::digest(
+            include_str!("../migrations/0009_index_generations.sql")
+                .replace("\r\n", "\n")
+                .as_bytes()
+        )
     );
     assert_eq!(recorded_0009, expected_0009);
     assert_eq!(run_migrations(&mut conn).unwrap(), 10);
+
+    // Old Windows builds hashed the CRLF checkout. The current build normalizes to LF but must
+    // still accept a database written with the legacy checksum (1.x -> 2.0 upgrade).
+    let migration_0009 = include_str!("../migrations/0009_index_generations.sql");
+    let lf = migration_0009.replace("\r\n", "\n");
+    let legacy_crlf = format!("{:x}", Sha256::digest(lf.replace('\n', "\r\n").as_bytes()));
+    conn.execute(
+        "UPDATE schema_migrations SET checksum = ?1 WHERE version = 9",
+        [legacy_crlf],
+    )
+    .unwrap();
+    assert_eq!(
+        run_migrations(&mut conn).unwrap(),
+        10,
+        "legacy CRLF checksum must remain accepted"
+    );
 
     // Journal evidence cannot be rewritten or erased through ordinary DML.
     SpaceJournalRepo::record_delete(&conn, &tombstone(1, 1000, 2000)).unwrap();
