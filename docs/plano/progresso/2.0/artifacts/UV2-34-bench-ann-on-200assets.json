@@ -1,0 +1,93 @@
+{
+  "env": {
+    "os": "windows",
+    "arch": "x86_64",
+    "build_profile": "dev",
+    "git_commit": "9046c8b",
+    "rust_edition": "2024",
+    "timestamp_unix_ms": 1795703076958
+  },
+  "queries_path": "fixtures\\queries.jsonl",
+  "library_db": "E:\\avaliacao-uv\\.eval\\test\\library.db",
+  "benchmark_snapshot_db": null,
+  "mode": "fast",
+  "queries_count": 100,
+  "repeat": 10,
+  "warmup": 3,
+  "cold_first_query_ms": 4046.6167000000005,
+  "cold_pass": {
+    "count": 100,
+    "min_ms": 62.021100000000004,
+    "p50_ms": 72.0769,
+    "p95_ms": 83.1186,
+    "p99_ms": 92.7312,
+    "max_ms": 115.98519999999999,
+    "mean_ms": 73.007291
+  },
+  "warm": {
+    "count": 700,
+    "min_ms": 51.272400000000005,
+    "p50_ms": 70.3095,
+    "p95_ms": 84.7509,
+    "p99_ms": 108.811,
+    "max_ms": 286.68559999999997,
+    "mean_ms": 72.0683747142857
+  },
+  "pass_p50_le_60ms": false,
+  "pass_p95_lt_150ms": true,
+  "first_partial": {
+    "count": 700,
+    "min_ms": 50.0,
+    "p50_ms": 69.0,
+    "p95_ms": 84.0,
+    "p99_ms": 108.0,
+    "max_ms": 286.0,
+    "mean_ms": 70.92142857142858
+  },
+  "pass_first_partial_p95_le_budget": false,
+  "hydration": {
+    "searches": 700,
+    "partial_assets_avg": 40.0,
+    "total_assets_avg": 61.2,
+    "partial_assets_max": 40,
+    "total_assets_max": 78,
+    "rows_loaded": 42840
+  },
+  "during_ingest": null,
+  "query_cache": {
+    "hits": 0,
+    "misses": 0,
+    "insertions": 0,
+    "evictions": 0,
+    "invalidations": 0,
+    "entries": 0,
+    "capacity": 0
+  },
+  "ann": {
+    "queries": 1400,
+    "served": 1400,
+    "fallbacks": 0,
+    "no_library_root": 0,
+    "no_generation": 0,
+    "no_published_index": 0,
+    "generation_mismatch": 0,
+    "corpus_mismatch": 0,
+    "dim_mismatch": 0,
+    "backend_error": 0,
+    "insufficient": 0
+  },
+  "manifest": {
+    "queries_sha256": "79b340803f04d932370b17ba04dc5a71f38e52715a42e69fb9fc5a9db5151c0c",
+    "db_bytes": 26157056,
+    "db_modified_unix_ms": 1795703076000,
+    "filter": "none",
+    "require_real": true,
+    "deterministic_fallback_allowed": false,
+    "benchmark_snapshot_db": null,
+    "benchmark_db_scope": "source_library",
+    "index_rows": {
+      "text": 43,
+      "visual": 357
+    }
+  }
+}

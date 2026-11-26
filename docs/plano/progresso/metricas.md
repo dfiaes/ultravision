@@ -236,3 +236,17 @@ janela medida (mesmo harness de UV2-103).
 Comparação entre rodadas, não A/B no mesmo commit; a prova determinística é o teste de busca
 durante 130 inserts com `checkouts > 0`. Evidência em
 [`2.0/evidence/UV2-36.md`](2.0/evidence/UV2-36.md).
+
+### ANN no caminho de busca e canais paralelos — 200 assets
+
+Mesma biblioteca, 100 consultas × 10, 3 warmups, Fast, pesos reais.
+
+| Configuração | warm p50 | warm p95 | ANN |
+|---|---:|---:|---|
+| exato, canais paralelos (4) | 76,93 ms | 90,91 ms | — |
+| `--ann` | **70,31 ms** | **84,75 ms** | 1400/1400 servidas, 0 fallbacks |
+| exato, canais sequenciais (1) | 77,13 ms | 92,78 ms | — |
+
+O paralelismo 4×1 ficou dentro do ruído (±3%) em 200 assets; o ganho real dos canais precisa de
+100k. Evidências em [`2.0/evidence/UV2-34.md`](2.0/evidence/UV2-34.md) e
+[`2.0/evidence/UV2-37.md`](2.0/evidence/UV2-37.md).

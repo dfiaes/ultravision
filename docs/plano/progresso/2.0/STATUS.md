@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
 > **Atualizado:** 2026-11-26
-> **HEAD:** `e14af53` (ANN 768d + check tie-aware + ReadPool no runtime) + docs de evidência
+> **HEAD:** `9e4531c` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
 
@@ -52,10 +52,10 @@
 | UV2-31 — `AnnIndex` trait | `FEITO` | [`evidence/UV2-31.md`](evidence/UV2-31.md) | Trait + usearch com fallback exato explícito (`mode`/`fallback_reason`); 70 testes em `uv-index` |
 | UV2-32 — HNSW persistente | `FEITO` | [`evidence/UV2-32.md`](evidence/UV2-32.md) | `<library>/ann/<space>/<model>/g<generation>/`, publish atômico, reopen sem perda, M=32/efC=200/efS=64 |
 | UV2-33 — Upsert/delete/tombstone | `FEITO` | [`evidence/UV2-33.md`](evidence/UV2-33.md) | 10k inserts + 10k deletes; tombstone append-only com reparo no reopen e compactação no rebuild |
-| UV2-34 — Recall gate | `PARCIAL` | [`evidence/UV2-34.md`](evidence/UV2-34.md) | `ann check` real em 200 assets/357 vetores 768d: k-th-distance **1,0000** (estrito 0,546 por rajadas quase idênticas), 100 fallbacks=0; text 1,0000; falta 100k/500k e fan-out de vídeo |
+| UV2-34 — Recall gate | `PARCIAL` | [`evidence/UV2-34.md`](evidence/UV2-34.md) | `ann check` real em 200 assets/357 vetores 768d: k-th-distance **1,0000** (estrito 0,546 por rajadas quase idênticas), 100 fallbacks=0; `bench --ann` p95 84,75 ms vs 90,91 exact; falta 100k/500k e fan-out de vídeo |
 | UV2-35 — Cache de consulta | `FEITO` | [`evidence/UV2-35.md`](evidence/UV2-35.md) | 200 assets: off p95 84,33 ms / on p95 **1,33 ms** (1000 hits/100 misses); invalidação por catálogo/geração/journal/personalização; novo event id por hit |
 | UV2-36 — Conexões de leitura | `FEITO` | [`evidence/UV2-36.md`](evidence/UV2-36.md) | `ReadPool` + adoção no `SqliteVecIndex`/orquestrador; busca concorrente a 32 fotos com p95 91,97 ms e overlap; telemetria no writer (36c follow-up) |
-| UV2-37 — Canais paralelos | `PENDENTE` | — | Pool adotado (36b); falta paralelizar os canais e medir p95 |
+| UV2-37 — Canais paralelos | `PARCIAL` | [`evidence/UV2-37.md`](evidence/UV2-37.md) | Canais em `std::thread::scope` sobre o pool, paridade 1×4 de resultado/trace/telemetria; em 200 assets ganho dentro do ruído (p95 90,91 vs 92,78 ms); falta 100k |
 | UV2-38 — Streaming de resultados | `PARCIAL` | [`evidence/UV2-38.md`](evidence/UV2-38.md) | Parcial antes do rerank + head-first (10 vs 64 assets no bench concorrente); p95 90 ms com ingestão, embedding da consulta domina; < 50 ms em 100k não provado |
 | UV2-39 — Hidratação em lote | `PARCIAL` | [`evidence/UV2-39.md`](evidence/UV2-39.md) | `IN (...)` de 500 para vetores e contexto; 301 → 4 consultas por página de 100 (analítico); falta contador de statements |
 
@@ -113,6 +113,8 @@
 - UV2-31..34 → ANN HNSW persistente atrás de `AnnIndex`, com publicação por geração em `<library>/ann/` e tombstones; recall@10 **1,0000** em 10k vetores 64d clustered e mesmos `vec_rowid` do exato em 500 vetores × 2 spaces. O caminho de busca usa ANN só com `set_ann_enabled(true)`, valida geração/dimensão/corpus e cai no exato com motivo contado (`AnnQueryStats`).
 - UV2-34 → `ann build`/`ann check` na biblioteca real de 200 assets (357 visuais 768d + 43 texto): build visual/text `published` (dim 768), check visual 100 consultas `served=100 fallbacks=0`, k-th-distance **1,0000** e estrito 0,546 (rajadas quase idênticas tornam o top-10 exato ambíguo); texto k=5, 20 consultas, **1,0000** estrito.
 - UV2-35 → cache LRU por consulta/plano/geração/filtros: 200 assets, 100 consultas ×10, cache **off** p95 84,33 ms → **on** p95 **1,33 ms** (p50 0,74 ms), 1000 hits/100 misses e 0 evictions com capacidade 128; hits emitem novo `search_event_id` e impressões novas.
+- UV2-34 → `bench search --ann` em 200 assets: p95 **84,75 ms** vs **90,91 ms** no exato, 1400/1400 consultas servidas e 0 fallbacks; `index reindex --vectors-only --ann` publica a ANN da nova geração.
+- UV2-37 → canais paralelos (4) com paridade total de resultado/trace/telemetria contra 1; em 200 assets p95 90,91 vs 92,78 ms (ruído), ganho a medir em 100k.
 - UV2-36 → `ReadPool` adotado por `SqliteVecIndex`/orquestrador (matriz, catálogo, canais, hidratação); 7 testes novos provam paridade e 4 leitores durante 120 inserts. Bench com 50 fotos reais e 32 fotos ingeridas na janela medida: overlap=true, warm p95 **91,97 ms** (UV2-103 antes do pool: 100,67 ms).
 - UV2-38/39 → parcial emitido antes do rerank, head-first hidrata `partial_assets` 10 em média contra `total_assets` 63,9 no bench concorrente; primeiro parcial p95 **90 ms** com ingestão ativa e **1 ms** no hit do cache.
 - `cargo xtask ci` → **All checks passed** em `8d11151`; `cargo clippy --workspace --all-targets -- -D warnings` verde em `e14af53`.
