@@ -215,10 +215,18 @@ pub struct SearchTimingsReport {
     pub retrieval_ms_avg: f64,
     pub hydration_ms_avg: f64,
     pub rerank_ms_avg: f64,
+    #[serde(default)]
+    pub aggregation_ms_avg: f64,
 }
 
 impl SearchTimingsReport {
-    fn from_samples(embed: &[u64], retrieval: &[u64], hydration: &[u64], rerank: &[u64]) -> Self {
+    fn from_samples(
+        embed: &[u64],
+        retrieval: &[u64],
+        hydration: &[u64],
+        rerank: &[u64],
+        aggregation: &[u64],
+    ) -> Self {
         let average = |values: &[u64]| {
             if values.is_empty() {
                 0.0
@@ -231,6 +239,7 @@ impl SearchTimingsReport {
             retrieval_ms_avg: average(retrieval),
             hydration_ms_avg: average(hydration),
             rerank_ms_avg: average(rerank),
+            aggregation_ms_avg: average(aggregation),
         }
     }
 }
@@ -772,11 +781,12 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     );
                     if let Some(timings) = &out.timings {
                         println!(
-                            "  timings: embed={:.1}ms retrieval={:.1}ms hydrate={:.1}ms rerank={:.1}ms",
+                            "  timings: embed={:.1}ms retrieval={:.1}ms hydrate={:.1}ms rerank={:.1}ms aggregate={:.1}ms",
                             timings.query_embed_ms_avg,
                             timings.retrieval_ms_avg,
                             timings.hydration_ms_avg,
-                            timings.rerank_ms_avg
+                            timings.rerank_ms_avg,
+                            timings.aggregation_ms_avg
                         );
                     }
                     if let Some(hydration) = &out.hydration {
@@ -2652,6 +2662,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let mut timing_retrieval_ms = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut timing_hydration_ms = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut timing_rerank_ms = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut timing_aggregation_ms = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut tok_id = 1000_u64;
     for rep in 0..repeat {
         if rep == warmup {
@@ -2693,6 +2704,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
                 timing_retrieval_ms.push(output.timings.retrieval_ms);
                 timing_hydration_ms.push(output.timings.hydration_ms);
                 timing_rerank_ms.push(output.timings.rerank_ms);
+                timing_aggregation_ms.push(output.timings.aggregation_ms);
             }
         }
     }
@@ -2711,6 +2723,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         &timing_retrieval_ms,
         &timing_hydration_ms,
         &timing_rerank_ms,
+        &timing_aggregation_ms,
     ));
     let measured_search_calls = (repeat - warmup) * queries.len();
     let mut during_ingest = None;

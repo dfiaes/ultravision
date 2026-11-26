@@ -51,6 +51,31 @@ fn seed_asset(
     favorite: bool,
     duration_ms: Option<i64>,
 ) -> AssetId {
+    seed_asset_with_phash(
+        conn,
+        vol_id,
+        rel_path,
+        kind,
+        captured_at,
+        rating,
+        favorite,
+        duration_ms,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_asset_with_phash(
+    conn: &rusqlite::Connection,
+    vol_id: &str,
+    rel_path: &str,
+    kind: AssetKind,
+    captured_at: i64,
+    rating: i32,
+    favorite: bool,
+    duration_ms: Option<i64>,
+    phash: Option<i64>,
+) -> AssetId {
     seed_volume(conn, vol_id);
     AssetRepo::upsert(
         conn,
@@ -74,7 +99,7 @@ fn seed_asset(
             ctime_ns: None,
             content_hash: None,
             quick_hash: None,
-            phash: None,
+            phash,
             dominant_color: None,
             aspect_ratio: None,
             burst_group_id: None,
@@ -2043,13 +2068,23 @@ fn seed_face_candidates(
     volume: &str,
     confidence: f64,
 ) -> (Arc<SqliteVecIndex>, Vec<AssetId>, i64) {
+    seed_face_candidates_with_phash(count, volume, confidence, |_| None)
+}
+
+/// Same as [`seed_face_candidates`], with a per-asset `assets.phash` for diversity tests.
+fn seed_face_candidates_with_phash(
+    count: usize,
+    volume: &str,
+    confidence: f64,
+    phash: impl Fn(usize) -> Option<i64>,
+) -> (Arc<SqliteVecIndex>, Vec<AssetId>, i64) {
     let index = Arc::new(SqliteVecIndex::in_memory().unwrap());
     let mut ids = Vec::with_capacity(count);
     let person = index
         .with_conn(|conn| {
             let person = PersonFaceRepo::create_person(conn, "Ana", 1000).unwrap();
             for idx in 0..count {
-                let asset = seed_asset(
+                let asset = seed_asset_with_phash(
                     conn,
                     volume,
                     &format!("rosto_{idx:02}.jpg"),
@@ -2058,6 +2093,7 @@ fn seed_face_candidates(
                     0,
                     false,
                     None,
+                    phash(idx),
                 );
                 PersonFaceRepo::insert_face(
                     conn,
@@ -2352,7 +2388,8 @@ fn search_timings_are_recorded_and_zero_on_cache_hit() {
         let measured = timings.query_embed_ms
             + timings.retrieval_ms
             + timings.hydration_ms
-            + timings.rerank_ms;
+            + timings.rerank_ms
+            + timings.aggregation_ms;
         assert!(
             measured <= out.took_ms + 5,
             "stage timings ({measured}ms) must fit inside took_ms ({}ms): {timings:?}",
@@ -2366,4 +2403,154 @@ fn search_timings_are_recorded_and_zero_on_cache_hit() {
             );
         }
     }
+}
+
+/// UV2-38: when the head-first partial is already the final page, the final path must reuse it
+/// instead of rebuilding moments and re-running diversity; a cache hit must aggregate nothing.
+///
+/// The page is forced through diversity by giving several assets the same pHash, so the reuse is
+/// only accepted because the final order and scores are provably identical — and the rebuilt
+/// reference path below proves the reused page is byte-for-byte the same ranking.
+#[test]
+fn aggregation_is_not_duplicated_when_final_equals_partial() {
+    let count = 24;
+    let limit = count;
+    let (index, expected_ids, person) =
+        seed_face_candidates_with_phash(count, "vol-agg-reuse", 0.95, |idx| {
+            Some(if idx % 7 == 0 {
+                0
+            } else {
+                (idx as i64).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64)
+            })
+        });
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let mut orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+    // Fast mode with no reranker, and no score-changing personalization: the final order is the
+    // fused order, so the partial built over every candidate is already final.
+    let mut pipeline = *orchestrator.pipeline_config();
+    pipeline.personalization = false;
+    orchestrator.set_pipeline_config(pipeline);
+    assert!(orchestrator.diversity_config().enabled);
+
+    let request = face_only_request(person, limit);
+    let cancel = CancelToken::new();
+    let mut partial_items = None;
+    let builds_before = orchestrator.aggregation_builds();
+    let out = orchestrator
+        .search(&request, SearchToken(70), &cancel, &mut |event| {
+            if let AppEvent::SearchPartial { items, .. } = event {
+                partial_items = Some(items);
+            }
+        })
+        .expect("reuse search");
+
+    assert_eq!(
+        orchestrator.aggregation_builds() - builds_before,
+        1,
+        "the final path must not rebuild the page the partial already produced"
+    );
+    let partial = partial_items.expect("SearchPartial must be emitted");
+    assert_eq!(
+        out.moments, partial,
+        "the final page must be the partial page"
+    );
+    assert_eq!(out.moments.len(), count);
+    let mut sorted: Vec<AssetId> = out.moments.iter().map(|moment| moment.asset).collect();
+    sorted.sort_unstable();
+    assert_eq!(sorted, expected_ids);
+    assert_ne!(
+        out.moments
+            .iter()
+            .map(|moment| moment.asset)
+            .collect::<Vec<_>>(),
+        expected_ids,
+        "the shared pHashes must make diversity reorder the page for this test to be meaningful"
+    );
+
+    // Same key again: served from the query cache, aggregating nothing.
+    let builds_before = orchestrator.aggregation_builds();
+    let hit = orchestrator
+        .search(&request, SearchToken(71), &cancel, &mut |_| {})
+        .expect("cache hit");
+    assert_eq!(
+        orchestrator.last_query_cache_outcome(),
+        Some(QueryCacheOutcome::Hit)
+    );
+    assert_eq!(
+        orchestrator.aggregation_builds() - builds_before,
+        0,
+        "a cache hit must not aggregate moments"
+    );
+    assert_eq!(hit.timings, SearchTimings::default());
+    assert_eq!(hit.moments, out.moments);
+
+    // Reference: `limit - 1` means the head no longer covers every candidate, so the final path has
+    // to rebuild. Diversity's greedy selection does not depend on the requested limit, so the
+    // rebuilt page is exactly the prefix of the reused one.
+    let mut reference = SearchOrchestrator::new(Arc::clone(&index), embedder, None);
+    reference.set_pipeline_config(pipeline);
+    reference.set_diversity_config(*orchestrator.diversity_config());
+    reference.set_query_cache_capacity(0);
+    let rebuilt = reference
+        .search(
+            &face_only_request(person, limit - 1),
+            SearchToken(72),
+            &cancel,
+            &mut |_| {},
+        )
+        .expect("rebuild search");
+    assert_eq!(rebuilt.moments.len(), limit - 1);
+    assert_eq!(
+        rebuilt.moments,
+        out.moments[..limit - 1],
+        "reusing the partial must not change the page, its scores or its evidence"
+    );
+}
+
+/// UV2-38: `aggregation_ms` is measured and fits with the other stages inside `took_ms`.
+#[test]
+fn timings_include_aggregation() {
+    let count = 1_500;
+    let limit = 500;
+    let (index, _expected_ids, person) =
+        seed_face_candidates_with_phash(count, "vol-agg-timings", 0.95, |idx| {
+            Some((idx as i64).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64))
+        });
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let mut orchestrator = SearchOrchestrator::new(index, embedder, None);
+    orchestrator.set_query_cache_capacity(0);
+
+    let out = orchestrator
+        .search(
+            &face_only_request(person, limit),
+            SearchToken(73),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .expect("search");
+
+    assert_eq!(out.moments.len(), limit);
+    assert_eq!(out.trace.final_results.len(), limit);
+    assert_eq!(
+        out.moments
+            .iter()
+            .map(|moment| moment.asset)
+            .collect::<Vec<_>>(),
+        out.trace.final_results
+    );
+    let timings = out.timings;
+    assert!(
+        timings.aggregation_ms > 0,
+        "a search with results must report non-zero aggregation time: {timings:?}"
+    );
+    let measured = timings.query_embed_ms
+        + timings.retrieval_ms
+        + timings.hydration_ms
+        + timings.rerank_ms
+        + timings.aggregation_ms;
+    assert!(
+        measured <= out.took_ms + 5,
+        "stage timings ({measured}ms) must fit inside took_ms ({}ms): {timings:?}",
+        out.took_ms
+    );
 }

@@ -377,6 +377,14 @@ pub struct SearchTimings {
     pub hydration_ms: u64,
     /// Cross-encoder reranking (`Deep` mode).
     pub rerank_ms: u64,
+    /// Moment aggregation: `build_moments`, the diversity pass and the final personalization
+    /// reorder (everything between hydration and telemetry except reranking), including the
+    /// head-first partial build.
+    ///
+    /// This is where the end of the pipeline re-groups the final candidates into `Moment`s and
+    /// applies diversity/ordering; the head-first fast path skips the final rebuild when the
+    /// partial page is already the final page.
+    pub aggregation_ms: u64,
 }
 
 /// Output summary of a completed search run.
@@ -444,6 +452,11 @@ pub struct SearchOrchestrator {
     catalog_cache_loads: AtomicUsize,
     /// Cumulative asset-context rows hydrated by searches (UV2-38b diagnostic).
     hydration_rows_loaded: AtomicUsize,
+    /// Cumulative moment aggregations (`build_moments` + diversity) executed by searches.
+    ///
+    /// A head-first search whose partial page is provably the final page runs the aggregation
+    /// once; a cache hit runs none. This diagnostic never affects results.
+    aggregation_builds: AtomicUsize,
     /// Fully-ranked searches keyed by query/plan/filters/config (UV2-35).
     ///
     /// Entries are dropped when the catalog fingerprint, published generation, `space_journal`
@@ -476,6 +489,7 @@ impl SearchOrchestrator {
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
             hydration_rows_loaded: AtomicUsize::new(0),
+            aggregation_builds: AtomicUsize::new(0),
             query_cache: Mutex::new(QueryResultCache::new(DEFAULT_QUERY_CACHE_CAPACITY)),
             personalization_revision: AtomicU64::new(0),
             telemetry_tx,
@@ -502,6 +516,7 @@ impl SearchOrchestrator {
             catalog_cache: Mutex::new(None),
             catalog_cache_loads: AtomicUsize::new(0),
             hydration_rows_loaded: AtomicUsize::new(0),
+            aggregation_builds: AtomicUsize::new(0),
             query_cache: Mutex::new(QueryResultCache::new(DEFAULT_QUERY_CACHE_CAPACITY)),
             personalization_revision: AtomicU64::new(0),
             telemetry_tx,
@@ -584,6 +599,15 @@ impl SearchOrchestrator {
     /// hydrate nothing and therefore add `0`.
     pub fn hydration_rows_loaded(&self) -> usize {
         self.hydration_rows_loaded.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative number of moment aggregations executed by searches (diagnostic).
+    ///
+    /// Counts each `build_moments` + diversity pass, including the head-first partial build. A
+    /// search whose partial page is already the final page adds `1` (the partial build is reused
+    /// instead of rebuilding); a cache hit adds `0`. This never affects results.
+    pub fn aggregation_builds(&self) -> usize {
+        self.aggregation_builds.load(Ordering::Relaxed)
     }
 
     /// Cumulative query result cache diagnostics (UV2-35).
@@ -1034,6 +1058,9 @@ impl SearchOrchestrator {
         // Hydration time and statement counts are summed over the head, the optional diversity
         // extension and the tail (UV2-38/UV2-39).
         let mut hydration_nanos: u128 = 0;
+        // Aggregation covers the partial build, the final personalization/ordering and the final
+        // build + diversity pass. It is reported as `SearchTimings::aggregation_ms`.
+        let mut aggregation_nanos: u128 = 0;
         let head_started = Instant::now();
         let (mut head_ctx, head_queries) = self.index.with_read_conn(|conn| {
             load_asset_context(conn, &fused_asset_ids(&fused[..head_len]))
@@ -1041,7 +1068,8 @@ impl SearchOrchestrator {
         hydration_nanos += head_started.elapsed().as_nanos();
         // The priors batch also runs before the partial, so it counts in the partial phase.
         let mut partial_queries = priors_queries + head_queries;
-        let mut partial_moments = build_partial_moments(
+        let partial_started = Instant::now();
+        let (mut partial_moments, mut partial_aggregated_ids) = build_partial_moments(
             &fused[..head_len],
             &channel_hits,
             &head_ctx,
@@ -1051,6 +1079,8 @@ impl SearchOrchestrator {
             limit,
             &self.diversity_config,
         );
+        aggregation_nanos += partial_started.elapsed().as_nanos();
+        self.aggregation_builds.fetch_add(1, Ordering::Relaxed);
         if self.diversity_config.enabled && head_len < fused.len() {
             let distinct_assets: HashSet<AssetId> =
                 partial_moments.iter().map(|moment| moment.asset).collect();
@@ -1064,7 +1094,8 @@ impl SearchOrchestrator {
                 partial_queries += extra_queries;
                 head_ctx.extend(extra);
                 head_len = extended_len;
-                partial_moments = build_partial_moments(
+                let rebuild_started = Instant::now();
+                (partial_moments, partial_aggregated_ids) = build_partial_moments(
                     &fused[..head_len],
                     &channel_hits,
                     &head_ctx,
@@ -1074,6 +1105,8 @@ impl SearchOrchestrator {
                     limit,
                     &self.diversity_config,
                 );
+                aggregation_nanos += rebuild_started.elapsed().as_nanos();
+                self.aggregation_builds.fetch_add(1, Ordering::Relaxed);
             }
         }
         let partial_hydrated_assets = head_ctx.len();
@@ -1149,6 +1182,18 @@ impl SearchOrchestrator {
 
         // 5. Linear Personalizer reordering. The ablation switch removes both the linear model
         // and the favorite/rating priors applied to `rrf_cfg` above.
+        //
+        // The head-first partial is already the final page when it was built over every fused
+        // candidate and the final ordering leaves both the sequence and the scores untouched.
+        // Snapshotting the fused order (only in that case) lets step 6 prove it and reuse the
+        // partial instead of rebuilding moments and re-running the diversity pass.
+        let fused_order: Option<Vec<(AssetId, f32)>> = (head_len == fused.len()).then(|| {
+            fused
+                .iter()
+                .map(|cand| (cand.asset_id, cand.rrf_score))
+                .collect()
+        });
+        let personalization_started = Instant::now();
         let reordered_fused: Vec<FusedCandidate> = if self.pipeline_config.personalization {
             let personalized_order: Vec<(FusedCandidate, f32)> = {
                 let personalizer = self
@@ -1191,25 +1236,49 @@ impl SearchOrchestrator {
             });
             scored.into_iter().map(|(cand, _)| cand).collect()
         };
+        aggregation_nanos += personalization_started.elapsed().as_nanos();
 
         // 6. Group into Moments (5s windows for video) + attach Evidence & thumbnails, then apply
         // the F6.14 diversity pass on the final order.
-        let aggregated_moments = build_moments(
-            &reordered_fused,
-            &channel_hits,
-            &asset_ctx,
-            request.group_into_moments,
-            self.moment_window_ms,
-            moment_cap,
-        );
-        let trace_aggregated =
-            unique_asset_ids(aggregated_moments.iter().map(|moment| moment.asset));
-        let moments = apply_diversity(
-            aggregated_moments,
-            &asset_ctx,
-            &self.diversity_config,
-            limit,
-        );
+        //
+        // When the partial was built over every fused candidate and the final order is exactly the
+        // fused order with unchanged scores, `build_moments` + `apply_diversity` would reproduce
+        // the partial bit for bit, so it is reused instead of recomputed.
+        let partial_is_final = fused_order.is_some_and(|order| {
+            reordered_fused.len() == order.len()
+                && reordered_fused
+                    .iter()
+                    .zip(&order)
+                    .all(|(cand, (asset, score))| {
+                        cand.asset_id == *asset && cand.rrf_score == *score
+                    })
+        });
+        let final_aggregation_started = Instant::now();
+        let (moments, trace_aggregated) = if partial_is_final {
+            (partial_moments.clone(), partial_aggregated_ids)
+        } else {
+            self.aggregation_builds.fetch_add(1, Ordering::Relaxed);
+            let aggregated_moments = build_moments(
+                &reordered_fused,
+                &channel_hits,
+                &asset_ctx,
+                request.group_into_moments,
+                self.moment_window_ms,
+                moment_cap,
+            );
+            let trace_aggregated =
+                unique_asset_ids(aggregated_moments.iter().map(|moment| moment.asset));
+            (
+                apply_diversity(
+                    aggregated_moments,
+                    &asset_ctx,
+                    &self.diversity_config,
+                    limit,
+                ),
+                trace_aggregated,
+            )
+        };
+        aggregation_nanos += final_aggregation_started.elapsed().as_nanos();
         let trace_final = unique_asset_ids(moments.iter().map(|moment| moment.asset));
 
         let took_ms = started.elapsed().as_millis() as u64;
@@ -1281,6 +1350,7 @@ impl SearchOrchestrator {
                 retrieval_ms,
                 hydration_ms,
                 rerank_ms: (rerank_nanos / 1_000_000) as u64,
+                aggregation_ms: (aggregation_nanos / 1_000_000) as u64,
             },
         })
     }
@@ -2588,13 +2658,20 @@ fn apply_diversity(
             score: moment.score,
         })
         .collect();
-    diversity_order(&items, &phashes, config, limit)
+    let order = diversity_order(&items, &phashes, config, limit);
+    // The order is a permutation without repeats, so the selected moments can be moved out instead
+    // of deep-cloned (`Moment` carries its evidence strings).
+    let mut slots: Vec<Option<Moment>> = moments.into_iter().map(Some).collect();
+    order
         .into_iter()
-        .filter_map(|index| moments.get(index).cloned())
+        .filter_map(|index| slots.get_mut(index).and_then(Option::take))
         .collect()
 }
 
 /// Builds the `SearchPartial` page from the already-hydrated RRF head (UV2-38b).
+///
+/// Returns the page and the pre-diversity asset order, so a search whose partial is already the
+/// final page can reuse both without rebuilding (`SearchTimings::aggregation_ms` diagnostics).
 #[allow(clippy::too_many_arguments)]
 fn build_partial_moments(
     fused: &[FusedCandidate],
@@ -2605,19 +2682,19 @@ fn build_partial_moments(
     moment_cap: usize,
     limit: usize,
     diversity: &SearchDiversityConfig,
-) -> Vec<Moment> {
-    apply_diversity(
-        build_moments(
-            fused,
-            hits,
-            asset_ctx,
-            group_into_moments,
-            window_ms,
-            moment_cap,
-        ),
+) -> (Vec<Moment>, Vec<AssetId>) {
+    let aggregated = build_moments(
+        fused,
+        hits,
         asset_ctx,
-        diversity,
-        limit,
+        group_into_moments,
+        window_ms,
+        moment_cap,
+    );
+    let aggregated_ids = unique_asset_ids(aggregated.iter().map(|moment| moment.asset));
+    (
+        apply_diversity(aggregated, asset_ctx, diversity, limit),
+        aggregated_ids,
     )
 }
 
@@ -2630,6 +2707,10 @@ fn build_moments(
     limit: usize,
 ) -> Vec<Moment> {
     let mut moments = Vec::new();
+    // Only videos group hits into windows; index the channel hits once per build instead of
+    // scanning the whole hit list for every candidate (the previous shape was O(candidates×hits)).
+    // Within an asset the original `hits.iter().filter(...)` order is preserved.
+    let mut hits_by_asset: Option<HashMap<AssetId, Vec<&ChannelHit>>> = None;
 
     for cand in fused {
         let Some(ctx) = asset_ctx.get(&cand.asset_id) else {
@@ -2654,7 +2735,18 @@ fn build_moments(
             let mut windows: HashMap<(Option<SceneId>, Option<TsMs>), Vec<Evidence>> =
                 HashMap::new();
 
-            for h in hits.iter().filter(|h| h.asset_id == cand.asset_id) {
+            let grouped = hits_by_asset.get_or_insert_with(|| {
+                let mut grouped: HashMap<AssetId, Vec<&ChannelHit>> = HashMap::new();
+                for hit in hits {
+                    grouped.entry(hit.asset_id).or_default().push(hit);
+                }
+                grouped
+            });
+            for h in grouped
+                .get(&cand.asset_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
                 let key = if let Some(sid) = h.scene_id {
                     (Some(sid), None)
                 } else if let Some(ts) = h.ts_ms {
