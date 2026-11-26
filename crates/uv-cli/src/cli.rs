@@ -334,6 +334,9 @@ pub struct AnnCheckArgs {
     /// Minimum recall@k required for exit status 0.
     #[arg(long, default_value_t = 0.98)]
     pub recall: f64,
+    /// Tie tolerance for the k-th distance quality check (near-duplicate corpora).
+    #[arg(long, default_value_t = 0.001)]
+    pub tie_eps: f32,
     /// Neighbours compared per query.
     #[arg(long, default_value_t = 10)]
     pub k: usize,

@@ -350,6 +350,13 @@ pub struct AnnCheckOut {
     pub requested_queries: usize,
     pub seed: u64,
     pub recall: f64,
+    /// Per-query quality: the ANN k-th distance is no worse than the exact k-th distance (plus
+    /// `tie_eps`). Robust to corpora with near-duplicate vectors, where the exact top-k set is
+    /// ambiguous and strict intersection under-reports quality.
+    #[serde(default)]
+    pub threshold_recall: f64,
+    #[serde(default)]
+    pub tie_eps: f32,
     pub required_recall: f64,
     pub matched: usize,
     pub compared: usize,
@@ -512,13 +519,14 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                     print_json_pretty(&out)?;
                 } else {
                     println!(
-                        "ann check {} (model {}): recall@{}={:.4} ({}/{} matches, {} queries) | \
+                        "ann check {} (model {}): recall@{}={:.4} strict / {:.4} k-th-distance ({}/{} matches, {} queries) | \
                          sqlite_generation={} ann_generation={} | served={} fallbacks={} \
                          [recall>={:.2}: {}]",
                         out.space,
                         out.model,
                         out.k,
                         out.recall,
+                        out.threshold_recall,
                         out.matched,
                         out.compared,
                         out.queries,
@@ -1261,6 +1269,11 @@ pub fn run_ann_check(args: &AnnCheckArgs) -> Result<AnnCheckOut, UvError> {
             "ann check --recall must be a finite, non-negative number".to_owned(),
         ));
     }
+    if !args.tie_eps.is_finite() || args.tie_eps < 0.0 {
+        return Err(UvError::InvalidInput(
+            "ann check --tie-eps must be a finite, non-negative number".to_owned(),
+        ));
+    }
 
     let db_path = ann_library_db(&args.library)?;
     let space = args.space.to_space();
@@ -1333,6 +1346,7 @@ pub fn run_ann_check(args: &AnnCheckArgs) -> Result<AnnCheckOut, UvError> {
     index.set_ann_enabled(true);
     let mut matched = 0_usize;
     let mut compared = 0_usize;
+    let mut threshold_matched = 0_usize;
     for vector in &vectors {
         let bytes = ann_query_f32_bytes(vector);
         let query = uv_core::KnnQuery {
@@ -1367,12 +1381,27 @@ pub fn run_ann_check(args: &AnnCheckArgs) -> Result<AnnCheckOut, UvError> {
             .filter(|vec_rowid| approximate_keys.contains(vec_rowid))
             .count();
         compared += expected;
+
+        // Tie-aware quality: ANN's k-th distance must be at least as good as the exact k-th
+        // distance (smaller is closer). Near-duplicate corpora make the strict top-k set
+        // arbitrary, but a worse k-th distance is a real quality regression.
+        if let (Some(ann_kth), Some(exact_kth)) =
+            (approximate.get(expected - 1), exact.get(expected - 1))
+            && ann_kth.distance <= exact_kth.distance + args.tie_eps
+        {
+            threshold_matched += 1;
+        }
     }
     let stats = index.ann_query_stats();
     let recall = if compared == 0 {
         0.0
     } else {
         matched as f64 / compared as f64
+    };
+    let threshold_recall = if queries == 0 {
+        0.0
+    } else {
+        threshold_matched as f64 / queries as f64
     };
 
     let mut failures: Vec<String> = Vec::new();
@@ -1384,10 +1413,10 @@ pub fn run_ann_check(args: &AnnCheckArgs) -> Result<AnnCheckOut, UvError> {
     }
     if compared == 0 {
         failures.push("the exact path returned no neighbours to compare".to_owned());
-    } else if recall < args.recall {
+    } else if recall < args.recall && threshold_recall < args.recall {
         failures.push(format!(
-            "recall@{} {:.4} is below the required {:.4}",
-            args.k, recall, args.recall
+            "recall@{} {:.4} (strict) and {:.4} (k-th distance, eps {:.4}) are both below the required {:.4}",
+            args.k, recall, threshold_recall, args.tie_eps, args.recall
         ));
     }
     let failure = (!failures.is_empty()).then(|| failures.join("; "));
@@ -1404,6 +1433,8 @@ pub fn run_ann_check(args: &AnnCheckArgs) -> Result<AnnCheckOut, UvError> {
         requested_queries: args.queries,
         seed: args.seed,
         recall,
+        threshold_recall,
+        tie_eps: args.tie_eps,
         required_recall: args.recall,
         matched,
         compared,
@@ -1615,7 +1646,6 @@ fn ann_sample_query_vectors(
         LEFT JOIN vec_full_blobs f
           ON f.space = m.space AND f.vec_rowid = m.vec_rowid
         WHERE m.space = ?1 AND m.model_id = ?2 AND m.generation = ?3
-          AND m.dim >= ?4
           AND COALESCE(LENGTH(f.embedding_f16) / 2, m.dim) = ?4
         "
     );
