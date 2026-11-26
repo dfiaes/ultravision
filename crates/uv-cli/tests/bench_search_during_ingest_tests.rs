@@ -109,6 +109,7 @@ fn bench_search_ingests_real_media_only_into_a_temporary_snapshot() {
         filter: BenchFilter::None,
         during_ingest: Some(during_media),
         during_ingest_limit: 4,
+        ann: false,
         out: Some(out_path.clone()),
         json: false,
     })

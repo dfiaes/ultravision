@@ -9,10 +9,16 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use uv_cli::{CliProfile, IndexArgs, ensure_photos_fixture, run_index};
 use uv_core::{AssetId, RefKind, Space, VectorItem, i8_slice_to_bytes, model_ids};
 use uv_index::SqliteVecIndex;
 
 const DIM: usize = 32;
+/// Production query dimension; the deterministic query embedder returns this width, so ANN
+/// serving through the real search path requires vectors at the same Matryoshka element size.
+const SEARCH_DIM: usize = 256;
+/// Full-precision dimension carried by `vec_full_blobs` and used as the ANN namespace dimension.
+const FULL_DIM: usize = 768;
 const COUNT: usize = 512;
 
 struct TempDir(PathBuf);
@@ -103,6 +109,17 @@ fn quantize(vector: &[f32]) -> Vec<i8> {
 }
 
 fn seed_library(temp: &TempDir) -> PathBuf {
+    seed_library_with(temp, DIM, None)
+}
+
+/// Seeds a library the real search path can ANN-serve: `SEARCH_DIM` `i8` rows plus the
+/// `FULL_DIM` `f16` blobs that the query embedder also produces.
+fn seed_search_library(temp: &TempDir) -> PathBuf {
+    seed_library_with(temp, SEARCH_DIM, Some(FULL_DIM))
+}
+
+/// Seeds `COUNT` visual vectors at `dim` (plus optional full-precision blobs) and catalog rows.
+fn seed_library_with(temp: &TempDir, dim: usize, full_dim: Option<usize>) -> PathBuf {
     let library = temp.path().join("library");
     let db_path = library.join("library.db");
     let index = SqliteVecIndex::open(&db_path).expect("open seeded library");
@@ -127,8 +144,12 @@ fn seed_library(temp: &TempDir) -> PathBuf {
         })
         .expect("seed catalog rows");
 
-    let centers = random_unit_vectors(16, DIM, 0x5eed_1234);
-    let corpus = clustered_vectors(COUNT, DIM, &centers, 0.15, 0x1111_2222);
+    let centers = random_unit_vectors(16, dim, 0x5eed_1234);
+    let corpus = clustered_vectors(COUNT, dim, &centers, 0.15, 0x1111_2222);
+    let full_corpus = full_dim.map(|full_dim| {
+        let centers = random_unit_vectors(16, full_dim, 0x5eed_1234);
+        clustered_vectors(COUNT, full_dim, &centers, 0.15, 0x1111_2222)
+    });
     let items: Vec<VectorItem> = corpus
         .iter()
         .enumerate()
@@ -137,7 +158,7 @@ fn seed_library(temp: &TempDir) -> PathBuf {
             VectorItem {
                 space: Space::Visual,
                 model: model_ids::EMBED_GEMMA2_VISION,
-                dim: DIM,
+                dim,
                 data: i8_slice_to_bytes(&quantize(vector)),
                 ref_kind: RefKind::Photo,
                 ref_id: Some(asset),
@@ -148,8 +169,16 @@ fn seed_library(temp: &TempDir) -> PathBuf {
             }
         })
         .collect();
-    let paired: Vec<(&VectorItem, Option<&[f32]>)> =
-        items.iter().map(|item| (item, None)).collect();
+    let paired: Vec<(&VectorItem, Option<&[f32]>)> = items
+        .iter()
+        .enumerate()
+        .map(|(row, item)| {
+            (
+                item,
+                full_corpus.as_ref().map(|corpus| corpus[row].as_slice()),
+            )
+        })
+        .collect();
     index
         .upsert_with_full_blobs(&paired)
         .expect("write seeded vectors");
@@ -302,5 +331,140 @@ fn ann_build_rejects_in_memory_databases() {
     assert!(
         stderr.contains("in-memory") && stderr.contains("file-backed"),
         "stderr={stderr}"
+    );
+}
+
+#[test]
+fn bench_search_ann_serves_the_measured_queries_and_explains_a_missing_index() {
+    let temp = TempDir::new();
+    let library = seed_search_library(&temp);
+    let bin = env!("CARGO_BIN_EXE_uv-cli");
+
+    let bench = |repeat: &str| {
+        let mut command = Command::new(bin);
+        command
+            .current_dir(temp.path())
+            .args(["bench", "search", "--library"])
+            .arg(&library)
+            .args([
+                "--ann",
+                "--allow-deterministic",
+                "--queries",
+                "fixtures/queries.jsonl",
+                "--repeat",
+                repeat,
+                "--warmup",
+                "0",
+                "--json",
+            ]);
+        command.output().expect("run uv-cli bench search")
+    };
+
+    // No published ANN: `--ann` must refuse to measure an exact-path benchmark.
+    let missing = bench("1");
+    assert!(
+        !missing.status.success(),
+        "--ann must fail without an ANN index"
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        missing_stderr.contains("ann build"),
+        "expected an `ann build` hint, got: {missing_stderr}"
+    );
+
+    let build = Command::new(bin)
+        .args(["ann", "build", "--library"])
+        .arg(&library)
+        .args(["--space", "visual", "--json"])
+        .output()
+        .expect("run uv-cli ann build");
+    assert!(
+        build.status.success(),
+        "uv-cli ann build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let output = bench("2");
+    assert!(
+        output.status.success(),
+        "uv-cli bench search --ann failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("bench search JSON report");
+    let ann = report["ann"]
+        .as_object()
+        .expect("ann counters in the report");
+    assert!(ann["queries"].as_u64().unwrap() > 0, "ann={ann:?}");
+    assert!(ann["served"].as_u64().unwrap() > 0, "ann={ann:?}");
+    assert_eq!(ann["fallbacks"].as_u64(), Some(0), "ann={ann:?}");
+
+    // The same opt-in works on the user-facing search command.
+    let search = Command::new(bin)
+        .args(["search", "cachorro na praia", "--library"])
+        .arg(&library)
+        .args(["--ann", "--json"])
+        .output()
+        .expect("run uv-cli search --ann");
+    assert!(
+        search.status.success(),
+        "uv-cli search --ann failed: {}",
+        String::from_utf8_lossy(&search.stderr)
+    );
+}
+
+#[test]
+fn reindex_ann_publishes_the_new_sqlite_generation() {
+    let temp = TempDir::new();
+    let photos = temp.path().join("photos");
+    ensure_photos_fixture(&photos, 2).expect("photos fixture");
+    let library = temp.path().join("library");
+    run_index(&IndexArgs {
+        library: Some(library.clone()),
+        root: Some(photos.clone()),
+        limit: None,
+        profile: CliProfile::M0,
+        json: true,
+    })
+    .expect("index fixture photos");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_uv-cli"))
+        .args(["index", "reindex", "--library"])
+        .arg(&library)
+        .arg("--root")
+        .arg(&photos)
+        .args(["--vectors-only", "--allow-deterministic", "--ann", "--json"])
+        .output()
+        .expect("run uv-cli index reindex --ann");
+    assert!(
+        output.status.success(),
+        "uv-cli index reindex --ann failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&output.stdout).expect("reindex JSON report");
+    assert_eq!(report["published_generation"].as_i64(), Some(2));
+    assert_eq!(report["ann"]["published_generation"].as_i64(), Some(2));
+    let spaces = report["ann"]["spaces"]
+        .as_array()
+        .expect("per-space ANN reports");
+    let visual = spaces
+        .iter()
+        .find(|space| space["space"] == "visual")
+        .expect("visual ANN report");
+    assert_eq!(visual["status"], "published");
+    assert_eq!(visual["published"], Value::Bool(true));
+    assert_eq!(visual["generation"].as_i64(), Some(2));
+    assert!(
+        report["ann"]["failures"].as_array().unwrap().is_empty(),
+        "ann failures: {}",
+        report["ann"]["failures"]
+    );
+
+    let index = SqliteVecIndex::open(library.join("library.db")).expect("open reindexed library");
+    assert_eq!(
+        index
+            .ann_published_generation(Space::Visual, model_ids::EMBED_GEMMA2_VISION)
+            .expect("read published ANN generation"),
+        Some(2)
     );
 }

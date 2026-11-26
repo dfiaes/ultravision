@@ -209,7 +209,22 @@ pub enum IndexAction {
     /// Inspect, publish or abandon index generations (UV2-104).
     Generation(IndexGenerationArgs),
     /// Re-embed vectors into a new generation; currently supports `--vectors-only`.
-    Reindex(IndexReindexArgs),
+    Reindex(IndexReindexCliArgs),
+}
+
+/// Arguments for `uv-cli index reindex --vectors-only`.
+///
+/// `--ann` is an explicit opt-in: it reuses the published generation to rebuild and publish the
+/// ANN (HNSW) index for every `(space, model)` that has vectors. Search keeps the exact path
+/// unless it is passed `--ann` itself.
+#[derive(Debug, Args)]
+pub struct IndexReindexCliArgs {
+    #[command(flatten)]
+    pub reindex: IndexReindexArgs,
+    /// After publishing the new SQLite generation, rebuild and publish the ANN index for every
+    /// `(space, model)` with vectors in it, and report each space.
+    #[arg(long)]
+    pub ann: bool,
 }
 
 #[derive(Debug, Args)]
@@ -367,6 +382,10 @@ pub struct SearchArgs {
     pub mode: CliSearchMode,
     #[arg(long, default_value_t = 20)]
     pub limit: usize,
+    /// Use the published ANN (HNSW) index. Fails with an `ann build` hint when the ANN index is
+    /// missing or stale for the current SQLite generation.
+    #[arg(long)]
+    pub ann: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -529,6 +548,13 @@ pub struct BenchSearchArgs {
     /// Budget for the warm first-partial p95, in milliseconds.
     #[arg(long, default_value_t = 50.0)]
     pub first_card_ms: f64,
+    /// Use the published ANN (HNSW) index and report its query counters.
+    ///
+    /// Fails with an `ann build` hint when the ANN index is missing or stale for the current
+    /// SQLite generation. Conflicting with `--during-ingest` because the temporary benchmark
+    /// snapshot does not carry the `<library>/ann` store.
+    #[arg(long, conflicts_with = "during_ingest")]
+    pub ann: bool,
     /// Asset filter applied to every query (`none`, `photo`, `video`, `favorite`).
     #[arg(long, value_enum, default_value_t = BenchFilter::None)]
     pub filter: BenchFilter,
@@ -990,12 +1016,35 @@ mod tests {
                 action: Some(IndexAction::Reindex(args)),
                 ..
             } => {
-                assert_eq!(args.library, PathBuf::from("lib"));
-                assert!(args.vectors_only);
-                assert!(args.resume);
-                assert!(!args.require_real);
-                assert!(!args.allow_deterministic);
+                assert_eq!(args.reindex.library, PathBuf::from("lib"));
+                assert!(args.reindex.vectors_only);
+                assert!(args.reindex.resume);
+                assert!(!args.reindex.require_real);
+                assert!(!args.reindex.allow_deterministic);
+                assert!(!args.ann);
             }
+            other => panic!("expected `index reindex`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn index_reindex_parses_the_opt_in_ann_refresh() {
+        let cli = parse(&[
+            "index",
+            "reindex",
+            "--library",
+            "lib",
+            "--root",
+            "media",
+            "--vectors-only",
+            "--ann",
+        ])
+        .expect("parse index reindex --ann");
+        match cli.command {
+            Command::Index {
+                action: Some(IndexAction::Reindex(args)),
+                ..
+            } => assert!(args.ann),
             other => panic!("expected `index reindex`, got {other:?}"),
         }
     }
@@ -1347,6 +1396,43 @@ mod tests {
             }
             other => panic!("expected `bench search`, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn search_ann_is_opt_in() {
+        let cli = parse(&["search", "cachorro", "--library", "lib"]).expect("parse search");
+        match cli.command {
+            Command::Search(args) => assert!(!args.ann),
+            other => panic!("expected `search`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_parses_ann() {
+        let cli = parse(&["search", "cachorro", "--library", "lib", "--ann"])
+            .expect("parse search --ann");
+        match cli.command {
+            Command::Search(args) => assert!(args.ann),
+            other => panic!("expected `search`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_search_parses_ann() {
+        let cli = parse(&["bench", "search", "--ann"]).expect("parse bench search --ann");
+        match cli.command {
+            Command::Bench {
+                action: BenchCommand::Search(args),
+            } => assert!(args.ann),
+            other => panic!("expected `bench search`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_search_rejects_ann_with_during_ingest() {
+        let error = parse(&["bench", "search", "--ann", "--during-ingest", "media"])
+            .expect_err("--ann and --during-ingest must conflict");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

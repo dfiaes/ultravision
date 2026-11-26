@@ -102,6 +102,7 @@ fn cli_subcommands_end_to_end() {
         library: lib_dir.clone(),
         mode: CliSearchMode::Fast,
         limit: 10,
+        ann: false,
         json: true,
     })
     .unwrap();
@@ -119,6 +120,7 @@ fn cli_subcommands_end_to_end() {
         library: lib_dir.clone(),
         mode: CliSearchMode::Deep,
         limit: 5,
+        ann: false,
         json: true,
     })
     .unwrap();
@@ -166,6 +168,7 @@ fn cli_subcommands_end_to_end() {
         filter: BenchFilter::None,
         during_ingest: None,
         during_ingest_limit: 32,
+        ann: false,
         out: Some(bench_search_out.clone()),
         json: true,
     })

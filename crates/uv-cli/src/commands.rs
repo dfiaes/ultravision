@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uv_core::{
     AssetFilter, AssetId, AssetKind, CancelToken, Evidence, ModelId, RgbaImage, SearchMode,
-    SearchRequest, SearchToken, Space, ThumbRequest, ThumbVariant, UvError,
+    SearchRequest, SearchToken, Space, ThumbRequest, ThumbVariant, UvError, model_ids,
 };
 use uv_db::{
     AssetDuplicateRepo, DbWriterActor, IndexGenerationRepo, PersonFaceRepo, PersonSummary,
@@ -30,7 +30,7 @@ use uv_ml::{
     check_system_ocr_available, detect_nvidia_cuda_hardware, ensure_cuda_runtime_provisioned,
     ensure_directml_runtime_provisioned, ensure_models_provisioned, inspect_cuda_runtime,
 };
-use uv_search::{QueryCacheStats, SearchRuntime, SearchRuntimeOptions};
+use uv_search::{QueryCacheStats, SearchOrchestrator, SearchRuntime, SearchRuntimeOptions};
 
 use crate::ablate::{render_ablation_table, run_eval_ablate};
 use crate::audit::{render_eval_audit_table, run_eval_audit};
@@ -57,7 +57,7 @@ use crate::library_ops::{
     run_index_generation_abandon, run_index_generation_list, run_index_generation_publish,
 };
 use crate::metrics::{EvalSummary, LatencySummary, QueryEvalResult, score_query_ranking};
-use crate::reindex::run_index_reindex;
+use crate::reindex::{IndexReindexOut, run_index_reindex};
 use crate::report::{
     BuildEnvInfo, M0BenchmarkSuiteReport, render_eval_markdown, render_suite_markdown,
     write_json_pretty,
@@ -207,6 +207,8 @@ pub struct BenchSearchOut {
     pub during_ingest: Option<DuringIngestReport>,
     #[serde(default)]
     pub query_cache: Option<QueryCacheStats>,
+    #[serde(default)]
+    pub ann: Option<AnnQueryStatsOut>,
     pub manifest: BenchSearchManifest,
 }
 
@@ -299,6 +301,25 @@ pub struct AnnBuildOut {
     pub vectors: usize,
     pub skipped: usize,
     pub ann_dir: Option<String>,
+}
+
+/// Per-space ANN publication performed by `index reindex --vectors-only --ann`.
+///
+/// `spaces` lists every `(space, model)` attempted with its build status; `failures` keeps the
+/// builds that did not publish so the caller can print the whole report before returning an error.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReindexAnnReport {
+    pub published_generation: i64,
+    pub spaces: Vec<AnnBuildOut>,
+    pub failures: Vec<String>,
+}
+
+/// `index reindex --json --ann` output: the unchanged reindex report plus the ANN refresh.
+#[derive(Debug, Serialize)]
+struct ReindexWithAnnOut<'a> {
+    #[serde(flatten)]
+    reindex: &'a IndexReindexOut,
+    ann: &'a ReindexAnnReport,
 }
 
 /// Observable ANN counters copied from [`AnnQueryStats`].
@@ -448,9 +469,20 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                         run_index_generation_cli(generation)?;
                     }
                     IndexAction::Reindex(reindex_args) => {
-                        let out = run_index_reindex(&reindex_args)?;
-                        if reindex_args.json {
-                            print_json_pretty(&out)?;
+                        let out = run_index_reindex(&reindex_args.reindex)?;
+                        let ann_report = if reindex_args.ann {
+                            Some(run_ann_after_reindex(&reindex_args.reindex.library, &out)?)
+                        } else {
+                            None
+                        };
+                        if reindex_args.reindex.json {
+                            match &ann_report {
+                                Some(report) => print_json_pretty(&ReindexWithAnnOut {
+                                    reindex: &out,
+                                    ann: report,
+                                })?,
+                                None => print_json_pretty(&out)?,
+                            }
                         } else {
                             println!(
                                 "index reindex vectors-only: generation {} -> {} (resumed={}, vectors={}, embeddings={}, elapsed={}ms)",
@@ -461,6 +493,45 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                                 out.stats.embeddings_computed,
                                 out.elapsed_ms
                             );
+                            if let Some(report) = &ann_report {
+                                for space in &report.spaces {
+                                    println!(
+                                        "  ann {} model {}: status={} generation={} dim={} vectors={} skipped={}",
+                                        space.space,
+                                        space.model,
+                                        space.status,
+                                        option_id(space.generation),
+                                        space.dim,
+                                        space.vectors,
+                                        space.skipped
+                                    );
+                                }
+                                for failure in &report.failures {
+                                    eprintln!("  ann rebuild failed: {failure}");
+                                }
+                                println!(
+                                    "  ann: {} space(s) published for generation {}",
+                                    report.spaces.iter().filter(|space| space.published).count(),
+                                    report.published_generation
+                                );
+                            }
+                        }
+                        if let Some(report) = &ann_report
+                            && !report.failures.is_empty()
+                        {
+                            return Err(UvError::Other(format!(
+                                "ANN rebuild after publishing SQLite generation {} failed; \
+                                 published spaces: [{}]; failures: {}",
+                                report.published_generation,
+                                report
+                                    .spaces
+                                    .iter()
+                                    .filter(|space| space.published)
+                                    .map(|space| format!("{}:{}", space.space, space.model))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                report.failures.join("; ")
+                            )));
                         }
                     }
                 }
@@ -656,6 +727,12 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                             cache.evictions,
                             cache.invalidations,
                             cache.capacity
+                        );
+                    }
+                    if let Some(ann) = &out.ann {
+                        println!(
+                            "  ann: queries={} served={} fallbacks={}",
+                            ann.queries, ann.served, ann.fallbacks
                         );
                     }
                     if let Some(during) = &out.during_ingest {
@@ -1519,6 +1596,209 @@ fn ann_not_published_error(
     ))
 }
 
+/// Dense kNN channels executed by the search orchestrator, with the model each one queries.
+const ANN_SEARCH_CHANNELS: [(Space, ModelId); 3] = [
+    (Space::Visual, model_ids::EMBED_GEMMA2_VISION),
+    (Space::Audio, model_ids::EMBED_GEMMA2_AUDIO),
+    (Space::Text, model_ids::EMBED_GEMMA2_TEXT),
+];
+
+/// Enables the ANN path for a search command and returns the dense spaces it can serve.
+///
+/// Only spaces with vectors for the model search actually queries are required: an empty space
+/// has nothing to approximate and its ANN build would be skipped as an empty corpus. A missing or
+/// stale namespace is a hard error with the exact `ann build` command to run.
+fn enable_ann_for_search(index: &SqliteVecIndex, db_path: &Path) -> Result<Vec<Space>, UvError> {
+    if index.ann_library_root().is_none() {
+        return Err(UvError::InvalidInput(
+            "--ann requires a file-backed library: an in-memory database has no `<library>/ann` \
+             directory"
+                .to_owned(),
+        ));
+    }
+    let generation = index
+        .with_conn(IndexGenerationRepo::published_generation_if_supported)?
+        .ok_or_else(|| {
+            UvError::Other(
+                "--ann requires a published SQLite index generation; index media first".to_owned(),
+            )
+        })?;
+
+    let mut served = Vec::new();
+    let mut problems = Vec::new();
+    for (space, model) in ANN_SEARCH_CHANNELS {
+        let vectors =
+            index.with_conn(|conn| ann_generation_vector_count(conn, space, model, generation))?;
+        if vectors == 0 {
+            continue;
+        }
+        match index.ann_published_generation(space, model)? {
+            Some(ann_generation) if ann_generation == generation => served.push(space),
+            Some(ann_generation) => problems.push(format!(
+                "{} model {}: published ANN generation {ann_generation} != SQLite generation \
+                 {generation}; run `uv-cli ann build --library {} --space {} --model {}`",
+                space.as_str(),
+                model,
+                db_path.display(),
+                space.as_str(),
+                model
+            )),
+            None => problems.push(format!(
+                "{} model {}: no ANN is published for SQLite generation {generation}; run \
+                 `uv-cli ann build --library {} --space {} --model {}`",
+                space.as_str(),
+                model,
+                db_path.display(),
+                space.as_str(),
+                model
+            )),
+        }
+    }
+
+    if !problems.is_empty() {
+        return Err(UvError::Other(format!(
+            "--ann cannot use the ANN index: {}",
+            problems.join("; ")
+        )));
+    }
+    if served.is_empty() {
+        return Err(UvError::Other(format!(
+            "the published SQLite generation {generation} has no dense search vectors; --ann has \
+             nothing to serve"
+        )));
+    }
+    index.set_ann_enabled(true);
+    Ok(served)
+}
+
+/// Keeps only ANN-served spaces in the dense channels of a benchmark run.
+fn scope_bench_dense_channels(orchestrator: &mut SearchOrchestrator, served: &[Space]) {
+    let mut config = *orchestrator.pipeline_config();
+    config.channels.visual = served.contains(&Space::Visual);
+    config.channels.audio = served.contains(&Space::Audio);
+    config.channels.text = served.contains(&Space::Text);
+    orchestrator.set_pipeline_config(config);
+}
+
+fn ann_generation_vector_count(
+    conn: &Connection,
+    space: Space,
+    model: ModelId,
+    generation: i64,
+) -> Result<i64, UvError> {
+    let mut sql = String::from(
+        "SELECT COUNT(*) FROM vec_map m
+         WHERE m.space = ?1 AND m.model_id = ?2 AND m.generation = ?3",
+    );
+    if let Some(predicate) = ann_tombstone_predicate(conn, "m")? {
+        sql.push_str(&format!(" AND {predicate}"));
+    }
+    conn.query_row(
+        &sql,
+        rusqlite::params![space.as_str(), model.as_str(), generation],
+        |row| row.get(0),
+    )
+    .map_db()
+}
+
+/// Rebuilds and publishes the ANN namespace of every `(space, model)` with vectors in the
+/// generation just published by `index reindex --vectors-only`.
+///
+/// Every pair is attempted so the printed report lists what did publish; the caller returns an
+/// error only afterwards, keeping the partial success visible instead of hiding it.
+fn run_ann_after_reindex(
+    library: &Path,
+    out: &IndexReindexOut,
+) -> Result<ReindexAnnReport, UvError> {
+    let db_path = ann_library_db(library)?;
+    let index = SqliteVecIndex::open(&db_path)?;
+    let generation = out.published_generation;
+    let published_now = index
+        .with_conn(IndexGenerationRepo::published_generation_if_supported)?
+        .unwrap_or(generation);
+    if published_now != generation {
+        return Err(UvError::Database(format!(
+            "published generation changed after reindex: report says {generation}, database says \
+             {published_now}"
+        )));
+    }
+
+    let pairs = index.with_conn(|conn| ann_dominant_pairs(conn, generation))?;
+    let mut spaces = Vec::with_capacity(pairs.len());
+    let mut failures = Vec::new();
+    for (space, model) in pairs {
+        match index.rebuild_ann_index(space, ann_model_id(&model)) {
+            Ok(report) => {
+                let entry = AnnBuildOut::from_report(&db_path, &report);
+                if report.is_published() {
+                    spaces.push(entry);
+                } else {
+                    failures.push(format!(
+                        "{} model {}: status {} (no ANN was published)",
+                        space.as_str(),
+                        model,
+                        entry.status
+                    ));
+                    spaces.push(entry);
+                }
+            }
+            Err(error) => failures.push(format!("{} model {}: {error}", space.as_str(), model)),
+        }
+    }
+    Ok(ReindexAnnReport {
+        published_generation: generation,
+        spaces,
+        failures,
+    })
+}
+
+/// Dominant `(space, model)` pairs of one generation, ordered by space.
+fn ann_dominant_pairs(conn: &Connection, generation: i64) -> Result<Vec<(Space, String)>, UvError> {
+    let mut sql = String::from(
+        "SELECT m.space, m.model_id, COUNT(*) AS vectors
+         FROM vec_map m
+         WHERE m.generation = ?1",
+    );
+    if let Some(predicate) = ann_tombstone_predicate(conn, "m")? {
+        sql.push_str(&format!(" AND {predicate}"));
+    }
+    sql.push_str(
+        " GROUP BY m.space, m.model_id ORDER BY m.space ASC, vectors DESC, m.model_id ASC",
+    );
+
+    let mut stmt = conn.prepare(&sql).map_db()?;
+    let rows = stmt
+        .query_map([generation], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_db()?
+        .collect::<Result<Vec<_>, _>>()
+        .map_db()?;
+
+    let mut pairs = Vec::new();
+    let mut seen = HashSet::new();
+    for (raw_space, model) in rows {
+        if !seen.insert(raw_space.clone()) {
+            continue;
+        }
+        let space = parse_ann_space(&raw_space).ok_or_else(|| {
+            UvError::InvalidInput(format!("unsupported vector space in vec_map: {raw_space}"))
+        })?;
+        pairs.push((space, model));
+    }
+    Ok(pairs)
+}
+
+fn parse_ann_space(raw: &str) -> Option<Space> {
+    match raw {
+        "visual" => Some(Space::Visual),
+        "audio" => Some(Space::Audio),
+        "text" => Some(Space::Text),
+        "face" => Some(Space::Face),
+        _ => None,
+    }
+}
+
 /// Resolves `--model`, defaulting to the dominant model of the published generation.
 fn resolve_ann_model(
     index: &SqliteVecIndex,
@@ -2023,8 +2303,12 @@ pub fn run_search(args: &SearchArgs) -> Result<SearchOut, UvError> {
             mode,
             require_real: false,
             manager_config: None,
+            ..SearchRuntimeOptions::default()
         },
     )?;
+    if args.ann {
+        enable_ann_for_search(runtime.index(), &db_path)?;
+    }
 
     let req = SearchRequest {
         query: args.query.clone(),
@@ -2200,8 +2484,12 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
                 mode,
                 require_real,
                 manager_config: None,
+                ..SearchRuntimeOptions::default()
             },
         )?;
+        if args.ann {
+            enable_ann_for_search(cold_runtime.index(), &benchmark_db)?;
+        }
         let _ = cold_runtime.search(
             &SearchRequest {
                 query: first_q.query.clone(),
@@ -2224,6 +2512,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
             mode,
             require_real,
             manager_config: None,
+            ..SearchRuntimeOptions::default()
         },
     )?;
     if !args.query_cache {
@@ -2232,6 +2521,12 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         runtime
             .orchestrator_mut()
             .set_query_cache_capacity(args.query_cache_capacity);
+    }
+    if args.ann {
+        let served = enable_ann_for_search(runtime.index(), &benchmark_db)?;
+        // Spaces with no published vectors cannot be ANN-served: keep their dense channels off so
+        // the reported counters describe only queries the ANN index can actually answer.
+        scope_bench_dense_channels(runtime.orchestrator_mut(), &served);
     }
     let orchestrator = runtime.orchestrator();
 
@@ -2264,6 +2559,10 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let mut hydration_total_assets = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut tok_id = 1000_u64;
     for rep in 0..repeat {
+        if rep == warmup {
+            // ANN counters start with the first measured pass, mirroring the latency window.
+            runtime.index().reset_ann_query_stats();
+        }
         if rep == warmup
             && let Some(snapshot) = during_snapshot.as_ref()
         {
@@ -2318,6 +2617,9 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
             )?);
     }
     let query_cache = Some(runtime.query_cache_stats());
+    let ann = args
+        .ann
+        .then(|| AnnQueryStatsOut::from(runtime.index().ann_query_stats()));
     drop(runtime);
     let queries_sha256 = {
         let bytes = fs::read(queries_path)?;
@@ -2383,6 +2685,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         hydration: Some(hydration),
         during_ingest,
         query_cache,
+        ann,
         manifest: BenchSearchManifest {
             queries_sha256,
             db_bytes: db_meta.len(),
@@ -2489,6 +2792,7 @@ pub fn run_eval(args: &EvalArgs) -> Result<EvalOut, UvError> {
             mode,
             require_real: false,
             manager_config: None,
+            ..SearchRuntimeOptions::default()
         },
     )?;
     let rel_map = load_asset_rel_map(runtime.index())?;
@@ -2627,6 +2931,7 @@ pub fn run_bench_suite(args: &BenchSuiteArgs) -> Result<M0BenchmarkSuiteReport, 
         filter: BenchFilter::None,
         during_ingest: None,
         during_ingest_limit: 32,
+        ann: false,
         out: None,
         json: false,
     })?;
