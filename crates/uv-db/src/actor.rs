@@ -1,5 +1,6 @@
 use crate::conn::{open_ro, open_rw};
 use crate::error::SqliteResultExt;
+use crate::read_pool::{ReadConn, ReadPool, ReadPoolConfig};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -81,6 +82,8 @@ pub struct WriterConfig {
     /// Capacity of the `Bulk` queue. Producers block (or fail via
     /// [`DbHandle::try_enqueue_bulk`]) once it is full.
     pub bulk_queue_capacity: usize,
+    /// Number of reusable read-only connections kept by the handle's [`ReadPool`], default 4.
+    pub reader_pool_size: usize,
 }
 
 impl Default for WriterConfig {
@@ -90,6 +93,7 @@ impl Default for WriterConfig {
             bulk_batch_window: Duration::from_millis(50),
             interactive_queue_capacity: 256,
             bulk_queue_capacity: 1024,
+            reader_pool_size: 4,
         }
     }
 }
@@ -133,6 +137,14 @@ impl DbWriterActor {
     pub fn spawn(path: impl AsRef<Path>, config: WriterConfig) -> Result<DbHandle, UvError> {
         let db_path = path.as_ref().to_path_buf();
         let conn = open_rw(&db_path)?;
+        // The writer has just migrated the schema, so the readers can be opened eagerly.
+        let read_pool = Arc::new(ReadPool::open(
+            &db_path,
+            ReadPoolConfig {
+                size: config.reader_pool_size,
+                ..ReadPoolConfig::default()
+            },
+        )?);
 
         let interactive_capacity = config.interactive_queue_capacity.max(1);
         let bulk_capacity = config.bulk_queue_capacity.max(1);
@@ -152,6 +164,7 @@ impl DbWriterActor {
             bulk_tx,
             interactive_capacity,
             bulk_capacity,
+            read_pool,
             join: Arc::new(Mutex::new(Some(join))),
         })
     }
@@ -165,6 +178,7 @@ pub struct DbHandle {
     bulk_tx: flume::Sender<ActorMsg>,
     interactive_capacity: usize,
     bulk_capacity: usize,
+    read_pool: Arc<ReadPool>,
     join: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -285,8 +299,25 @@ impl DbHandle {
     }
 
     /// Opens a separate `?mode=ro` read-only connection for non-blocking UI/search queries.
+    ///
+    /// Kept for compatibility: this always opens a fresh connection. Prefer
+    /// [`DbHandle::read_pool`] (or [`DbHandle::read_conn_pooled`]) for repeated queries so handles
+    /// are reused and the total number of readers stays bounded.
     pub fn read_conn(&self) -> Result<Connection, UvError> {
         open_ro(&self.db_path)
+    }
+
+    /// Shared pool of reusable read-only connections for concurrent readers.
+    ///
+    /// The pool size comes from [`WriterConfig::reader_pool_size`]. Handles cloned from the same
+    /// actor share one pool.
+    pub fn read_pool(&self) -> &Arc<ReadPool> {
+        &self.read_pool
+    }
+
+    /// Checks out a pooled read-only connection, returning it to the pool when the guard drops.
+    pub fn read_conn_pooled(&self) -> Result<ReadConn<'_>, UvError> {
+        self.read_pool.checkout()
     }
 
     /// Gracefully drains pending writes and joins the background writer thread.

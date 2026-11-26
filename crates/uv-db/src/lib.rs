@@ -3,6 +3,7 @@
 pub mod actor;
 pub mod conn;
 pub mod error;
+pub mod read_pool;
 pub mod repos;
 
 pub use actor::{DbHandle, DbWriterActor, WriterConfig, WriterQueueStats};
@@ -11,6 +12,7 @@ pub use conn::{
     run_migrations,
 };
 pub use error::{OptionalExt, SqliteResultExt, db_err, now_unix_ms, with_savepoint};
+pub use read_pool::{ReadConn, ReadPool, ReadPoolConfig, ReadPoolStats};
 pub use repos::{
     AlbumRecord, AssetDuplicateRepo, AssetFtsHit, AssetPage, AssetRecord, AssetRepo, AssetStatus,
     CapturedSrc, DerivativeKind, DerivativeRecord, DerivativeRepo, EvalFeedbackRecord,

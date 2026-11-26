@@ -331,6 +331,7 @@ fn bulk_queue_backpressure_is_bounded() {
             bulk_batch_window: Duration::from_millis(10),
             interactive_queue_capacity: 4,
             bulk_queue_capacity: 1,
+            reader_pool_size: 4,
         },
     )
     .expect("spawn writer actor");
