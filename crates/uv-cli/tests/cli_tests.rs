@@ -180,6 +180,18 @@ fn cli_subcommands_end_to_end() {
     let hydration = bs.hydration.expect("hydration diagnostics");
     assert_eq!(hydration.searches, 12);
     assert!(hydration.total_assets_avg >= hydration.partial_assets_avg);
+    assert!(
+        hydration.partial_queries_avg <= hydration.total_queries_avg,
+        "partial statements cannot exceed the whole search: {hydration:?}"
+    );
+    let timings = bs.timings.as_ref().expect("stage timings");
+    assert!(timings.query_embed_ms_avg >= 0.0);
+    assert!(timings.retrieval_ms_avg >= 0.0);
+    assert!(timings.hydration_ms_avg >= 0.0);
+    assert_eq!(
+        timings.rerank_ms_avg, 0.0,
+        "fast mode must not report cross-encoder time"
+    );
     assert!(!bs.manifest.require_real);
     assert!(bs.manifest.deterministic_fallback_allowed);
     let cache = bs.query_cache.expect("query cache diagnostics");

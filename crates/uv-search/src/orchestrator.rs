@@ -45,6 +45,9 @@ pub const DEFAULT_CHANNEL_PARALLELISM: usize = 4;
 /// search path never depends on a build-time limit being raised.
 const HYDRATION_CHUNK_SIZE: usize = 500;
 
+/// Statements `hydrate_asset_chunk` prepares per chunk: assets, derivatives, places and scenes.
+const ASSET_CONTEXT_STATEMENTS_PER_CHUNK: usize = 4;
+
 /// Default number of fully-ranked searches kept in the query result cache (UV2-35).
 ///
 /// A cycle over more distinct queries than the capacity evicts everything before the next round,
@@ -333,17 +336,47 @@ pub struct SearchTrace {
     pub final_results: Vec<AssetId>,
 }
 
-/// How many asset-context rows one search hydrated, split around the first partial (UV2-38b).
+/// How many asset-context rows and SQL statements one search hydrated, split around the first
+/// partial (UV2-38b/UV2-39).
 ///
 /// The head-first path hydrates only the RRF head before emitting `SearchPartial` and loads the
 /// remaining fused candidates afterwards for the final result. A cache hit hydrates nothing, so
-/// both counters are `0` there.
+/// every counter is `0` there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HydrationStats {
     /// Unique asset rows hydrated before the first `SearchPartial`.
     pub partial_assets: usize,
     /// Unique asset rows hydrated across the whole search (partial + final phases).
     pub total_assets: usize,
+    /// SQL statements executed by hydration before the first `SearchPartial` (UV2-39).
+    ///
+    /// Counts the fused-candidate priors plus the head hydration: one statement per table per
+    /// `HYDRATION_CHUNK_SIZE` batch. Independent of how many assets those batches cover.
+    pub partial_queries: usize,
+    /// SQL statements executed by hydration across the whole search (priors + head + tail).
+    ///
+    /// With 4 statements per asset-context chunk this stays in the low tens even for thousands of
+    /// candidates, which is the point of the batched `IN (...)` hydration (UV2-39).
+    pub total_queries: usize,
+}
+
+/// Per-stage wall-clock timings of one search (UV2-38 diagnostics).
+///
+/// Each stage is measured with an [`Instant`] on the calling thread and rounded down to whole
+/// milliseconds, so summing them can be at most a few milliseconds above [`SearchOutput::took_ms`].
+/// A stage that does not run is `0` (for example `rerank_ms` in `Fast` mode or with no textual
+/// candidates), and a cache hit replays a stored result without running any stage, so every field
+/// is `0` there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchTimings {
+    /// Query embedding (text/vision) before any retrieval channel runs.
+    pub query_embed_ms: u64,
+    /// Every retrieval channel, including the parallel channel workers.
+    pub retrieval_ms: u64,
+    /// Head + tail asset-context hydration.
+    pub hydration_ms: u64,
+    /// Cross-encoder reranking (`Deep` mode).
+    pub rerank_ms: u64,
 }
 
 /// Output summary of a completed search run.
@@ -363,8 +396,10 @@ pub struct SearchOutput {
     /// first-paint latency. `None` only when the search failed before a partial could be emitted;
     /// a cached search records its own value because it replays a fresh partial event.
     pub first_partial_ms: Option<u64>,
-    /// Head-first hydration diagnostics (UV2-38b).
+    /// Head-first hydration diagnostics (UV2-38b/UV2-39).
     pub hydration: HydrationStats,
+    /// Per-stage timings for this search (UV2-38 diagnostics).
+    pub timings: SearchTimings,
 }
 
 /// One asset above the custom-tag threshold, with the visual evidence behind its score (F3.4).
@@ -771,6 +806,7 @@ impl SearchOrchestrator {
                 effective_mode: cached.effective_mode,
                 first_partial_ms: Some(partial_ms),
                 hydration: HydrationStats::default(),
+                timings: SearchTimings::default(),
             });
         }
 
@@ -788,11 +824,16 @@ impl SearchOrchestrator {
         // 2. The dense query embedding runs on the calling thread and **before** any worker is
         // spawned: `SearchEmbedder` is not required to be `Sync`, and every dense channel needs the
         // same query vector (UV2-37).
+        let embed_started = Instant::now();
         let embedded_query = if !semantic_query.is_empty() && channels.any_dense() {
             Some(self.embedder.embed_query(semantic_query)?)
         } else {
             None
         };
+        let query_embed_ms = embed_started.elapsed().as_millis() as u64;
+
+        // Every retrieval channel below, including the parallel workers, counts as `retrieval_ms`.
+        let retrieval_started = Instant::now();
 
         // 2d. Lexical channels: asset fields (`FtsLexical`), caption, speech and OCR.
         // 2e. Face channel when the request filters by person.
@@ -951,6 +992,7 @@ impl SearchOrchestrator {
         // retrieval path forgets its local guard.
         channel_hits.retain(|hit| self.pipeline_config.channels.enables(hit.channel));
         let trace_channel_union = unique_asset_ids(channel_hits.iter().map(|hit| hit.asset_id));
+        let retrieval_ms = retrieval_started.elapsed().as_millis() as u64;
 
         // 3. RRF Fusion (k = 60) + Metadata priors.
         //
@@ -960,7 +1002,7 @@ impl SearchOrchestrator {
             let set: HashSet<AssetId> = channel_hits.iter().map(|h| h.asset_id).collect();
             set.into_iter().collect()
         };
-        let meta_hints = self
+        let (meta_hints, priors_queries) = self
             .index
             .with_read_conn(|conn| load_asset_priors(conn, &candidate_ids))?;
 
@@ -989,9 +1031,16 @@ impl SearchOrchestrator {
         // `limit` covers the common case; diversity extends the head to the `limit * 4` over-fetch
         // only when the first page cannot fill `limit` distinct assets.
         let mut head_len = limit.min(fused.len());
-        let mut head_ctx = self.index.with_read_conn(|conn| {
+        // Hydration time and statement counts are summed over the head, the optional diversity
+        // extension and the tail (UV2-38/UV2-39).
+        let mut hydration_nanos: u128 = 0;
+        let head_started = Instant::now();
+        let (mut head_ctx, head_queries) = self.index.with_read_conn(|conn| {
             load_asset_context(conn, &fused_asset_ids(&fused[..head_len]))
         })?;
+        hydration_nanos += head_started.elapsed().as_nanos();
+        // The priors batch also runs before the partial, so it counts in the partial phase.
+        let mut partial_queries = priors_queries + head_queries;
         let mut partial_moments = build_partial_moments(
             &fused[..head_len],
             &channel_hits,
@@ -1007,9 +1056,12 @@ impl SearchOrchestrator {
                 partial_moments.iter().map(|moment| moment.asset).collect();
             if distinct_assets.len() < limit {
                 let extended_len = moment_cap.min(fused.len());
-                let extra = self.index.with_read_conn(|conn| {
+                let extra_started = Instant::now();
+                let (extra, extra_queries) = self.index.with_read_conn(|conn| {
                     load_asset_context(conn, &fused_asset_ids(&fused[head_len..extended_len]))
                 })?;
+                hydration_nanos += extra_started.elapsed().as_nanos();
+                partial_queries += extra_queries;
                 head_ctx.extend(extra);
                 head_len = extended_len;
                 partial_moments = build_partial_moments(
@@ -1042,14 +1094,19 @@ impl SearchOrchestrator {
         // aggregation. Merged with the head context this is exactly the map loaded by the previous
         // all-at-once path, so the final result and trace are unchanged.
         let mut asset_ctx = head_ctx;
+        let mut total_queries = partial_queries;
         if head_len < fused.len() {
-            let rest = self.index.with_read_conn(|conn| {
+            let rest_started = Instant::now();
+            let (rest, rest_queries) = self.index.with_read_conn(|conn| {
                 load_asset_context(conn, &fused_asset_ids(&fused[head_len..]))
             })?;
+            hydration_nanos += rest_started.elapsed().as_nanos();
+            total_queries += rest_queries;
             self.hydration_rows_loaded
                 .fetch_add(rest.len(), Ordering::Relaxed);
             asset_ctx.extend(rest);
         }
+        let hydration_ms = (hydration_nanos / 1_000_000) as u64;
         let total_hydrated_assets = asset_ctx.len();
 
         // 4. Optional Deep mode cross-encoder Reranker on Top-50 candidates with textual evidence.
@@ -1058,6 +1115,7 @@ impl SearchOrchestrator {
         // audio) candidates have no text to compare, so they are never sent to it; reranking them
         // would only add an untrained prior.
         let mut rerank_bonuses: HashMap<AssetId, f32> = HashMap::new();
+        let mut rerank_nanos: u128 = 0;
         if effective_mode == SearchMode::Deep
             && let Some(reranker) = &self.reranker
             && !fused.is_empty()
@@ -1076,7 +1134,9 @@ impl SearchOrchestrator {
                     .map(|(_, c)| build_rerank_doc(c.asset_id, &asset_ctx, &c.evidence))
                     .collect();
                 let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+                let rerank_started = Instant::now();
                 let ranked = reranker.rerank(&request.query, &doc_refs, textual.len())?;
+                rerank_nanos += rerank_started.elapsed().as_nanos();
                 stats.reranked = ranked.len();
                 for (doc_idx, score) in ranked {
                     if let Some((_, cand)) = textual.get(doc_idx) {
@@ -1213,6 +1273,14 @@ impl SearchOrchestrator {
             hydration: HydrationStats {
                 partial_assets: partial_hydrated_assets,
                 total_assets: total_hydrated_assets,
+                partial_queries,
+                total_queries,
+            },
+            timings: SearchTimings {
+                query_embed_ms,
+                retrieval_ms,
+                hydration_ms,
+                rerank_ms: (rerank_nanos / 1_000_000) as u64,
             },
         })
     }
@@ -1334,7 +1402,7 @@ impl SearchOrchestrator {
         }
 
         let rowids: Vec<i64> = neighbors.iter().map(|n| n.vec_rowid).collect();
-        let meta_map = self
+        let (meta_map, _queries) = self
             .index
             .with_read_conn(|conn| load_vec_map_rows(conn, Space::Visual, &rowids))?;
 
@@ -1552,7 +1620,8 @@ fn run_knn_channel(
     }
 
     let rowids: Vec<i64> = neighbors.iter().map(|n| n.vec_rowid).collect();
-    let meta_map = index.with_read_conn(|conn| load_vec_map_rows(conn, space, &rowids))?;
+    let (meta_map, _queries) =
+        index.with_read_conn(|conn| load_vec_map_rows(conn, space, &rowids))?;
 
     let mut hits = Vec::with_capacity(neighbors.len());
     for (rank, neighbor) in neighbors.into_iter().enumerate() {
@@ -1863,14 +1932,17 @@ fn load_filtered_asset_set(
 /// Loads `vec_map` metadata for `rowids` in `IN (...)` batches (UV2-39).
 ///
 /// The previous implementation issued one `SELECT` per neighbor (N+1). Missing rowids are simply
-/// absent from the map, exactly like the per-row lookup that swallowed `QueryReturnedNoRows`.
+/// absent from the map, exactly like the per-row lookup that swallowed `QueryReturnedNoRows`. The
+/// returned count is how many statements ran, one per chunk (UV2-39 diagnostic).
 fn load_vec_map_rows(
     conn: &Connection,
     space: Space,
     rowids: &[i64],
-) -> Result<HashMap<i64, VecRowTarget>, UvError> {
+) -> Result<(HashMap<i64, VecRowTarget>, usize), UvError> {
     let mut map = HashMap::with_capacity(rowids.len());
+    let mut queries = 0;
     for chunk in rowids.chunks(HYDRATION_CHUNK_SIZE) {
+        queries += 1;
         // `?1` is the space; rowids start at `?2`.
         let placeholders = bind_placeholders(chunk.len(), 2);
         let sql = format!(
@@ -1899,7 +1971,7 @@ fn load_vec_map_rows(
             map.insert(rowid, target);
         }
     }
-    Ok(map)
+    Ok((map, queries))
 }
 
 /// Builds `?first, ?first+1, ...` for an `IN (...)` clause.
@@ -2248,7 +2320,7 @@ fn run_face_channel(
 fn load_asset_priors(
     conn: &Connection,
     asset_ids: &[AssetId],
-) -> Result<HashMap<AssetId, AssetMetadataHint>, UvError> {
+) -> Result<(HashMap<AssetId, AssetMetadataHint>, usize), UvError> {
     let mut unique = Vec::with_capacity(asset_ids.len());
     let mut seen = HashSet::with_capacity(asset_ids.len());
     for &asset_id in asset_ids {
@@ -2258,7 +2330,9 @@ fn load_asset_priors(
     }
 
     let mut map = HashMap::with_capacity(unique.len());
+    let mut queries = 0;
     for chunk in unique.chunks(HYDRATION_CHUNK_SIZE) {
+        queries += 1;
         let placeholders = bind_placeholders(chunk.len(), 1);
         let sql = format!("SELECT id, rating, favorite FROM assets WHERE id IN ({placeholders})");
         let mut stmt = conn.prepare(&sql).map_db()?;
@@ -2282,7 +2356,7 @@ fn load_asset_priors(
             );
         }
     }
-    Ok(map)
+    Ok((map, queries))
 }
 
 /// Loads asset metadata, thumbnail, places and scenes for the given assets in `IN (...)` batches.
@@ -2293,7 +2367,7 @@ fn load_asset_priors(
 fn load_asset_context(
     conn: &Connection,
     asset_ids: &[AssetId],
-) -> Result<HashMap<AssetId, AssetCtx>, UvError> {
+) -> Result<(HashMap<AssetId, AssetCtx>, usize), UvError> {
     let mut unique = Vec::with_capacity(asset_ids.len());
     let mut seen = HashSet::with_capacity(asset_ids.len());
     for &asset_id in asset_ids {
@@ -2303,10 +2377,12 @@ fn load_asset_context(
     }
 
     let mut map = HashMap::with_capacity(unique.len());
+    let mut queries = 0;
     for chunk in unique.chunks(HYDRATION_CHUNK_SIZE) {
         hydrate_asset_chunk(conn, chunk, &mut map)?;
+        queries += ASSET_CONTEXT_STATEMENTS_PER_CHUNK;
     }
-    Ok(map)
+    Ok((map, queries))
 }
 
 fn hydrate_asset_chunk(
@@ -2963,7 +3039,8 @@ mod tests {
 
                 // Three chunks of 500; the last 50 rowids do not exist.
                 let rowids: Vec<i64> = (0..1_250).collect();
-                let map = load_vec_map_rows(conn, Space::Visual, &rowids)?;
+                let (map, queries) = load_vec_map_rows(conn, Space::Visual, &rowids)?;
+                assert_eq!(queries, 3, "one statement per chunk (UV2-39)");
                 assert_eq!(map.len(), 1_200);
                 assert_eq!(map.get(&0).map(|row| row.0), Some(even));
                 assert_eq!(map.get(&1).map(|row| row.0), Some(odd));
@@ -3198,7 +3275,11 @@ mod tests {
                     params![123_i64, asset],
                 )
                 .map_db()?;
-                let ctx = load_asset_context(conn, &[asset])?;
+                let (ctx, queries) = load_asset_context(conn, &[asset])?;
+                assert_eq!(
+                    queries, ASSET_CONTEXT_STATEMENTS_PER_CHUNK,
+                    "one chunk hydrates assets, derivatives, places and scenes"
+                );
                 assert_eq!(ctx.get(&asset).and_then(|ctx| ctx.phash), Some(123));
                 Ok(())
             })

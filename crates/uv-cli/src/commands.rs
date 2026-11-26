@@ -157,11 +157,22 @@ pub struct HydrationReport {
     pub total_assets_avg: f64,
     pub partial_assets_max: usize,
     pub total_assets_max: usize,
+    /// Mean SQL statements executed before the first partial (UV2-39).
+    #[serde(default)]
+    pub partial_queries_avg: f64,
+    /// Mean SQL statements executed by hydration across the whole search (UV2-39).
+    #[serde(default)]
+    pub total_queries_avg: f64,
     pub rows_loaded: usize,
 }
 
 impl HydrationReport {
-    fn from_samples(partial: &[usize], total: &[usize]) -> Self {
+    fn from_samples(
+        partial: &[usize],
+        total: &[usize],
+        partial_queries: &[usize],
+        total_queries: &[usize],
+    ) -> Self {
         let searches = partial.len();
         let average = |values: &[usize]| {
             if values.is_empty() {
@@ -176,7 +187,36 @@ impl HydrationReport {
             total_assets_avg: average(total),
             partial_assets_max: partial.iter().copied().max().unwrap_or(0),
             total_assets_max: total.iter().copied().max().unwrap_or(0),
+            partial_queries_avg: average(partial_queries),
+            total_queries_avg: average(total_queries),
             rows_loaded: total.iter().sum(),
+        }
+    }
+}
+
+/// Mean per-stage search timings across the measured warm searches (UV2-38).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SearchTimingsReport {
+    pub query_embed_ms_avg: f64,
+    pub retrieval_ms_avg: f64,
+    pub hydration_ms_avg: f64,
+    pub rerank_ms_avg: f64,
+}
+
+impl SearchTimingsReport {
+    fn from_samples(embed: &[u64], retrieval: &[u64], hydration: &[u64], rerank: &[u64]) -> Self {
+        let average = |values: &[u64]| {
+            if values.is_empty() {
+                0.0
+            } else {
+                values.iter().sum::<u64>() as f64 / values.len() as f64
+            }
+        };
+        Self {
+            query_embed_ms_avg: average(embed),
+            retrieval_ms_avg: average(retrieval),
+            hydration_ms_avg: average(hydration),
+            rerank_ms_avg: average(rerank),
         }
     }
 }
@@ -203,6 +243,9 @@ pub struct BenchSearchOut {
     pub pass_first_partial_p95_le_budget: bool,
     #[serde(default)]
     pub hydration: Option<HydrationReport>,
+    /// Mean per-stage timings of the measured warm searches (UV2-38).
+    #[serde(default)]
+    pub timings: Option<SearchTimingsReport>,
     #[serde(default)]
     pub during_ingest: Option<DuringIngestReport>,
     #[serde(default)]
@@ -707,13 +750,24 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
                             "FAIL"
                         }
                     );
+                    if let Some(timings) = &out.timings {
+                        println!(
+                            "  timings: embed={:.1}ms retrieval={:.1}ms hydrate={:.1}ms rerank={:.1}ms",
+                            timings.query_embed_ms_avg,
+                            timings.retrieval_ms_avg,
+                            timings.hydration_ms_avg,
+                            timings.rerank_ms_avg
+                        );
+                    }
                     if let Some(hydration) = &out.hydration {
                         println!(
-                            "  hydration: partial avg={:.1} max={} | total avg={:.1} max={} | rows={} over {} searches",
+                            "  hydration: partial avg={:.1} max={} q={:.1} | total avg={:.1} max={} q={:.1} | rows={} over {} searches",
                             hydration.partial_assets_avg,
                             hydration.partial_assets_max,
+                            hydration.partial_queries_avg,
                             hydration.total_assets_avg,
                             hydration.total_assets_max,
+                            hydration.total_queries_avg,
                             hydration.rows_loaded,
                             hydration.searches
                         );
@@ -2557,6 +2611,12 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let mut first_partial_samples = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut hydration_partial_assets = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut hydration_total_assets = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut hydration_partial_queries = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut hydration_total_queries = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut timing_embed_ms = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut timing_retrieval_ms = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut timing_hydration_ms = Vec::with_capacity((repeat - warmup) * queries.len());
+    let mut timing_rerank_ms = Vec::with_capacity((repeat - warmup) * queries.len());
     let mut tok_id = 1000_u64;
     for rep in 0..repeat {
         if rep == warmup {
@@ -2592,6 +2652,12 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
                 }
                 hydration_partial_assets.push(output.hydration.partial_assets);
                 hydration_total_assets.push(output.hydration.total_assets);
+                hydration_partial_queries.push(output.hydration.partial_queries);
+                hydration_total_queries.push(output.hydration.total_queries);
+                timing_embed_ms.push(output.timings.query_embed_ms);
+                timing_retrieval_ms.push(output.timings.retrieval_ms);
+                timing_hydration_ms.push(output.timings.hydration_ms);
+                timing_rerank_ms.push(output.timings.rerank_ms);
             }
         }
     }
@@ -2599,8 +2665,18 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
     let cold_pass = LatencySummary::from_samples(&cold_samples);
     let warm = LatencySummary::from_samples(&warm_samples);
     let first_partial = LatencySummary::from_samples(&first_partial_samples);
-    let hydration =
-        HydrationReport::from_samples(&hydration_partial_assets, &hydration_total_assets);
+    let hydration = HydrationReport::from_samples(
+        &hydration_partial_assets,
+        &hydration_total_assets,
+        &hydration_partial_queries,
+        &hydration_total_queries,
+    );
+    let timings = Some(SearchTimingsReport::from_samples(
+        &timing_embed_ms,
+        &timing_retrieval_ms,
+        &timing_hydration_ms,
+        &timing_rerank_ms,
+    ));
     let measured_search_calls = (repeat - warmup) * queries.len();
     let mut during_ingest = None;
     if let Some(worker) = during_worker.as_ref() {
@@ -2683,6 +2759,7 @@ pub fn run_bench_search(args: &BenchSearchArgs) -> Result<BenchSearchOut, UvErro
         pass_first_partial_p95_le_budget: first_partial.p95_ms <= args.first_card_ms,
         first_partial,
         hydration: Some(hydration),
+        timings,
         during_ingest,
         query_cache,
         ann,

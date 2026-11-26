@@ -16,7 +16,7 @@ use uv_ml::{BgeReranker, EmbeddingGemma2Embedder};
 use uv_search::orchestrator::QueryCacheOutcome;
 use uv_search::{
     DeterministicQueryPlanner, DuplicateMatchKind, DuplicateOptions, SearchOrchestrator,
-    days_from_civil, normalize_ptbr, tokenize_ptbr,
+    SearchTimings, days_from_civil, normalize_ptbr, tokenize_ptbr,
 };
 
 const MS_PER_DAY: i64 = 86_400_000;
@@ -2268,4 +2268,102 @@ fn head_first_hydrates_fewer_rows_before_partial() {
         out.hydration.total_assets,
         "the cumulative diagnostic must match this single miss"
     );
+}
+
+/// UV2-39: hydration issues a bounded number of batched statements per search, not one per asset.
+///
+/// With 1 000 face candidates and `limit = 5` the batching budget is: priors (2 chunks) + head
+/// (1 chunk × 4 statements) + tail (2 chunks × 4 statements) = 14 statements, regardless of the
+/// 1 000 rows hydrated.
+#[test]
+fn hydration_queries_are_batched_per_chunk() {
+    const CHUNK: usize = 500;
+    const STATEMENTS_PER_CHUNK: usize = 4;
+    let count = 1_000;
+    let limit = 5;
+    let (index, _ids, person) = seed_face_candidates(count, "vol-hydration-queries", 0.95);
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+
+    let out = orchestrator
+        .search(
+            &face_only_request(person, limit),
+            SearchToken(63),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .expect("search");
+
+    let stats = out.hydration;
+    assert_eq!(stats.total_assets, count);
+    let priors = count.div_ceil(CHUNK);
+    let head = limit.div_ceil(CHUNK) * STATEMENTS_PER_CHUNK;
+    let tail = (count - limit).div_ceil(CHUNK) * STATEMENTS_PER_CHUNK;
+    assert_eq!(
+        stats.partial_queries,
+        priors + head,
+        "priors and head run before the partial: {stats:?}"
+    );
+    assert_eq!(
+        stats.total_queries,
+        priors + head + tail,
+        "every chunk contributes one statement per hydrated table: {stats:?}"
+    );
+    assert!(
+        stats.partial_queries <= stats.total_queries,
+        "the partial phase cannot exceed the whole search: {stats:?}"
+    );
+    assert!(
+        stats.total_queries <= 4 * STATEMENTS_PER_CHUNK,
+        "batched hydration must stay in the low tens of statements: {stats:?}"
+    );
+    assert!(
+        stats.total_queries * 50 <= stats.total_assets,
+        "statements must be far fewer than hydrated rows: {stats:?}"
+    );
+}
+
+/// UV2-38: per-stage timings are recorded, fit inside `took_ms`, and are zero on a cache hit.
+#[test]
+fn search_timings_are_recorded_and_zero_on_cache_hit() {
+    let index = seed_textual_assets(3, "vol-timings");
+    let embedder = Arc::new(EmbeddingGemma2Embedder::default());
+    let orchestrator = SearchOrchestrator::new(Arc::clone(&index), Arc::clone(&embedder), None);
+    let req = SearchRequest {
+        query: "girassol".to_owned(),
+        ..SearchRequest::default()
+    };
+    let cancel = CancelToken::new();
+
+    for (token, expected_outcome) in [(64, QueryCacheOutcome::Miss), (65, QueryCacheOutcome::Hit)] {
+        let out = orchestrator
+            .search(&req, SearchToken(token), &cancel, &mut |_| {})
+            .expect("search");
+        assert_eq!(
+            orchestrator.last_query_cache_outcome(),
+            Some(expected_outcome)
+        );
+
+        let timings = out.timings;
+        assert_eq!(
+            timings.rerank_ms, 0,
+            "Fast mode must not run the cross-encoder: {timings:?}"
+        );
+        let measured = timings.query_embed_ms
+            + timings.retrieval_ms
+            + timings.hydration_ms
+            + timings.rerank_ms;
+        assert!(
+            measured <= out.took_ms + 5,
+            "stage timings ({measured}ms) must fit inside took_ms ({}ms): {timings:?}",
+            out.took_ms
+        );
+        if expected_outcome == QueryCacheOutcome::Hit {
+            assert_eq!(
+                timings,
+                SearchTimings::default(),
+                "a cache hit replays stored results without running any stage"
+            );
+        }
+    }
 }
