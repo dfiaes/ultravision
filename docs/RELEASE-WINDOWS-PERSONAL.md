@@ -247,7 +247,21 @@ Start-Process -FilePath $uninstaller -Wait -ArgumentList @(
 Test-Path (Join-Path $env:LOCALAPPDATA "UltraVision")
 ```
 
-## 6. Upgrade 1.0.10 → 2.0.0
+## 6. Hotfix de remoção de pasta
+
+Se a remoção de uma pasta falhar com `FOREIGN KEY constraint failed`, aplique o hotfix portátil
+`dist\UltraVision-2.0.0-hotfix-f8e1e43.zip`:
+
+```powershell
+# feche uv-app.exe e uv-cli.exe
+Expand-Archive .\dist\UltraVision-2.0.0-hotfix-f8e1e43.zip -DestinationPath .\dist\hotfix
+powershell -NoProfile -ExecutionPolicy Bypass -File .\dist\hotfix\apply-hotfix.ps1
+```
+
+O script faz backup dos binários em `backup-<timestamp>`. Depois, remova a pasta antiga pela
+interface e reindexe. Detalhes e comandos de reindexação estão no README do hotfix.
+
+## 7. Upgrade 1.0.10 → 2.0.0
 
 O upgrade é feito por cima da instalação 1.0.10; o `AppId` fixo mantém o diretório e os dados. Guarde o instalador 1.0.10 em uma pasta separada (o build 2.0.0 sobrescreve `dist\UltraVision-Setup.exe`) e faça backup **com a CLI 1.0.10** antes de executar o instalador 2.0.0, porque o próprio instalador roda `setup-dependencies.ps1` → `uv-cli setup` e aplica as migrações de schema durante a instalação.
 
@@ -272,7 +286,7 @@ $cli = Join-Path $env:LOCALAPPDATA "Programs\UltraVision\uv-cli.exe"
 
 `db check` aplica migrações idempotentes e roda `integrity_check`/`foreign_key_check`. Confirme na interface que a biblioteca abriu, que as contagens estão corretas e que busca, tags e favoritos continuam funcionando.
 
-## 7. Rollback para 1.0.10
+## 8. Rollback para 1.0.10
 
 O rollback exige o backup feito **antes** do upgrade. O `db restore` só aceita backup com o schema esperado pela build que executa o comando; um backup criado pela 2.0.0 não restaura na 1.0.10.
 
@@ -292,7 +306,7 @@ $oldCli = Join-Path $env:LOCALAPPDATA "Programs\UltraVision\uv-cli.exe"
 
 A desinstalação remove os binários e `{app}\models`, mas **não** remove `%LOCALAPPDATA%\UltraVision`. Ainda assim, mantenha o backup até validar o rollback.
 
-## 8. Logs e artefatos
+## 9. Logs e artefatos
 
 | O que | Onde |
 |---|---|
@@ -308,7 +322,7 @@ A desinstalação remove os binários e `{app}\models`, mas **não** remove `%LO
 
 Para diagnosticar a instalação, guarde o log do Inno Setup, o `build-manifest.json`, o SHA-256 do `.exe` usado e a saída de `uv-cli db check --json`.
 
-## 9. Checklist de release
+## 10. Checklist de release
 
 - [ ] `cargo xtask ci-local` verde.
 - [ ] `build-installer.ps1 -Version 2.0.0 -Variant All` concluído.

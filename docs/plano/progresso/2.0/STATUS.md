@@ -134,6 +134,7 @@
 - UV2-58 → workflows Windows de CI e pacote (Online hospedado; Offline/CUDA self-hosted), validados com actionlint/PyYAML/AST e `verify-artifacts` real.
 - Migração → checksum de migração agora normaliza LF e aceita o checksum CRLF legado das bibliotecas 1.x; teste de regressão cobre o upgrade.
 - Pacote Windows 2.0.0 → build reproduzível com manifesto/hashes; smoke Online e Offline DirectML com instalação, `db check`, reinstalação e desinstalação preservando a biblioteca. Números finais na evidência G4.
+- Remoção de pasta → causa do `FOREIGN KEY constraint failed` encontrada (`asset_duplicates.canonical_id ON DELETE RESTRICT`) e corrigida em `f8e1e43`; hotfix portátil com `apply-hotfix.ps1` em `dist\UltraVision-2.0.0-hotfix-f8e1e43.zip`. Teste de regressão no `uv-db`.
 
 ## O que NÃO foi provado
 
