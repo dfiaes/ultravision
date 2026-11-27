@@ -819,7 +819,16 @@ impl AssetRepo {
             conn.execute("DELETE FROM asset_fts WHERE rowid = ?1", params![id])
                 .map_db()?;
 
-            // 3. Delete asset row; ON DELETE CASCADE cleans derivatives, scenes, frames,
+            // 3. Delete duplicate links that point at this asset as canonical. The FK on
+            // `asset_duplicates.canonical_id` is RESTRICT, so deleting a root/canonical asset would
+            // otherwise fail with FOREIGN KEY constraint failed.
+            conn.execute(
+                "DELETE FROM asset_duplicates WHERE asset_id = ?1 OR canonical_id = ?1",
+                params![id],
+            )
+            .map_db()?;
+
+            // 4. Delete asset row; ON DELETE CASCADE cleans derivatives, scenes, frames,
             // vec_map, vec_full_blobs, transcript_segments/words, ocr_blocks, faces/feedback, etc.
             conn.execute("DELETE FROM assets WHERE id = ?1", params![id])
                 .map_db()?;

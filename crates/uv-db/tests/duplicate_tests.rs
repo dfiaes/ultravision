@@ -1,4 +1,4 @@
-use uv_db::{AssetDuplicateRepo, rusqlite::params};
+use uv_db::{AssetDuplicateRepo, AssetRepo, rusqlite::params};
 
 fn insert_asset(conn: &uv_db::rusqlite::Connection, rel: &str, caption: &str) -> i64 {
     conn.execute(
@@ -144,6 +144,37 @@ fn duplicate_chains_are_flattened_to_the_root_canonical() {
         )
         .expect("stored canonical");
     assert_eq!(stored, canonical);
+}
+
+#[test]
+fn deleting_a_canonical_asset_removes_links_that_would_block_the_fk() {
+    let conn = uv_db::open_in_memory().expect("in-memory db");
+    conn.execute(
+        "INSERT INTO volumes (id, label, kind, state) VALUES ('root:E:/x', 'x', 'fixed', 'online')",
+        [],
+    )
+    .expect("volume");
+    let canonical = insert_asset(&conn, "canonical.jpg", "praia");
+    let duplicate = insert_asset(&conn, "duplicate.jpg", "");
+    AssetDuplicateRepo::set(&conn, duplicate, canonical, 1).expect("set duplicate");
+
+    // `asset_duplicates.canonical_id` is ON DELETE RESTRICT; deleting a root/canonical asset must
+    // clear the link instead of failing with FOREIGN KEY constraint failed.
+    AssetRepo::delete(&conn, canonical).expect("delete canonical");
+    let links: i64 = conn
+        .query_row("SELECT COUNT(*) FROM asset_duplicates", [], |row| {
+            row.get(0)
+        })
+        .expect("count links");
+    assert_eq!(links, 0);
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM assets WHERE id = ?1",
+            params![duplicate],
+            |row| row.get(0),
+        )
+        .expect("duplicate survives");
+    assert_eq!(remaining, 1);
 }
 
 #[test]
