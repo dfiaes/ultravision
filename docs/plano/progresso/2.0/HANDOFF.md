@@ -1,7 +1,17 @@
 # Handoff — continuar o UltraVision 2.0 em outra sessão
 
-> **Atualizado:** 2026-11-29 · **HEAD de referência:** `1c7f101` · **Worktree:** `codex/uv2-109`
-> Copie o bloco abaixo como prompt inicial da nova sessão.
+> **Atualizado:** 2026-11-29 · **Referência documental:** `0bbd307` · **Worktree de coordenação:** `codex/uv2-coord`
+## Continuação operacional atual
+
+- A fila foi integrada em `4ab3798` e o detalhamento/guia em `0bbd307`; `cargo xtask plan-check` informou PASS para 147 tarefas, 79 status e 8 gates. A documentação está integrada e a dependência técnica de UV2-109 está satisfeita, mas a tarefa permanece EM ANDAMENTO, sem gate assinado.
+- UV2-110: preparação e [guia de julgamento temporal](execucao/GUIA-JULGAMENTO-TEMPORAL.md) entregues; BLOQUEADO até contribuição humana. Não inventar rótulos. Consultar os registros e fichas em `execucao/`.
+- UV2-111: código `a9769ac`, teste temporal hermético CPU e formatação aprovados; [evidência](evidence/UV2-111.md). Permanece EM ANDAMENTO enquanto G0 estiver aberto e a revisão final estiver pendente.
+- UV2-112 (GPT-6.1 Terra) e UV2-113 (GPT-6 Luna) estão em execução e EM ANDAMENTO. G0 permanece EM ANDAMENTO; UV2-114 está BLOQUEADO por falta de labels temporais revisados, consultas de validation e revisão/assinatura.
+- Próximos passos: obter julgamento humano conforme o guia, criar consultas de validation e revisar labels; integrar e revisar os trabalhos em execução, executar os comandos de aceite e reunir evidência; encaminhar G0 ao revisor para assinatura. Coordenador mantém gate e documentos oficiais. Uma carga GPU pesada por vez.
+
+## Histórico de handoff anterior
+
+> O bloco abaixo é histórico e pode conter HEAD, status e próximos passos superados; prevalece a continuação operacional acima.
 
 ```text
 Você assume o desenvolvimento do UltraVision 2.0 no repositório E:\projetos\ultavision-max
@@ -104,6 +114,6 @@ de aceite, escreva a evidência, atualize o ledger e commite em blocos separados
 ```
 
 
-## Continuação UV2-109–147
+## Continuação UV2-109–147 (histórico)
 
 Consultar execucao/README.md, execucao/FICHA-TEMPLATE.md e execucao/tarefas. Registro inicial em execucao/registros/UV2-109.md. A fila foi materializada sem alterar Rust, evidence ou estado de gate. No handoff, capturar git rev-parse HEAD, git status --short e git worktree list. Só coordenador edita docs oficiais/evidence. Dados humanos ausentes são bloqueio com owner, nunca rótulo inferido. Uma carga pesada por vez na RTX 3060.

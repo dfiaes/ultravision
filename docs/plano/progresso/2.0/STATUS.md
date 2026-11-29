@@ -1,7 +1,7 @@
 # UltraVision 2.0.0 — Status de execução
 
-> **Atualizado:** 2026-11-26
-> **HEAD:** `2f2d034` (ANN na busca + canais paralelos + ReadPool) + docs de evidência
+> **Atualizado:** 2026-11-29
+> **Referência operacional:** `0bbd307` (guia e detalhamento documental; código temporal em `a9769ac`)
 > **Escopo do release:** V2 Windows pessoal, sem distribuição/comercialização. G4 exige pacote instalável, hashes e smoke test, não assinatura; G5/macOS está fora de escopo. Decisão: [`ADR-006`](../../../adr/ADR-006-personal-windows-v2-scope.md).
 > **Fonte de verdade:** [`../../PLANO-2.0.md`](../../PLANO-2.0.md)
 > **Gates:** [`GATES.md`](GATES.md)
@@ -184,12 +184,12 @@
 
 | Item | Status | Evidência | Observação |
 |---|---|---|---|
-| UV2-109 — Fila e protocolo documental | EM ANDAMENTO | — | Materialização documental em curso; sem aceite/evidência/gate. |
-| UV2-110 — Corpus privado e guia humano | PENDENTE | — | depende de UV2-109; cartão de execução correspondente |
-| UV2-111 — Entrada de qrels temporais | PENDENTE | — | depende de UV2-109; cartão de execução correspondente |
-| UV2-112 — Métricas temporais | PENDENTE | — | depende de UV2-111; cartão de execução correspondente |
-| UV2-113 — Baseline e proveniência | PENDENTE | — | depende de UV2-109; cartão de execução correspondente |
-| UV2-114 — G0 temporal coordenado | PENDENTE | — | depende de UV2-110 e UV2-111 e UV2-112 e UV2-113; cartão de execução correspondente |
+| UV2-109 — Fila e protocolo documental | EM ANDAMENTO | — | Documentação integrada em `4ab3798` e detalhamento/guia em `0bbd307`; dependência técnica satisfeita, sem gate assinado. |
+| UV2-110 — Corpus privado e guia humano | BLOQUEADO | — | Preparação e guia entregues; faltam contribuições humanas revisadas para o corpus temporal. |
+| UV2-111 — Entrada de qrels temporais | EM ANDAMENTO | [`evidence/UV2-111.md`](evidence/UV2-111.md) | Código `a9769ac` e teste hermético aprovados; tecnicamente apta, G0 aberto e revisão final pendente. |
+| UV2-112 — Métricas temporais | EM ANDAMENTO | — | Implementação em execução por subagente GPT-6.1 Terra. |
+| UV2-113 — Baseline e proveniência | EM ANDAMENTO | — | Implementação em execução por subagente GPT-6 Luna. |
+| UV2-114 — G0 temporal coordenado | BLOQUEADO | — | Faltam labels temporais revisados, consultas de validation e revisão/assinatura de G0. |
 | UV2-115 — Contrato de evidência | PENDENTE | — | depende de UV2-114; cartão de execução correspondente |
 | UV2-116 — ASR atômico | PENDENTE | — | depende de UV2-115; cartão de execução correspondente |
 | UV2-117 — Extração comum | PENDENTE | — | depende de UV2-115; cartão de execução correspondente |
