@@ -228,6 +228,7 @@ fn write_baseline_with_profile(
             ..EvalSetSummary::default()
         },
         per_query: Vec::new(),
+        temporal: None,
     };
     let path = set.join(format!("baseline-{split}.json"));
     fs::write(&path, serde_json::to_string_pretty(&baseline).unwrap()).unwrap();

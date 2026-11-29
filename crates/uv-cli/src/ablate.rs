@@ -524,7 +524,7 @@ fn variant(
     }
 }
 
-fn load_query_classes(path: &Path) -> Result<BTreeMap<String, String>, UvError> {
+pub(crate) fn load_query_classes(path: &Path) -> Result<BTreeMap<String, String>, UvError> {
     let content = fs::read_to_string(path)?;
     let mut classes = BTreeMap::new();
     for (index, line) in content.lines().enumerate() {

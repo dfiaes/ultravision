@@ -412,6 +412,34 @@ pub struct EvalBaseline {
     pub provenance: BTreeMap<String, EvalRoleProvenance>,
     pub summary: EvalSetSummary,
     pub per_query: Vec<EvalSetQueryResult>,
+    /// Temporal metrics are present only when the split has temporal judgments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal: Option<EvalTemporalReport>,
+}
+
+/// Temporal results for the evaluated split and each annotated class.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvalTemporalReport {
+    pub summary: EvalTemporalSummary,
+    pub by_class: BTreeMap<String, EvalTemporalSummary>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EvalTemporalSummary {
+    pub success_at_5: Option<f64>,
+    pub interval_queries: usize,
+    pub interval_successes: usize,
+    pub anchor_queries: usize,
+    pub anchor_matches: usize,
+    pub anchor_without_match: usize,
+    pub mean_anchor_error_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EvalRankedMoment {
+    media: Option<String>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
 }
 
 /// Canonical stage names for candidate recall instrumentation (UV2-96).
@@ -453,6 +481,7 @@ impl EvalTrace {
 pub(crate) struct EvalRankedQuery {
     pub query: EvalQuery,
     pub ranked: Vec<String>,
+    pub moments: Vec<EvalRankedMoment>,
     pub trace: EvalTrace,
     pub top_score: f64,
     pub took_ms: f64,
@@ -750,7 +779,7 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
         ));
     }
     validate_set(&manifest, &queries, &labels)?;
-    load_temporal_labels(&set.join("moments.jsonl"), &manifest, &queries)?;
+    let temporal_labels = load_temporal_labels(&set.join("moments.jsonl"), &manifest, &queries)?;
 
     let split = args.split.as_str();
     let split_queries: Vec<&EvalQuery> = queries
@@ -798,6 +827,15 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
         &cancel,
     )?;
     let (summary, per_query) = score_ranked_queries(&ranked_queries, &labels);
+    let temporal = if temporal_labels
+        .iter()
+        .any(|label| split_queries.iter().any(|query| query.id == label.query_id))
+    {
+        let classes = crate::ablate::load_query_classes(&set.join("queries.jsonl"))?;
+        Some(score_temporal(&ranked_queries, &temporal_labels, &classes))
+    } else {
+        None
+    };
     merge_provenance(&mut provenance, collect_provenance(&runtime));
 
     let baseline = EvalBaseline {
@@ -818,6 +856,7 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
         provenance,
         summary,
         per_query,
+        temporal,
     };
     write_json_pretty(&set.join(format!("baseline-{split}.json")), &baseline)?;
     Ok(baseline)
@@ -1060,6 +1099,16 @@ pub(crate) fn collect_ranked_queries_with_options(
         ranked_queries.push(EvalRankedQuery {
             query: (*query).clone(),
             ranked,
+            moments: out
+                .moments
+                .iter()
+                .take(5)
+                .map(|moment| EvalRankedMoment {
+                    media: rel_map.get(&moment.asset).cloned(),
+                    start_ms: moment.start_ms,
+                    end_ms: moment.end_ms,
+                })
+                .collect(),
             trace: map_trace(out.trace, rel_map),
             top_score: out
                 .moments
@@ -1159,6 +1208,112 @@ fn risk_coverage_curve(inputs: &[(bool, f64, f64)]) -> Vec<EvalRiskCoveragePoint
 }
 
 /// Scores ranked queries with the explicit metrics used by `eval run` (UV2-95).
+fn temporal_iou_hit(result: &EvalRankedMoment, gold: &EvalMoment) -> bool {
+    let (Some(start), Some(end)) = (result.start_ms, result.end_ms) else {
+        return false;
+    };
+    if start < 0 || start >= end || result.media.as_deref() != Some(gold.media.as_str()) {
+        return false;
+    }
+    let intersection =
+        (i128::from(end.min(gold.end_ms)) - i128::from(start.max(gold.start_ms))).max(0);
+    let union = i128::from(end.max(gold.end_ms)) - i128::from(start.min(gold.start_ms));
+    intersection * 2 >= union
+}
+
+fn score_temporal(
+    ranked: &[EvalRankedQuery],
+    labels: &[EvalMoment],
+    classes: &BTreeMap<String, String>,
+) -> EvalTemporalReport {
+    fn summarize(rows: &[(&EvalRankedQuery, Vec<&EvalMoment>)]) -> EvalTemporalSummary {
+        let mut summary = EvalTemporalSummary::default();
+        let mut anchor_error_sum = 0_u128;
+        for (query, gold) in rows {
+            let intervals: Vec<_> = gold
+                .iter()
+                .filter(|label| label.grade > 0 && label.anchor_ms.is_none())
+                .collect();
+            if !intervals.is_empty() {
+                summary.interval_queries += 1;
+                if query.moments.iter().take(5).any(|result| {
+                    intervals
+                        .iter()
+                        .any(|label| temporal_iou_hit(result, label))
+                }) {
+                    summary.interval_successes += 1;
+                }
+            }
+            let anchors: Vec<_> = gold
+                .iter()
+                .filter(|label| label.grade > 0 && label.anchor_ms.is_some())
+                .collect();
+            if !anchors.is_empty() {
+                summary.anchor_queries += 1;
+                let error = query.moments.iter().take(5).find_map(|result| {
+                    let start = result.start_ms.filter(|start| *start >= 0)?;
+                    anchors
+                        .iter()
+                        .filter(|label| result.media.as_deref() == Some(label.media.as_str()))
+                        .filter_map(|label| {
+                            label.anchor_ms.map(|anchor| {
+                                (i128::from(start) - i128::from(anchor)).unsigned_abs()
+                            })
+                        })
+                        .min()
+                });
+                if let Some(error) = error {
+                    summary.anchor_matches += 1;
+                    anchor_error_sum = anchor_error_sum.saturating_add(error);
+                } else {
+                    summary.anchor_without_match += 1;
+                }
+            }
+        }
+        if summary.interval_queries > 0 {
+            summary.success_at_5 =
+                Some(summary.interval_successes as f64 / summary.interval_queries as f64);
+        }
+        if summary.anchor_matches > 0 {
+            summary.mean_anchor_error_ms =
+                Some(anchor_error_sum as f64 / summary.anchor_matches as f64);
+        }
+        summary
+    }
+    let rows: Vec<_> = ranked
+        .iter()
+        .map(|query| {
+            (
+                query,
+                labels
+                    .iter()
+                    .filter(|label| label.query_id == query.query.id)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let mut grouped: BTreeMap<String, Vec<(&EvalRankedQuery, Vec<&EvalMoment>)>> = BTreeMap::new();
+    for row in &rows {
+        if !row.1.is_empty() {
+            let class = classes
+                .get(&row.0.query.id)
+                .cloned()
+                .unwrap_or_else(|| "unclassified".to_owned());
+            grouped
+                .entry(class)
+                .or_default()
+                .push((row.0, row.1.clone()));
+        }
+    }
+    EvalTemporalReport {
+        summary: summarize(&rows),
+        by_class: grouped
+            .into_iter()
+            .map(|(class, rows)| (class, summarize(&rows)))
+            .collect(),
+    }
+}
+
 pub(crate) fn score_ranked_queries(
     ranked_queries: &[EvalRankedQuery],
     labels: &[EvalLabel],
@@ -2964,6 +3119,106 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn temporal_scoring_preserves_positions_and_denominators() {
+        fn query(id: &str, moments: Vec<EvalRankedMoment>) -> EvalRankedQuery {
+            EvalRankedQuery {
+                query: serde_json::from_value(serde_json::json!({"id": id, "query": id})).unwrap(),
+                ranked: vec![],
+                moments,
+                trace: EvalTrace::default(),
+                top_score: 0.0,
+                took_ms: 0.0,
+            }
+        }
+        fn result(media: &str, start: Option<i64>, end: Option<i64>) -> EvalRankedMoment {
+            EvalRankedMoment {
+                media: Some(media.to_owned()),
+                start_ms: start,
+                end_ms: end,
+            }
+        }
+        fn gold(id: &str, media: &str, start: i64, end: i64, anchor: Option<i64>) -> EvalMoment {
+            EvalMoment {
+                query_id: id.to_owned(),
+                media: media.to_owned(),
+                grade: 1,
+                start_ms: start,
+                end_ms: end,
+                anchor_ms: anchor,
+                source: String::new(),
+                annotator: String::new(),
+                reviewed_by: String::new(),
+                adjudicated_by: String::new(),
+                guideline: String::new(),
+            }
+        }
+        let labels = vec![
+            gold("hit", "v", 0, 20, None),
+            gold("wrong", "v", 0, 20, None),
+            gold("cut", "v", 0, 20, None),
+            gold("anchor", "v", 0, 100, Some(20)),
+            gold("anchor", "v", 0, 100, Some(50)),
+            gold("miss", "v", 0, 100, Some(20)),
+        ];
+        let queries = vec![
+            query(
+                "hit",
+                vec![
+                    result("v", Some(60000), Some(60010)),
+                    result("v", Some(0), Some(10)),
+                ],
+            ),
+            query(
+                "wrong",
+                vec![
+                    result("other", Some(0), Some(20)),
+                    result("v", Some(60000), Some(60020)),
+                ],
+            ),
+            query(
+                "cut",
+                vec![
+                    result("v", None, None),
+                    result("v", Some(0), None),
+                    result("v", Some(1), Some(1)),
+                    result("v", Some(-1), Some(20)),
+                    result("other", Some(0), Some(20)),
+                    result("v", Some(0), Some(20)),
+                ],
+            ),
+            query(
+                "anchor",
+                vec![
+                    result("other", Some(1), Some(2)),
+                    result("v", Some(45), None),
+                    result("v", Some(20), Some(30)),
+                ],
+            ),
+            query(
+                "miss",
+                vec![result("v", None, None), result("v", Some(-1), Some(10))],
+            ),
+            query("unjudged", vec![result("v", Some(0), Some(20))]),
+        ];
+        let report = score_temporal(
+            &queries,
+            &labels,
+            &BTreeMap::from([("hit".to_owned(), "action".to_owned())]),
+        );
+        assert_eq!(report.summary.interval_queries, 3);
+        assert_eq!(report.summary.interval_successes, 1);
+        assert_eq!(report.summary.success_at_5, Some(1.0 / 3.0));
+        assert_eq!(report.summary.anchor_queries, 2);
+        assert_eq!(report.summary.anchor_matches, 1);
+        assert_eq!(report.summary.anchor_without_match, 1);
+        assert_eq!(report.summary.mean_anchor_error_ms, Some(5.0));
+        assert_eq!(report.by_class["action"].success_at_5, Some(1.0));
+        assert_eq!(report.by_class["unclassified"].interval_queries, 2);
+        let legacy = serde_json::to_value(baseline_for_test(BTreeMap::new())).unwrap();
+        assert!(legacy.get("temporal").is_none());
+    }
+
     fn baseline_for_test(provenance: BTreeMap<String, EvalRoleProvenance>) -> EvalBaseline {
         EvalBaseline {
             version: EVAL_SET_VERSION,
@@ -2981,6 +3236,7 @@ mod tests {
                 model_ids::EMBED_GEMMA2_TEXT.to_string(),
             )]),
             provenance,
+            temporal: None,
             summary: EvalSetSummary::default(),
             per_query: Vec::new(),
         }
@@ -3292,6 +3548,7 @@ mod tests {
         let ranked = EvalRankedQuery {
             query,
             ranked: vec!["a.jpg".to_owned(), "x.jpg".to_owned()],
+            moments: Vec::new(),
             trace: EvalTrace {
                 channel_union: vec!["a.jpg".to_owned(), "b.jpg".to_owned(), "x.jpg".to_owned()],
                 fused: vec!["a.jpg".to_owned(), "x.jpg".to_owned()],
