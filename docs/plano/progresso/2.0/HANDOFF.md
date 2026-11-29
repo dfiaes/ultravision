@@ -1,6 +1,6 @@
 # Handoff — continuar o UltraVision 2.0 em outra sessão
 
-> **Atualizado:** 2026-11-24 · **HEAD:** `63e838b` · **Branch:** `ultravision-opencode`
+> **Atualizado:** 2026-11-29 · **HEAD de referência:** `1c7f101` · **Worktree:** `codex/uv2-109`
 > Copie o bloco abaixo como prompt inicial da nova sessão.
 
 ```text
@@ -102,3 +102,8 @@ uv-cli index generation list --library E:\avaliacao-uv\.eval\dev
 Comece lendo AGENTS.md + STATUS.md + G0.md, escolha UMA tarefa da fila acima, execute o comando
 de aceite, escreva a evidência, atualize o ledger e commite em blocos separados.
 ```
+
+
+## Continuação UV2-109–147
+
+Consultar execucao/README.md, execucao/FICHA-TEMPLATE.md e execucao/tarefas. Registro inicial em execucao/registros/UV2-109.md. A fila foi materializada sem alterar Rust, evidence ou estado de gate. No handoff, capturar git rev-parse HEAD, git status --short e git worktree list. Só coordenador edita docs oficiais/evidence. Dados humanos ausentes são bloqueio com owner, nunca rótulo inferido. Uma carga pesada por vez na RTX 3060.

@@ -180,8 +180,46 @@
 - O app Deep não reranqueava no caminho DB; corrigido com `from_parts(..., Some(BgeReranker), manager)`.
 - `run_search`/`run_bench_search`/`run_eval` legado usam `require_real:false` por compatibilidade hermética; a política explícita fica para UV2-01/G0.
 - `plan-check` v2 (UV2-108) valida dependências, dono, commit×HEAD, artefatos e ADR; IDs de 2–3 dígitos continuam aceitos.
+## Fila temporal e multimodal UV2-109–147
 
-
-
-
-
+| Item | Status | Evidência | Observação |
+|---|---|---|---|
+| UV2-109 — Fila e protocolo documental | EM ANDAMENTO | — | Materialização documental em curso; sem aceite/evidência/gate. |
+| UV2-110 — Corpus privado e guia humano | PENDENTE | — | depende de UV2-109; cartão de execução correspondente |
+| UV2-111 — Entrada de qrels temporais | PENDENTE | — | depende de UV2-109; cartão de execução correspondente |
+| UV2-112 — Métricas temporais | PENDENTE | — | depende de UV2-111; cartão de execução correspondente |
+| UV2-113 — Baseline e proveniência | PENDENTE | — | depende de UV2-109; cartão de execução correspondente |
+| UV2-114 — G0 temporal coordenado | PENDENTE | — | depende de UV2-110 e UV2-111 e UV2-112 e UV2-113; cartão de execução correspondente |
+| UV2-115 — Contrato de evidência | PENDENTE | — | depende de UV2-114; cartão de execução correspondente |
+| UV2-116 — ASR atômico | PENDENTE | — | depende de UV2-115; cartão de execução correspondente |
+| UV2-117 — Extração comum | PENDENTE | — | depende de UV2-115; cartão de execução correspondente |
+| UV2-118 — ASR em janelas | PENDENTE | — | depende de UV2-115; cartão de execução correspondente |
+| UV2-119 — Glue ASR | PENDENTE | — | depende de UV2-116 e UV2-117 e UV2-118; cartão de execução correspondente |
+| UV2-120 — Isolamento de modelo ASR | PENDENTE | — | depende de UV2-119; cartão de execução correspondente |
+| UV2-121 — Parakeet PT-BR | PENDENTE | — | depende de UV2-119; cartão de execução correspondente |
+| UV2-122 — VAD | PENDENTE | — | depende de UV2-119; cartão de execução correspondente |
+| UV2-123 — Passagens OCR/ASR | PENDENTE | — | depende de UV2-115; cartão de execução correspondente |
+| UV2-124 — Embeddings texto | PENDENTE | — | depende de UV2-115 e UV2-123; cartão de execução correspondente |
+| UV2-125 — Gerações índice texto | PENDENTE | — | depende de UV2-123 e UV2-124; cartão de execução correspondente |
+| UV2-126 — Eventos áudio | PENDENTE | — | depende de UV2-115 e UV2-117; cartão de execução correspondente |
+| UV2-127 — Keyframes/cenas | PENDENTE | — | depende de UV2-115; cartão de execução correspondente |
+| UV2-128 — Parser consulta temporal | PENDENTE | — | depende de UV2-115; cartão de execução correspondente |
+| UV2-129 — Fusão por momento | PENDENTE | — | depende de UV2-125 e UV2-126 e UV2-127 e UV2-128; cartão de execução correspondente |
+| UV2-130 — UI evidência/seek | PENDENTE | — | depende de UV2-115 e UV2-129; cartão de execução correspondente |
+| UV2-131 — G1 multimodal | PENDENTE | — | depende de UV2-121 e UV2-122 e UV2-125 e UV2-126 e UV2-127 e UV2-128 e UV2-129 e UV2-130; cartão de execução correspondente |
+| UV2-132 — Rerank temporal | PENDENTE | — | depende de UV2-131; cartão de execução correspondente |
+| UV2-133 — Modelos multimodais | PENDENTE | — | depende de UV2-131; cartão de execução correspondente |
+| UV2-134 — Visão/OCR difíceis | PENDENTE | — | depende de UV2-131; cartão de execução correspondente |
+| UV2-135 — Captions opcionais | PENDENTE | — | depende de UV2-131; cartão de execução correspondente |
+| UV2-136 — Latência útil | PENDENTE | — | depende de UV2-131; cartão de execução correspondente |
+| UV2-137 — Harness ANN/ingest | PENDENTE | — | depende de UV2-131; cartão de execução correspondente |
+| UV2-138 — Perfil CUDA | PENDENTE | — | depende de UV2-136; cartão de execução correspondente |
+| UV2-139 — Decode/seek Windows | PENDENTE | — | depende de UV2-136; cartão de execução correspondente |
+| UV2-140 — Catálogo/operações | PENDENTE | — | depende de UV2-131; cartão de execução correspondente |
+| UV2-141 — Aceite misto escala | PENDENTE | — | depende de UV2-132 e UV2-133 e UV2-134 e UV2-135 e UV2-136 e UV2-137 e UV2-138 e UV2-139 e UV2-140; cartão de execução correspondente |
+| UV2-142 — Instalação/upgrade/recovery | PENDENTE | — | depende de UV2-141; cartão de execução correspondente |
+| UV2-143 — Release Windows/gates | PENDENTE | — | depende de UV2-140 e UV2-141 e UV2-142; cartão de execução correspondente |
+| UV2-144 — Docs texto | PENDENTE | — | depende de UV2-143; cartão de execução correspondente |
+| UV2-145 — Docs layout | PENDENTE | — | depende de UV2-144; cartão de execução correspondente |
+| UV2-146 — Apple Silicon Pro | PENDENTE | — | depende de UV2-143; cartão de execução correspondente |
+| UV2-147 — CoreML/Metal/FluidAudio | PENDENTE | — | depende de UV2-146; cartão de execução correspondente |

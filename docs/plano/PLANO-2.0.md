@@ -641,7 +641,7 @@ uv-cli space undo --journal space-journal.jsonl
 
 | ID | Tarefa | Entrega | Aceite | Evidência |
 |---|---|---|---|---|
-| UV2-80 | Ratchet de tamanho | limite 2.000 linhas/arquivo | `xtask arch-check` falha em novo excesso | `evidence/UV2-80.md` |
+| UV2-80 | Ratchet de tamanho | limite 2.000 linhas/arquivo | `cargo xtask ci-local` falha em novo excesso | `evidence/UV2-80.md` |
 | UV2-81 | Split da UI | módulos por feature | `ui/mod.rs` < 2.000 linhas | `evidence/UV2-81.md` |
 | UV2-82 | Split do service | módulos por feature | `service/mod.rs` < 2.000 linhas | `evidence/UV2-82.md` |
 | UV2-83 | AssetSummary (F1.2) | payload leve | UI não recebe vetor/OCR inteiro | `evidence/UV2-83.md` |
@@ -656,7 +656,7 @@ uv-cli space undo --journal space-journal.jsonl
 
 ```powershell
 cargo xtask ci
-cargo xtask arch-check
+cargo xtask ci-local
 cargo xtask plan-check
 ```
 
@@ -966,7 +966,7 @@ A cada 3 meses:
 ```powershell
 cargo xtask ci
 cargo xtask ci-local
-cargo xtask arch-check
+cargo xtask ci-local
 cargo xtask plan-check
 
 uv-cli eval audit --set E:\avaliacao-uv --split validation --profile full --require-real --fail-on-deterministic --fail-on-ai-labels
@@ -1026,3 +1026,50 @@ xcrun stapler validate UltraVision.dmg
 - **Heavy lane:** caption/tags/OCR/faces/ASR.
 - **Quality pack:** modelo opcional maior, habilitado por ganho medido.
 - **Gate:** critério objetivo, com comando e evidência, que bloqueia a próxima onda.
+## 15. Fila de execução UV2-109–147
+
+> Adendo à fonte de verdade; não reabre gates/histórico. UV2-104 mantém migrations 0009/0010.
+
+| ID | Tarefa | Entrega | Aceite | Evidência |
+|---|---|---|---|---|
+| UV2-109 | Fila e protocolo documental (sem dependência anterior) | Documentação completa da fila, templates, registro e protocolos | Cartões por ID e dependências, sem evidência/gate fictício | evidence/UV2-109.md |
+| UV2-110 | Corpus privado e guia humano (depende de UV2-109) | Guia PT-BR, piloto 30–50 clipes, alvo 500 consultas naturais | Cobrir fotos, ações, OCR, fala, sons, simultaneidade e hard negatives; humano julga | evidence/UV2-110.md |
+| UV2-111 | Entrada de qrels temporais (depende de UV2-109) | Validação retrocompatível e fixtures temporais | moments.jsonl opcional isolado; preservar labels.jsonl legado | evidence/UV2-111.md |
+| UV2-112 | Métricas temporais (depende de UV2-111) | Success@5 IoU≥0,5, erro do anchor e negativo de minuto | Casos de intervalo correto, fronteira IoU e minuto errado | evidence/UV2-112.md |
+| UV2-113 | Baseline e proveniência (depende de UV2-109) | Runs isolados, inventário, run manifest; preservar JSONL | Identificar set/split/perfil/modo/commit/modelos/config/geração | evidence/UV2-113.md |
+| UV2-114 | G0 temporal coordenado (depende de UV2-110 e UV2-111 e UV2-112 e UV2-113) | Coordenador/revisor fecham baseline e gate G0 | Sem dados humanos suficientes, permanece bloqueado | evidence/UV2-114.md |
+| UV2-115 | Contrato de evidência (depende de UV2-114) | Modalidade/origem/localização/proveniência e relógio áudio-vídeo | Foto por região, documento futuro por página/trecho; schema UV2-104 | evidence/UV2-115.md |
+| UV2-116 | ASR atômico (depende de UV2-115) | Linhas/palavras ASR e FTS com rollback | Falha/interrupção preserva estado anterior | evidence/UV2-116.md |
+| UV2-117 | Extração comum (depende de UV2-115) | Extração áudio comum, faixa/intervalo e erros reais | Testar faixa ausente, intervalo curto e falha de decoder | evidence/UV2-117.md |
+| UV2-118 | ASR em janelas (depende de UV2-115) | Janelas 20s, overlap 1s, merge temporal | Deduplicar borda sem perder repetições reais nem timestamps | evidence/UV2-118.md |
+| UV2-119 | Glue ASR (depende de UV2-116 e UV2-117 e UV2-118) | Unir ambos caminhos, preservar antigo em erro/cancelamento/parcial | Injetar falha/cancelamento/saída parcial | evidence/UV2-119.md |
+| UV2-120 | Isolamento de modelo ASR (depende de UV2-119) | Vocabulário/auxiliares e paridade onnx-asr | Sem vazamento entre sessões; saída alinhada | evidence/UV2-120.md |
+| UV2-121 | Parakeet PT-BR (depende de UV2-119) | Base/TAGARELA, cortes 30s e experimento 20s separado | WER/deleções/verbatim/timestamps/custo; fonte alefiury/parakeet-tdt-v3-ptBR-30s-onnx | evidence/UV2-121.md |
+| UV2-122 | VAD (depende de UV2-119) | Silero 5 vs 6.3 vs sem hard cut; FireRedVAD opcional | Medir perda em fala contínua e cortes | evidence/UV2-122.md |
+| UV2-123 | Passagens OCR/ASR (depende de UV2-115) | Passagens indexáveis com tempos | Literal/paráfrase perto do fim encontra trecho correto | evidence/UV2-123.md |
+| UV2-124 | Embeddings texto (depende de UV2-115 e UV2-123) | Jina Text Nano vs EmbeddingGemma 300M, espaço isolado | Comparação pareada e pooled; fonte jinaai | evidence/UV2-124.md |
+| UV2-125 | Gerações índice texto (depende de UV2-123 e UV2-124) | Gerações/seletividade/rollback com UV2-104 | Falha conserva geração anterior; sem migration paralela | evidence/UV2-125.md |
+| UV2-126 | Eventos áudio (depende de UV2-115 e UV2-117) | CED Tiny/Small, labels PT e timing, separado de fala | Som sem fala recuperado; sem duplicar ASR; mispeech/ced-small | evidence/UV2-126.md |
+| UV2-127 | Keyframes/cenas (depende de UV2-115) | Amostragem adaptativa, eventos curtos, sem cap 32 | Cobertura/custo sem limite silencioso | evidence/UV2-127.md |
+| UV2-128 | Parser consulta temporal (depende de UV2-115) | Filtros explícitos e simultaneidade | Enquanto exige sobreposição; pista única fica parcial | evidence/UV2-128.md |
+| UV2-129 | Fusão por momento (depende de UV2-125 e UV2-126 e UV2-127 e UV2-128) | Fusion temporal | Sobrepostos juntam; lado único parcial; momentos distintos não juntam | evidence/UV2-129.md |
+| UV2-130 | UI evidência/seek (depende de UV2-115 e UV2-129) | Evidência e navegação temporal áudio/vídeo | Seek certo, cancelamento e originais indisponíveis | evidence/UV2-130.md |
+| UV2-131 | G1 multimodal (depende de UV2-121 e UV2-122 e UV2-125 e UV2-126 e UV2-127 e UV2-128 e UV2-129 e UV2-130) | Integração/cobertura/aceite coordenados | Evidência e revisão; um workload RTX | evidence/UV2-131.md |
+| UV2-132 | Rerank temporal (depende de UV2-131) | BGE por momento, Jina Reranker v3.5 só mesmos candidatos | Conjunto congelado e custo/ganho | evidence/UV2-132.md |
+| UV2-133 | Modelos multimodais (depende de UV2-131) | Jina Omni Q5_K_M / Meta PE-AV Small / CLAP | Só janelas candidatas; ganho/VRAM; facebook/pe-av-small-16-frame | evidence/UV2-133.md |
+| UV2-134 | Visão/OCR difíceis (depende de UV2-131) | SigLIP2 vs NaFlex; PP-OCRv6 Small vs Medium | Views pequenos/rotacionados; qualidade/custo | evidence/UV2-134.md |
+| UV2-135 | Captions opcionais (depende de UV2-131) | Florence2 vs Gemma4 E2B | Somente fatos evidenciados; medir erro factual | evidence/UV2-135.md |
+| UV2-136 | Latência útil (depende de UV2-131) | Primeiro card/final/seek; warm/cold/miss p50/p95/p99 | Separar fases e estados cache | evidence/UV2-136.md |
+| UV2-137 | Harness ANN/ingest (depende de UV2-131) | Overlap real, filtros, gerações, rollback | Recall vs exato e recuperação de publicação | evidence/UV2-137.md |
+| UV2-138 | Perfil CUDA (depende de UV2-136) | VRAM, cópia CPU, filas, FP16/INT8, I/O Binding/TensorRT condicional | RTX 3060, GPU exclusiva; TensorRT só com benefício medido | evidence/UV2-138.md |
+| UV2-139 | Decode/seek Windows (depende de UV2-136) | D3D11VA/NVDEC/software, libmpv, 4K seek/legendas | egui/wgpu só se gargalo medido | evidence/UV2-139.md |
+| UV2-140 | Catálogo/operações (depende de UV2-131) | Pessoas/similares/duplicatas/tags/favoritos/XMP/pastas/removível/undo/originais | Preservar originais; AdaFace se justificado | evidence/UV2-140.md |
+| UV2-141 | Aceite misto escala (depende de UV2-132 e UV2-133 e UV2-134 e UV2-135 e UV2-136 e UV2-137 e UV2-138 e UV2-139 e UV2-140) | Windows 50k misto, 100k escala, 500k stress | Clipes curtos, 10–60m, >1h; p95 primeiro útil 100ms, Fast final 150ms, Deep texto 250ms, AV separado | evidence/UV2-141.md |
+| UV2-142 | Instalação/upgrade/recovery (depende de UV2-141) | CUDA clean, upgrade 1.0.10, rollback, cópia recuperada | Biblioteca original intacta | evidence/UV2-142.md |
+| UV2-143 | Release Windows/gates (depende de UV2-140 e UV2-141 e UV2-142) | Release pessoal Windows e gates/CI/revisores | Sem assinatura/distribuição pública; ADR-006 | evidence/UV2-143.md |
+| UV2-144 | Docs texto (depende de UV2-143) | TXT/MD/PDF textual por passagem/deeplink, metadados genéricos | Âncora abre fonte; arbitrário começa por metadata | evidence/UV2-144.md |
+| UV2-145 | Docs layout (depende de UV2-144) | Docling.rs vs PaddleOCR-VL; Tantivy condicional | Scan/tabela localizada; só se FTS falhar demonstrado | evidence/UV2-145.md |
+| UV2-146 | Apple Silicon Pro (depende de UV2-143) | arm64 volume/watcher/shell/vídeo VideoToolbox | Futuro, sem bloquear Windows; preservar ADR-006 | evidence/UV2-146.md |
+| UV2-147 | CoreML/Metal/FluidAudio (depende de UV2-146) | Paridade, unified memory, capability/modelo | Medir qualidade/custo por provider | evidence/UV2-147.md |
+
+Veja docs/plano/progresso/2.0/execucao/README.md e cartões. Release inicial Windows x64/CUDA/RTX 3060 6 GiB; corpus/pesos privados; sem distribuição/assinatura pública; macOS/documentos avançados futuros conforme ADR-006.

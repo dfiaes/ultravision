@@ -15,7 +15,7 @@
 | G4 — Pacote Windows pessoal | 2 | `EM ANDAMENTO` | 2026-11-26 | `2f2d034` | agente OpenCode | proprietário (pendente) | build All + verify-artifacts + smoke Online/Offline | [G4](evidence/G4.md) · [UV2-105](evidence/UV2-105.md) · [ADR-006](../../../adr/ADR-006-personal-windows-v2-scope.md) |
 | G5 — macOS | 3 | `FORA DE ESCOPO` | 2026-11-26 | — | proprietário | — | ADR-006: V2 Windows pessoal, sem distribuição | [G5 fora de escopo](evidence/G5-out-of-scope.md) |
 | G6 — Liberar espaço | 3 | `EM ANDAMENTO` | 2026-11-26 | `2f2d034` | agente OpenCode | pendente | `uv-cli space report/apply/undo` (report, dry-run, hardlink, undo) | [G6](evidence/G6.md) |
-| G7 — Anti-drift | 4 | `BLOQUEADO` | — | — | — | — | `cargo xtask arch-check && cargo xtask plan-check` | [UV2-108](evidence/UV2-108.md) |
+| G7 — Anti-drift | 4 | `BLOQUEADO` | — | — | — | — | `cargo xtask ci-local && cargo xtask plan-check` | [UV2-108](evidence/UV2-108.md) |
 
 ## Como fechar um gate
 
@@ -223,7 +223,7 @@ uv-cli space undo --library <fixture> --journal space-journal.jsonl
 
 ```powershell
 cargo xtask ci
-cargo xtask arch-check
+cargo xtask ci-local
 cargo xtask plan-check
 ```
 
@@ -248,4 +248,3 @@ cargo xtask plan-check
 | G5 | | | | |
 | G6 | | | | |
 | G7 | | | | |
-
