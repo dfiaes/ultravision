@@ -128,6 +128,28 @@ pub struct EvalLabel {
     pub guideline: String,
 }
 
+/// One temporal judgment from the optional `moments.jsonl` sidecar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EvalMoment {
+    pub query_id: String,
+    pub media: String,
+    pub grade: u8,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    #[serde(default)]
+    pub anchor_ms: Option<i64>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub annotator: String,
+    #[serde(default)]
+    pub reviewed_by: String,
+    #[serde(default)]
+    pub adjudicated_by: String,
+    #[serde(default)]
+    pub guideline: String,
+}
+
 /// Audit of the qrels used by a split (UV2-97).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalLabelAudit {
@@ -647,6 +669,7 @@ pub fn run_eval_freeze(args: &EvalFreezeArgs) -> Result<EvalFreezeOut, UvError> 
     let queries = load_queries(&set.join("queries.jsonl"))?;
     let labels = load_labels(&set.join("labels.jsonl"))?;
     validate_set(&manifest, &queries, &labels)?;
+    load_temporal_labels(&set.join("moments.jsonl"), &manifest, &queries)?;
     let label_audit = audit_labels(&labels);
     if !label_audit.human_reviewed {
         eprintln!(
@@ -727,6 +750,7 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
         ));
     }
     validate_set(&manifest, &queries, &labels)?;
+    load_temporal_labels(&set.join("moments.jsonl"), &manifest, &queries)?;
 
     let split = args.split.as_str();
     let split_queries: Vec<&EvalQuery> = queries
@@ -2395,6 +2419,10 @@ fn compute_set_files(set: &Path) -> Result<Vec<FrozenFile>, UvError> {
         }
         files.push(frozen_file(set, &path)?);
     }
+    let moments = set.join("moments.jsonl");
+    if moments.try_exists()? {
+        files.push(frozen_file(set, &moments)?);
+    }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
 }
@@ -2466,6 +2494,70 @@ pub(crate) fn load_labels(path: &Path) -> Result<Vec<EvalLabel>, UvError> {
         ));
     }
     read_jsonl(path)
+}
+
+/// Loads and validates optional temporal judgments against the already loaded set.
+/// Missing sidecars return an empty vector; errors identify the file and row.
+pub(crate) fn load_temporal_labels(
+    path: &Path,
+    manifest: &EvalManifest,
+    queries: &[EvalQuery],
+) -> Result<Vec<EvalMoment>, UvError> {
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let moments: Vec<EvalMoment> = read_jsonl(path)?;
+    let media: HashSet<&str> = manifest
+        .entries
+        .iter()
+        .map(|entry| entry.neutral.as_str())
+        .collect();
+    let query_by_id: HashMap<&str, &EvalQuery> = queries
+        .iter()
+        .map(|query| (query.id.as_str(), query))
+        .collect();
+    let mut seen = HashSet::new();
+    for (index, moment) in moments.iter().enumerate() {
+        let fail = |reason: String| {
+            invalid(format!(
+                "{}: registro {}: {reason}",
+                path.display(),
+                index + 1
+            ))
+        };
+        let query = query_by_id
+            .get(moment.query_id.as_str())
+            .ok_or_else(|| fail(format!("consulta desconhecida: {}", moment.query_id)))?;
+        if !media.contains(moment.media.as_str()) {
+            return Err(fail(format!("mídia fora do manifest: {}", moment.media)));
+        }
+        if !seen.insert((
+            moment.query_id.as_str(),
+            moment.media.as_str(),
+            moment.start_ms,
+            moment.end_ms,
+        )) {
+            return Err(fail("intervalo duplicado para consulta e mídia".to_owned()));
+        }
+        if moment.grade > 3 {
+            return Err(fail(format!("relevância inválida: {}", moment.grade)));
+        }
+        if query.negative && moment.grade > 0 {
+            return Err(fail(
+                "consulta negativa não pode ter relevância positiva".to_owned(),
+            ));
+        }
+        if moment.start_ms < 0 || moment.start_ms >= moment.end_ms {
+            return Err(fail("intervalo inválido".to_owned()));
+        }
+        if moment
+            .anchor_ms
+            .is_some_and(|anchor| anchor < moment.start_ms || anchor >= moment.end_ms)
+        {
+            return Err(fail("anchor_ms fora do intervalo".to_owned()));
+        }
+    }
+    Ok(moments)
 }
 
 fn load_frozen(set: &Path) -> Result<FrozenSet, UvError> {
@@ -2798,6 +2890,79 @@ mod tests {
     use super::*;
     use uv_core::{ModelId, ModelRole, RefKind, Space, VectorIndex, VectorItem};
     use uv_ml::EmbeddingGemma2Embedder;
+
+    #[test]
+    fn temporal_sidecar_validation_and_fingerprint() {
+        let dir = std::env::temp_dir().join(format!(
+            "uv-temporal-{}-{}",
+            std::process::id(),
+            uv_db::now_unix_ms()
+        ));
+        fs::create_dir_all(dir.join("media")).unwrap();
+        fs::write(dir.join("media/m.mp4"), b"media").unwrap();
+        fs::write(dir.join("queries.jsonl"), b"queries").unwrap();
+        fs::write(dir.join("labels.jsonl"), b"labels").unwrap();
+        let manifest: EvalManifest = serde_json::from_value(serde_json::json!({
+            "version": 1, "created_at_ms": 0, "seed": 0, "source_library": "", "count": 1,
+            "entries": [{"neutral":"m.mp4", "rel_path":"original", "kind":"video", "captured_at":null, "width":null, "height":null, "duration_ms":null, "sha256":""}]
+        })).unwrap();
+        let queries: Vec<EvalQuery> = serde_json::from_value(serde_json::json!([
+            {"id":"q", "query":"query"}, {"id":"n", "query":"negative", "negative":true}
+        ]))
+        .unwrap();
+        let path = dir.join("moments.jsonl");
+        assert!(
+            load_temporal_labels(&path, &manifest, &queries)
+                .unwrap()
+                .is_empty()
+        );
+        let legacy_files = compute_set_files(&dir).unwrap();
+        assert_eq!(legacy_files.len(), 3);
+        let legacy_hash = hash_file_list(&legacy_files);
+        let valid = r#"{"query_id":"q","media":"m.mp4","grade":3,"start_ms":0,"end_ms":10,"anchor_ms":9}
+{"query_id":"q","media":"m.mp4","grade":1,"start_ms":10,"end_ms":20}"#;
+        fs::write(&path, valid).unwrap();
+        let loaded = load_temporal_labels(&path, &manifest, &queries).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].anchor_ms, Some(9));
+        assert_eq!(loaded[0].source, "");
+        let with_moments = hash_file_list(&compute_set_files(&dir).unwrap());
+        assert_ne!(legacy_hash, with_moments);
+        fs::write(&path, format!("{valid}\n")).unwrap();
+        assert_ne!(
+            with_moments,
+            hash_file_list(&compute_set_files(&dir).unwrap())
+        );
+        for invalid in [
+            r#"{"query_id":"q","media":"m.mp4","grade":1,"start_ms":10,"end_ms":10}"#,
+            r#"{"query_id":"q","media":"m.mp4","grade":1,"start_ms":10,"end_ms":1}"#,
+            r#"{"query_id":"q","media":"m.mp4","grade":1,"start_ms":-1,"end_ms":1}"#,
+            r#"{"query_id":"q","media":"m.mp4","grade":1,"start_ms":0.5,"end_ms":1}"#,
+            r#"{"query_id":"q","media":"m.mp4","grade":1,"start_ms":0,"end_ms":1,"anchor_ms":1}"#,
+            r#"{"query_id":"q","grade":1,"start_ms":0,"end_ms":1}"#,
+            r#"{"query_id":"unknown","media":"m.mp4","grade":1,"start_ms":0,"end_ms":1}"#,
+            r#"{"query_id":"q","media":"unknown","grade":1,"start_ms":0,"end_ms":1}"#,
+            r#"{"query_id":"q","media":"m.mp4","grade":4,"start_ms":0,"end_ms":1}"#,
+            r#"{"query_id":"n","media":"m.mp4","grade":1,"start_ms":0,"end_ms":1}"#,
+            "invalid json",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(
+                load_temporal_labels(&path, &manifest, &queries).is_err(),
+                "accepted {invalid}"
+            );
+        }
+        let duplicate = valid.lines().next().unwrap();
+        fs::write(&path, format!("{duplicate}\n{duplicate}")).unwrap();
+        assert!(load_temporal_labels(&path, &manifest, &queries).is_err());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            legacy_hash,
+            hash_file_list(&compute_set_files(&dir).unwrap())
+        );
+        assert_eq!(fs::read(dir.join("labels.jsonl")).unwrap(), b"labels");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn baseline_for_test(provenance: BTreeMap<String, EvalRoleProvenance>) -> EvalBaseline {
         EvalBaseline {
