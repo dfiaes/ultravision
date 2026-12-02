@@ -1,6 +1,6 @@
 # Avaliação com IA: proposta local
 
-**Estado:** proposta de fluxo; não implementado nem aprovado como gate.
+**Estado:** proposta de fluxo; importador local experimental implementado, não aprovado como gate.
 **Escopo:** automação local de preparação e triagem, mantendo julgamentos humanos como referência de aceitação.
 
 ## Decisão proposta
@@ -8,6 +8,20 @@
 Usar IA para gerar candidatos, localizar possíveis evidências e priorizar revisão humana. Nenhuma saída de modelo vira `gold` por geração, consenso entre modelos, confiança declarada ou aprovação automática. O conjunto para gate continua sendo humano, revisado/adjudicado e congelado. Rótulos assistidos por IA ficam em arquivos de rascunho fora de `labels.jsonl` e `moments.jsonl` até que uma pessoa julgue a evidência.
 
 Esta proposta não altera gates nem critérios de aceite. Trocar a exigência de julgamento humano, permitir rótulo automático no gate ou redefinir o que conta como evidência exige ADR explícita, revisão e atualização coordenada do plano/gates. Nada disso está sendo feito aqui.
+
+## Importador local de decisões (experimental)
+
+O script `scripts/import-temporal-judgments.py` importa decisões estruturadas para triagem local; não chama modelos, não inspeciona mídia e não produz `gold`. Consulte `python -B scripts/import-temporal-judgments.py --help` para a interface. O contrato exige candidatos JSONL com `candidate_id`, `query_id`, `media`, `start_ms`, `end_ms` e `split="dev"`; decisões JSONL com `candidate_id`, `judge_id`, `model_revision`, `grade` (0–3 ou `abstain`) e `evidence`; e exatamente dois `--judge-id` distintos. O `--output` deve apontar para um diretório novo. O resultado contém `moments.jsonl` para concordâncias sem abstenção e `review.jsonl` para desacordo, abstenção ou decisão ausente; os momentos recebem `source="ai_prelabel"`.
+
+Exemplo de validação do importador, sem criar `__pycache__` no checkout:
+
+```powershell
+python -B -m unittest discover -s docs/plano/progresso/2.0/execucao/scripts -p test_import_temporal_judgments.py
+```
+
+Dois IDs distintos são apenas uma declaração de identidade: o importador não comprova que os juízes são independentes, não executa inferência nem confere os IDs de mídia ou o split `dev` contra o acervo/manifesto. Use somente cópias autorizadas de desenvolvimento; revisão humana continua obrigatória. O gate permanece humano, sem alteração.
+
+**Falta para inferência local:** integração de um executor/modelo e gerador de candidatos; proveniência verificável das passagens e controles de independência/cegamento; validação do split e da identidade da mídia contra o manifest autorizado; e execução em fixtures/dev autorizados seguida de revisão humana. Nada disso está implementado por este importador.
 
 ## O que já existe
 
@@ -103,10 +117,11 @@ Os filtros ilustram validações locais; atenção especial a precedência e esc
 |---|---|---|
 | Esquemas de consultas, labels, momentos e freeze | Existem na CLI; `moments.jsonl` é sidecar opcional | Confirmar cobertura do hash e da auditoria para freeze temporal |
 | Pré-rótulos e fila de revisão | Existem em build/review; audit/calibrate distinguem rótulo de IA | Manter IA somente em draft e exigir revisão humana |
+| Importação de decisões temporais | Importador experimental aceita somente `dev`, exige dois IDs distintos e separa consenso de casos para revisão; não valida independência nem split contra acervo | Usar somente para triagem local controlada; completar validações antes de qualquer inferência |
 | Guia de julgamento temporal e protocolo do baseline | Documentados | Owner humano aprova guideline e fluxo, sem abrir lockbox |
 | Piloto privado | Rascunho local registrado; split/grupos e aceite continuam pendentes | Resolver a colisão de identidade apontada em registro local por IDs restritos; não usar item de split incerto |
 | Fixtures temporais com verdade conhecida | Propostas aqui; não identificadas como implementadas | Criar gerador local e verificar intervalos adversariais sintéticos |
-| Segunda passagem independente e fila de abstinência | Não há fluxo de avaliação independente documentado como implementado | Especificar formato operacional e executar somente em fixtures/dev autorizados |
+| Inferência e segunda passagem independente | Não implementadas; o importador só consome decisões já preparadas e não comprova independência | Integrar executor e controles independentes; executar somente em fixtures/dev autorizados |
 | Amostra, concordância e IC humanos | Guia prevê dupla anotação e método prévio; resultados não registrados | Pré-registrar estratos, anotadores e método antes da amostra; publicar apenas agregados autorizados |
 | Mudança do gate para aceitar IA | Não aprovada | Somente após ADR explícita; gate atual permanece humano |
 
