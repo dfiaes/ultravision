@@ -191,3 +191,13 @@ O utilitário só compara intervalos numéricos que já foram fornecidos: não l
 ## Protocolo relacionado
 
 Para o desenho experimental de comparação de ASR PT-BR (Parakeet atual, Parakeet PT-BR ONNX e LFM3-Audio-2B), métricas e ablações, consulte [PROTOCOLO-ASR-PTBR.md](PROTOCOLO-ASR-PTBR.md). O runner ASR pareado ainda não existe; o documento não declara comparação executável nem modelo vencedor.
+
+### Registro de smoke Qwen3.5:2b
+
+Execução exploratória em `target/uv2-runs/judge-qwen35-2b-smoke`, com Qwen3.5:2b, digest `0689d44085e06d165161a8a9a1731344278cfb5aade63a3c3dbdb48ab54b130a` e contexto configurado para 4096. `ollama ps` mostrou 2,4 GB e 100% GPU para esse modelo; Gemma permanecia residente durante a observação. O uso observado foi 5738/6144 MiB de memória GPU total do sistema naquele momento; não é medição isolada do Qwen nem pico garantido. Os três casos levaram 111,38 s no total; esse tempo agregado não deve ser interpretado como latência por clipe.
+
+Nos três casos sintéticos, o caso de sobreposição terminou em `abstain` por saída inválida/indisponível; o caso sequencial recebeu grau 3 apesar de a resposta reconhecer ausência de sobreposição; e o caso de evidência insuficiente terminou em `abstain`. O grau 3 do caso sequencial não confirma evidência temporal positiva.
+
+Uma repetição isolada do caso de sobreposição via endpoint local `/api/chat`, com `think:false` e o mesmo prompt/schema, respondeu HTTP 200 com JSON de grau 1 em 0,797 s e sem campo `thinking`. Request e response estão em `target/uv2-runs/judge-qwen35-2b-smoke/chat-think-false-utf8-{request,response}.json`. Essa repetição não confirma a causa da abstenção original: o driver esconde o erro, e o endpoint/configuração usados na repetição diferem dos da execução inicial.
+
+Decisão: manter Qwen3.5:2b como candidato local, sem promovê-lo como juiz de simultaneidade. Próximo incremento: testar explicitamente `think` e tratamento/registro de falhas por backend, e usar intervalos estruturados como teste da relação temporal. Não inferir superioridade, resultado de benchmark ou mudança de gate; o tempo registrado é do lote de três casos, não latência por clipe.
