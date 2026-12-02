@@ -20,6 +20,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Run the pinned Parakeet ASR model once without importing media into a library.
+    Asr {
+        #[command(subcommand)]
+        action: AsrCommand,
+    },
     /// Database maintenance and integrity verification (D2).
     Db {
         #[command(subcommand)]
@@ -72,6 +77,31 @@ pub enum Command {
     /// Export the `library.db` catalog back to `library.json` (F2.9 backup/portability).
     #[command(alias = "library-export")]
     ExportJson(ExportJsonArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AsrCommand {
+    /// Transcribe one audio file from a JSON request on stdin and write one JSON response.
+    Transcribe(AsrTranscribeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AsrTranscribeArgs {
+    /// ONNX execution provider preference. `cpu` forces CPU-only inference.
+    #[arg(long, value_enum, default_value_t = AsrProvider::Auto)]
+    pub provider: AsrProvider,
+    /// Directory containing `manifest.json` and the pinned model files.
+    #[arg(long, value_name = "DIR")]
+    pub models_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum AsrProvider {
+    #[default]
+    Auto,
+    Cuda,
+    Directml,
+    Cpu,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1213,6 +1243,28 @@ mod tests {
                 ..
             } => args,
             other => panic!("expected `eval audit`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn asr_transcribe_parses_cpu_provider_and_model_directory() {
+        let cli = parse(&[
+            "asr",
+            "transcribe",
+            "--provider",
+            "cpu",
+            "--models-dir",
+            "models",
+        ])
+        .expect("parse ASR transcribe");
+        match cli.command {
+            Command::Asr {
+                action: AsrCommand::Transcribe(args),
+            } => {
+                assert!(matches!(args.provider, AsrProvider::Cpu));
+                assert_eq!(args.models_dir, Some(PathBuf::from("models")));
+            }
+            other => panic!("expected `asr transcribe`, got {other:?}"),
         }
     }
 

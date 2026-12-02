@@ -35,6 +35,7 @@ use uv_ml::{
 use uv_search::{QueryCacheStats, SearchOrchestrator, SearchRuntime, SearchRuntimeOptions};
 
 use crate::ablate::{render_ablation_table, run_eval_ablate};
+use crate::asr::run_asr_transcribe;
 use crate::audit::{render_eval_audit_table, run_eval_audit};
 use crate::bench_scale::run_bench_scale;
 use crate::bench_search_during_ingest::{
@@ -42,7 +43,7 @@ use crate::bench_search_during_ingest::{
 };
 use crate::calibrate::{render_calibration_table, run_eval_calibrate};
 use crate::cli::{
-    AnnBuildArgs, AnnCheckArgs, AnnCommand, BenchAppArgs, BenchCommand, BenchFilter,
+    AnnBuildArgs, AnnCheckArgs, AnnCommand, AsrCommand, BenchAppArgs, BenchCommand, BenchFilter,
     BenchIngestArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli, CliProfile,
     CliSearchMode, Command, DbCheckArgs, DbCommand, DuplicatesArgs, EvalArgs, EvalCommand,
     EvalFeedbackCommand, IndexAction, IndexArgs, IndexGenerationArgs, IndexGenerationCommand,
@@ -461,6 +462,17 @@ pub struct AnnCheckOut {
 
 pub fn run_cli(cli: Cli) -> Result<(), UvError> {
     match cli.command {
+        Command::Asr { action } => match action {
+            AsrCommand::Transcribe(args) => {
+                let out = run_asr_transcribe(&args)
+                    .map_err(|err| UvError::Inference(format!("ASR adapter failed: {err}")))?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&out)
+                        .map_err(|err| UvError::Inference(err.to_string()))?
+                );
+            }
+        },
         Command::Db { action } => match action {
             DbCommand::Check(args) => {
                 let out = run_db_check(&args)?;
