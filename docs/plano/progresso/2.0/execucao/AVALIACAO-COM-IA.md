@@ -152,3 +152,38 @@ No driver do commit `9932beb`, um smoke local com `Qwen2.5:1.5b` (`sha256:65ec06
 No smoke dual local em `target/uv2-runs/judge-smoke-02`, sobre três descrições fictícias, Qwen retornou `2/0/abstain` e `Gemma3:1b` retornou `3/2/1` (digest `sha256:97558784bdc9175075a72655bf360b15da17df6b3b9e5182af9f8c0c8e58ba7c`). Houve duas divergências de grau e uma abstenção, portanto zero pré-rótulos. A amostra com seed 42 e `--per-stratum 1` selecionou os casos de sequência e evidência insuficiente. Nenhuma mídia ou acervo real foi usado.
 
 O extrator `observe-temporal-fixture.py`, no commit `1d40c14`, lê WAV em janelas de 10 ms e não lê o gabarito; seu uso permanece limitado a fixtures sintéticas. O conjunto acumulado tem 13 testes Python aprovados. Próximos passos: definir interseção determinística quando a evidência contiver intervalos estruturados e calibrar rubric/ranking em dados de controle, sem relaxar o consenso exigido. Não houve mudança de gate; o smoke não demonstra acurácia em dados reais nem aprovação de gate.
+
+### Revisão de rota de modelos (02/12/2026)
+
+Esta revisão considera como alvo imediato uma RTX 3060 Laptop com 6 GB de VRAM em Windows; Apple Silicon Pro fica como plataforma posterior. Os smokes de `Qwen2.5:1.5b` e `Gemma3:1b` são controles do fluxo, não seleção de modelo: no smoke dual houve divergência/abstenção e zero aceites. Não extrapolar esses resultados para qualidade de modelo ou mídia natural.
+
+| Uso | Candidato/controle | Rota proposta e limite |
+|---|---|---|
+| ASR PT-BR | [Parakeet TDT v3 PT-BR ONNX](https://huggingface.co/alefiury/parakeet-tdt-v3-ptBR-30s-onnx) | Candidato principal para avaliação de fala local; a página do autor reporta 12,9% WER em fala espontânea FP32. É resultado reportado pelo autor, não medição deste projeto. |
+| Comparação de áudio | [LFM3-Audio-2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B) | Observador comparativo de áudio; verificar compatibilidade do backend e memória antes de inferência. |
+| Texto/imagem | [Qwen3.5 2B no Ollama](https://ollama.com/library/qwen3.5:2b) | Candidato local; catálogo indica arquivo de aproximadamente 3,1 GB. O tamanho do arquivo não garante que pesos, contexto e runtime caibam nos 6 GB de VRAM. |
+| Multimodal | [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) | Candidato para avaliação multimodal; confirmar backend, formatos e consumo antes de qualquer comparação. |
+| Embedding experimental | [EmbeddingGemma 2 no Ollama](https://ollama.com/library/embeddinggemma-2) | Considerar apenas em índice experimental, sem migração do índice vigente. O catálogo apresenta variantes de 270M (texto), 440M (texto/imagem) e 740M (texto/imagem), com arquivo de cerca de 1,3 GB para a maior variante. A arquitetura declara suporte mais amplo a áudio/vídeo; validar suporte real do backend e pipeline antes de usar essas modalidades. |
+| Alternativa experimental | [Jina Embeddings v5 Omni Nano Retrieval GGUF](https://huggingface.co/jinaai/jina-embeddings-v5-omni-nano-retrieval-GGUF) | Não priorizar no primeiro ciclo: a integração local requer patches. |
+
+[Qwen3.8](https://ollama.com/library/qwen3.8/tags) aparece no catálogo com mínimo listado de 18 GB e fica fora do alvo de 6 GB. [Gemma4 E2B](https://registry.ollama.com/library/gemma4/tags) não oferece folga operacional suficiente para esta configuração e também fica fora do primeiro ciclo. Estas são decisões de planejamento baseadas nas informações de catálogo fornecidas, não benchmarks executados neste projeto.
+
+Preservar os baselines rápidos já usados para controle. Avaliar candidatos separadamente, um peso por vez, registrando modelo/revisão, backend, configuração, VRAM de pico, latência e abstenção. Para fala, usar WER e recall de fala em recortes PT-BR autorizados; para localização temporal, Recall@k e tIoU nos conjuntos e splits já permitidos. Manter consultas e evidências pareadas entre candidatos e registrar denominadores, condições e falhas. Ainda não há comparação ou superioridade medida a declarar. Esta rota não altera os gates, critérios de aceite, lockbox ou protocolo humano.
+
+### Verificador de interseção temporal em fixtures
+
+O script `scripts/check-temporal-overlap.py` lê JSONL e recebe exatamente dois argumentos posicionais: arquivo de entrada e arquivo de saída. Exemplo de uso no PowerShell, em diretório de trabalho onde `overlap-out.jsonl` ainda não exista:
+
+```powershell
+python -B scripts/check-temporal-overlap.py .\overlap-in.jsonl .\overlap-out.jsonl
+```
+
+Exemplo sintético de uma linha de entrada (dois intervalos semiabertos se cruzam entre 1200 e 1500 ms):
+
+```json
+{"candidate_id":"fixture-01","start_ms":0,"end_ms":3000,"left":[{"start_ms":1000,"end_ms":1600}],"right":[{"start_ms":1200,"end_ms":1800}],"left_complete":true,"right_complete":true}
+```
+
+O resultado para essa linha é `status="overlap"`, interseção `[1200, 1500)` e motivo `intersecao_observada`. Cada linha aceita somente `candidate_id`, `start_ms`, `end_ms`, arrays `left`/`right` com intervalos válidos e os booleanos opcionais `left_complete`/`right_complete`. IDs precisam ser únicos; campos extras, limites inválidos e intervalos duplicados dentro do mesmo lado causam erro. A saída deve ser um caminho inexistente. O script classifica `overlap` se encontrar qualquer interseção não vazia dentro da janela da consulta; classifica `no_overlap` apenas quando ambos os lados declaram cobertura completa e nenhuma interseção foi encontrada; nos demais casos sem interseção, retorna `abstain` por evidência incompleta.
+
+O utilitário só compara intervalos numéricos que já foram fornecidos: não lê mídia, não confirma a origem ou completude semântica das evidências, não valida consulta, split, manifesto, hashes ou proveniência, não estima WER/Recall@k/tIoU e não cria nem aprova rótulos. Portanto, seu uso demonstrativo é limitado a fixtures sintéticas com verdade conhecida; não valida desempenho em mídia natural nem modifica qualquer gate.
