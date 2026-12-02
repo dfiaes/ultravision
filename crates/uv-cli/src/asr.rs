@@ -71,13 +71,13 @@ pub fn run_asr_transcribe(
         )
         .into());
     }
-    if ffmpeg.stdout.len() % std::mem::size_of::<f32>() != 0 {
+    let (sample_bytes, remainder) = ffmpeg.stdout.as_chunks::<4>();
+    if !remainder.is_empty() {
         return Err("ffmpeg emitted incomplete f32 PCM samples".into());
     }
-    let samples: Vec<f32> = ffmpeg
-        .stdout
-        .chunks_exact(4)
-        .map(|sample| f32::from_le_bytes(sample.try_into().expect("four-byte sample")))
+    let samples: Vec<f32> = sample_bytes
+        .iter()
+        .map(|sample| f32::from_le_bytes(*sample))
         .collect();
     if samples.is_empty() {
         return Err("ffmpeg decoded no audio samples".into());
