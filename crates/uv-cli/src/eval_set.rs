@@ -168,6 +168,25 @@ pub struct EvalLabelAudit {
     pub human_reviewed: bool,
 }
 
+/// Audits only temporal judgments belonging to the evaluated split.
+fn audit_temporal_labels(labels: &[EvalMoment], queries: &[&EvalQuery]) -> Option<EvalLabelAudit> {
+    let selected: Vec<EvalLabel> = labels
+        .iter()
+        .filter(|label| queries.iter().any(|query| query.id == label.query_id))
+        .map(|label| EvalLabel {
+            query_id: label.query_id.clone(),
+            media: label.media.clone(),
+            grade: label.grade,
+            source: label.source.clone(),
+            annotator: label.annotator.clone(),
+            reviewed_by: label.reviewed_by.clone(),
+            adjudicated_by: label.adjudicated_by.clone(),
+            guideline: label.guideline.clone(),
+        })
+        .collect();
+    (!selected.is_empty()).then(|| audit_labels(&selected))
+}
+
 /// Classifies the qrels without inventing provenance.
 pub fn audit_labels(labels: &[EvalLabel]) -> EvalLabelAudit {
     let total = labels.len();
@@ -415,6 +434,9 @@ pub struct EvalBaseline {
     /// Temporal metrics are present only when the split has temporal judgments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporal: Option<EvalTemporalReport>,
+    /// Provenance of temporal judgments used for this split; absent in legacy baselines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_label_audit: Option<EvalLabelAudit>,
 }
 
 /// Temporal results for the evaluated split and each annotated class.
@@ -827,10 +849,8 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
         &cancel,
     )?;
     let (summary, per_query) = score_ranked_queries(&ranked_queries, &labels);
-    let temporal = if temporal_labels
-        .iter()
-        .any(|label| split_queries.iter().any(|query| query.id == label.query_id))
-    {
+    let temporal_label_audit = audit_temporal_labels(&temporal_labels, &split_queries);
+    let temporal = if temporal_label_audit.is_some() {
         let classes = crate::ablate::load_query_classes(&set.join("queries.jsonl"))?;
         Some(score_temporal(&ranked_queries, &temporal_labels, &classes))
     } else {
@@ -857,6 +877,7 @@ pub fn run_eval_set(args: &EvalRunArgs) -> Result<EvalBaseline, UvError> {
         summary,
         per_query,
         temporal,
+        temporal_label_audit,
     };
     write_json_pretty(&set.join(format!("baseline-{split}.json")), &baseline)?;
     Ok(baseline)
@@ -3120,6 +3141,27 @@ mod tests {
     }
 
     #[test]
+    fn temporal_provenance_is_scoped_to_split_and_preserves_unknowns() {
+        let queries: Vec<EvalQuery> = serde_json::from_value(serde_json::json!([
+            {"id":"test", "query":"test", "split":"test"},
+            {"id":"train", "query":"train", "split":"train"}
+        ]))
+        .unwrap();
+        let moments: Vec<EvalMoment> = serde_json::from_value(serde_json::json!([
+            {"query_id":"test", "media":"m", "grade":1, "start_ms":0, "end_ms":1, "source":"human"},
+            {"query_id":"train", "media":"m", "grade":1, "start_ms":0, "end_ms":1, "source":"ai_prelabel", "reviewed_by":"reviewer"},
+            {"query_id":"train", "media":"m", "grade":1, "start_ms":1, "end_ms":2}
+        ])).unwrap();
+        let test = audit_temporal_labels(&moments, &[&queries[0]]).unwrap();
+        assert_eq!(test.total, 1);
+        assert!(test.human_reviewed);
+        let train = audit_temporal_labels(&moments, &[&queries[1]]).unwrap();
+        assert_eq!((train.ai_prelabel, train.other), (1, 1));
+        assert!(!train.human_reviewed);
+        assert!(audit_temporal_labels(&moments, &[]).is_none());
+    }
+
+    #[test]
     fn temporal_scoring_preserves_positions_and_denominators() {
         fn query(id: &str, moments: Vec<EvalRankedMoment>) -> EvalRankedQuery {
             EvalRankedQuery {
@@ -3237,6 +3279,7 @@ mod tests {
             )]),
             provenance,
             temporal: None,
+            temporal_label_audit: None,
             summary: EvalSetSummary::default(),
             per_query: Vec::new(),
         }

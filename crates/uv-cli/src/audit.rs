@@ -67,6 +67,9 @@ pub struct EvalAuditReport {
     /// Qrels provenance and review coverage (UV2-97).
     #[serde(default)]
     pub labels: EvalLabelAudit,
+    /// Temporal qrels provenance recorded by the baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_labels: Option<EvalLabelAudit>,
     pub strict: EvalAuditStrict,
 }
 
@@ -196,6 +199,7 @@ pub fn run_eval_audit(args: &EvalAuditArgs) -> Result<EvalAuditReport, UvError> 
         provenance: baseline.provenance,
         provenance_modes,
         labels: label_audit,
+        temporal_labels: baseline.temporal_label_audit,
         strict: EvalAuditStrict {
             require_real,
             fail_on_deterministic,
@@ -274,6 +278,37 @@ fn evaluate_strictness(
             "qrels sem revisão humana completa (source={}, human={}, ai_prelabel={}, other={}); revise no app e rode eval freeze",
             label_audit.source, label_audit.human, label_audit.ai_prelabel, label_audit.other
         ));
+    }
+    if baseline.temporal.is_some() {
+        match &baseline.temporal_label_audit {
+            None => {
+                let message = "baseline temporal sem metadados de proveniência dos momentos; rode eval run novamente".to_owned();
+                if args.fail_on_ai_labels {
+                    problems.push(message);
+                } else {
+                    warnings.push(message);
+                }
+            }
+            Some(audit)
+                if audit.total == 0 || !audit.human_reviewed || audit.reviewed != audit.total =>
+            {
+                let message = format!(
+                    "qrels temporais sem proveniência humana e revisão completas (source={}, human={}, ai_prelabel={}, other={}, reviewed={}, total={})",
+                    audit.source,
+                    audit.human,
+                    audit.ai_prelabel,
+                    audit.other,
+                    audit.reviewed,
+                    audit.total
+                );
+                if args.fail_on_ai_labels {
+                    problems.push(message);
+                } else {
+                    warnings.push(message);
+                }
+            }
+            Some(_) => {}
+        }
     }
     if label_audit.total > 0 && label_audit.reviewed < label_audit.total {
         warnings.push(format!(
@@ -556,6 +591,20 @@ pub fn render_eval_audit_table(report: &EvalAuditReport) -> String {
         "  source={} human_reviewed={}",
         labels.source, labels.human_reviewed
     );
+
+    if let Some(temporal) = &report.temporal_labels {
+        let _ = writeln!(
+            out,
+            "\nqrels temporais (baseline): total={} human={} ai_prelabel={} other={} reviewed={} source={} human_reviewed={}",
+            temporal.total,
+            temporal.human,
+            temporal.ai_prelabel,
+            temporal.other,
+            temporal.reviewed,
+            temporal.source,
+            temporal.human_reviewed
+        );
+    }
 
     let _ = writeln!(out, "\nvetores");
     let _ = writeln!(

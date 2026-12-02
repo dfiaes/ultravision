@@ -229,6 +229,7 @@ fn write_baseline_with_profile(
         },
         per_query: Vec::new(),
         temporal: None,
+        temporal_label_audit: None,
     };
     let path = set.join(format!("baseline-{split}.json"));
     fs::write(&path, serde_json::to_string_pretty(&baseline).unwrap()).unwrap();
@@ -613,4 +614,52 @@ fn audit_library_flag_overrides_the_recorded_database() {
 
     let report = run_eval_audit(&audit_args(&set, Some(db), false, true)).unwrap();
     assert_eq!(report.assets_total, 2);
+}
+
+#[test]
+fn temporal_provenance_is_required_only_in_strict_mode() {
+    let tmp = TempDirGuard::new("temporal-provenance");
+    let (set, _, _) = fixture(tmp.path(), "set");
+    let path = set.join("baseline-test.json");
+    let mut baseline: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    baseline["temporal"] = serde_json::json!({"summary": {"success_at_5": null, "interval_queries": 1, "interval_successes": 0, "anchor_queries": 0, "anchor_matches": 0, "anchor_without_match": 0, "mean_anchor_error_ms": null}, "by_class": {}});
+    let write =
+        |value: &serde_json::Value| fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+    let mut args = audit_args(&set, None, true, false);
+    write(&baseline);
+    assert!(
+        run_eval_audit(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("sem metadados de proveniência")
+    );
+    args.fail_on_ai_labels = false;
+    assert!(run_eval_audit(&args).unwrap().temporal_labels.is_none());
+    baseline["temporal_label_audit"] = serde_json::json!({"total": 1, "human": 0, "ai_prelabel": 1, "other": 0, "reviewed": 1, "adjudicated": 0, "with_guideline": 0, "source": "prelabels", "human_reviewed": false});
+    write(&baseline);
+    assert_eq!(
+        run_eval_audit(&args)
+            .unwrap()
+            .temporal_labels
+            .unwrap()
+            .ai_prelabel,
+        1
+    );
+    args.fail_on_ai_labels = true;
+    assert!(
+        run_eval_audit(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("qrels temporais")
+    );
+    baseline["temporal_label_audit"] = serde_json::json!({"total": 1, "human": 1, "ai_prelabel": 0, "other": 0, "reviewed": 1, "adjudicated": 0, "with_guideline": 1, "source": "human", "human_reviewed": true});
+    write(&baseline);
+    assert!(
+        run_eval_audit(&args)
+            .unwrap()
+            .temporal_labels
+            .unwrap()
+            .human_reviewed
+    );
 }
