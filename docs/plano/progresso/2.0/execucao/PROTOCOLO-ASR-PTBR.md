@@ -1,6 +1,6 @@
 # Protocolo experimental de comparação ASR PT-BR
 
-> Desenho experimental para orientar uma rodada futura; não é um runbook executável enquanto faltar harness ASR. Nenhuma mídia foi aberta e nenhuma inferência foi executada. Não escolhe vencedor, não fecha tarefa ou gate.
+> Desenho experimental para orientar uma rodada futura. O runner genérico abaixo tem testes sintéticos; isso não demonstra compatibilidade dos candidatos nem fecha tarefa ou gate. Não escolhe vencedor.
 
 ## Escopo e estado verificado
 
@@ -63,7 +63,7 @@ cargo run -p uv-cli -- eval run --help
 cargo run -p uv-cli -- eval ablate --help
 ```
 
-Eles confirmam que `eval run` aceita `--set`, `--split dev|validation|test`, `--profile full|m0`, `--mode fast|deep`, `--require-real` e `--json`; `eval ablate` recebe set/library/out/split/profile e opera sobre índice existente. Nenhum é runner ASR pareado.
+Eles confirmam que `eval run` aceita `--set`, `--split dev|validation|test`, `--profile full|m0`, `--mode fast|deep`, `--require-real` e `--json`; `eval ablate` recebe set/library/out/split/profile e opera sobre índice existente. Nenhum desses comandos é runner ASR pareado.
 
 O workspace também contém o scorer experimental `scripts/score-asr-ptbr.py`, que lê pares de referência/hipótese e calcula WER, substituições, deleções e inserções sem incluir transcrições na saída. Interface confirmada no código:
 
@@ -73,4 +73,48 @@ python -B docs/plano/progresso/2.0/execucao/scripts/score-asr-ptbr.py $pairsJson
 
 Cada linha JSONL de entrada contém exatamente `clip_id`, `reference` e `hypothesis`; `clip_id` deve ser único. A saída nova contém IDs, contagens por clipe e agregadas, mas não os textos. Normalização: NFC, casefold e pontuação Unicode tratada como separador; acentos são preservados. Com zero palavras na referência, WER é `null` e inserções continuam contabilizadas. Manter entrada e saída em diretório protegido; usar IDs pseudônimos. O script não lê áudio, chama modelo, compara timestamps nem mede VAD, alucinação no silêncio, VRAM ou latência.
 
-**Lacuna de inferência:** não há CLI/harness verificado que injete os três backends, controle a matriz de áudio e produza as demais métricas; `eval compare` também não está implementado na CLI consultada. Este documento especifica o desenho experimental, não passos executáveis para inferência. Quando houver runner, confirmar compatibilidade LFM3 antes do uso. Não executar `eval run` para simular ASR-only: ele grava/recria `.eval`/baseline e mistura medição com retrieval/ingestão.
+## Runner pareado experimental
+
+`scripts/run-asr-paired.py` aceita manifesto JSONL e configuração JSON UTF-8. Por exemplo, em armazenamento local protegido, com um WAV PCM previamente preparado e autorizado:
+
+```jsonl
+{"clip_id":"c01","audio_path":"audio/c01.wav","reference":"texto de referência"}
+```
+
+```json
+{"backends":[{"id":"baseline","argv":["C:/caminho/uv-cli.exe","asr","transcribe","--provider","cpu","--models-dir","C:/caminho/models"]},{"id":"candidato","argv":["C:/caminho/.venv/Scripts/python.exe","C:/caminho/asr-parakeet-ptbr-onnx.py","--model-dir","C:/caminho/model-int8","--provider","CPUExecutionProvider","--quantization","int8"]}]}
+```
+
+```powershell
+python -B docs/plano/progresso/2.0/execucao/scripts/run-asr-paired.py $manifestJsonl $configJson $novoDiretorio --timeout 60
+python -B docs/plano/progresso/2.0/execucao/scripts/score-asr-ptbr.py "$novoDiretorio/baseline.pairs.jsonl" $scoresJson
+```
+
+O exemplo usa caminhos ilustrativos: não fornece nem valida modelos. O candidato Parakeet PT-BR requer ambiente Python e pesos compatíveis locais; aceita WAV PCM de até 30 s e não aplica VAD. Verifique suas dependências e compatibilidade antes de executar. O adapter baseline implementado neste workspace usa `argv` como `["C:/caminho/para/uv-cli.exe", "asr", "transcribe"]`; substitua pelo caminho real do binário local. Ele declara `model_id` `asr.parakeet-tdt-0.6b-v3@1.0@int8` e `provider` observado `cuda`, `directml` ou `cpu`, e usa FFmpeg para decodificar mono 16 kHz f32le. O smoke sintético de CPU descrito abaixo verificou esse caminho com os pesos locais; não constitui avaliação de qualidade. Cada linha do manifesto contém exatamente `clip_id`, `audio_path` e `reference`; IDs devem ser únicos, caminhos relativos são resolvidos a partir do manifesto, e WAV PCM não vazio é validado sem impor taxa ou número de canais específicos. A compatibilidade do áudio com cada backend precisa ser confirmada pelo operador. O destino deve ser um diretório ainda inexistente cujo pai exista. IDs de backend usam letras ASCII, números, `_` ou `-`, iniciam com letra ou número e não podem ser nomes reservados do Windows. As listas `argv` são executadas diretamente, sem shell.
+
+Para cada clipe, em ordem, o runner inicia um processo do primeiro backend e só passa ao próximo backend após percorrer todo o manifesto. O processo recebe no stdin um objeto JSON UTF-8 com `clip_id` e `audio_path` absoluto e deve produzir no stdout um único objeto JSON UTF-8 contendo `hypothesis` como string; string vazia explícita é válida. `clip_id`, se presente na resposta, deve coincidir. `model_id` e `provider` opcionais são registrados apenas quando contêm até 160 caracteres ASCII dos conjuntos letras, números, `._:/@+-`; outros campos são ignorados. O runner não autentica a proveniência declarada pelo adaptador. Erro, timeout, JSON inválido, hipótese ausente ou ID divergente não geram hipótese substituta. Saídas e erros brutos do subprocesso não são copiados ao relatório.
+
+O relatório `report.json` contém SHA-256 por clipe congelado antes da inferência e verificado imediatamente antes de cada chamada, latência por tentativa em segundos, status, motivo de falha e código de saída quando disponível. A latência inclui inicialização do processo e verificação de hash; não é medição isolada de inferência nem distingue cold/warm. O relatório informa cobertura por backend e `paired_complete`; se falso, não interprete isoladamente WER dos pares disponíveis como comparação pareada completa. Arquivos `<id>.pairs.jsonl` usam exatamente o formato do scorer e podem conter subconjuntos diferentes em caso de falha. Código 0 indica todas as chamadas bem-sucedidas; 1 indica uma ou mais falhas de clipe; 2 indica entrada/configuração/destino inválido ou erro operacional. O destino pode conter resultados parciais após interrupção ou erro operacional.
+
+Hashes, IDs, pares e transcrições devem permanecer em armazenamento protegido fora do Git. O runner não controla aleatorização, split, VAD, timestamps, VRAM, liberação de GPU ou hashes de pesos; estes e demais requisitos da rodada permanecem responsabilidade do operador. Um processo por clipe não garante que serviços externos ou processos filhos sejam descarregados. Testes sintéticos do runner não são evidência de qualidade, desempenho, compatibilidade de pesos ou fechamento de gate. `eval compare` continua indisponível na CLI verificada; não use `eval run` para simular ASR-only, pois reingere a biblioteca e mistura retrieval/ingestão.
+
+
+### Smoke sintético do baseline em CPU
+
+Em 2026-12-02, foi executado um clipe de silêncio sintético de 1 s, mono, 16 kHz e PCM16, com referência vazia. O runner terminou com código 0, cobertura 1/1, `provider` `cpu` e `model_id` `asr.parakeet-tdt-0.6b-v3@1.0@int8`; a tentativa levou 5,938 s, incluindo inicialização e hash. O scorer terminou com código 0 e zero palavras de hipótese; WER é `null` porque não há palavras na referência. Essa observação não mede qualidade em fala nem compara modelos. Embora o relatório marque `paired_complete`, havia somente um backend.
+
+Os artefatos locais ficam em `target/uv2-runs/asr-cpu-synthetic-98cdb20afac4418d82c794e4996abbf8/`: `silence.wav`, `manifest.jsonl`, `config.json`, `result/baseline-cpu.pairs.jsonl`, `result/report.json` e `scores.json`. Esse smoke usou `uv-cli asr transcribe --provider cpu --models-dir E:/projetos/ultavision-max/models` e FFmpeg local para decodificar para mono 16 kHz f32le. Para outras máquinas, ajustar os caminhos e verificar FFmpeg, pesos, manifesto e runtime locais antes da execução. O resultado não fecha gate e não extrapola desempenho ou qualidade.
+
+Após rebuild do adapter com `-nostdin` no FFmpeg, rejeição de PCM vazio e verificação do provider exigido, o mesmo smoke foi repetido: runner e scorer retornaram 0, provider observado `cpu`, cobertura 1/1, hipótese vazia e WER `null`; latência 4,250 s incluindo inicialização e hash. Os novos artefatos são `result-rebuild/baseline-cpu.pairs.jsonl`, `result-rebuild/report.json` e `scores-rebuild.json` no mesmo diretório.
+
+### Próximo candidato: LFM3-Audio-2B
+
+Para uma rodada futura, o [model card oficial LFM3-Audio-2B-GGUF](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF) descreve ASR com `llama cli`, `--audio`, prompt de sistema e temperatura zero, em llama.cpp b11960/v0.8.0 ou posterior. Para o baseline PT-BR, pré-fixar o prompt `Perform ASR in Portuguese.` e preparar áudio mono 16 kHz; verificar e registrar a versão, o GGUF e o projetor de áudio mmproj locais e seus hashes antes de testar. O exemplo do card com `-hf` baixa arquivos; uma execução offline precisa de arquivos locais e um adapter para o contrato JSON do runner. O card não documenta timestamps para esse caminho ASR; não pressupor suporte. Ele menciona entrada de áudio no Ollama para macOS, sem estabelecer suporte equivalente no Windows. Nenhuma execução LFM3 foi feita nesta rodada.
+
+### Smoke pareado CPU com áudio sintético
+
+Em 2026-12-02, o runner executou em sequência o baseline Parakeet int8 e o candidato `alefiury/parakeet-tdt-v3-ptBR-30s-onnx` int8, ambos em CPU, sobre silêncio e uma única frase neutra gerada localmente pela voz offline Microsoft Maria PT-BR (Windows SAPI), convertida por FFmpeg a WAV mono PCM16/16 kHz. Os dois backends processaram 2/2 clipes; `paired_complete` foi verdadeiro e runner e os dois scorers retornaram 0. Na fala sintética, cada um teve zero erros em 10 palavras de referência. No silêncio, o baseline produziu zero palavras e o candidato produziu uma inserção; WER por clipe de silêncio é `null`. Os agregados são 0/10 e 1/10, respectivamente. Uma frase sintética e um silêncio não medem qualidade geral, não validam uso em produção e não selecionam modelo.
+
+O baseline usou o binário `target/debug/uv-cli.exe` construído após a validação de identidade/role do manifesto e a correção de Clippy; provider observado `cpu`. O candidato usou `CPUExecutionProvider`, `onnx-asr` 0.12.0 e `onnxruntime` 1.32.0 em ambiente local, sem VAD; os cinco arquivos de modelo foram verificados contra tamanho e SHA-256 da revisão fixa `467eab0884532adfb9d532c074efa1230962ce34`, com registro local em `target/uv2-runs/asr-parakeet-ptbr-cpu-467eab0/model-manifest.txt` e dependências em `pip-freeze.txt` no mesmo diretório. Latências de silêncio/fala foram 4,500/4,859 s para baseline e 3,594/2,781 s para candidato; incluem inicialização, carregamento e hash de cada processo, não representam inferência warm nem benchmark de throughput.
+
+Manifesto, configuração, WAVs e resultados estão em `target/uv2-runs/asr-paired-synthetic-dd48c552efc84ee39f39f2e94493d432/`: `manifest.jsonl` (SHA-256 `e3b19ca18b91d9023142ec5ec13421fb6b0e82abbde95d6468060f857b7b2154`), `config.json`, `result/report.json`, `result/baseline-cpu.pairs.jsonl`, `result/candidate-cpu.pairs.jsonl`, `baseline-scores.json` e `candidate-scores.json`. Os hashes individuais dos áudios permanecem no relatório local, não nesta documentação. A normalização de WER é a especificada pelo scorer acima. Este smoke não fecha gate.
