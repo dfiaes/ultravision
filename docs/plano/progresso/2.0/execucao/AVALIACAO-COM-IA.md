@@ -142,3 +142,7 @@ Antes de qualquer lote com material real, o próximo passo é exercitar o caminh
 ### Registro de smoke sintético
 
 No driver do commit `9932beb`, um smoke local com `Qwen2.5:1.5b` (`sha256:65ec06548149b04c096a120e4a6da9d4017ea809c91734ea5631e89f96ddc57b`) processou três descrições textuais fictícias: sobreposição recebeu grau 2, sequência recebeu grau 0 e evidência insuficiente recebeu `abstain`. A saída foi gravada em `target/uv2-runs/judge-smoke-01`; nenhum acervo foi usado. Os 10 testes Python passaram. Permanecem pendentes um segundo juiz e extração de mídia; este smoke não demonstra acurácia nem fecha gate.
+
+### Amostrador para revisão humana
+
+`scripts/sample-temporal-review.py` lê `accepted.jsonl` e `review.jsonl` de `--triage` e grava um arquivo JSONL novo em `--output`. Exemplo local: `python -B scripts/sample-temporal-review.py --triage .\triage --output .\review-sample.jsonl --seed 42 --per-stratum 2`. Os estratos são aceitos por grade (0–3) e casos de revisão por motivo (`missing_decision`, `abstain`, `disagreement`); `--seed` é obrigatório e `--per-stratum` aceita 1–100, com padrão 2. A seleção é determinística para seed e IDs. A saída contém IDs, mídia como identificador, intervalo, status e grade ou motivo, além dos tamanhos do estrato e da amostra; não exporta `evidence` nem transcrições. Gerar esse arquivo só seleciona casos: não significa que a revisão humana ocorreu. Não há resultado de smoke dual registrado aqui.
