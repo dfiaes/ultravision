@@ -1,6 +1,6 @@
 # Handoff — continuar o UltraVision 2.0 em outra sessão
 
-> **Atualizado:** 2026-11-29 · **Referência integrada:** `09c54ee` · **Worktree de registro:** `codex/uv2-handoff`
+> **Atualizado:** 2026-12-02 · **Referência integrada:** `09c54ee` · **Worktree de registro:** `codex/uv2-handoff`
 ## Continuação operacional atual
 
 - A fila foi integrada em `4ab3798` e o detalhamento/guia em `0bbd307`; `cargo xtask plan-check` informou PASS para 147 tarefas, 79 status e 8 gates. A documentação está integrada e a dependência técnica de UV2-109 está satisfeita, mas a tarefa permanece EM ANDAMENTO, sem gate assinado.
@@ -8,7 +8,7 @@
 - UV2-111: código `a9769ac`, teste temporal hermético CPU e formatação aprovados; [evidência](evidence/UV2-111.md). Permanece EM ANDAMENTO enquanto G0 estiver aberto e a revisão final estiver pendente.
 - UV2-112: métricas integradas em `09c54ee`, com resumo opcional global/por classe, matriz de arquivo/minuto errado e âncora, preservando ranked legado. Testes informados e [evidência](evidence/UV2-112.md); EM ANDAMENTO por G0 e revisão final.
 - UV2-113: preparação operacional concluída (inventário e roteiro em cópia); baseline ainda não executada e nenhum resultado inferido. O [protocolo de baseline](execucao/PROTOCOLO-BASELINE.md) e seu registro serão integrados pelo coordenador; o link é futuro e ainda não existe neste worktree. Permanece EM ANDAMENTO por G0 e revisão final.
-- G0 permanece EM ANDAMENTO; UV2-114 está BLOQUEADO por falta de labels temporais revisados, consultas de validation e revisão/assinatura. O CI-local do lote foi iniciado em `09c54ee`; conclusão ainda não informada.
+- G0 permanece EM ANDAMENTO; UV2-114 está BLOQUEADO por falta de labels temporais revisados, consultas de validation e revisão/assinatura. CI Terra em `fbc9b09`: `cargo xtask ci-local` exit 0 (`All hermetic checks passed`) e `cargo xtask plan-check` exit 0 (147 tarefas, 79 status, 8 gates). O bench check conferiu um artefato existente; não houve nova medição.
 - Próxima ação: usar o guia para anotar intervalos humanos, criar o split validation e encaminhar para revisão/assinatura de G0. Depois, executar a baseline isolada conforme o protocolo integrado, em cópia; G1 e etapas posteriores aguardam. Coordenador mantém gate e documentos oficiais. Uma carga GPU pesada por vez.
 
 ## Histórico de handoff anterior
