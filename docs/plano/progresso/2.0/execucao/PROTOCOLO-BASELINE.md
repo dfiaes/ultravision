@@ -13,7 +13,7 @@ Inspecionado em crates/uv-cli/src/cli.rs, eval_set.rs, audit.rs e ablate.rs:
 - eval build tem --force; o código pode remover media e arquivos derivados do destino. Não usar contra origem nem contra cópia congelada.
 - baseline existente guarda set/split, frozen/set_sha256, caminho do DB, modo, perfil, model_ids, proveniência por papel/índice, métricas e resultados por consulta.
 - eval run não fornece sozinho o envelope completo descrito adiante. Commit/dirty, hardware/software, hashes de pesos/configuração, hashes dos outputs, comandos e exit codes exigem um run manifest local complementar. UV2-107 contém um relatório de ablação abrangente, mas isso não significa que eval run já emita o envelope.
-- As linhas de preparação são protocolo PowerShell para uso futuro, não executadas. O comando/harness automático que escreverá o manifest ainda precisa ser criado ou definido pelo coordenador.
+- As linhas de preparação são protocolo PowerShell para uso futuro, não executadas. O helper abaixo registra um manifesto complementar após o run; não executa nem valida a avaliação.
 
 ## Isolamento e sobrescrita
 
@@ -102,6 +102,20 @@ Nome proposto: run-manifest.json, exclusivo no diretório local do run. Não é 
 
 Baseline é fonte da proveniência realmente observada por papel/índice. Hardware, build, commit, hashes de peso/config e comandos vêm do envelope complementar. Se campo não puder ser medido, registrar null e motivo, nunca reutilizar valor de outra execução. Provider não é inferido pela GPU instalada.
 
+### Registro local após um run
+
+O helper `scripts/write-run-manifest.ps1` recebe arquivos existentes e cria `run-manifest.json` no diretório existente do run, com criação exclusiva (não sobrescreve). Não executa eval nem copia mídia. Exemplo de sintaxe para uso futuro, com paths locais escolhidos pelo operador:
+
+~~~powershell
+& 'E:/projetos/ultavision-max/docs/plano/progresso/2.0/execucao/scripts/write-run-manifest.ps1' `
+  -RunDir $runDir -Frozen (Join-Path $setCopy 'frozen.json') `
+  -Baseline $baseline -Context (Join-Path $runDir 'context.json') `
+  -Audit (Join-Path $runDir 'eval-audit.json') -Config $configPath -Binary $binaryPath
+~~~
+
+`Frozen`, `Baseline` e `Context` são obrigatórios; `Audit`, `Config` e `Binary` são opcionais, mas todo path fornecido deve apontar para arquivo existente. O contexto deve ser objeto JSON local preparado pelo operador, com identidade, timestamps do run, commit completo/dirty, comandos e exit codes, hardware/runtime, dataset, configuração, modelos/pesos observados, resultados e limitações conforme a tabela acima. Para cada dado indisponível, usar `null` e registrar o motivo no contexto. Inclua hashes reais dos pesos efetivamente carregados e demais hashes necessários no contexto quando aplicável. O helper registra SHA-256 e bytes dos arquivos fornecidos e armazena seus paths absolutos locais; não interpreta seus conteúdos nem confere a veracidade ou completude do contexto, proveniência, freeze ou isolamento. A data gerada é a do manifesto, não do run. A ausência de audit/config/binário fica como `null` e precisa de motivo no contexto.
+
+O manifesto pode conter paths, hashes e outros dados privados: mantenha-o e o contexto fora do Git, junto ao run local protegido. Compartilhe apenas agregados autorizados. A criação do arquivo não significa que o envelope esteja completo nem satisfaz, por si só, critério de execução, aceite ou gate; revise todos os campos e preserve a parada se o envelope completo não puder ser estabelecido.
 ## Hashes e reprodutibilidade
 
 Na execução futura do plano, registrar set_sha256 do freeze, SHA-256 de baseline/audit, config e binário. Conferir hash real dos pesos referenciados pelo runtime, não só o declarado no manifest. Lista detalhada de arquivos e hashes permanece local e protegida. Comparações só são pareadas se hash do set, config, pesos, split, profile, mode e geração coincidirem. Um split ou artefato diferente é outro run.

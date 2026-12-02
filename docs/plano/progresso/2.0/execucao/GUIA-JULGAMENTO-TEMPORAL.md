@@ -10,6 +10,38 @@ Preservar a transcrição literal em PT-BR: verbos e flexões, gíria, hesitaç�
 
 ## Plano de coleta
 
+### Início rápido: um vídeo
+
+Este é um primeiro exercício para aprender a localizar evidência; não fecha o piloto nem cria rótulo automaticamente.
+
+1. Com o responsável pelo acervo, escolha um vídeo de uma coleção nova e autorizada. Antes de abri-lo, confirme que está fora do split `test`, que não é duplicata/derivado de outra mídia e que seu grupo de origem está identificado. Não use o inventário atual como aprovação: ele não comprova essas condições.
+2. Abra o vídeo no player local que você já usa. Mantenha o arquivo no dispositivo e não o envie ao chat. Anote para si um identificador neutro autorizado para a mídia; não cole caminho, nome privado ou conteúdo sensível.
+3. Escreva uma consulta como você a faria para encontrar algo no vídeo, em PT-BR. Use uma necessidade real e específica que conheça; não a derive de resultado de busca, legenda ou sugestão automática. Não invente uma consulta só para preencher o formulário.
+4. Reproduza e pause quando encontrar evidência que atende à consulta. Volte alguns segundos e avance aos poucos para estimar o menor intervalo contínuo que ainda mostra/contém a evidência e o contexto necessário. Anote o relógio exibido pelo player no início e no fim. Para fala, preserve as palavras ouvidas literalmente; para “enquanto”, confirme que as pistas coexistem.
+5. Se o relógio não for claro ou só puder ser estimado com muita incerteza, marque “revisar” e deixe os tempos em branco. Não transforme dúvida, falta de acesso ou trecho não inspecionado em grau 0. O começo rápido não exige upload nem cópia da mídia.
+
+Exemplo sintético, apenas para explicar a conversão: `01:23.450` significa 1 minuto e 23,450 segundos, isto é, `83,450 ms`. Se a evidência começar em `01:23.450` e terminar em `01:25.000`, anote `start_ms = 83450` e `end_ms = 85000`. O início é inclusivo e o fim exclusivo. Use o relógio desde o início da mídia, não o horário do dia; precisão aparente não substitui confirmação humana.
+
+Para pedir ajuda para converter suas anotações, cole no chat somente texto não sensível e IDs neutros autorizados. Preencha o que souber; deixe em branco o que não foi decidido. O agente pode preparar JSONL depois que IDs e julgamento humano estiverem definidos, mas não deve completar campos de relevância por conta própria:
+
+```text
+Consulta literal (PT-BR):
+ID da consulta já atribuído (se houver):
+ID neutro da mídia já atribuído (sem caminho/nome privado):
+Grau humano decidido (0–3; deixe em branco se não julgado):
+Início no relógio da mídia (hh:mm:ss.mmm ou mm:ss.mmm):
+Fim no relógio da mídia (hh:mm:ss.mmm ou mm:ss.mmm):
+Instante central opcional, se confirmado (mesmo formato):
+O que foi observado, em poucas palavras e sem detalhe sensível:
+Estado: julgado / revisar / não inspecionado
+```
+
+Sem ID, grau humano ou tempo confirmado, a anotação permanece rascunho/revisão e não vira uma linha de `moments.jsonl`. Na conversão, `start_ms` e `end_ms` devem ser inteiros, com `0 <= start_ms < end_ms`; `anchor_ms`, se usado, fica dentro do intervalo. O formulário é para o chat, não para o corpus: não altere o original nem adicione este exemplo ou dados pessoais ao conjunto de avaliação.
+
+### Do primeiro exercício ao piloto completo
+
+O objetivo inicial é praticar com um vídeo local escolhido sob acesso controlado e aprender a formular uma consulta e localizar um trecho. O piloto completo continua sendo de 30–50 clipes, com cobertura de clipes curtos, gravações de 10–60 minutos e amostra acima de 1 hora, incluindo consultas variadas, validação de classes/grupos/splits e revisão humana de divergências e tempos. Um vídeo curto não comprova essa cobertura nem aprova o protocolo. Timestamps podem ser aproximados durante a anotação; quando não forem confirmáveis, devem ir para revisão, sem falsa precisão.
+
 ### Piloto de 30–50 clipes
 
 1. Selecionar 30–50 clipes de forma estratificada: clipes curtos, mídias de 10–60 minutos e uma amostra de stress acima de 1 hora. Variar duração, qualidade e origem sem deixar uma única fonte dominar.
