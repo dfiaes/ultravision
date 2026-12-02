@@ -1,0 +1,113 @@
+# Avaliação com IA: proposta local
+
+**Estado:** proposta de fluxo; não implementado nem aprovado como gate.
+**Escopo:** automação local de preparação e triagem, mantendo julgamentos humanos como referência de aceitação.
+
+## Decisão proposta
+
+Usar IA para gerar candidatos, localizar possíveis evidências e priorizar revisão humana. Nenhuma saída de modelo vira `gold` por geração, consenso entre modelos, confiança declarada ou aprovação automática. O conjunto para gate continua sendo humano, revisado/adjudicado e congelado. Rótulos assistidos por IA ficam em arquivos de rascunho fora de `labels.jsonl` e `moments.jsonl` até que uma pessoa julgue a evidência.
+
+Esta proposta não altera gates nem critérios de aceite. Trocar a exigência de julgamento humano, permitir rótulo automático no gate ou redefinir o que conta como evidência exige ADR explícita, revisão e atualização coordenada do plano/gates. Nada disso está sendo feito aqui.
+
+## O que já existe
+
+- `crates/uv-cli/src/eval_set.rs` define as linhas de `queries.jsonl`, `labels.jsonl` e do sidecar opcional `moments.jsonl`; `eval freeze` produz `frozen.json`. `moments.jsonl` usa `query_id`, `media`, `grade`, `start_ms`, `end_ms`, além de âncora/proveniência opcionais.
+- `eval build` mantém consultas e pré-rótulos em rascunhos (`queries.draft.jsonl`, `labels.draft.jsonl`); a revisão humana pode gravar `labels.jsonl`. `eval audit` e `eval calibrate` oferecem controles contra rótulo de IA no conjunto usado como referência.
+- `GUIA-JULGAMENTO-TEMPORAL.md` propõe coleta humana, graus 0–3, intervalo semiaberto em milissegundos, simultaneidade, casos desconhecidos/revisão, agrupamento e lockbox. O guia diz expressamente que saídas de modelos só ajudam a localizar candidatos.
+- O registro UV2-110 informa um rascunho local de piloto com 9 anotações para 6 arquivos. O rascunho não está lacrado nem aceito para avaliação; há uma coincidência de hash com o manifesto cujo split não foi estabelecido. O registro não apresenta resultado de concordância ou métrica. Esses dados permanecem locais e não são reproduzidos aqui.
+- O mesmo registro aponta que o inventário elegível anterior não comprova exclusão do test nem grupos de origem, e não cobre vídeos longos. Portanto, ele não aprova split, lockbox ou gate.
+
+## Fluxo local proposto
+
+### 1. Separar os conjuntos e registrar identidade
+
+Trabalhar em cópias locais autorizadas. Primeiro, o owner verifica origem, autorização, duplicatas/derivados, grupo e split sem expor caminhos, conteúdo ou hashes individuais no Git. Manter juntos no mesmo grupo os derivados da mesma mídia/evento, falantes quando relevantes, e consultas/paráfrases da mesma evidência.
+
+Congelar a atribuição de grupos a `dev`, `validation` e `lockbox` antes de gerar candidatos. Calcular SHA-256 dos manifests e arquivos de entrada dentro do ambiente local e guardar a lista de hashes somente no registro restrito do corpus/run. Uma mudança de membros, consulta, grupo ou rótulo invalida o freeze e exige novo snapshot versionado; não se reutiliza um freeze antigo nem se move uma linha para outro split depois de ver resultados.
+
+`dev` pode receber assistência de IA e revisão iterativa. `validation` só é consultado para decisões previamente planejadas. O `lockbox` permanece lacrado: nenhum prompt, amostra, pré-rótulo, resumo ou saída de sistema pode ser produzido a partir dele antes de autorização pelo gate existente.
+
+### 2. Criar verdade temporal por construção em fixtures
+
+Antes de usar IA para acelerar anotação real, validar o mecanismo com fixtures artificiais locais, sem mídia ou dados privados. Um gerador determinístico cria pequenos vídeos/áudios sintéticos a partir de uma tabela de eventos conhecida: por exemplo, blocos de cor com início/fim exatos, tons/impulsos sonoros em intervalos definidos e pistas simultâneas ou deliberadamente separadas. Ele emite junto um manifesto de verdade (`fixture_id`, evento esperado, início/fim em ms, condição positiva/negativa) calculado dos parâmetros de geração, não por modelo ou anotador.
+
+Gerar pares adversariais: pista no instante correto versus minuto errado; duas pistas sobrepostas versus distantes; intervalo vazio; borda inclusiva/exclusiva; evento duplicado em outro trecho. A verdade por construção só valida geração, conversão de relógio, seleção/localização de candidato e avaliadores sobre dados artificiais. Não demonstra qualidade de busca em mídia natural, não se mistura ao corpus real e nunca preenche rótulos do gate.
+
+### 3. Gerar candidatos a partir de estrutura conhecida
+
+Para cada consulta humana aprovada em desenvolvimento, produzir localmente uma lista limitada de candidatos `(query_id, media, start_ms, end_ms)` por busca ou por modelo de proposta de intervalo. Registrar ferramenta/modelo/versão/configuração e preservar a saída bruta como artefato local de triagem. A consulta continua literal; sugestões de paráfrase do modelo são candidatos separados e precisam de revisão humana antes de entrar em `queries.jsonl`.
+
+Um gerador pode ainda criar consultas candidatas para as fixtures artificiais a partir do manifesto de eventos. Essas consultas são explicitamente sintéticas e só permanecem no conjunto de fixtures. Em mídia natural, o sistema não inventa consulta, evento, transcrição ou resposta como se fosse observação.
+
+Converter candidatos aceitos para os campos já conhecidos: `queries.jsonl` com `id`, `query`, `lang`, `split`, `negative`, `negative_kind` e `group_id`; pares de julgamento podem ser materializados como objetos compatíveis com `EvalLabel` em `labels.draft.jsonl`; candidatos temporais podem ser registrados em um sidecar de triagem local com as chaves de `EvalMoment`, adicionando metadados operacionais em arquivo separado. `source="ai_prelabel"` identifica pré-rótulo, nunca julgamento humano. Não ampliar o schema de ingestão silenciosamente.
+
+### 4. Fazer uma segunda passagem independente
+
+Submeter cada candidato elegível a uma segunda passagem independente: outro modelo ou uma configuração/prompt isolado, sem revelar a resposta da primeira passagem, seus rótulos, ranking ou confiança. A segunda passagem deve examinar a evidência local e retornar uma decisão estruturada: `accept_candidate`, `reject_candidate` ou `abstain`, grau sugerido 0–3 quando justificável, intervalo sugerido e motivo curto em categoria controlada. Registrar separadamente a identidade/versionamento das duas passagens.
+
+Concordância entre passagens serve apenas para ordenar a fila de revisão. Ela não é adjudicação. Divergência de decisão/grau, incompatibilidade temporal, falta de evidência, evidência fora do intervalo, confiança insuficiente ou falha de leitura tornam o caso `abstain/review`; sem saída forçada e sem grau zero implícito. Em consultas de simultaneidade, só propor grau 2/3 quando a evidência de todas as pistas se sobrepõe. A pessoa revisora inspeciona mídia e consulta independentemente; divergências humanas seguem a adjudicação prevista no guia.
+
+### 5. Amostrar revisão humana de modo estratificado
+
+Definir a amostra antes de inspecionar os resultados: estratificar por classe (foto, ação, OCR, fala, som, simultaneidade, negativa difícil), duração, dificuldade, faixa de grau sugerido, concordância/desacordo entre passagens e abstenção. Incluir aleatoriamente casos concordantes e discordantes, mais uma fração explícita de abstenções e candidatos rejeitados. Guardar seed, regra, contagens e probabilidades de inclusão localmente para que a amostragem seja repetível. Não deixar o sistema selecionar somente exemplos fáceis ou de alta confiança.
+
+Dois anotadores humanos, cegos para os rótulos de IA e entre si, julgam a amostra com a guideline versionada; um terceiro adjudica divergências conforme protocolo. Relatar concordância ordinal de grau (por exemplo, kappa ponderado, com tratamento de não julgados declarado) e concordância temporal (IoU de intervalos ou tolerância de borda previamente definida), sempre com denominadores, exclusões e intervalo de confiança de 95%. Para proporções, usar intervalo binomial apropriado; para estimativas ponderadas pela amostragem, preservar pesos de inclusão e calcular intervalo que respeite estratos/grupos. Não divulgar estimativas nem afirmar desempenho antes de coletar e calcular os dados. A amostra mede qualidade da triagem/assistência; não substitui revisão humana das linhas que serão gold.
+
+### 6. Promover somente julgamento humano
+
+A pessoa autorizada, vendo a consulta e a mídia, confirma ou corrige arquivo, grau e intervalo, ou marca `unjudged/review`. A proveniência do anotador/revisor/adjudicador e versão da guideline fica registrada. Pré-rótulos não revisados permanecem em `labels.draft.jsonl` e no sidecar de triagem; nenhum processo os copia diretamente para `labels.jsonl`/`moments.jsonl` como referência.
+
+Após revisão humana e adjudicação, validar relações entre IDs, limites `0 <= start_ms < end_ms`, âncora dentro do intervalo, grupos disjuntos e conteúdo da proveniência. Fazer snapshot e freeze local em cópia. Antes de qualquer avaliação de gate, rodar os comandos/controles já vigentes — inclusive `eval audit` com falha em rótulos de IA — e obter revisão/assinatura humana requerida. Se `moments.jsonl` não estiver incluído no hash/validação do freeze existente, o snapshot precisa registrar separadamente seu SHA-256 e a lacuna do suporte; não declarar freeze temporal completo por inferência.
+
+## Validação JSONL proposta com `jq`
+
+Os exemplos abaixo são validações de forma sobre JSONL local, não comandos atualmente fornecidos pelo produto. Executar contra cópias sem lockbox e não imprimir linhas com conteúdo privado em logs compartilhados. `jq -s` consome um objeto JSON por linha. Ajustar aos nomes de campos realmente presentes e rejeitar linhas desconhecidas somente depois de confirmar o contrato da versão.
+
+```powershell
+# Estrutura básica de consultas e IDs únicos
+jq -s -e '
+  all(.[]; (.id | type == "string" and length > 0) and
+           (.query | type == "string" and length > 0) and
+           (.split | IN("dev", "validation", "test", "lockbox")) and
+           (.group_id | type == "string")) and
+  ((map(.id) | length) == (map(.id) | unique | length))
+' queries.jsonl
+
+# Labels: chave única por consulta/mídia, grau válido e origem explícita
+jq -s -e '
+  all(.[]; (.query_id | type == "string") and
+           (.media | type == "string") and
+           (.grade | type == "number" and floor == . and . >= 0 and . <= 3) and
+           (.source | type == "string")) and
+  ((map([.query_id, .media] | @json) | length) ==
+   (map([.query_id, .media] | @json) | unique | length))
+' labels.draft.jsonl
+
+# Momentos/candidatos temporais: intervalo válido e âncora opcional interna
+jq -s -e '
+  all(.[]; (.query_id | type == "string") and
+           (.media | type == "string") and
+           (.grade | type == "number" and floor == . and . >= 0 and . <= 3) and
+           (.start_ms | type == "number" and floor == . and . >= 0) and
+           (.end_ms | type == "number" and floor == .) and (.end_ms > .start_ms) and
+           ((.anchor_ms == null) or
+            ((.anchor_ms | type == "number" and floor == .) and .anchor_ms >= .start_ms and .anchor_ms < .end_ms)))
+' moments.draft.jsonl
+```
+
+Os filtros ilustram validações locais; atenção especial a precedência e escopo de variáveis em `jq` antes de torná-los validador oficial. O verificador de produção precisa também conferir referência cruzada a consulta/mídia do manifest, divisão por `group_id`, hashes/snapshot, proveniência e política de `unjudged`. Não escrever arquivos de produção com estes exemplos sem implementar/revisar testes do validador.
+
+## Estado e próximos passos
+
+| Item | Estado constatado | Próxima etapa proposta |
+|---|---|---|
+| Esquemas de consultas, labels, momentos e freeze | Existem na CLI; `moments.jsonl` é sidecar opcional | Confirmar cobertura do hash e da auditoria para freeze temporal |
+| Pré-rótulos e fila de revisão | Existem em build/review; audit/calibrate distinguem rótulo de IA | Manter IA somente em draft e exigir revisão humana |
+| Guia de julgamento temporal e protocolo do baseline | Documentados | Owner humano aprova guideline e fluxo, sem abrir lockbox |
+| Piloto privado | Rascunho local registrado; split/grupos e aceite continuam pendentes | Resolver a colisão de identidade apontada em registro local por IDs restritos; não usar item de split incerto |
+| Fixtures temporais com verdade conhecida | Propostas aqui; não identificadas como implementadas | Criar gerador local e verificar intervalos adversariais sintéticos |
+| Segunda passagem independente e fila de abstinência | Não há fluxo de avaliação independente documentado como implementado | Especificar formato operacional e executar somente em fixtures/dev autorizados |
+| Amostra, concordância e IC humanos | Guia prevê dupla anotação e método prévio; resultados não registrados | Pré-registrar estratos, anotadores e método antes da amostra; publicar apenas agregados autorizados |
+| Mudança do gate para aceitar IA | Não aprovada | Somente após ADR explícita; gate atual permanece humano |
+
+Não houve leitura de mídia privada, execução de inferência, acesso ao lockbox, alteração de JSONL do corpus, produção de medidas ou mudança de gate para escrever esta proposta.
