@@ -187,3 +187,7 @@ Exemplo sintético de uma linha de entrada (dois intervalos semiabertos se cruza
 O resultado para essa linha é `status="overlap"`, interseção `[1200, 1500)` e motivo `intersecao_observada`. Cada linha aceita somente `candidate_id`, `start_ms`, `end_ms`, arrays `left`/`right` com intervalos válidos e os booleanos opcionais `left_complete`/`right_complete`. IDs precisam ser únicos; campos extras, limites inválidos e intervalos duplicados dentro do mesmo lado causam erro. A saída deve ser um caminho inexistente. O script classifica `overlap` se encontrar qualquer interseção não vazia dentro da janela da consulta; classifica `no_overlap` apenas quando ambos os lados declaram cobertura completa e nenhuma interseção foi encontrada; nos demais casos sem interseção, retorna `abstain` por evidência incompleta.
 
 O utilitário só compara intervalos numéricos que já foram fornecidos: não lê mídia, não confirma a origem ou completude semântica das evidências, não valida consulta, split, manifesto, hashes ou proveniência, não estima WER/Recall@k/tIoU e não cria nem aprova rótulos. Portanto, seu uso demonstrativo é limitado a fixtures sintéticas com verdade conhecida; não valida desempenho em mídia natural nem modifica qualquer gate.
+
+## Protocolo relacionado
+
+Para o desenho experimental de comparação de ASR PT-BR (Parakeet atual, Parakeet PT-BR ONNX e LFM3-Audio-2B), métricas e ablações, consulte [PROTOCOLO-ASR-PTBR.md](PROTOCOLO-ASR-PTBR.md). O runner ASR pareado ainda não existe; o documento não declara comparação executável nem modelo vencedor.
