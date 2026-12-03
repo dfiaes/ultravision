@@ -21,7 +21,7 @@ python -B -m unittest discover -s docs/plano/progresso/2.0/execucao/scripts -p t
 
 Dois IDs distintos são apenas uma declaração de identidade: o importador não comprova que os juízes são independentes, não executa inferência nem confere os IDs de mídia ou o split `dev` contra o acervo/manifesto. Use somente cópias autorizadas de desenvolvimento; revisão humana continua obrigatória. O gate permanece humano, sem alteração.
 
-**Falta para inferência local:** integração de um executor/modelo e gerador de candidatos; proveniência verificável das passagens e controles de independência/cegamento; validação do split e da identidade da mídia contra o manifest autorizado; e execução em fixtures/dev autorizados seguida de revisão humana. Nada disso está implementado por este importador.
+**Estado da inferência local:** há um executor textual experimental com Ollama, descrito no adendo abaixo; ele não lê mídia nem gera candidatos. Ainda faltam o gerador de candidatos, proveniência verificável das passagens e controles de independência/cegamento, validação de split e identidade da mídia contra o manifest autorizado, e execução do fluxo em fixtures/dev autorizados seguida de revisão humana. O importador continua apenas consumindo decisões preparadas.
 
 ## O que já existe
 
@@ -121,7 +121,7 @@ Os filtros ilustram validações locais; atenção especial a precedência e esc
 | Guia de julgamento temporal e protocolo do baseline | Documentados | Owner humano aprova guideline e fluxo, sem abrir lockbox |
 | Piloto privado | Rascunho local registrado; split/grupos e aceite continuam pendentes | Resolver a colisão de identidade apontada em registro local por IDs restritos; não usar item de split incerto |
 | Fixtures temporais com verdade conhecida | Propostas aqui; não identificadas como implementadas | Criar gerador local e verificar intervalos adversariais sintéticos |
-| Inferência e segunda passagem independente | Não implementadas; o importador só consome decisões já preparadas e não comprova independência | Integrar executor e controles independentes; executar somente em fixtures/dev autorizados |
+| Inferência e segunda passagem independente | Executor textual experimental implementado para uma passagem; não lê mídia, não gera candidatos e não comprova independência | Completar controles e gerador; exercitar o fluxo somente em fixtures/dev autorizados |
 | Amostra, concordância e IC humanos | Guia prevê dupla anotação e método prévio; resultados não registrados | Pré-registrar estratos, anotadores e método antes da amostra; publicar apenas agregados autorizados |
 | Mudança do gate para aceitar IA | Não aprovada | Somente após ADR explícita; gate atual permanece humano |
 
@@ -190,7 +190,7 @@ O utilitário só compara intervalos numéricos que já foram fornecidos: não l
 
 ## Protocolo relacionado
 
-Para o desenho experimental de comparação de ASR PT-BR (Parakeet atual, Parakeet PT-BR ONNX e LFM3-Audio-2B), métricas e ablações, consulte [PROTOCOLO-ASR-PTBR.md](PROTOCOLO-ASR-PTBR.md). O runner ASR pareado ainda não existe; o documento não declara comparação executável nem modelo vencedor.
+Para o desenho experimental de comparação de ASR PT-BR (Parakeet atual, Parakeet PT-BR ONNX e LFM3-Audio-2B), métricas e ablações, consulte [PROTOCOLO-ASR-PTBR.md](PROTOCOLO-ASR-PTBR.md). O runner ASR pareado existe e foi validado em CPU/CUDA; ainda faltam referências naturais e a etapa real de chunks. Não há comparação de modelos nem vencedor declarado.
 
 ### Registro de smoke Qwen3.5:2b
 
@@ -201,3 +201,7 @@ Nos três casos sintéticos, o caso de sobreposição terminou em `abstain` por 
 Uma repetição isolada do caso de sobreposição via endpoint local `/api/chat`, com `think:false` e o mesmo prompt/schema, respondeu HTTP 200 com JSON de grau 1 em 0,797 s e sem campo `thinking`. Request e response estão em `target/uv2-runs/judge-qwen35-2b-smoke/chat-think-false-utf8-{request,response}.json`. Essa repetição não confirma a causa da abstenção original: o driver esconde o erro, e o endpoint/configuração usados na repetição diferem dos da execução inicial.
 
 Decisão: manter Qwen3.5:2b como candidato local, sem promovê-lo como juiz de simultaneidade. Próximo incremento: testar explicitamente `think` e tratamento/registro de falhas por backend, e usar intervalos estruturados como teste da relação temporal. Não inferir superioridade, resultado de benchmark ou mudança de gate; o tempo registrado é do lote de três casos, não latência por clipe.
+
+## Passagem curta (02/12/2026)
+
+Manter o ASR atual como padrão. Tratar o candidato PT-BR como experimento em CUDA, começando por uma amostra pequena; a próxima evidência deve cobrir recortes realistas e a cadeia de produção. Qwen pode auxiliar a triagem, mas não será juiz temporal; a IA auxilia e a revisão humana residual continua necessária para G0-B. Conforme ledger/impedimentos, `validation` está em 0 e não há lockbox. Para G4, o smoke do pacote Windows pessoal segue pendente; macOS fica para fase posterior. Esta passagem não altera gates nem declara evidência nova.

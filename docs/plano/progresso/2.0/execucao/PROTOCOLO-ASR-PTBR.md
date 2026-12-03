@@ -192,3 +192,18 @@ Em 2026-12-03, controle original e máscara de duração preservada foram proces
 Todos os deltas de WER por clipe entre controle e máscara foram zero. O agregado baseline permaneceu 2,94% nos dois conjuntos e o candidato 0%; o baseline alterou a transcrição literal em fala completa e música, apesar do WER igual, enquanto a transcrição literal do candidato não mudou. Os quatro scores de silêncio registraram zero inserções. É uma amostra de cinco WAVs sintéticos com uma voz SAPI, sem generalização para fala real. A máscara deixa o áudio no mesmo eixo temporal e zera regiões fora da fala detectada; isso difere do fluxo do app, que extrai chunks e pode aplicar padding, merge e concatenação. Portanto, o resultado não mede consequências de bordas, concatenação ou reindexação de chunks no app.
 
 A telemetria em `target/uv2-runs/asr-vad-cuda-paired-20261203/vram.csv` tem 114 amostras e registrou uso de GPU entre 4.293 e 5.088 MiB. Saídas, scores, logs e hashes permanecem em `target/uv2-runs/asr-vad-cuda-paired-20261203/{control,masked}/`, fora do Git. Os reports indicam `cuda` para baseline e `CUDAExecutionProvider` para candidato; a seleção desses providers não prova que todos os nós foram executados na GPU. Esta rodada não fecha gate nem avalia qualidade geral.
+
+### Diagnóstico das janelas de produção
+
+O helper experimental reproduz o padding de 250 ms por borda, o merge com gap de até 1.200 ms e limite de 25 s para a fusão, a conversão para amostras e o descarte de chunks de até 100 ms de `extract_speech_snippets` em `crates/uv-app/src/service/mod.rs`. Um segmento individual pode exceder 25 s. Ele registra janelas e lacunas no eixo original, clamp ao fim do áudio e cobertura dos intervalos de síntese por frase; não executa ASR nem inclui transcrições no relatório.
+
+```powershell
+python -B docs/plano/progresso/2.0/execucao/scripts/asr-check-production-windows.py `
+  target/uv2-runs/asr-ptbr-fixtures-20261202T233624Z-152a1ac9/manifest.json `
+  target/uv2-runs/asr-vad-20261203T015102Z/observations.jsonl `
+  | Set-Content -Encoding utf8 target/uv2-runs/asr-vad-20261203T015102Z/production-windows-report.json
+```
+
+Nas cinco fixtures, houve um chunk em cada uma das quatro com fala e nenhum no silêncio. Os eventos anteriores ao último tiveram cobertura integral; o último evento teve cobertura de 91,68% para fala completa e música, 91,75% no corte após a frase 2 e 90,78% no corte após a frase 3. As lacunas finais foram, respectivamente, 504 ms, 491 ms e 504 ms. Os intervalos de síntese incluem silêncio e não são timestamps de palavras: essas lacunas não provam corte de palavra. Nenhum timestamp ASR foi avaliado. O relatório local está em `target/uv2-runs/asr-vad-20261203T015102Z/production-windows-report.json`; três testes de limites, clamp e cobertura passaram. Esta análise é exploratória e não fecha gate.
+
+A próxima medição é transcrever os WAVs dos chunks e remontar os resultados com os offsets de início, usando a mesma configuração para comparação. Essa medição precisa de referências temporais apropriadas para avaliar corte de palavras.
