@@ -1833,6 +1833,10 @@ impl IngestToolbox {
             );
         }
         let mm_cfg = ModelManagerConfig {
+            asr_model_id: std::env::var("ULTRAVISION_ASR_MODEL")
+                .ok()
+                .filter(|v| v.eq_ignore_ascii_case("legacy"))
+                .map(|_| model_ids::ASR_PARAKEET_V3),
             ep_preference: settings.execution_provider,
             intra_threads: settings.intra_threads.max(1),
             vram_budget_bytes: ((settings.vram_budget_gb.max(1.0) as u64) * 1024 * 1024 * 1024),
@@ -5673,7 +5677,7 @@ impl ServiceActor {
         );
         stamp_stage(
             &mut stages.asr,
-            &model_ids::ASR_PARAKEET_V3.to_string(),
+            &toolbox.asr.model_id().to_string(),
             ort_provider.as_deref(),
             mode,
         );

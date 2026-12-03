@@ -27,7 +27,9 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, info, warn};
-use uv_core::{ModelGuard, ModelManager, ModelRelease, ModelRole, ModelStats, UvError};
+use uv_core::{
+    ModelGuard, ModelId, ModelManager, ModelRelease, ModelRole, ModelStats, UvError, model_ids,
+};
 
 use crate::manifest::{
     ModelManifest, VerifiedModel, model_ids_for_role, primary_model_id_for_role,
@@ -86,6 +88,8 @@ pub struct ModelManagerConfig {
     pub load_policy: ModelLoadPolicy,
     pub models_dir: Option<PathBuf>,
     pub manifest: Option<ModelManifest>,
+    /// Explicit ASR selection; otherwise prefer installed PT-BR weights.
+    pub asr_model_id: Option<ModelId>,
     /// Per-role estimated VRAM footprint in bytes. Overrides the manifest-derived estimate.
     pub role_vram_overrides: HashMap<ModelRole, u64>,
 }
@@ -111,12 +115,31 @@ impl Default for ModelManagerConfig {
             load_policy: ModelLoadPolicy::DeterministicFallback,
             models_dir: None,
             manifest: None,
+            asr_model_id: None,
             role_vram_overrides: HashMap::new(),
         }
     }
 }
 
 impl ModelManagerConfig {
+    /// Selects the installed ASR model, preserving the legacy model when PT-BR is absent.
+    pub fn selected_asr_model_id(&self) -> ModelId {
+        if let Some(id) = self.asr_model_id {
+            return id;
+        }
+        if let (Some(manifest), Some(dir)) = (&self.manifest, &self.models_dir)
+            && let Some(model) = manifest.find(model_ids::ASR_PARAKEET_PTBR.as_str())
+            && !model.files.is_empty()
+            && model
+                .files
+                .iter()
+                .all(|file| dir.join(&file.path).is_file())
+        {
+            return model_ids::ASR_PARAKEET_PTBR;
+        }
+        model_ids::ASR_PARAKEET_V3
+    }
+
     /// Estimated VRAM footprint of `role` in bytes, or `None` when the size is unknown.
     ///
     /// Resolution order:
@@ -151,7 +174,14 @@ impl ModelManagerConfig {
     /// Sums the declared ONNX weight bytes of every manifest model mapped to `role`.
     fn manifest_estimated_vram_bytes(&self, role: ModelRole) -> Option<u64> {
         let manifest = self.manifest.as_ref()?;
-        let models = manifest.find_by_role(role);
+        let models = if role == ModelRole::Asr {
+            manifest
+                .find(self.selected_asr_model_id().as_str())
+                .into_iter()
+                .collect()
+        } else {
+            manifest.find_by_role(role)
+        };
         if models.is_empty() {
             return None;
         }
@@ -449,7 +479,8 @@ impl std::fmt::Debug for OrtModelManager {
 }
 
 impl OrtModelManager {
-    pub fn new(config: ModelManagerConfig) -> Self {
+    pub fn new(mut config: ModelManagerConfig) -> Self {
+        config.asr_model_id = Some(config.selected_asr_model_id());
         let max_concurrent = config.max_concurrent_heavy_jobs.max(1);
         Self {
             config,
@@ -607,8 +638,12 @@ impl OrtModelManager {
         for (role, slot) in &state.slots {
             if slot.sessions.is_empty() {
                 out.push(ModelRuntimeInfo {
-                    model_id: primary_model_id_for_role(*role)
-                        .map_or_else(|| "unknown".to_owned(), |id| id.0.to_owned()),
+                    model_id: (if *role == ModelRole::Asr {
+                        Some(self.config.selected_asr_model_id())
+                    } else {
+                        primary_model_id_for_role(*role)
+                    })
+                    .map_or_else(|| "unknown".to_owned(), |id| id.0.to_owned()),
                     role: *role,
                     provider: slot.backend,
                     dtype: slot
@@ -1043,7 +1078,12 @@ impl OrtModelManager {
             };
         };
 
-        let ids = model_ids_for_role(role);
+        let selected_asr = [self.config.selected_asr_model_id()];
+        let ids = if role == ModelRole::Asr {
+            &selected_asr[..]
+        } else {
+            model_ids_for_role(role)
+        };
         let preferred_dtypes: &[&str] = if self.prefers_fp16() { &["fp16"] } else { &[] };
         let mut verified = Vec::new();
         for &id in ids {

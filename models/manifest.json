@@ -157,6 +157,49 @@
       ]
     },
     {
+      "id": "asr.parakeet-tdt-ptbr-30s@1.0@int8",
+      "role": "asr",
+      "name": "Parakeet TDT PT-BR 30s (INT8, revision 467eab0)",
+      "version": "1.0.0",
+      "dtype": "int8",
+      "license": "CC-BY-4.0",
+      "languages": [
+        "pt"
+      ],
+      "files": [
+        {
+          "path": "asr-ptbr/nemo128.onnx",
+          "bytes": 139764,
+          "sha256": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
+          "url": "https://huggingface.co/alefiury/parakeet-tdt-v3-ptBR-30s-onnx/resolve/467eab0884532adfb9d532c074efa1230962ce34/nemo128.onnx"
+        },
+        {
+          "path": "asr-ptbr/encoder-model.int8.onnx",
+          "bytes": 654315598,
+          "sha256": "2c5ebaa2c0a67ef05cc20e794a0d61006d4733054d1f469b42c2a9aad0e40710",
+          "url": "https://huggingface.co/alefiury/parakeet-tdt-v3-ptBR-30s-onnx/resolve/467eab0884532adfb9d532c074efa1230962ce34/encoder-model.int8.onnx"
+        },
+        {
+          "path": "asr-ptbr/decoder_joint-model.int8.onnx",
+          "bytes": 18309430,
+          "sha256": "c6ff05fd0e7babc0fce036421d3cc7f979cb2e64e3a7afcab95b29b39bc03c5d",
+          "url": "https://huggingface.co/alefiury/parakeet-tdt-v3-ptBR-30s-onnx/resolve/467eab0884532adfb9d532c074efa1230962ce34/decoder_joint-model.int8.onnx"
+        },
+        {
+          "path": "asr-ptbr/vocab.txt",
+          "bytes": 93939,
+          "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+          "url": "https://huggingface.co/alefiury/parakeet-tdt-v3-ptBR-30s-onnx/resolve/467eab0884532adfb9d532c074efa1230962ce34/vocab.txt"
+        },
+        {
+          "path": "asr-ptbr/config.json",
+          "bytes": 91,
+          "sha256": "6a2577a06b9de8dc201d08722d2fe8b27c5ba13cd5386ed3cf1edaa8807e7102",
+          "url": "https://huggingface.co/alefiury/parakeet-tdt-v3-ptBR-30s-onnx/resolve/467eab0884532adfb9d532c074efa1230962ce34/config.json"
+        }
+      ]
+    },
+    {
       "id": "ocr.ppocrv6.small@6.0@fp32",
       "role": "ocr",
       "name": "PP-OCRv3/Latin small",

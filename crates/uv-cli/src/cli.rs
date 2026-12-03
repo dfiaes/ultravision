@@ -89,6 +89,9 @@ pub enum AsrCommand {
 
 #[derive(Debug, Args)]
 pub struct AsrTranscribeArgs {
+    /// Modelo ASR: baseline legado ou candidato PT-BR.
+    #[arg(long, value_enum, default_value_t = AsrModel::Legacy)]
+    pub model: AsrModel,
     /// ONNX execution provider preference. `cpu` forces CPU-only inference.
     #[arg(long, value_enum, default_value_t = AsrProvider::Auto)]
     pub provider: AsrProvider,
@@ -102,6 +105,13 @@ pub struct AsrVadArgs {
     /// Directory containing `manifest.json` and the pinned model files.
     #[arg(long, value_name = "DIR")]
     pub models_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum AsrModel {
+    #[default]
+    Legacy,
+    Ptbr,
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]

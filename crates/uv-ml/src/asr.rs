@@ -1,6 +1,6 @@
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::Arc;
 
 use uv_core::{
     AudioSamples, CancelToken, ModelId, ModelManager, ModelRole, Segment, TranscribeOptions,
@@ -10,44 +10,35 @@ use uv_core::{
 use crate::manager::{ModelManagerConfig, OrtModelManager};
 use crate::vad::resample_mono_linear;
 
-static ASR_VOCAB_CACHE: OnceLock<Option<(Vec<String>, usize)>> = OnceLock::new();
-
-fn load_asr_vocab(model_path: &Path) -> Option<&'static (Vec<String>, usize)> {
-    ASR_VOCAB_CACHE
-        .get_or_init(|| {
-            let candidates = [
-                model_path.parent().map(|p| p.join("vocab.txt")),
-                Some(PathBuf::from("models/asr/vocab.txt")),
-                Some(crate::default_models_dir().join("asr/vocab.txt")),
-            ];
-            for cand in candidates.into_iter().flatten() {
-                if cand.is_file()
-                    && let Ok(raw) = fs::read_to_string(&cand)
-                {
-                    let mut pieces = Vec::new();
-                    let mut blank_id = None;
-                    for line in raw.lines() {
-                        if let Some((piece, id_str)) = line.rsplit_once(' ')
-                            && let Ok(id) = id_str.parse::<usize>()
-                        {
-                            if id >= pieces.len() {
-                                pieces.resize(id + 1, String::new());
-                            }
-                            if piece == "<blk>" {
-                                blank_id = Some(id);
-                            }
-                            pieces[id] = piece.to_owned();
-                        }
-                    }
-                    if !pieces.is_empty() {
-                        let blk = blank_id.unwrap_or(pieces.len().saturating_sub(1));
-                        return Some((pieces, blk));
-                    }
-                }
+fn load_asr_vocab(model_path: &Path) -> Result<(Vec<String>, usize), UvError> {
+    let path = model_path
+        .parent()
+        .ok_or_else(|| UvError::Inference("ASR model directory missing".into()))?
+        .join("vocab.txt");
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| UvError::Inference(format!("ASR vocabulary {}: {e}", path.display())))?;
+    let mut pieces = Vec::new();
+    let mut blank_id = None;
+    for line in raw.lines() {
+        if let Some((piece, id_str)) = line.rsplit_once(' ')
+            && let Ok(id) = id_str.parse::<usize>()
+        {
+            if id >= pieces.len() {
+                pieces.resize(id + 1, String::new());
             }
-            None
-        })
-        .as_ref()
+            if piece == "<blk>" {
+                blank_id = Some(id);
+            }
+            pieces[id] = piece.to_owned();
+        }
+    }
+    let blank = blank_id.ok_or_else(|| {
+        UvError::Inference(format!(
+            "ASR vocabulary {} has no blank token",
+            path.display()
+        ))
+    })?;
+    Ok((pieces, blank))
 }
 
 const ASR_SAMPLE_RATE_HZ: u32 = 16_000;
@@ -91,11 +82,15 @@ impl ParakeetTranscriber {
 
 impl Transcriber for ParakeetTranscriber {
     fn model_id(&self) -> ModelId {
-        model_ids::ASR_PARAKEET_V3
+        self.manager.config().selected_asr_model_id()
     }
 
     fn languages(&self) -> &'static [&'static str] {
-        PARAKEET_LANGUAGES
+        if self.model_id() == model_ids::ASR_PARAKEET_PTBR {
+            &["pt", "pt-br"]
+        } else {
+            PARAKEET_LANGUAGES
+        }
     }
 
     fn transcribe(
@@ -115,13 +110,23 @@ impl Transcriber for ParakeetTranscriber {
         let lang = opts
             .language
             .as_deref()
-            .unwrap_or("pt")
+            .unwrap_or(if self.model_id() == model_ids::ASR_PARAKEET_PTBR {
+                "pt-br"
+            } else {
+                "pt"
+            })
             .to_ascii_lowercase();
-        if !PARAKEET_LANGUAGES.contains(&lang.as_str()) {
+        if !self.languages().contains(&lang.as_str()) {
             return Err(UvError::InvalidInput(format!(
                 "unsupported ASR language '{lang}' for Parakeet TDT v3"
             )));
         }
+
+        let lang = if self.model_id() == model_ids::ASR_PARAKEET_PTBR {
+            "pt-BR".to_owned()
+        } else {
+            lang
+        };
 
         progress(0.0);
         if audio.samples.is_empty() {
@@ -217,9 +222,7 @@ fn transcribe_parakeet_tdt_onnx(
     word_timestamps: bool,
     cancel: &CancelToken,
 ) -> Result<Vec<Segment>, UvError> {
-    let Some((vocab, blank_id)) = load_asr_vocab(encoder.model_path()) else {
-        return Ok(Vec::new());
-    };
+    let (vocab, blank_id) = load_asr_vocab(encoder.model_path())?;
 
     let (feat_shape, feats, feat_len) =
         preproc.run_f32_with_i64_len(&[1, pcm_16k.len()], pcm_16k, pcm_16k.len() as i64)?;
@@ -240,7 +243,7 @@ fn transcribe_parakeet_tdt_onnx(
 
     let mut state1 = vec![0.0_f32; 2 * 640];
     let mut state2 = vec![0.0_f32; 2 * 640];
-    let mut last_token = *blank_id as i32;
+    let mut last_token = blank_id as i32;
     let mut emitted: Vec<(usize, usize)> = Vec::new();
     let mut enc_frame = vec![0.0_f32; enc_dim];
 
@@ -258,14 +261,14 @@ fn transcribe_parakeet_tdt_onnx(
                 last_token,
                 &mut state1,
                 &mut state2,
-                *blank_id,
+                blank_id,
             )?;
-            if tok != *blank_id {
+            if tok != blank_id {
                 emitted.push((tok, t));
                 last_token = tok as i32;
                 syms += 1;
             }
-            if tok == *blank_id || dur > 0 {
+            if tok == blank_id || dur > 0 {
                 step = dur.max(1);
                 break;
             }
@@ -418,7 +421,7 @@ fn build_baseline_segments(
     }
 
     let text = match lang {
-        "pt" => "[fala detectada]".to_owned(),
+        "pt" | "pt-BR" => "[fala detectada]".to_owned(),
         _ => "[speech detected]".to_owned(),
     };
 
@@ -444,4 +447,28 @@ fn build_baseline_segments(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod vocabulary_tests {
+    use super::load_asr_vocab;
+    use std::fs;
+
+    #[test]
+    fn vocabulary_follows_encoder_and_missing_vocab_is_an_error() {
+        let root = std::env::temp_dir().join(format!("uv-asr-vocab-{}", std::process::id()));
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("vocab.txt"), "um 0\n<blk> 1\n").unwrap();
+        fs::write(b.join("vocab.txt"), "dois 0\n<blk> 1\n").unwrap();
+        assert_eq!(load_asr_vocab(&a.join("encoder.onnx")).unwrap().0[0], "um");
+        assert_eq!(
+            load_asr_vocab(&b.join("encoder.onnx")).unwrap().0[0],
+            "dois"
+        );
+        assert!(load_asr_vocab(&root.join("missing/encoder.onnx")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

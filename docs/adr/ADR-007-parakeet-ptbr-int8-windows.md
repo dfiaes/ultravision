@@ -19,3 +19,11 @@ O proprietário decidiu antecipar a adoção do Parakeet PT-BR INT8 para acelera
 ## Consequências e verificação
 
 A implementação deve manter rastreabilidade de modelo e provider, permitir rollback e registrar falhas reais. Executar os testes e avaliações aplicáveis de UV2-120/121 e o fluxo de build/verificação/smoke Windows de UV2-143 após a integração; registrar comandos, resultados e limites nas evidências correspondentes. Enquanto essas verificações e os gates exigidos não forem aceitos, o release permanece pendente.
+
+## Operação e rollback
+
+O aplicativo usa PT-BR como padrão quando os novos pesos estão disponíveis; o pacote deve incluir os arquivos novos. Para compatibilidade, se os pesos PT-BR estiverem ausentes, usa-se o modelo legado. Um checksum inválido deve produzir falha, sem recorrer ao legado por esse motivo. Para selecionar explicitamente o modelo anterior no aplicativo, definir `ULTRAVISION_ASR_MODEL=legacy` no ambiente do processo antes de iniciá-lo.
+
+Para um smoke da CLI com o candidato e CUDA, enviar a solicitação JSON por stdin a `uv-cli asr transcribe --model ptbr --provider cuda --models-dir models`. O comando e o pacote novo ainda precisam ser verificados no ambiente alvo; esta ADR não declara o smoke aprovado.
+
+As transcrições existentes não mudam automaticamente com a troca. Para obter novas transcrições, selecionar poucos arquivos no aplicativo e usar o botão **Reprocessar IA**.

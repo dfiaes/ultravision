@@ -19,7 +19,7 @@ use uv_ml::{
     ParakeetTranscriber, SileroVadDetector,
 };
 
-use crate::cli::{AsrProvider, AsrTranscribeArgs, AsrVadArgs};
+use crate::cli::{AsrModel, AsrProvider, AsrTranscribeArgs, AsrVadArgs};
 
 const SAMPLE_RATE_HZ: u32 = 16_000;
 
@@ -53,6 +53,10 @@ pub fn run_asr_transcribe(
     };
     let config = ModelManagerConfig {
         load_policy: ModelLoadPolicy::StrictManifest,
+        asr_model_id: Some(match args.model {
+            AsrModel::Legacy => uv_core::model_ids::ASR_PARAKEET_V3,
+            AsrModel::Ptbr => uv_core::model_ids::ASR_PARAKEET_PTBR,
+        }),
         ep_preference,
         ..ModelManagerConfig::default()
     };

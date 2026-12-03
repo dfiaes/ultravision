@@ -94,6 +94,7 @@ pub mod model_ids {
     pub const EMBED_GEMMA2_VISION: ModelId = ModelId::new("embed.embeddinggemma2.vision@1.0@fp16");
     pub const EMBED_GEMMA2_AUDIO: ModelId = ModelId::new("embed.embeddinggemma2.audio@1.0@fp16");
     pub const VAD_SILERO_V5: ModelId = ModelId::new("vad.silero@5.0@fp32");
+    pub const ASR_PARAKEET_PTBR: ModelId = ModelId::new("asr.parakeet-tdt-ptbr-30s@1.0@int8");
     pub const ASR_PARAKEET_V3: ModelId = ModelId::new("asr.parakeet-tdt-0.6b-v3@1.0@int8");
     pub const OCR_PPOCRV6_SMALL: ModelId = ModelId::new("ocr.ppocrv6.small@6.0@fp32");
     pub const FACE_SCRFD_2_5G: ModelId = ModelId::new("face.scrfd@1.0@fp16");
