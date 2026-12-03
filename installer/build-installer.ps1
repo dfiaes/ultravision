@@ -5,7 +5,7 @@
 .DESCRIPTION
     Executa cargo xtask ci-local por padrao, compila uv-app/uv-cli em release e
     produz as variantes Offline/DirectML, CUDA e Online. O padrao -Variant All
-    gera as tres. Cada artefato recebe bytes e SHA-256 em dist\build-manifest.json.
+    gera as tres. Cada artefato recebe bytes e SHA-256 em build-manifest.json no diretorio de saida.
 
     A versao padrao vem de workspace.package.version (2.0.0). Use -Version
     apenas para rotular um build diferente; o script nao altera Cargo.toml.
@@ -15,6 +15,9 @@
 
 .PARAMETER Version
     Versao do instalador. Se omitida, usa workspace.package.version.
+
+.PARAMETER DistDir
+    Diretorio de saida dos instaladores e manifesto. Padrao: dist na raiz do repositorio.
 
 .PARAMETER Variant
     All (padrao), DirectML, Cuda ou Online. OnlineOnly e Mode continuam como
@@ -34,6 +37,7 @@ param(
     [string]$Variant = "All",
     [switch]$OnlineOnly,
     [switch]$LatestHfWeights,
+    [string]$DistDir = "dist",
     [switch]$SkipTests,
     [switch]$SkipBuild
 )
@@ -248,7 +252,9 @@ try {
     }
 
     $issPath = Join-Path $PSScriptRoot "ultravision.iss"
-    $distDir = Join-Path $RepoRoot "dist"
+    if ([string]::IsNullOrWhiteSpace($DistDir)) { throw "DistDir nao pode ser vazio." }
+    if (-not [System.IO.Path]::IsPathRooted($DistDir)) { $DistDir = Join-Path $RepoRoot $DistDir }
+    $DistDir = [System.IO.Path]::GetFullPath($DistDir)
     if (-not (Test-Path -LiteralPath $distDir -PathType Container)) {
         New-Item -ItemType Directory -Path $distDir | Out-Null
     }
@@ -277,6 +283,7 @@ try {
 
         Write-Host "[5/5] Compiling installer ($($target.Name): BundleModels=$bundleFlag, BundleCuda=$cudaFlag, UseLatestHf=$latestFlag)..." -ForegroundColor Yellow
         Invoke-NativeCommand -FilePath $isccPath -Arguments @(
+            "/O$DistDir",
             "/DMyAppVersion=$Version",
             "/DBundleModels=$bundleFlag",
             "/DBundleCuda=$cudaFlag",
@@ -326,7 +333,7 @@ try {
     }
 
     Write-Host "Manifest written: $manifestPath" -ForegroundColor Green
-    Write-Host "Validate hashes and budgets with: powershell -File installer\verify-artifacts.ps1 -DistDir dist" -ForegroundColor Cyan
+    Write-Host "Validate hashes and budgets with: powershell -File installer\verify-artifacts.ps1 -DistDir `"$DistDir`"" -ForegroundColor Cyan
 }
 finally {
     Pop-Location
