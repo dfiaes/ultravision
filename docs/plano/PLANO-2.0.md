@@ -1030,6 +1030,8 @@ xcrun stapler validate UltraVision.dmg
 
 > Adendo à fonte de verdade; não reabre gates/histórico. UV2-104 mantém migrations 0009/0010.
 
+**Decisão do proprietário (ADR-007):** o padrão pretendido de ASR da V2 pessoal Windows é Parakeet PT-BR INT8, preservando os pesos anteriores para rollback. A implementação pode anteceder o fechamento comparativo formal; paridade, qualidade e verificação dos pacotes seguem pendentes, assim como todos os critérios e dependências dos gates existentes. Ver [ADR-007](../adr/ADR-007-parakeet-ptbr-int8-windows.md).
+
 | ID | Tarefa | Entrega | Aceite | Evidência |
 |---|---|---|---|---|
 | UV2-109 | Fila e protocolo documental (sem dependência anterior) | Documentação completa da fila, templates, registro e protocolos | Cartões por ID e dependências, sem evidência/gate fictício | evidence/UV2-109.md |
