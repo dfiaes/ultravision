@@ -118,3 +118,37 @@ Em 2026-12-02, o runner executou em sequência o baseline Parakeet int8 e o cand
 O baseline usou o binário `target/debug/uv-cli.exe` construído após a validação de identidade/role do manifesto e a correção de Clippy; provider observado `cpu`. O candidato usou `CPUExecutionProvider`, `onnx-asr` 0.12.0 e `onnxruntime` 1.32.0 em ambiente local, sem VAD; os cinco arquivos de modelo foram verificados contra tamanho e SHA-256 da revisão fixa `467eab0884532adfb9d532c074efa1230962ce34`, com registro local em `target/uv2-runs/asr-parakeet-ptbr-cpu-467eab0/model-manifest.txt` e dependências em `pip-freeze.txt` no mesmo diretório. Latências de silêncio/fala foram 4,500/4,859 s para baseline e 3,594/2,781 s para candidato; incluem inicialização, carregamento e hash de cada processo, não representam inferência warm nem benchmark de throughput.
 
 Manifesto, configuração, WAVs e resultados estão em `target/uv2-runs/asr-paired-synthetic-dd48c552efc84ee39f39f2e94493d432/`: `manifest.jsonl` (SHA-256 `e3b19ca18b91d9023142ec5ec13421fb6b0e82abbde95d6468060f857b7b2154`), `config.json`, `result/report.json`, `result/baseline-cpu.pairs.jsonl`, `result/candidate-cpu.pairs.jsonl`, `baseline-scores.json` e `candidate-scores.json`. Os hashes individuais dos áudios permanecem no relatório local, não nesta documentação. A normalização de WER é a especificada pelo scorer acima. Este smoke não fecha gate.
+
+### Matriz sintética de cortes, música e silêncio
+
+Esta matriz exploratória compara cada condição com um controle limpo da mesma origem, usando uma execução do scorer por backend. O arquivo de pares, preparado em UTF-8, identifica os clipes já presentes no relatório de score:
+
+```json
+{"pairs":[{"clip_id":"fala_corte","control_id":"fala_limpa","condition":"corte"},{"clip_id":"fala_musica","control_id":"fala_limpa","condition":"musica"}],"silence_ids":["silencio"]}
+```
+
+```powershell
+python -B docs/plano/progresso/2.0/execucao/scripts/compare-asr-conditions.py $scoresJson $comparacoesJson $comparacaoJson
+```
+
+O comparador valida IDs e contagens, exige denominadores de referência iguais e positivos em cada par e referência vazia para o silêncio. Produz WER por par e condição, diferença assinada de WER e deleções (condição menos controle) e inserções no silêncio, sem textos. A diferença de deleções depende do alinhamento de Levenshtein e não identifica diretamente as palavras perdidas. Referências com o mesmo número de palavras não são necessariamente iguais: a preparação deve verificar a identidade textual antes da pontuação. Em cortes que usam a referência integral de origem, o WER inclui fala removida intencionalmente do áudio; quando o gerador oferecer referências da fala fisicamente retida, pontuá-las separadamente para distinguir esse efeito. Não interpretar silêncio como WER: o denominador é zero.
+
+No Windows com GPU de 6 GB, executar um modelo por vez e registrar memória e falhas observadas. Selecionar `CUDAExecutionProvider` no ONNX Runtime não significa que todos os nós rodem na GPU: o runtime ainda pode atribuir alguns nós à CPU. Registrar o provider e as atribuições efetivamente observados; não tratar essa execução como inteiramente na GPU sem verificação.
+
+### Execução exploratória CUDA com fixtures sintéticas
+
+Em 2026-12-02, baseline Parakeet TDT v3 int8 (`provider=cuda`) e candidato Parakeet PT-BR ONNX int8 (`CUDAExecutionProvider`) processaram sequencialmente cinco fixtures locais de Maria SAPI: fala completa, a mesma fala com música senoidal sintética, silêncio digital e cortes após as frases 2 e 3. Cobertura foi 5/5 para ambos e `paired_complete=true`. Cada condição tem apenas um clipe e a fala foi gerada por uma voz SAPI; os resultados são descritivos e não representam áudio real ou uso em produção.
+
+| Clipe/condição | Baseline: WER original | Candidato: WER original | Baseline: WER retida | Candidato: WER retida | Latência baseline/candidato (s) |
+|---|---:|---:|---:|---:|---:|
+| `speech_full` | 4,76% (1 substituição, 1 inserção / 42 palavras) | 0% | 4,76% | 0% | 8,468 / 6,875 |
+| `speech_music` | 4,76% (1 substituição, 1 inserção / 42) | 0% | 4,76% | 0% | 8,204 / 6,922 |
+| `silence` | WER nulo; 0 inserções | WER nulo; 0 inserções | WER nulo; 0 inserções | WER nulo; 0 inserções | 5,953 / 5,469 |
+| corte após frase 2 | 52,38% (22 deleções / 42) | 52,38% (22 deleções / 42) | 0% (0/20 palavras retidas) | 0% (0/20) | 6,172 / 5,281 |
+| corte após frase 3 | 23,81% (10 deleções / 42) | 23,81% (10 deleções / 42) | 0% (0/32 palavras retidas) | 0% (0/32) | 7,515 / 5,891 |
+
+As referências originais dos cortes mantêm o texto completo de 42 palavras da origem; por isso as 22 e 10 deleções são as frases realmente removidas pelo corte. A pontuação contra referências limitadas à fala retida é zero erro para ambos nos dois cortes. Música não alterou WER nem deleções frente à fala limpa nesta única amostra. Nos scores originais, o agregado baseline foi 36 erros/168 palavras (21,43%) e o candidato 32/168 (19,05%); contra referências retidas, foram 4/136 (2,94%) e 0/136, respectivamente. Esses agregados são dominados pelos cortes repetidos na referência integral e não devem ser lidos como estimativa de qualidade geral.
+
+O CSV local contém 67 amostras: memória usada da GPU entre 4.165 e 4.960 MiB e memória livre entre 1.035 e 1.830 MiB. Os logs registram nós `Memcpy` e nós não atribuídos ao provider preferido; no candidato constam 742 e 21 nós `Memcpy` nos grafos ONNX. Assim, `CUDAExecutionProvider`/`cuda` identifica o provider solicitado/observado pelo adapter, mas não prova execução integral de todos os nós na GPU. Esta rodada não aplicou nem variou VAD e não mede a cadeia de produção com Silero, padding, merge de regiões ou chunking do app; ela transcreveu os WAVs de fixture conforme fornecidos. Latências incluem processo, inicialização e hashes, e não isolam inferência warm.
+
+Artefatos e transcrições permanecem locais, fora do Git, em `target/uv2-runs/asr-cuda-smoke-20261202/` (runner `matrix-result/report.json`, scores `*.original.scores.json` e `*.retained.scores.json`, comparações `*.conditions.json`, telemetria `matrix-vram.csv`). Atenção à proveniência do manifesto: o arquivo persistido `matrix-manifest.jsonl` aponta para a geração `asr-ptbr-fixtures-20261202T233245Z-7bf1d578`, cujos hashes não coincidem com os hashes congelados no relatório do runner. Os cinco hashes do relatório coincidem com a geração corrigida `target/uv2-runs/asr-ptbr-fixtures-20261202T233624Z-152a1ac9`; para reproduzir a comparação use o `manifest.jsonl` e o `pairs.json` dessa geração. O comparador produziu `baseline-cuda.conditions.json` e `candidate-cuda.conditions.json` a partir dos scores originais e pares de condições dessa fonte. Não trate o manifesto antigo persistido como entrada efetiva da execução.
