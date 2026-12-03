@@ -1,5 +1,7 @@
 # Execução coordenada UV2-109–147
 
+Continuidade e prompt para o próximo agente: [HANDOFF-TERRA.md](HANDOFF-TERRA.md).
+
 ## Escopo
 Release inicial pessoal/local Windows x64, CUDA, RTX 3060 Laptop 6 GiB. Aceite: 50k biblioteca mista foto/áudio/vídeo, 100k escala, 500k stress; clipes curtos, 10–60 min e stress >1h. Encontrar momento correto em fala, OCR, ações visuais e sons comuns não verbais. “Enquanto” requer evidência sobreposta; pista única é parcial. Preservar a transcrição literal em PT-BR, incluindo verbos, gíria e palavrões. Datasets/pesos privados; sem assinatura/distribuição pública. TXT/MD/PDF textual primeiro, depois scans/layout; arbitrários começam por metadados. macOS Apple Silicon Pro é futuro e não bloqueia release, conforme ADR-006.
 

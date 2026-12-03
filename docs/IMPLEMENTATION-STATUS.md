@@ -1,6 +1,6 @@
 # UltraVision — Estado da implementação
 
-> Branch `ultravision-opencode` · atualizado em 2026-11-25
+> Branch `ultravision-opencode` · atualizado em 2026-12-03
 > Fonte de verdade do escopo 1.x: [`plano/PLANO.md`](plano/PLANO.md); da 2.0: [`plano/PLANO-2.0.md`](plano/PLANO-2.0.md).
 > Progresso operacional: [`plano/progresso/`](plano/progresso/).
 > **Escopo V2:** Windows pessoal, sem distribuição/assinatura; macOS fora de escopo ([ADR-006](adr/ADR-006-personal-windows-v2-scope.md)).
@@ -21,6 +21,8 @@ O gate local `cargo xtask ci` (arquitetura + fmt + clippy + testes do workspace)
 O CI remoto segue adiado para F6.11 (sem remote/`gh`); há `cargo xtask ci-local` + hook de pré-push.
 
 ## UltraVision 2.0 — medição em andamento
+
+- **Continuidade 2026-12-03:** ADR-007 definiu Parakeet PT-BR INT8 no Windows; há candidato CUDA isolado com hashes verificados e dry-run, sem instalação. Smoke nativo PT-BR CUDA e legado CPU não substitui avaliação real ou CI no commit atual. G0/G4 seguem em andamento; consulte [handoff](plano/progresso/2.0/execucao/HANDOFF-TERRA.md), [registro](plano/progresso/2.0/execucao/registros/Windows-CUDA-Parakeet-PTBR.md) e [ledger](plano/progresso/2.0/GATES.md).
 
 - **UV2-104 — FEITO:** schema 10 com gerações (`0009`) e tombstones append-only (`0010`), delta replay no publish, busca isolada por geração e `index reindex --vectors-only` retomável. Reindex real em 50 fotos publicou a geração 2 com 150 embeddings, 0 falhas e 14 tabelas não vetoriais inalteradas; a geração anterior continua ativa até o swap. Evidência: [`plano/progresso/2.0/evidence/UV2-104.md`](plano/progresso/2.0/evidence/UV2-104.md).
 - **UV2-30 — FEITO:** benchmark sintético controlado mediu 50k/100k/500k (warm p95 24,76/65,72/293,48 ms; RAM/vetor e VRAM declarados). O caminho exato falha o orçamento de G2 em 100k e a escrita concorrente expõe a recarga da matriz. Evidência: [`plano/progresso/2.0/evidence/UV2-30.md`](plano/progresso/2.0/evidence/UV2-30.md).
