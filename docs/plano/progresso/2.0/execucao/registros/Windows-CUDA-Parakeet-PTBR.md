@@ -1,6 +1,7 @@
 # Candidato Windows CUDA — Parakeet PT-BR
 
 - Data: 2026-12-03; commit `dbf2d5f259b6ba8fb1fec41b6919a72b7f169e30`.
+- Durante a preparação, `setup --bundle-cuda` acrescentou automaticamente hashes BLAKE3 aos cinco novos arquivos no manifesto rastreado; os SHA-256 e modelos não foram alterados.
 - Escopo: candidato pessoal Windows x64, variante Offline-CUDA, com pesos PT-BR e legados incluídos. Testes foram omitidos no build com `-SkipTests`.
 - Diretório isolado: `E:\projetos\ultavision-max\target\uv2-runs\v2-ptbr-cuda-dbf2d5f`.
 - Instalador: `UltraVision-Setup-CUDA.exe`, 3.333.682.327 bytes, SHA-256 `a012f412a5056804d121fc3a1c734ddbf5b55fd81b94107570756fe1ab450bde`.
