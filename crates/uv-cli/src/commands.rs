@@ -35,7 +35,7 @@ use uv_ml::{
 use uv_search::{QueryCacheStats, SearchOrchestrator, SearchRuntime, SearchRuntimeOptions};
 
 use crate::ablate::{render_ablation_table, run_eval_ablate};
-use crate::asr::run_asr_transcribe;
+use crate::asr::{run_asr_transcribe, run_asr_vad};
 use crate::audit::{render_eval_audit_table, run_eval_audit};
 use crate::bench_scale::run_bench_scale;
 use crate::bench_search_during_ingest::{
@@ -466,6 +466,15 @@ pub fn run_cli(cli: Cli) -> Result<(), UvError> {
             AsrCommand::Transcribe(args) => {
                 let out = run_asr_transcribe(&args)
                     .map_err(|err| UvError::Inference(format!("ASR adapter failed: {err}")))?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&out)
+                        .map_err(|err| UvError::Inference(err.to_string()))?
+                );
+            }
+            AsrCommand::Vad(args) => {
+                let out = run_asr_vad(&args)
+                    .map_err(|err| UvError::Inference(format!("VAD adapter failed: {err}")))?;
                 println!(
                     "{}",
                     serde_json::to_string(&out)

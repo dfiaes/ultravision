@@ -22,7 +22,7 @@ pub use ablate::{
     AblationModelEvidence, AblationModelFile, AblationModelSpec, AblationParity, AblationReport,
     AblationRun, AblationVariantConfig, render_ablation_table, run_eval_ablate,
 };
-pub use asr::{AsrTranscribeIn, AsrTranscribeOut, run_asr_transcribe};
+pub use asr::{AsrTranscribeIn, AsrTranscribeOut, AsrVadOut, run_asr_transcribe, run_asr_vad};
 pub use audit::{
     EvalAuditCoverage, EvalAuditCoverageRow, EvalAuditProvenanceModes, EvalAuditReport,
     EvalAuditStage, EvalAuditStrict, EvalAuditVectors, render_eval_audit_table, run_eval_audit,
@@ -42,15 +42,15 @@ pub use calibrate::{
     CalibrationReport, CalibrationRun, render_calibration_table, run_eval_calibrate,
 };
 pub use cli::{
-    AsrCommand, AsrProvider, AsrTranscribeArgs, BenchCommand, BenchFilter, BenchIngestArgs,
-    BenchScaleArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli, CliProfile,
-    CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs, DbRestoreArgs,
-    DuplicatesArgs, EvalAblateArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs, EvalCalibrateArgs,
-    EvalCommand, EvalExplainArgs, EvalFeedbackArgs, EvalFeedbackCommand, EvalFeedbackExportArgs,
-    EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs, EvalSplit, ExportJsonArgs,
-    ImportJsonArgs, IndexAction, IndexArgs, IndexGenerationAbandonArgs, IndexGenerationArgs,
-    IndexGenerationCommand, IndexGenerationListArgs, IndexGenerationPublishArgs, PeopleArgs,
-    SearchArgs, SetupArgs,
+    AsrCommand, AsrProvider, AsrTranscribeArgs, AsrVadArgs, BenchCommand, BenchFilter,
+    BenchIngestArgs, BenchScaleArgs, BenchSearchArgs, BenchSuiteArgs, BenchThumbsArgs, Cli,
+    CliProfile, CliSearchMode, Command, DbBackupArgs, DbCheckArgs, DbCommand, DbResetArgs,
+    DbRestoreArgs, DuplicatesArgs, EvalAblateArgs, EvalArgs, EvalAuditArgs, EvalBuildArgs,
+    EvalCalibrateArgs, EvalCommand, EvalExplainArgs, EvalFeedbackArgs, EvalFeedbackCommand,
+    EvalFeedbackExportArgs, EvalFeedbackStatsArgs, EvalFreezeArgs, EvalProfile, EvalRunArgs,
+    EvalSplit, ExportJsonArgs, ImportJsonArgs, IndexAction, IndexArgs, IndexGenerationAbandonArgs,
+    IndexGenerationArgs, IndexGenerationCommand, IndexGenerationListArgs,
+    IndexGenerationPublishArgs, PeopleArgs, SearchArgs, SetupArgs,
 };
 pub use commands::{
     BenchIngestOut, BenchSearchOut, BenchThumbsOut, DbCheckOut, DuplicatesOut, EvalOut, IndexOut,

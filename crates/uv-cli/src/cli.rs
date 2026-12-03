@@ -83,6 +83,8 @@ pub enum Command {
 pub enum AsrCommand {
     /// Transcribe one audio file from a JSON request on stdin and write one JSON response.
     Transcribe(AsrTranscribeArgs),
+    /// Detect speech intervals with the real Silero v5 model on CPU.
+    Vad(AsrVadArgs),
 }
 
 #[derive(Debug, Args)]
@@ -90,6 +92,13 @@ pub struct AsrTranscribeArgs {
     /// ONNX execution provider preference. `cpu` forces CPU-only inference.
     #[arg(long, value_enum, default_value_t = AsrProvider::Auto)]
     pub provider: AsrProvider,
+    /// Directory containing `manifest.json` and the pinned model files.
+    #[arg(long, value_name = "DIR")]
+    pub models_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct AsrVadArgs {
     /// Directory containing `manifest.json` and the pinned model files.
     #[arg(long, value_name = "DIR")]
     pub models_dir: Option<PathBuf>,
@@ -1276,6 +1285,17 @@ mod tests {
                 action: BenchCommand::Search(args),
             } => args,
             other => panic!("expected `bench search`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn asr_vad_parses_model_directory() {
+        let cli = parse(&["asr", "vad", "--models-dir", "models"]).expect("parse VAD");
+        match cli.command {
+            Command::Asr {
+                action: AsrCommand::Vad(args),
+            } => assert_eq!(args.models_dir, Some(PathBuf::from("models"))),
+            other => panic!("expected `asr vad`, got {other:?}"),
         }
     }
 
