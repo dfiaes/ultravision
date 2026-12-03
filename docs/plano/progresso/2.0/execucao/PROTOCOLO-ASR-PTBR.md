@@ -152,3 +152,43 @@ As referências originais dos cortes mantêm o texto completo de 42 palavras da 
 O CSV local contém 67 amostras: memória usada da GPU entre 4.165 e 4.960 MiB e memória livre entre 1.035 e 1.830 MiB. Os logs registram nós `Memcpy` e nós não atribuídos ao provider preferido; no candidato constam 742 e 21 nós `Memcpy` nos grafos ONNX. Assim, `CUDAExecutionProvider`/`cuda` identifica o provider solicitado/observado pelo adapter, mas não prova execução integral de todos os nós na GPU. Esta rodada não aplicou nem variou VAD e não mede a cadeia de produção com Silero, padding, merge de regiões ou chunking do app; ela transcreveu os WAVs de fixture conforme fornecidos. Latências incluem processo, inicialização e hashes, e não isolam inferência warm.
 
 Artefatos e transcrições permanecem locais, fora do Git, em `target/uv2-runs/asr-cuda-smoke-20261202/` (runner `matrix-result/report.json`, scores `*.original.scores.json` e `*.retained.scores.json`, comparações `*.conditions.json`, telemetria `matrix-vram.csv`). Atenção à proveniência do manifesto: o arquivo persistido `matrix-manifest.jsonl` aponta para a geração `asr-ptbr-fixtures-20261202T233245Z-7bf1d578`, cujos hashes não coincidem com os hashes congelados no relatório do runner. Os cinco hashes do relatório coincidem com a geração corrigida `target/uv2-runs/asr-ptbr-fixtures-20261202T233624Z-152a1ac9`; para reproduzir a comparação use o `manifest.jsonl` e o `pairs.json` dessa geração. O comparador produziu `baseline-cuda.conditions.json` e `candidate-cuda.conditions.json` a partir dos scores originais e pares de condições dessa fonte. Não trate o manifesto antigo persistido como entrada efetiva da execução.
+
+### Máscara Silero com duração preservada
+
+As observações Silero reais foram geradas em CPU em `target/uv2-runs/asr-vad-20261203T015102Z/observations.jsonl` a partir das fixtures sintéticas corrigidas. Cada linha contém `clip_id` e `intervals` (`start_ms`, `end_ms`, com confiança opcional); a execução usou Silero v5 FP32, threshold 0,5, fala mínima 250 ms, silêncio mínimo 100 ms e speech pad 30 ms. O helper mascara com zeros as amostras fora desses intervalos, mantendo o número total de frames, a taxa de 16 kHz, os IDs e as posições temporais; converte milissegundos para amostras semiabertas usando `floor(start)` e `ceil(end)`. É uma máscara controlada sobre o WAV original, não o recorte, merge ou reindexação dos chunks reais de produção.
+
+Recriar o conjunto local:
+
+```powershell
+python -B docs/plano/progresso/2.0/execucao/scripts/make-asr-vad-masked.py `
+  target/uv2-runs/asr-ptbr-fixtures-20261202T233624Z-152a1ac9/manifest.jsonl `
+  target/uv2-runs/asr-vad-20261203T015102Z/observations.jsonl `
+  target/uv2-runs/asr-vad-masked-20261203T015102Z
+```
+
+O manifesto runner e os metadados resultantes estão em `target/uv2-runs/asr-vad-masked-20261203T015102Z/manifest.jsonl`, `metadata.jsonl` e `run-metadata.json`. O manifesto conserva exatamente `clip_id`, `audio_path` e a mesma `reference` da fonte. Os metadados suplementares guardam hashes SHA-256 da origem e do WAV mascarado, frames totais/retidos, duração retida, cobertura e intervalos em amostras. A geração foi conferida com o loader do runner; todos os IDs/referências e hashes passaram, cada saída conserva o número de frames e uma comparação amostra a amostra confirmou que amostras internas são idênticas à fonte e as externas são zero. Os frames inicial e final continuam nas mesmas posições do arquivo; seus valores são zero quando ficam fora da fala detectada. Scores ASR dessa máscara ainda não estão registrados aqui; aguardar o resultado da rodada CUDA antes de documentar uma comparação.
+
+Para a execução pareada futura, use o config local já preparado e um diretório de resultado ainda inexistente:
+
+```powershell
+python -B docs/plano/progresso/2.0/execucao/scripts/run-asr-paired.py `
+  target/uv2-runs/asr-vad-masked-20261203T015102Z/manifest.jsonl `
+  target/uv2-runs/asr-cuda-smoke-20261202/matrix-config.json `
+  target/uv2-runs/asr-vad-masked-20261203T015102Z/asr-result --timeout 120
+```
+
+### Smoke CUDA pareado da máscara Silero
+
+Em 2026-12-03, controle original e máscara de duração preservada foram processados em diretórios separados com a mesma configuração CUDA e as mesmas referências retidas. Os hashes dos cinco WAVs mascarados no relatório conferem com os arquivos em `target/uv2-runs/asr-vad-masked-20261203T015102Z/`; ambos backends concluíram 5/5 clipes em controle e máscara. Os scores abaixo usam WER contra a fala retida nos cortes e contra a referência integral na fala completa/música.
+
+| Clipe | Baseline WER: controle → máscara | Candidato WER: controle → máscara |
+|---|---:|---:|
+| `speech_full` | 4,76% → 4,76% | 0% → 0% |
+| `speech_music` | 4,76% → 4,76% | 0% → 0% |
+| `silence` | nulo (0 inserções) → nulo (0) | nulo (0 inserções) → nulo (0) |
+| `speech_cut_after_sentence_2` | 0% → 0% (20 palavras retidas) | 0% → 0% (20) |
+| `speech_cut_after_sentence_3` | 0% → 0% (32 palavras retidas) | 0% → 0% (32) |
+
+Todos os deltas de WER por clipe entre controle e máscara foram zero. O agregado baseline permaneceu 2,94% nos dois conjuntos e o candidato 0%; o baseline alterou a transcrição literal em fala completa e música, apesar do WER igual, enquanto a transcrição literal do candidato não mudou. Os quatro scores de silêncio registraram zero inserções. É uma amostra de cinco WAVs sintéticos com uma voz SAPI, sem generalização para fala real. A máscara deixa o áudio no mesmo eixo temporal e zera regiões fora da fala detectada; isso difere do fluxo do app, que extrai chunks e pode aplicar padding, merge e concatenação. Portanto, o resultado não mede consequências de bordas, concatenação ou reindexação de chunks no app.
+
+A telemetria em `target/uv2-runs/asr-vad-cuda-paired-20261203/vram.csv` tem 114 amostras e registrou uso de GPU entre 4.293 e 5.088 MiB. Saídas, scores, logs e hashes permanecem em `target/uv2-runs/asr-vad-cuda-paired-20261203/{control,masked}/`, fora do Git. Os reports indicam `cuda` para baseline e `CUDAExecutionProvider` para candidato; a seleção desses providers não prova que todos os nós foram executados na GPU. Esta rodada não fecha gate nem avalia qualidade geral.
