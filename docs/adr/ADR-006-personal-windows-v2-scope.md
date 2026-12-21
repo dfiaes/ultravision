@@ -1,6 +1,6 @@
 # ADR-006: V2 final para uso pessoal no Windows, sem distribuição
 
-- **Status:** aceito
+- **Status:** aceito; distribuição do código-fonte alterada pela [ADR-008](ADR-008-open-source-code.md) (código público; pesos de modelo e instaladores seguem sem distribuição)
 - **Data:** 2026-11-26
 - **Decisão do proprietário:** o UltraVision 2.0 será usado apenas localmente, no Windows, sem distribuição ou comercialização.
 - **Referências:** `docs/plano/PLANO-2.0.md` §11.3–11.4, WS-4/G4, WS-5/G5 e WS-7/G7.
