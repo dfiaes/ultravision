@@ -249,29 +249,152 @@ fn manifest_declares_a_license_for_every_model_entry() {
     );
 }
 
-/// UV2-105: packs must not ship the same weight payload twice (e.g. a CPU and a GPU copy of the
-/// same file). Variants are alternatives, not additions, so any repeated SHA-256 is a duplication.
+const LEGACY_PARAKEET_ID: &str = "asr.parakeet-tdt-0.6b-v3@1.0@int8";
+const PTBR_PARAKEET_ID: &str = "asr.parakeet-tdt-ptbr-30s@1.0@int8";
+
+/// Shared support assets currently live beside each model's ONNX files because runtime loading
+/// resolves the ASR vocabulary beside its encoder. Keep this allowlist exact: it is not permission
+/// for arbitrary model payload duplication.
+const APPROVED_SHARED_ASR_PAYLOADS: [(&str, &str, &str, &str, &str); 2] = [
+    (
+        LEGACY_PARAKEET_ID,
+        "asr/nemo128.onnx",
+        PTBR_PARAKEET_ID,
+        "asr-ptbr/nemo128.onnx",
+        "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
+    ),
+    (
+        LEGACY_PARAKEET_ID,
+        "asr/vocab.txt",
+        PTBR_PARAKEET_ID,
+        "asr-ptbr/vocab.txt",
+        "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+    ),
+];
+
+fn approved_shared_payload_duplicate_index(
+    first: (&str, &str),
+    second: (&str, &str),
+    sha256: &str,
+) -> Option<usize> {
+    APPROVED_SHARED_ASR_PAYLOADS.iter().enumerate().find_map(
+        |(index, (first_model, first_path, second_model, second_path, expected_sha256))| {
+            (*expected_sha256 == sha256
+                && ((first == (*first_model, *first_path)
+                    && second == (*second_model, *second_path))
+                    || (first == (*second_model, *second_path)
+                        && second == (*first_model, *first_path))))
+                .then_some(index)
+        },
+    )
+}
+
+fn reject_unapproved_duplicate_payloads<'a>(
+    payloads: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+) -> Result<[bool; 2], String> {
+    let mut seen: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    let mut approved_duplicates = [false; 2];
+    for (model_id, path, sha256) in payloads {
+        match seen.entry(sha256) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(vec![(model_id, path)]);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let previous = entry.get_mut();
+                let Some(first) = previous.first().copied() else {
+                    return Err(format!(
+                        "duplicate payload SHA-256 {sha256} has no first entry"
+                    ));
+                };
+                if previous.len() > 1 {
+                    if approved_shared_payload_duplicate_index(first, (model_id, path), sha256)
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "approved shared payload SHA-256 {sha256} was declared more than twice"
+                        ));
+                    }
+                    return Err(format!(
+                        "duplicate payload SHA-256 {sha256}: {} ({}) and {model_id} ({path})",
+                        first.0, first.1
+                    ));
+                }
+                let approved_index = if previous.len() == 1 {
+                    approved_shared_payload_duplicate_index(first, (model_id, path), sha256)
+                } else {
+                    None
+                };
+                let Some(approved_index) = approved_index else {
+                    return Err(format!(
+                        "duplicate payload SHA-256 {sha256}: {} ({}) and {model_id} ({path})",
+                        first.0, first.1
+                    ));
+                };
+                debug_assert!(!approved_duplicates[approved_index]);
+                approved_duplicates[approved_index] = true;
+                previous.push((model_id, path));
+            }
+        }
+    }
+    Ok(approved_duplicates)
+}
+
+/// UV2-105: packs must not ship duplicate weight payloads (e.g. CPU and GPU copies). The two
+/// identical Parakeet support assets listed above are the only reviewed, path-specific exceptions.
 #[test]
 fn manifest_packs_do_not_declare_duplicate_weight_payloads() {
     let manifest = ModelManifest::load(&workspace_manifest_path())
         .expect("workspace models/manifest.json should parse and validate");
 
-    let mut seen: HashMap<&str, String> = HashMap::new();
-    for model in &manifest.models {
-        let baseline = model.files.iter().map(|f| ("baseline", f));
-        let variants = model
-            .variants
+    let payloads = manifest.models.iter().flat_map(|model| {
+        let baseline = model
+            .files
             .iter()
-            .flat_map(|v| v.files.iter().map(move |f| (v.dtype.as_str(), f)));
-        for (kind, file) in baseline.chain(variants) {
-            if let Some(previous) = seen.insert(file.sha256.as_str(), model.id.clone()) {
-                panic!(
-                    "duplicate weight payload: {} is declared by both {previous} and {} ({kind})",
-                    file.path, model.id
-                );
-            }
-        }
-    }
+            .map(move |file| (model.id.as_str(), file.path.as_str(), file.sha256.as_str()));
+        let variants = model.variants.iter().flat_map(move |variant| {
+            variant
+                .files
+                .iter()
+                .map(move |file| (model.id.as_str(), file.path.as_str(), file.sha256.as_str()))
+        });
+        baseline.chain(variants)
+    });
+
+    let approved = reject_unapproved_duplicate_payloads(payloads)
+        .expect("only explicitly approved shared ASR support assets may repeat");
+    assert_eq!(approved, [true, true], "each approved pair must occur once");
+}
+
+#[test]
+fn manifest_duplicate_payload_guard_rejects_unapproved_duplicates() {
+    let shared_sha = APPROVED_SHARED_ASR_PAYLOADS[0].4;
+    let payloads = [
+        (LEGACY_PARAKEET_ID, "asr/nemo128.onnx", shared_sha),
+        (
+            PTBR_PARAKEET_ID,
+            "asr-ptbr/renamed-nemo128.onnx",
+            shared_sha,
+        ),
+    ];
+
+    let error = reject_unapproved_duplicate_payloads(payloads)
+        .expect_err("a changed path must not inherit the shared-asset exception");
+    assert!(error.contains("duplicate payload SHA-256"));
+}
+
+#[test]
+fn manifest_duplicate_payload_guard_rejects_third_approved_declaration() {
+    let (first_model, first_path, second_model, second_path, shared_sha) =
+        APPROVED_SHARED_ASR_PAYLOADS[0];
+    let payloads = [
+        (first_model, first_path, shared_sha),
+        (second_model, second_path, shared_sha),
+        (second_model, second_path, shared_sha),
+    ];
+
+    let error = reject_unapproved_duplicate_payloads(payloads)
+        .expect_err("an approved pair must not authorize a third declaration");
+    assert!(error.contains("more than twice"));
 }
 
 #[test]
